@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _local_layout(key_layout: tuple[str, ...]) -> tuple[str, ...]:
+    """Return the pieces stored locally, in declaration order."""
+    return tuple(label for label in key_layout if not label.startswith("!"))
+
+
 def _layout_indices(
     layout: tuple[str, ...],
     requested: Sequence[str],
@@ -136,6 +141,13 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             # Writer counts are held only by pending deposits and a remote fill.
             if not self.pending_deposits and self.remote_indices is None:
                 self.writers = None
+
+    @property
+    def full_layout(self) -> tuple[str, ...]:
+        """The logical layout shared by peers with different local pieces."""
+        if len(self.key_layout) == len(self.slots):
+            return self.key_layout
+        return tuple(label.removeprefix("!") for label in self.key_layout)
 
     @property
     def layout(self) -> tuple[str, ...]:
@@ -335,14 +347,15 @@ class _LocalDramPools:
         # even after withdrawal. Read only the immutable layout metadata;
         # transfers still acquire a reader claim under the lock.
         index = self._source_state.index
-        if not expected_layout:
-            return tuple(key for key in keys if index.get(key) is not None), ()
         present, mismatched = [], []
         for key in keys:
             residency = index.get(key)
             if residency is None:
                 continue
-            if residency.layout == expected_layout or residency.can_wait_for_pieces(
+            if not expected_layout:
+                if len(residency.slots) == len(residency.key_layout):
+                    present.append(key)
+            elif residency.layout == expected_layout or residency.can_wait_for_pieces(
                 expected_layout
             ):
                 present.append(key)
@@ -383,7 +396,7 @@ class _LocalDramPools:
                         continue
                     return False
                 available = cast(tuple[_TransferRef, ...], residency.refs)
-                if key_layout and key_layout != residency.key_layout:
+                if key_layout and key_layout != residency.full_layout:
                     if allow_missing:
                         logger.debug("KVCR start_write layout mismatch key=%r", key)
                         skipped.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(
@@ -603,7 +616,7 @@ class _LocalDramPools:
             declaration = self._kvcr._validate_expected_layout(
                 list(residency.key_layout)
             )
-            if tuple(declaration) != residency.layout:
+            if _local_layout(declaration) != residency.layout:
                 raise ValueError("invalid local DRAM recovery layout")
             # Byte counts depend on the receiving core's pool geometry.
             residency._cached_size = None

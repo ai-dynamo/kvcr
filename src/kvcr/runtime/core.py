@@ -21,6 +21,7 @@ from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _layout_indices,
+    _local_layout,
     _LocalDramResidency,
     _LocalDramState,
 )
@@ -564,7 +565,8 @@ class _KVCRCore:
             failures[block_hash] = reason
         for layout, keys in ready.items():
             sizes = tuple(
-                self._block_sizes[label.partition(":")[0]] for label in layout
+                self._block_sizes[label.partition(":")[0]]
+                for label in _local_layout(layout)
             )
             groups[layout, sizes] = keys
         return groups, failures
@@ -843,8 +845,9 @@ class _KVCRCore:
 
         normalized = self._normalize_blocks(blocks)
         if declaration is not None:
+            local_layout = _local_layout(declaration)
             indices = {}
-            for index, label in enumerate(declaration):
+            for index, label in enumerate(local_layout):
                 indices[label] = None if label in indices else index
             rows: Iterable[list[_TransferRef]] = normalized.values()
             if isinstance(blocks, MemoryRefBatch):
@@ -852,7 +855,7 @@ class _KVCRCore:
                 rows = islice(rows, 1)
             if any(
                 _layout_indices(
-                    declaration,
+                    local_layout,
                     [ref.label for ref in refs],
                     indices_by_label=indices,
                 )
@@ -895,6 +898,8 @@ class _KVCRCore:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
         declaration = self._validate_expected_layout(expected_layout)
+        if declaration is not None:
+            declaration = _local_layout(declaration)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
@@ -915,6 +920,9 @@ class _KVCRCore:
                 elif tier is CacheTier.G3:
                     assert record is not None and record.g3 is not None
                     layout = record.g3.layout
+                    if declaration is None and record.g3.key_layout is not None:
+                        initial_results[key] = _NOT_RESIDENT_RESULT
+                        continue
                     initial_results[key] = (
                         _SUCCESS_RESULT
                         if declaration is None
@@ -946,7 +954,7 @@ class _KVCRCore:
         residency: _LocalDramResidency,
         declaration: tuple[str, ...] | None,
     ) -> OpEntryResult:
-        if declaration is None or declaration == residency.layout:
+        if declaration is None or declaration == residency.key_layout:
             return (
                 _SUCCESS_RESULT
                 if self._is_complete_local_residency(residency)
@@ -981,7 +989,7 @@ class _KVCRCore:
         declaration = self._validate_expected_layout(
             [""] if expected_layout is None else expected_layout
         )
-        requested = list(declaration)
+        requested = [label for label in declaration if not label.startswith("!")]
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -1028,7 +1036,10 @@ class _KVCRCore:
                     key, request_id
                 ):
                     sources[key] = CacheTier.REMOTE_G2
-            evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
+            # A subset fetch must not evict pieces left behind at the source.
+            evict = (
+                named_source is not None or len(requested) == len(declaration)
+            ) and self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
             if hint_fetch is not None:
                 self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
@@ -1607,7 +1618,11 @@ class _KVCRCore:
             region = self._region(ref, regions=regions, agent_name=agent_name)
             pool, separator, part = ref.label.partition(":")
             block_size = self._block_sizes.get(pool)
-            if block_size is None or (separator and part in ("", "*")):
+            if (
+                ref.label.startswith("!")
+                or block_size is None
+                or (separator and part in ("", "*"))
+            ):
                 raise ValueError("block descriptors must use configured pools")
             if region.size != block_size:
                 raise ValueError("block descriptor has the wrong byte count")
@@ -1621,21 +1636,36 @@ class _KVCRCore:
     ) -> tuple[str, ...] | None:
         if layout is None:
             return None
-        if any(not isinstance(label, str) for label in layout):
-            raise ValueError("expected layout labels must be strings")
+        has_local = False
+        named = set()
+        bare_exclusions = {}
         invalid_message = "expected layout must include configured local pools"
-        if not layout:
-            raise ValueError(invalid_message)
-        labels = set()
-        for label in layout:
+        for entry in layout:
+            if not isinstance(entry, str):
+                raise ValueError("expected layout labels must be strings")
+            excluded = entry.startswith("!")
+            label = entry[1:] if excluded else entry
             pool, separator, part = label.partition(":")
-            if pool not in self._block_sizes or (separator and part in ("", "*")):
-                raise ValueError(invalid_message)
+            if (
+                label.startswith("!")
+                or (excluded and not label)
+                or (separator and part in ("", "*"))
+            ):
+                raise ValueError("invalid expected layout label")
             if separator:
-                if label in labels:
-                    raise ValueError("block part labels must be unique")
-                labels.add(label)
-
+                if label in named:
+                    raise ValueError("expected layout part labels must be unique")
+                named.add(label)
+            else:
+                if label in bare_exclusions and (excluded or bare_exclusions[label]):
+                    raise ValueError("excluded repeated pools require named pieces")
+                bare_exclusions[label] = excluded
+            if not excluded:
+                if pool not in self._block_sizes:
+                    raise ValueError(invalid_message)
+                has_local = True
+        if not has_local:
+            raise ValueError(invalid_message)
         return tuple(layout)
 
     def _release_local_dram_sources(

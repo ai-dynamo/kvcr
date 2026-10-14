@@ -379,6 +379,13 @@ class _RemoteFWDram:
                     "hint_wait", current_hint.submitted_at, "complete"
                 )
 
+        key_layout = ()
+        if local_fill:
+            # Moves must invalidate exactly the share advertised by the source.
+            if named_source is not None and named_source.move_keys is not None:
+                key_layout = named_source.layout
+            else:
+                key_layout = kvcr._block_record_map[keys[0]].local_dram.full_layout
         op = _TargetPullOp(
             state=_TargetPullState.START_WRITE,
             local_fill=local_fill,
@@ -396,11 +403,7 @@ class _RemoteFWDram:
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
             unserved=unserved,
-            key_layout=(
-                kvcr._block_record_map[keys[0]].local_dram.key_layout
-                if local_fill
-                else ()
-            ),
+            key_layout=key_layout,
         )
         if named_source is not None and named_source.move_keys is not None:
             named_source.move_keys.difference_update(keys)

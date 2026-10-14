@@ -328,7 +328,11 @@ class _IndependentHintHandler(_HintHandler):
             core._validate_expected_layout(list(layout))
         except ValueError:
             return None
-        return tuple(core._block_sizes[label.partition(":")[0]] for label in layout)
+        return tuple(
+            core._block_sizes[label.partition(":")[0]]
+            for label in layout
+            if not label.startswith("!")
+        )
 
     def finish(self, completed):
         """Consume independent completions and return framework operations."""

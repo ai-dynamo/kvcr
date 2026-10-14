@@ -19,6 +19,7 @@ import msgspec
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram_pools import (
+    _local_layout,
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
@@ -101,6 +102,7 @@ class _RecoveryBlock(msgspec.Struct, frozen=True, array_like=True):
     ) = None
     position: Annotated[int, msgspec.Meta(ge=-1)] = -1
     block_hash: int | bytes | None = None
+    key_layout: tuple[str, ...] | None = None
 
 
 _RECOVERY_ENCODER = msgspec.msgpack.Encoder()
@@ -134,11 +136,16 @@ def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
         and local_dram.state is _LocalDramState.READY
         and not local_dram.pending_labels
     )
+    # Slots already encode the whole declaration unless some pieces were excluded.
+    key_layout = disk.key_layout if disk is not None else None
+    if complete and len(local_dram.key_layout) != len(local_dram.slots):
+        key_layout = local_dram.key_layout
     return _RecoveryBlock(
         g2=local_dram.slots if complete else None,
         g3=(disk.layout, disk.slots) if disk is not None else None,
         position=record.position,
         block_hash=record.block_hash if complete or disk is not None else None,
+        key_layout=key_layout,
     )
 
 
@@ -146,7 +153,12 @@ def _decode_recovery_record(
     payload: bytes, pool_names: tuple[str, ...]
 ) -> _BlockRecord:
     recovered = _RECOVERY_DECODER.decode(payload)
-    disk = _G3Residency(*recovered.g3) if recovered.g3 is not None else None
+    key_layout = recovered.key_layout
+    disk = (
+        _G3Residency(*recovered.g3, key_layout=key_layout)
+        if recovered.g3 is not None
+        else None
+    )
     if disk is not None:
         labels = set()
         for label in disk.layout:
@@ -164,9 +176,36 @@ def _decode_recovery_record(
         ):
             raise ValueError("G2 recovery location does not match the pool group")
         labels.add(label)
+    if key_layout is not None:
+        declared = set()
+        excluded = {marked[1:] for marked in key_layout if marked.startswith("!")}
+        for marked in key_layout:
+            label = marked.removeprefix("!")
+            _, separator, part = label.partition(":")
+            if (
+                label.startswith("!")
+                or (marked.startswith("!") and not label)
+                or (separator and part in ("", "*"))
+                or (label in declared and (separator or label in excluded))
+            ):
+                raise ValueError("invalid recovery key layout")
+            declared.add(label)
+        local = _local_layout(key_layout)
+        if (
+            not local
+            or (recovered.g2 is None and disk is None)
+            or (disk is not None and local != disk.layout)
+            or (
+                recovered.g2 is not None
+                and local != tuple(label for label, _ in recovered.g2)
+            )
+        ):
+            raise ValueError("recovery reservation does not match key layout")
     return _BlockRecord(
         local_dram=(
-            _LocalDramResidency(recovered.g2, _LocalDramState.READY)
+            _LocalDramResidency(
+                recovered.g2, _LocalDramState.READY, key_layout=key_layout
+            )
             if recovered.g2 is not None
             else None
         ),

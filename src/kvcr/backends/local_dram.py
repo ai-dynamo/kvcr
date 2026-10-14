@@ -327,7 +327,11 @@ class _LocalDram:
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         evicted: list[BlockKey] = []
-        declared_local = list(op.key_layout) if op.key_layout is not None else None
+        declared_local = (
+            [label for label in op.key_layout if not label.startswith("!")]
+            if op.key_layout is not None
+            else None
+        )
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
@@ -562,7 +566,12 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                 return None
             residency = record.local_dram
-        elif op.key_layout is not None and op.key_layout != residency.key_layout:
+        elif (
+            op.key_layout is not None
+            and op.key_layout != residency.key_layout
+            and tuple(label.removeprefix("!") for label in op.key_layout)
+            != residency.full_layout
+        ):
             op.results[key] = _FAILED_RESULT
             return None
         residency.prepare_label_index()
@@ -1137,8 +1146,14 @@ class _LocalDram:
         if op.op_id[0] == "fetch":
             remote_keys = self._kvcr._remote_delivery_keys.get(op.request_id)
             if remote_keys:
+                # Subset fetches can leave declared pieces unavailable locally.
                 remote_keys.difference_update(
-                    key for key, result in op.results.items() if result.success
+                    key
+                    for key, result in op.results.items()
+                    if result.success
+                    and self._kvcr._is_complete_local_residency(
+                        self._kvcr._block_record_map[key].local_dram
+                    )
                 )
         op.capacity_waiters.clear()
         self._pending_residency_ops.pop(op.op_id)
