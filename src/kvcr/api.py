@@ -26,6 +26,7 @@ from .runtime.core import (  # noqa: F401 - public re-exports
     UNSERVED_BLOCKS_METRIC,
     _KVCRCore,
 )
+from .g3_backend import _check_g3_backend
 from .service import recovery_journal as _recovery
 from .service.protocol import KVCRPoolHold
 from .types import (
@@ -96,6 +97,7 @@ class KVCR:
             raise ValueError(
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
+        _check_g3_backend(backend_configs._selected_g3)
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None

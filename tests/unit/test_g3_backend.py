@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Backend selection must preserve the default path and fail before native work."""
+
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import msgspec
+import pytest
+from _kvcr_test_utils import FakePrimaryPinning
+
+from kvcr import KVCR, KVCRBindings, NixlShardG3Options
+from kvcr import progress as kvcr_progress
+from kvcr import recovery_journal as recovery
+from kvcr.config import (
+    G3Options,
+    KVCRBackendConfigs,
+    KVCRConfig,
+    KVCRGuardConfig,
+    RemoteFWDramOptions,
+)
+from kvcr.g3_backend import _create_g3_backend
+from kvcr.local_disk import _G3
+
+
+def test_existing_options_select_the_original_backend_with_identical_defaults(
+    tmp_path,
+) -> None:
+    options = G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096)
+    assert options.backend == "GDS_MT"
+    assert options.backend_options == {}
+    other = G3Options(paths=options.paths, capacity_bytes_per_file=4096)
+    assert options.backend_options is not other.backend_options
+    backend = _create_g3_backend(SimpleNamespace(_local_dram=None), options, 4096)
+    try:
+        assert isinstance(backend, _G3)
+        assert backend.block_size_bytes == 4096
+    finally:
+        backend.close_main()
+
+
+@pytest.mark.parametrize("selection", ["disabled", "file", "nixlshard"])
+def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> None:
+    from kvcr import local_disk, nixlshard_g3
+
+    file_backend = Mock()
+    shard_backend = Mock()
+    monkeypatch.setattr(local_disk, "_G3", file_backend)
+    monkeypatch.setattr(nixlshard_g3, "_create_backend", shard_backend)
+    config = (
+        G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096)
+        if selection == "file"
+        else NixlShardG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+        if selection == "nixlshard"
+        else None
+    )
+    core = object()
+    backend = _create_g3_backend(core, config, 4096)
+    if selection == "disabled":
+        assert backend is None
+        file_backend.assert_not_called()
+        shard_backend.assert_not_called()
+    else:
+        selected = file_backend if selection == "file" else shard_backend
+        other = shard_backend if selection == "file" else file_backend
+        selected.assert_called_once_with(core, config, 4096)
+        other.assert_not_called()
+        assert backend is selected.return_value
+
+
+def test_nixlshard_options_have_bounded_defaults() -> None:
+    options = NixlShardG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+    assert KVCRBackendConfigs(nixlshard_g3=options)._selected_g3 is options
+    assert options.remote_source_order == "dram_then_g3"
+    assert options.gpu_staging_slots == 2
+    assert options.callback_queue_capacity == 256
+    assert options.callback_enqueue_timeout_ms == 10
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("dependency", ["missing", "broken"])
+def test_unavailable_selection_fails_before_guard_claim_or_native_work(
+    monkeypatch, guarded, dependency
+) -> None:
+    from kvcr import nixlshard_g3
+
+    def import_dependency(name):
+        assert name == "nixlshard"
+        if dependency == "missing":
+            raise ModuleNotFoundError("nixlshard is absent", name="nixlshard")
+        if dependency == "broken":
+            raise ModuleNotFoundError("native binding is absent", name="_nixlshard")
+        return SimpleNamespace(Agent=native_work)
+
+    def native_work(*args, **kwargs):
+        pytest.fail("unavailable selection started a Guard claim or native work")
+
+    monkeypatch.setattr(nixlshard_g3, "import_module", import_dependency)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", native_work)
+    monkeypatch.setattr(recovery, "claim_guarded_pool", native_work)
+    pinning = FakePrimaryPinning()
+    error, message = (
+        (RuntimeError, "optional nixlshard dependency")
+        if dependency == "missing"
+        else (RuntimeError, "dependency failed to import")
+    )
+    with pytest.raises(error, match=message):
+        KVCR(
+            KVCRConfig(nixl_agent_name="worker", pool_layouts=[("", 4096)]),
+            KVCRBindings(
+                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
+            ),
+            KVCRBackendConfigs(
+                nixlshard_g3=NixlShardG3Options(
+                    agent_config={"name": "owner"}, namespace="kv.hex-v1"
+                )
+            ),
+            KVCRGuardConfig("/unused.sock", 0, "layout") if guarded else None,
+        )
+
+
+def test_original_backend_and_import_work_when_nixlshard_is_unavailable() -> None:
+    # A fresh interpreter catches accidental eager imports, even on developer
+    # machines where the optional dependency happens to be installed.
+    script = r"""
+import ctypes
+import importlib.abc
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+class RejectNixlShard(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "nixlshard" or fullname.startswith("nixlshard."):
+            raise AssertionError("default backend attempted a nixlshard import")
+
+sys.meta_path.insert(0, RejectNixlShard())
+import kvcr
+from _kvcr_test_utils import FakeBytesControl, FakeNixlAgent, FakePrimaryPinning
+from _kvcr_test_utils import _buffer_region, _new_kvcr
+from test_g3 import _deposit, _new_g3_kvcr
+from kvcr.types import BlockKey, CacheTier, QueryStatus
+
+runner = _new_kvcr(FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
+assert runner._core._g3 is None
+runner.close()
+with tempfile.TemporaryDirectory() as directory:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    local = ctypes.create_string_buffer(page_size)
+    primary = ctypes.create_string_buffer(page_size * 2)
+    runner = _new_g3_kvcr(
+        Path(directory), local, framework_regions=[_buffer_region(primary, page_size)]
+    )
+    try:
+        first, second = BlockKey(b"first"), BlockKey(b"second")
+        assert _deposit(runner, first, 0).success
+        assert _deposit(runner, second, 1).success
+        assert runner.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    finally:
+        runner.close()
+assert "nixlshard" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("codec", [msgspec.json, msgspec.msgpack])
+@pytest.mark.parametrize("payload", [{}, {"g3": None}])
+def test_existing_configuration_decoding_remains_compatible(codec, payload) -> None:
+    config = codec.decode(codec.encode(payload), type=KVCRBackendConfigs)
+    assert config.g3 is None and config._selected_g3 is None
+    assert msgspec.convert(payload, type=KVCRBackendConfigs) == config
+
+
+def test_optional_configuration_decodes_without_native_dependency() -> None:
+    config = msgspec.json.decode(
+        b'{"nixlshard_g3":{"agent_config":{"name":"owner"},"namespace":"kv.hex-v1"}}',
+        type=KVCRBackendConfigs,
+    )
+    assert isinstance(config.nixlshard_g3, NixlShardG3Options)
+    assert config._selected_g3 is config.nixlshard_g3
+    assert config.g3 is None
+
+
+def test_configuration_rejects_two_selected_backends(tmp_path) -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        KVCRBackendConfigs(
+            g3=G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096),
+            nixlshard_g3=NixlShardG3Options(
+                agent_config={"name": "owner"}, namespace="kv.hex-v1"
+            ),
+        )
+
+
+@pytest.mark.parametrize("codec", [msgspec.json, msgspec.msgpack])
+def test_existing_file_configuration_decoding_remains_compatible(codec) -> None:
+    payload = {"g3": {"paths": ["/cache/data"], "capacity_bytes_per_file": 4096}}
+
+    def path_hook(cls, value):
+        assert cls is Path
+        return Path(value)
+
+    config = codec.decode(
+        codec.encode(payload), type=KVCRBackendConfigs, dec_hook=path_hook
+    )
+    assert config.g3 == G3Options(
+        paths=(Path("/cache/data"),), capacity_bytes_per_file=4096
+    )
+    assert config._selected_g3 is config.g3
+    assert (
+        msgspec.convert(payload, type=KVCRBackendConfigs, dec_hook=path_hook) == config
+    )
+
+
+def test_existing_backend_configuration_positional_arguments_are_unchanged() -> None:
+    options = G3Options(paths=(Path("/cache/data"),), capacity_bytes_per_file=4096)
+    remote = RemoteFWDramOptions(eager_ctrl_connect=False)
+    config = KVCRBackendConfigs([], None, options, remote)
+    assert config.g3 is options
+    assert config.remote_fw_dram is remote
+    assert config.nixlshard_g3 is None

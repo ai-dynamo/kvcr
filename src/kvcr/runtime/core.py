@@ -29,6 +29,7 @@ from ..config import (
     TelemetryStats,
     _validate_pool_layouts,
 )
+from ..g3_backend import _create_g3_backend
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
 from ..policy import G3LRUPolicy, LRUPolicy
@@ -139,7 +140,7 @@ class _BlockRecord(msgspec.Struct, gc=False):
     # KVCR residency and exists only while KVCR controls the pin.
     fw_mem: "_FwMemResidency | None" = None
     local_dram: _LocalDramResidency | None = None
-    g3: _G3Residency | None = None
+    g3: "_G3Residency | None" = None
     in_flight_ops: set[_OpId] | None = None
     access_count: int = 0
     last_access: float | None = None
@@ -234,7 +235,7 @@ class _KVCRCore:
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
-        g3_config = backend_configs.g3
+        g3_config = backend_configs._selected_g3
         policy = bindings.policy
         if policy is None:
             policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
@@ -335,14 +336,8 @@ class _KVCRCore:
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
-        self._g3 = (
-            _G3(
-                self,
-                g3_config,
-                gcd(*(size for _, size in self.pool_layouts)),
-            )
-            if g3_config is not None and local_dram_config is not None
-            else None
+        self._g3 = _create_g3_backend(
+            self, g3_config, gcd(*(size for _, size in self.pool_layouts))
         )
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
@@ -398,11 +393,20 @@ class _KVCRCore:
         )
 
     def start(self) -> None:
-        self._progress.start()
+        from .nixlshard_g3 import _NixlShardG3
+
+        if isinstance(self._g3, _NixlShardG3):
+            self._progress.start(startup_pump=self._g3.pump_startup)
+        else:
+            self._progress.start()
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        return self._progress.is_quiescent()
+        from .nixlshard_g3 import _NixlShardG3
+
+        return self._progress.is_quiescent() and (
+            not isinstance(self._g3, _NixlShardG3) or self._g3.is_quiescent()
+        )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
         """Seed a core that has not started with recovered residencies.
@@ -425,7 +429,7 @@ class _KVCRCore:
 
         local_dram._pools.adopt_recovery_slots(records)
         if g3 is not None:
-            g3.adopt_recovery_slots(records)
+            g3.adopt_recovery_records(records)
 
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
@@ -620,8 +624,10 @@ class _KVCRCore:
                     if record.g3 is not None or (
                         residency is not None and not residency.pending_labels
                     ):
-                        tier = local_dram._pools if residency is not None else g3
-                        tier._residency_observer(key, record)
+                        if residency is not None:
+                            local_dram._pools._residency_observer(key, record)
+                        else:
+                            g3.notify_residency(key, record)
                 size_bytes = (
                     local_dram._pools._size_bytes(record.local_dram)
                     if record.local_dram is not None
@@ -633,7 +639,7 @@ class _KVCRCore:
                 if local_dram is not None:
                     local_dram._pools._make_evictable(key)
                 if g3 is not None:
-                    g3._make_evictable(key)
+                    g3.refresh_recency(key)
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 

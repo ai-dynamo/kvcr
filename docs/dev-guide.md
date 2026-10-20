@@ -299,6 +299,76 @@ uv run pytest \
   -q
 ```
 
+### G3 backend selection
+
+The default `KVCRBackendConfigs()` disables G3 (both `g3` and `nixlshard_g3`
+are `None`). Existing `G3Options` selects the
+original file backend; its `backend` field still names a NIXL plugin and
+continues to default to `GDS_MT`.
+
+`KVCRBackendConfigs.nixlshard_g3` accepts `NixlShardG3Options` (exported
+from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
+The selected backend creates one embedded Agent on KVCR's progress thread,
+with a unique lifetime owner name and its own control listener. KVCR owns
+explicit-hint metadata mode, local placement, disabled migration, callbacks,
+and startup replay. Agent settings cannot override those fields.
+
+```python
+from kvcr import NixlShardG3Options
+from kvcr.config import KVCRBackendConfigs, LocalDramOptions
+
+backends = KVCRBackendConfigs(
+    local_dram=LocalDramOptions(pools=[("", pool_address, pool_bytes)]),
+    nixlshard_g3=NixlShardG3Options(
+        namespace="my-model.layout-1.hex-v1",
+        agent_config={
+            "name": "worker-0-ssd",
+            "listen_host": "127.0.0.1",
+            "listen_port": 0,
+            "max_inflight": 64,
+            "staging_slot_bytes": 1048576,
+            "disks": [{"path": "/assigned/cache", "key_bytes": 256}],
+            "eviction_policy": {"type": "LRU"},
+            "numa_node": 0,
+        },
+        callback_queue_capacity=256,
+        callback_enqueue_timeout_ms=10,
+        gpu_staging_slots=2,
+        remote_source_order="dram_then_g3",
+    ),
+)
+```
+
+Use one pool with whole contiguous blocks and a namespace that identifies the
+model/layout, ends in `.hex-v1`, and fits 256 ASCII bytes using letters,
+digits and `,.:_-`. Full binary keys of 1 through 128 bytes encode reversibly
+as lowercase hex; empty or longer keys remain valid for G2 but cannot use G3.
+Each assigned disk must support 256-byte keys and the entire configured block;
+Agent staging slots must fit that block. Storage paths belong exclusively to
+the native Agent, which must enforce exclusive opening. KVCR registers actual
+host extents separately with both Agents and uses the Agent `numa_node` hint;
+it does not pass GPU pointers or KVCR registration handles to NIXLShard.
+
+Construction drains replay on the owning thread even while native registration
+initializes. Callback overflow or sequence gaps invalidate adapter observations.
+Native handles retain buffers until terminal polling and release. Failed native
+shutdown keeps the backend nonquiescent so KVCR retains pool ownership.
+
+Phase 2 implements lifecycle and operation ownership. Local spill/fill and router
+inventory publication (Phase 3), GPU staging (Phase 4), remote source ordering
+(Phase 5), and authoritative recovery reconciliation (Phase 6) are not yet wired.
+The reserved GPU and source-order options are validated for those phases.
+Until local transfers are implemented, selection preserves G2 and reports no
+readable G3 residency.
+
+Install a compatible completed `nixlshard` package separately before selecting
+this backend. Existing deployments need no NIXLShard installation. The available
+NIXLShard 0.1.0 source in this development environment is an incomplete scaffold
+with no-op registrations and dummy transfers; it cannot validate this adapter's
+native paths. No compatible distribution was available from the configured
+registry, so an installable optional extra and lock update remain blocked. The
+adapter follows the completed client API and does not substitute another path.
+
 ### Telemetry validation
 
 Enable telemetry in `KVCRConfig` and provide a framework-specific `stats_factory` through `KVCRBindings`. `get_stats()` should then expose bounded counters, gauges, and duration observations. Each call returns the current interval snapshot and starts a fresh one.

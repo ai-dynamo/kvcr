@@ -31,6 +31,7 @@ from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
+    from ..g3_backend import _G3Backend
 
 logger = logging.getLogger(__name__)
 
@@ -425,7 +426,7 @@ class _RecoveryMirror:
 
 
 def _attach_journal(
-    local_dram: _LocalDramPools, journal: RecoveryJournal, g3: _G3 | None = None
+    local_dram: _LocalDramPools, journal: RecoveryJournal, g3: "_G3Backend | None" = None
 ) -> None:
     """Attach stable G2/G3 residency publication to one journal."""
     enabled = True

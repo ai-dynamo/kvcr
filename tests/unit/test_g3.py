@@ -1486,3 +1486,91 @@ def test_waiting_g3_fetch_obeys_original_deadline(tmp_path) -> None:
     _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
     assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
     assert kvcr.query((second,)) == [(QueryStatus.MISS, None)]
+
+
+@pytest.mark.parametrize("operation", ["query", "fetch", "deliver"])
+@pytest.mark.parametrize("local_ready", [False, True], ids=["g3-only", "g2-and-g3"])
+@pytest.mark.parametrize(
+    "retain_peer", [False, True], ids=["fresh-hint", "retained-peer"]
+)
+def test_g3_preserves_local_and_hinted_peer_source_order(
+    tmp_path, operation, local_ready, retain_peer
+) -> None:
+    """Keep the existing per-method ordering, including retained query choices."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    primary = ctypes.create_string_buffer(page_size * 3)
+    primary.raw = b"a" * page_size + b"b" * page_size + bytes(page_size)
+    local = ctypes.create_string_buffer(page_size)
+    agent = _FakeG3Agent()
+    control = FakeBytesControl()
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        agent=agent,
+        control=control,
+        key_adapter=_ConstantHashAdapter(),
+        remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
+        framework_regions=[_buffer_region(primary, page_size)],
+    )
+    key = BlockKey(b"shared")
+    kvcr.submit_hint(_router_hint("tcp://source:1"), request_id="req")
+    if retain_peer:
+        assert kvcr.query((key,), "req") == [
+            (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+        ]
+    assert _deposit(kvcr, key, 0).success
+    assert _deposit(kvcr, BlockKey(b"other"), 1).success
+    if local_ready:
+        handle = kvcr.fetch((key,))
+        result = dict(_poll_until(kvcr, bool))[handle][key]
+        assert result.success and result.release_handle is not None
+        kvcr.release((result.release_handle,))
+    record = kvcr._core._block_record_map[key]
+    assert record.g3 is not None
+    assert (record.local_dram is not None) == local_ready
+    transfer_count = len(agent.xfers)
+
+    if operation == "query":
+        expected = (
+            (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+            if retain_peer
+            else (QueryStatus.HIT, CacheTier.LOCAL_G2)
+            if local_ready
+            else (QueryStatus.FETCHABLE, CacheTier.G3)
+        )
+        assert kvcr.query((key,), "req") == [expected]
+        assert agent.xfers[transfer_count:] == []
+        assert control.sent == []
+        return
+
+    if operation == "fetch":
+        handle = kvcr.fetch((key,), "req")
+    else:
+        handle = kvcr.deliver({key: [_mem_descriptor(2)]}, "req")
+    if operation == "deliver" and retain_peer:
+        _poll_until(
+            kvcr,
+            lambda _: any(
+                _decode_control_message(raw).get("type") == "start_write"
+                for _, raw in control.sent
+            ),
+        )
+        agent.notifs["source"] = [_write_done_notification(handle)]
+    result = dict(_poll_until(kvcr, bool))[handle][key]
+    assert result.success
+    if result.release_handle is not None:
+        kvcr.release((result.release_handle,))
+    if operation == "deliver" and retain_peer:
+        assert agent.xfers[transfer_count:] == []
+    else:
+        assert control.sent == []
+        file_reads = [
+            transfer
+            for transfer in agent.xfers[transfer_count:]
+            if transfer[0] == "READ"
+        ]
+        assert len(file_reads) == (0 if local_ready else 1)
+        if operation == "fetch":
+            assert local.raw == b"a" * page_size
+        else:
+            assert primary.raw[2 * page_size :] == b"a" * page_size

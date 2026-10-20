@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Private selection and owning/progress-thread contract for G3 backends."""
+
+from collections.abc import Callable, Collection, Mapping
+from typing import TYPE_CHECKING, Protocol
+
+from .config import G3Options, NixlShardG3Options
+from .types import BlockKey, BlockMeta, CacheTier, OpHandle, PlacementDecision
+
+if TYPE_CHECKING:
+    from .core import _BlockRecord, _KVCRCore
+    from .progress import _KVCRProgress, _TransferRef
+
+
+class _G3Backend(Protocol):
+    """Keep core policy independent of physical G3 allocation.
+
+    Only initialize_progress/close_progress run on the progress thread; all
+    other methods run on KVCR's owning thread under its existing state rules.
+    """
+
+    @property
+    def block_size_bytes(self) -> int: ...
+
+    def initialize_progress(self, progress: "_KVCRProgress") -> None: ...
+
+    def close_progress(self) -> None: ...
+
+    def close_main(self) -> None: ...
+
+    def observe_residency(
+        self, observer: Callable[[BlockKey, "_BlockRecord"], None]
+    ) -> None: ...
+
+    def notify_residency(self, key: BlockKey, record: "_BlockRecord") -> None: ...
+
+    def refresh_recency(self, key: BlockKey) -> None: ...
+
+    def is_ready(self, key: BlockKey) -> bool: ...
+
+    def resolve_eviction(
+        self,
+        meta: BlockMeta,
+        source: CacheTier,
+        decision: PlacementDecision,
+        deadline: float,
+    ) -> tuple[PlacementDecision, bool]: ...
+
+    def start_fill(
+        self,
+        op_handle: OpHandle,
+        blocks: dict[BlockKey, "_TransferRef"],
+        deadline: float,
+    ) -> bool: ...
+
+    def start_deliver(
+        self,
+        op_handle: OpHandle,
+        blocks: dict[BlockKey, "_TransferRef"],
+        deadline: float,
+    ) -> bool: ...
+
+    def poll_main(self, items: Collection[object]) -> list[object]: ...
+
+    def telemetry_state(self) -> dict[str, int]: ...
+
+    def adopt_recovery_records(
+        self, records: Mapping[BlockKey, "_BlockRecord"]
+    ) -> None: ...
+
+    def rank_recovered(self, records: Mapping[BlockKey, "_BlockRecord"]) -> None: ...
+
+
+def _check_g3_backend(config: G3Options | NixlShardG3Options | None) -> None:
+    """Reject unavailable selections before a Guard claim or native startup."""
+    if config is None or isinstance(config, G3Options):
+        return
+    if isinstance(config, NixlShardG3Options):
+        from .nixlshard_g3 import _check_available
+
+        _check_available()
+    else:
+        raise TypeError(f"unsupported G3 configuration: {type(config).__name__}")
+
+
+def _create_g3_backend(
+    kvcr: "_KVCRCore",
+    config: G3Options | NixlShardG3Options | None,
+    block_size_bytes: int,
+) -> _G3Backend | None:
+    if config is None:
+        return None
+    if isinstance(config, G3Options):
+        from .local_disk import _G3
+
+        return _G3(kvcr, config, block_size_bytes)
+    if isinstance(config, NixlShardG3Options):
+        from .nixlshard_g3 import _create_backend
+
+        return _create_backend(kvcr, config, block_size_bytes)
+    raise TypeError(f"unsupported G3 configuration: {type(config).__name__}")

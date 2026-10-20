@@ -4,7 +4,7 @@
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import msgspec
 
@@ -62,6 +62,23 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
+class NixlShardG3Options(msgspec.Struct, frozen=True, kw_only=True):
+    """Opt into the optional NIXLShard G3 adapter.
+
+    Agent options follow NIXLShard's AgentConfig; KVCR owns callbacks, replay,
+    metadata mode, local placement and disabled migration. The namespace must
+    identify the model/layout and end in .hex-v1. Raw keys of 1-128 bytes are
+    eligible for this backend; other keys remain valid for ordinary G2 use.
+    """
+
+    agent_config: Mapping[str, object]
+    namespace: str
+    gpu_staging_slots: int = 2
+    remote_source_order: Literal["dram_then_g3", "g3_then_dram"] = "dram_then_g3"
+    callback_queue_capacity: int = 256
+    callback_enqueue_timeout_ms: int = 10
+
+
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     framework_regions: list[RegionDescriptor] = msgspec.field(default_factory=list)
     local_dram: LocalDramOptions | None = None
@@ -69,6 +86,17 @@ class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     remote_fw_dram: RemoteFWDramOptions = msgspec.field(
         default_factory=RemoteFWDramOptions
     )
+    # Keep g3's original untagged msgspec schema decodable. A union of two
+    # untagged Structs is unsupported, even when decoding an omitted field.
+    nixlshard_g3: NixlShardG3Options | None = None
+
+    def __post_init__(self) -> None:
+        if self.g3 is not None and self.nixlshard_g3 is not None:
+            raise ValueError("g3 and nixlshard_g3 are mutually exclusive")
+
+    @property
+    def _selected_g3(self) -> G3Options | NixlShardG3Options | None:
+        return self.nixlshard_g3 if self.nixlshard_g3 is not None else self.g3
 
 
 class TelemetryStats(Protocol):

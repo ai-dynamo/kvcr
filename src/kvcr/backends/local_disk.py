@@ -239,6 +239,21 @@ class _G3:
         self._recovery_preflight = recovery_preflight
 
     @property
+    def block_size_bytes(self) -> int:
+        return self._slot_size
+
+    def notify_residency(self, key: BlockKey, record: "_BlockRecord") -> None:
+        self._residency_observer(key, record)
+
+    def refresh_recency(self, key: BlockKey) -> None:
+        self._make_evictable(key)
+
+    def adopt_recovery_records(
+        self, records: Mapping[BlockKey, "_BlockRecord"]
+    ) -> None:
+        self.adopt_recovery_slots(records)
+
+    @property
     def _total_slots(self) -> int:
         return len(self._paths) * self._bytes_per_file // self._slot_size
 
