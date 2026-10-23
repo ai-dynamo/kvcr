@@ -308,11 +308,11 @@ class _KVCRProgress:
             if not isinstance(remote_side_agent, str) or not remote_side_agent:
                 raise ValueError("NIXL remote-side agent must be non-empty")
             agent = self.nixl_agent
-            if any(
-                isinstance(descriptors[0], _MemDescriptor)
-                and descriptors[0].mem_type == "FILE"
-                for descriptors in (local_descriptors, remote_descriptors)
-            ):
+            raw_local = isinstance(local_descriptors[0], _MemDescriptor)
+            raw_remote = isinstance(remote_descriptors[0], _MemDescriptor)
+            if raw_local != raw_remote:
+                raise ValueError("NIXL transfer requires matching descriptor types")
+            if raw_local:
                 handle = agent.initialize_xfer(
                     operation,
                     self._make_transfer_descriptors(local_descriptors),

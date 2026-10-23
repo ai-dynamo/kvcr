@@ -227,6 +227,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+nixlshard = [
+    { name = "nixlshard" },
+]
 profiling = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -243,11 +246,12 @@ dev = [
 requires-dist = [
     { name = "msgspec", specifier = ">=0.21.0,<1" },
     { name = "nixl", specifier = ">=1.5.0,<1.7" },
+    { name = "nixlshard", marker = "extra == 'nixlshard'", specifier = ">=0.1.0,<0.2" },
     { name = "numpy", marker = "extra == 'profiling'", specifier = ">=1.26,<3" },
     { name = "nvtx", marker = "extra == 'profiling'", specifier = ">=0.2.16,<0.3" },
     { name = "pyzmq", specifier = ">=25.0.0,<28" },
 ]
-provides-extras = ["profiling"]
+provides-extras = ["nixlshard", "profiling"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -445,6 +449,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9e/5f/011149d991dc48f8ed0e432250057dbd380bc6705aa75538b2b3cd9546c6/nixl_cu13-1.5.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:7cbdb075065fddcd7f107455f2326de337c921ce5c176f1af6b51e32f419379d", size = 58772255, upload-time = "2026-09-30T07:25:35.798Z" },
     { url = "https://files.pythonhosted.org/packages/74/fb/551d50190799938dc8737102bff0922885e12b683593dbc52410aa358d40/nixl_cu13-1.5.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:64fe246d0abb3aedd052bb909e59cceebd057cf5de920f40df3208d07345f090", size = 57038709, upload-time = "2026-09-30T07:27:50.859Z" },
     { url = "https://files.pythonhosted.org/packages/c1/ae/ccc3442fd9f83e03507af6737dd48c58a76f66a365ea48b95f15d6625a21/nixl_cu13-1.5.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:9acc865b35b20556ee9a78508eba64fbb2e77e9794eb90bc7c4e9c94a93a45ef", size = 58773039, upload-time = "2026-09-30T07:25:58.506Z" },
+]
+
+[[package]]
+name = "nixlshard"
+version = "0.1.0"
+source = { registry = ".native-wheels" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { path = "nixlshard-0.1.0.tar.gz" }
+wheels = [
+    { path = "nixlshard-0.1.0-cp312-cp312-linux_x86_64.whl" },
 ]
 
 [[package]]

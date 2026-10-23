@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
 
-from ..backends.local_disk import _G3, _G3Residency
+from ..g3_adapters.file.backend import _G3Residency
 from ..backends.local_dram_pools import (
     _LocalDramPools,
     _LocalDramResidency,
@@ -31,7 +31,7 @@ from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
-    from ..g3_backend import _G3Backend
+    from ..g3_adapters.backend import _G3Backend
 
 logger = logging.getLogger(__name__)
 

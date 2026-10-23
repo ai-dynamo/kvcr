@@ -33,6 +33,7 @@ kvcr-service = "kvcr.service.server:main"
 
 [project.optional-dependencies]
 profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
+nixlshard = ["nixlshard>=0.1.0,<0.2"]
 
 [dependency-groups]
 dev = [

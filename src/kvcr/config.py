@@ -4,7 +4,7 @@
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import msgspec
 
@@ -74,7 +74,7 @@ class NixlShardG3Options(msgspec.Struct, frozen=True, kw_only=True):
     agent_config: Mapping[str, object]
     namespace: str
     gpu_staging_slots: int = 2
-    remote_source_order: Literal["dram_then_g3", "g3_then_dram"] = "dram_then_g3"
+    remote_peer_capacity: int = 64
     callback_queue_capacity: int = 256
     callback_enqueue_timeout_ms: int = 10
 

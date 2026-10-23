@@ -3,14 +3,28 @@
 """Private selection and owning/progress-thread contract for G3 backends."""
 
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from .config import G3Options, NixlShardG3Options
-from .types import BlockKey, BlockMeta, CacheTier, OpHandle, PlacementDecision
+from ..config import G3Options, NixlShardG3Options
+from ..types import BlockKey, BlockMeta, CacheTier, OpHandle, PlacementDecision
 
 if TYPE_CHECKING:
-    from .core import _BlockRecord, _KVCRCore
-    from .progress import _KVCRProgress, _TransferRef
+    from ..core import _BlockRecord, _KVCRCore
+    from ..progress import _KVCRProgress, _TransferRef
+
+
+@dataclass(frozen=True)
+class _OwnershipHint:
+    source: str | None
+    block_hashes: frozenset[int] = frozenset()
+    failed: bool = False
+
+
+@dataclass(frozen=True)
+class _PeerMetadataRequest:
+    endpoint: str
+    refresh: bool = True
 
 
 class _G3Backend(Protocol):
@@ -52,14 +66,18 @@ class _G3Backend(Protocol):
         op_handle: OpHandle,
         blocks: dict[BlockKey, "_TransferRef"],
         deadline: float,
-    ) -> bool: ...
+        *,
+        hint: "_OwnershipHint | None" = None,
+    ) -> frozenset[BlockKey]: ...
 
     def start_deliver(
         self,
         op_handle: OpHandle,
         blocks: dict[BlockKey, "_TransferRef"],
         deadline: float,
-    ) -> bool: ...
+        *,
+        hint: "_OwnershipHint | None" = None,
+    ) -> frozenset[BlockKey]: ...
 
     def poll_main(self, items: Collection[object]) -> list[object]: ...
 
@@ -77,7 +95,7 @@ def _check_g3_backend(config: G3Options | NixlShardG3Options | None) -> None:
     if config is None or isinstance(config, G3Options):
         return
     if isinstance(config, NixlShardG3Options):
-        from .nixlshard_g3 import _check_available
+        from .nixlshard.backend import _check_available
 
         _check_available()
     else:
@@ -92,11 +110,11 @@ def _create_g3_backend(
     if config is None:
         return None
     if isinstance(config, G3Options):
-        from .local_disk import _G3
+        from .file.backend import _G3
 
         return _G3(kvcr, config, block_size_bytes)
     if isinstance(config, NixlShardG3Options):
-        from .nixlshard_g3 import _create_backend
+        from .nixlshard.backend import _create_backend
 
         return _create_backend(kvcr, config, block_size_bytes)
     raise TypeError(f"unsupported G3 configuration: {type(config).__name__}")

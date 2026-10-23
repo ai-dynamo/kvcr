@@ -306,6 +306,28 @@ are `None`). Existing `G3Options` selects the
 original file backend; its `backend` field still names a NIXL plugin and
 continues to default to `GDS_MT`.
 
+For the original file backend, configure `g3` with `G3Options`:
+
+```python
+from pathlib import Path
+
+from kvcr.config import G3Options, KVCRBackendConfigs, LocalDramOptions
+
+backends = KVCRBackendConfigs(
+    local_dram=LocalDramOptions(pools=[("", pool_address, pool_bytes)]),
+    g3=G3Options(
+        paths=(Path("/mnt/nvme/kvcr/g3.data"),),
+        capacity_bytes_per_file=8 << 30,
+        backend="GDS_MT",
+    ),
+)
+```
+
+Here `pool_address` and `pool_bytes` describe the existing host DRAM pool.
+Each path names a cache file with its own capacity budget (8 GiB in this
+example). Use one pool with page-aligned block sizes; per-file capacity is
+rounded down to whole blocks and must fit at least one block.
+
 `KVCRBackendConfigs.nixlshard_g3` accepts `NixlShardG3Options` (exported
 from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
 The selected backend creates one embedded Agent on KVCR's progress thread,
@@ -327,14 +349,14 @@ backends = KVCRBackendConfigs(
             "listen_port": 0,
             "max_inflight": 64,
             "staging_slot_bytes": 1048576,
-            "disks": [{"path": "/assigned/cache", "key_bytes": 256}],
-            "eviction_policy": {"type": "LRU"},
+            "disks": [{"path": "/assigned/cache", "key_bytes": 256,
+                       "capacity_bytes": 8 << 30, "unit_bytes": 4096,
+                       "create": True}],
             "numa_node": 0,
         },
         callback_queue_capacity=256,
         callback_enqueue_timeout_ms=10,
         gpu_staging_slots=2,
-        remote_source_order="dram_then_g3",
     ),
 )
 ```
@@ -344,30 +366,163 @@ model/layout, ends in `.hex-v1`, and fits 256 ASCII bytes using letters,
 digits and `,.:_-`. Full binary keys of 1 through 128 bytes encode reversibly
 as lowercase hex; empty or longer keys remain valid for G2 but cannot use G3.
 Each assigned disk must support 256-byte keys and the entire configured block;
-Agent staging slots must fit that block. Storage paths belong exclusively to
-the native Agent, which must enforce exclusive opening. KVCR registers actual
+Agent staging slots must fit that block. KVCR takes nonblocking ownership
+locks before native construction: existing media is fenced by inode/device,
+and new debug files use a persistent sidecar in their shared parent directory
+until native creation and inode attachment finish. The sidecar name depends
+only on the resolved filename, so container mount prefixes, users and temporary
+directories do not select separate fences. New files require access to this
+shared metadata; failure refuses startup. Symlink and existing hardlink aliases
+cannot bypass the fence. Filesystem rename/relink during initialization is not
+supported. Standalone native Agents do not participate in this cooperative
+selected-KVCR-primary fence. Native allocation, format and index remain owned
+by NIXLShard. KVCR never creates, truncates or allocates the media itself.
+KVCR registers actual
 host extents separately with both Agents and uses the Agent `numa_node` hint;
 it does not pass GPU pointers or KVCR registration handles to NIXLShard.
 
-Construction drains replay on the owning thread even while native registration
-initializes. Callback overflow or sequence gaps invalidate adapter observations.
-Native handles retain buffers until terminal polling and release. Failed native
-shutdown keeps the backend nonquiescent so KVCR retains pool ownership.
+Under the agreed integration lifecycle, the NIXLShard registration phase runs
+once per Agent lifetime: `register_memory(regions)` receives every eligible
+host extent in one list, including an empty list when there are none. Each
+tuple is `(address, extent_bytes, 0, numa_node_or_none)`; duplicate extents are
+removed and GPU regions are excluded. A successful registration is never
+repeated on that Agent. All host allocations, including the private GPU staging pool, exist before
+this call.
 
-Phase 2 implements lifecycle and operation ownership. Local spill/fill and router
-inventory publication (Phase 3), GPU staging (Phase 4), remote source ordering
-(Phase 5), and authoritative recovery reconciliation (Phase 6) are not yet wired.
-The reserved GPU and source-order options are validated for those phases.
-Until local transfers are implemented, selection preserves G2 and reports no
-readable G3 residency.
+After all accepted handles are terminal and released, call NIXLShard
+`Agent.close()`. Close releases its DRAM registrations and internal staging;
+there is no separate native `deregister_memory()` call. Failed registration
+may leave partial ownership, so candidate extents and storage fences remain
+retained until close succeeds. Failed close retains them for retry. Once
+native close succeeds it is not repeated, even if later fence cleanup fails.
 
-Install a compatible completed `nixlshard` package separately before selecting
-this backend. Existing deployments need no NIXLShard installation. The available
-NIXLShard 0.1.0 source in this development environment is an incomplete scaffold
-with no-op registrations and dummy transfers; it cannot validate this adapter's
-native paths. No compatible distribution was available from the configured
-registry, so an installable optional extra and lock update remain blocked. The
-adapter follows the completed client API and does not substitute another path.
+KVCR's other NIXL agent keeps its existing independent registration/deregistration
+lifecycle. KVCR-owned staging and caller memory may be released only after both
+Agents are quiescent. Repeated successful KVCR close is a no-op.
+
+Initialization replay is available in the tested native build. The adapter requests
+constructor `replay_existing_keys=True` with a callback, drains the bounded
+callback handoff on the owning thread during registration, and uses the empty
+`batch_exists([])` admission marker to establish replay completion. It admits
+new native work only after owning-thread reconciliation. Overflow or sequence
+gaps invalidate adapter observations. Failed native shutdown keeps the backend
+nonquiescent so KVCR retains pool ownership.
+
+Phase 3 connects local spills, DRAM fills and DRAM delivery to the public
+KVCR operations. Existing G3 placement policies choose G2 sources under pressure;
+their source claims survive until native work is terminal. Full binary keys
+outside the eligible range follow the existing placement-failure recovery policy.
+Successful store completion releases source ownership; ordered owner callbacks
+alone publish G3 inventory, so delayed completion cannot resurrect a removed
+copy. Fetch returns ordinary DRAM descriptors and release handles. Reads do not
+publish a new SSD copy.
+
+Callback overflow or a sequence gap withdraws known G3 advertisements and
+disables further spills until restart/replay. Existing G2 remains usable;
+accepted native work drains normally. A stale native NOT_FOUND fails that
+key safely and withdraws its matching observation without invalidating a newer
+STORED observation. Native ERROR remains distinct in diagnostics.
+
+GPU delivery uses a bounded private host pool controlled by
+`gpu_staging_slots` (default two). Each delivery leases one slot, reads the SSD
+block into it through NIXLShard, then uses KVCR's existing NIXL transfer to copy
+that block into the framework GPU destination. Public success waits for both
+stages. A failed read never starts a GPU copy. Waiting requests retain their
+original deadlines; accepted reads/copies retain the slot until access stops.
+
+Slots are page-aligned with padded physical strides, while native reads and
+GPU copies use the logical block length. Framework pointers gain no new
+alignment requirement. The pool is allocated before registration, registered
+independently with both Agents, and excluded from G2 slots, cache inventory and
+KVCR memory catalogs. Partially failed registration or cleanup retains its
+mapping until both Agents are quiescent. CPU delivery remains a direct native
+read. Private mixed CPU/GPU operations join per key; public one-pool and
+no-part-label restrictions remain unchanged.
+
+Remote SSD loads use the existing request hint's source KVCR control endpoint.
+A core-owned control dispatcher separates dedicated G3 capability messages from
+the existing DRAM messages on the shared framework endpoint. G3 exchanges its
+versioned capability: owner, backend lifetime, layout/namespace fingerprint,
+numeric IPv4 endpoint and opaque native transfer metadata. Both Agents install each other's metadata before
+a remote read starts. Correlated exchanges fence delayed responses; bounded
+membership retains an old generation only while an accepted operation uses it.
+`remote_peer_capacity` bounds the directory and native membership (default 64).
+The directory contains endpoints, never an inventory of remote block keys.
+
+NIXLShard's ordered key-change callbacks drive local G3 residency and existing
+inventory publication. Store completion releases the source buffer; the callback
+publishes the readable key. Existing inventory/router hints identify remote
+source KVCR instances. The requester resolves those hints to native owners
+through private peer metadata; it does not build another peer key inventory.
+
+G3 reads use the normal selected-adapter interface and receive the available
+request hint. A hinted remote key does not need a local G3 residency record.
+The ordinary fill/delivery methods admit eligible keys from either location;
+there is no separate adapter fallback read method. The file adapter retains
+its existing local-file behavior.
+NIXLShard resolves the hinted owner, calls `batch_load` with `location_hints`,
+and chooses local storage or the hinted peer through its own native transport.
+The native hints name the local Agent first and the resolved peer second, so both
+locations remain eligible. A remote-only native hint would exclude local storage.
+If the hint has no usable NIXLShard capability, locally stored data remains
+readable without a guessed remote connection.
+
+The remote DRAM backend remains byte-identical to its original implementation
+and has no G3 knowledge. Core preserves the existing source ordering and remote
+DRAM sharing. After confirmed terminal DRAM completion, core can offer only
+unresolved keys to the selected G3 adapter, retaining successful destinations
+and the original deadline.
+Uncertain, quarantined or canceled writers keep ownership until actual
+retirement and cannot authorize fallback. The admitted operation retains its
+source hint after discard/replacement. There is no separate DRAM/SSD coordinator
+or configurable SSD-first mode. Public `abort()` continues to return `False`.
+
+`query()` stays advisory and nonblocking: it reads local residency and the
+request hint, without a synchronous native existence check or peer lookup.
+Unknown, incompatible or original-backend peers remain eligible for existing
+DRAM transfers and supply no SSD capability. A self hint reuses local storage
+without a self peer connection. Remote GPU loads use the same bounded private
+host staging and existing GPU copy as local SSD delivery. A successful remote
+read does not advertise a local SSD copy.
+
+Guarded G2-only journal projection/reconciliation remains Phase 6. Selecting
+NIXLShard with a Guard configuration is rejected before claiming a pool; logical
+G3 tokens must never enter file-slot journal records. Original file-G3 Guard
+behavior is unchanged.
+
+NIXLShard is an optional dependency: `kvcr[nixlshard]` declares
+`nixlshard>=0.1.0,<0.2` without changing existing dependency pins. For a local
+compatible wheel provider use `pip install 'kvcr[nixlshard]' --find-links WHEELS`.
+KVCR's source lock uses an ignored `.native-wheels/` flat index; populate it
+with the provider's wheel/source artifacts before `uv sync --extra nixlshard`.
+Regenerate a lock against supplied artifacts with `uv lock --find-links .native-wheels`.
+Default `uv run`/`uv sync` and installations without the extra do not require
+that cache or the NIXLShard source repository. No private source URL is embedded
+in published package metadata. Native runtime libraries and SDK configuration
+remain required for the optional build.
+
+The real NIXLShard `e4da02f7` build now executes registration, stores/loads,
+callbacks and startup replay. Phase 2 native tests validate 130-key byte-exact
+round trips and 1025 recovered keys through a callback queue of capacity one,
+retained-handle bounds, actual two-Agent KVCR startup, and selected-primary
+ownership/process replacement. Phase 3 native tests additionally exercise
+public pressure-driven spills, mixed G2/G3 DRAM delivery, fetch/release,
+130-key public delivery, replayed G3-only inventory, ineligible spill recovery,
+per-key SUCCESS/NOT_FOUND joining and real callback overflow. Phase 4 tests
+also verify actual SSD-to-GPU payloads, five concurrent deliveries with two
+private slots, and 4100-byte logical blocks with an 8192-byte physical stride
+and unaligned framework GPU pointers.
+See [native test instructions](../tests/integration/README.md).
+
+Current native tests explicitly close both Agents, verify registration
+ownership is cleared and private staging is unmapped, and reopen assigned
+storage in the same process. Process exit is not used as proof of shutdown.
+The older separate deregistration requirement was from an obsolete API.
+The current native store path also has no SSD eviction; optional SSD LRU,
+`REMOVED` eviction notifications and pressure-driven eviction remain unproven.
+Do not interpret accepted native policy dictionaries as proof that this build
+implements those policies. Local stores and disabled migration match its
+current behavior.
 
 ### Telemetry validation
 

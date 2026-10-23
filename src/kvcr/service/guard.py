@@ -27,6 +27,7 @@ from ..config import (
     RemoteFWDramOptions,
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
+from ..g3_adapters.file.backend import _G3Residency
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
