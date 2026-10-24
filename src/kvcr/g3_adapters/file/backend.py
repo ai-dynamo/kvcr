@@ -12,15 +12,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-<<<<<<<< HEAD:src/kvcr/backends/local_disk.py
-from ..config import G3Options
-from ..runtime.policy_runtime import _EvictionQueue
-from ..runtime.progress import (
-========
 from ...config import G3Options
-from ...policy_runtime import _EvictionQueue
-from ...progress import (
->>>>>>>> f184aea9 (Implementation that can load and store):src/kvcr/g3_adapters/file/backend.py
+from ...runtime.policy_runtime import _EvictionQueue
+from ...runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
     _KVCRProgress,
@@ -29,11 +23,7 @@ from ...progress import (
     _ProgressOp,
     _TransferRef,
 )
-<<<<<<<< HEAD:src/kvcr/backends/local_disk.py
-from ..types import (
-========
 from ...types import (
->>>>>>>> f184aea9 (Implementation that can load and store):src/kvcr/g3_adapters/file/backend.py
     BlockKey,
     BlockMeta,
     CacheTier,
@@ -44,15 +34,11 @@ from ...types import (
     PlacementFailure,
     TransferError,
 )
-from .local_dram_pools import _layout_indices
+from ...backends.local_dram_pools import _layout_indices
 
 if TYPE_CHECKING:
-<<<<<<<< HEAD:src/kvcr/backends/local_disk.py
-    from ..runtime.core import _BlockRecord, _KVCRCore
-========
-    from ...core import _BlockRecord, _KVCRCore
+    from ...runtime.core import _BlockRecord, _KVCRCore
     from ..backend import _OwnershipHint
->>>>>>>> f184aea9 (Implementation that can load and store):src/kvcr/g3_adapters/file/backend.py
 
 logger = logging.getLogger(__name__)
 
@@ -607,14 +593,9 @@ class _G3:
             )
         self._next_read_id += 1
         op = _G3TransferOp(
-<<<<<<<< HEAD:src/kvcr/backends/local_disk.py
-            op_id=(f"g3_{kind}", op_handle),
-            keys=frozenset(item.key for item in claims),
-========
             op_id=(f"g3_{kind}", self._next_read_id),
             completion_handle=op_handle,
             keys=frozenset(blocks),
->>>>>>>> f184aea9 (Implementation that can load and store):src/kvcr/g3_adapters/file/backend.py
             kind=kind,
             ordered_keys=tuple(item.key for item in claims),
             memory_descriptors=tuple(memory_descriptors),

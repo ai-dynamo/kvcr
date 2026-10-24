@@ -119,16 +119,12 @@ def _is_recoverable(record: _BlockRecord) -> bool:
     handback region and the records a standing-down Guard keeps -- so that the
     two cannot come to describe different pools.
     """
-    local_dram = record.local_dram
-    return record.g3 is not None or (
-        local_dram is not None
-        and local_dram.state is _LocalDramState.READY
-        and not local_dram.pending_labels
-    )
+    projected = _project_recovery_record(record)
+    return projected.g2 is not None or projected.g3 is not None
 
 
 def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
-    disk = record.g3
+    disk = record.g3 if isinstance(record.g3, _G3Residency) else None
     local_dram = record.local_dram
     complete = (
         local_dram is not None
@@ -400,9 +396,11 @@ class _RecoveryMirror:
                     local_dram.retire_on_release = False
                     local_dram.retention_claims = 0
                     # References name the previous agent, unlike the slot layout.
-                    local_dram.refs = {}
-            if record.g3 is not None:
+                    local_dram.refs.clear()
+            if isinstance(record.g3, _G3Residency):
                 record.g3.claim_count = 0
+            else:
+                record.g3 = None
             record.pending_invalidation = False
             record.fw_mem = None
             record.in_flight_ops = None
@@ -448,7 +446,9 @@ def _attach_journal(
             with suppress(Exception):
                 journal.invalidate()
 
-    if g3 is not None:
+    from ..g3_adapters.nixlshard.backend import _NixlShardG3
+
+    if g3 is not None and not isinstance(g3, _NixlShardG3):
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)

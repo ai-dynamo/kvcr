@@ -1310,8 +1310,15 @@ class _NixlShardG3:
     def adopt_recovery_records(
         self, records: Mapping[BlockKey, "_BlockRecord"]
     ) -> None:
-        for record in records.values():
-            record.g3 = None  # Never interpret a file slot as an Agent location.
+        for key, record in records.items():
+            observation = self._observations.get(key)
+            # Retain only live callback authority, including callbacks consumed
+            # before G2 adoption. A recovered file slot is never a native location.
+            record.g3 = (
+                _NativeResidency(observation["sequence"])
+                if observation is not None
+                else None
+            )
 
     def rank_recovered(self, records: Mapping[BlockKey, "_BlockRecord"]) -> None:
         pass

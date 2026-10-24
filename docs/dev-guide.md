@@ -284,8 +284,17 @@ Both are off by default and uncapped in volume. Fingerprints are unsalted and re
 Recovered blocks have no claims or old access timestamps and enter the eviction list. Reuse gives them a new timestamp under the configured policy. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
 
 - Any Guard failure stops the service.
-- Journal overflow disables warm recovery for that group. Watch for `KVCR pool recovery disabled`. The primary stops publishing and the Guard drops its mirrored state; the service continues. The journal is fixed at 100 MiB, so larger blocks, shorter pool names, or fewer pool locations per key can reduce pressure.
-- Currently, Guards do not serve G3. A replacement primary reopens it, but inherited G3 records are not verified against the files, which remain unlocked while the Guard serves. Sharing G3 paths is unsupported and undetected. Missing files are recreated with zeros, so deleting them can silently produce zero-filled cache hits. To discard a disk cache, restart the service.
+- Journal overflow disables warm recovery for that group. Watch for
+  `KVCR pool recovery disabled`. The primary stops publishing and the Guard
+  drops its mirrored state; the service continues. The journal is fixed at
+  100 MiB, so larger blocks, shorter pool names, or fewer pool locations per
+  key can reduce pressure.
+- Guards do not serve G3. For the original file G3 adapter, a replacement
+  primary reopens its files, but inherited G3 records are not verified against
+  them. These files remain unlocked
+  while the Guard serves. Sharing G3 paths is unsupported and undetected. Missing
+  files are recreated with zeros, so deleting them can silently produce zero-filled
+  cache hits. To discard a disk cache, restart the service.
 
 Service shutdown closes and removes its pool files. Startup reclaims files orphaned by a crashed service; file locks protect pools still used by a live service or attached worker.
 
@@ -485,10 +494,24 @@ without a self peer connection. Remote GPU loads use the same bounded private
 host staging and existing GPU copy as local SSD delivery. A successful remote
 read does not advertise a local SSD copy.
 
-Guarded G2-only journal projection/reconciliation remains Phase 6. Selecting
-NIXLShard with a Guard configuration is rejected before claiming a pool; logical
-G3 tokens must never enter file-slot journal records. Original file-G3 Guard
-behavior is unchanged.
+Guarded primaries can select NIXLShard while the Guard retains its existing
+G2-only configuration. The primary keeps its native configuration locally; the
+Guard neither opens SSD storage nor creates a NIXLShard Agent or advertises a
+usable G3 capability. Shared-pool journal updates and handback snapshots use the
+same projection: complete G2 survives, and native G3 observations have no file-slot
+representation. Retiring G2 still writes a tombstone so the Guard cannot serve a
+slot that has been reused. Original file-G3 recovery records are unchanged.
+
+A replacement adopts recovered G2, takes exclusive ownership of its assigned
+SSD paths, and rebuilds G3 from ordered Agent replay before startup completes.
+Replayed overlap preserves G2 and admits the key to policy only once. A clean
+restart can rediscover SSD-only keys; after an unclean native restart with an
+empty index, valid G2 remains and unverified G3 is absent. During primary absence,
+a stale SSD hint cannot make the G2-only Guard read SSD bytes. A Guard without
+an advertised capability endpoint may leave SSD capability unresolved until the
+request's original deadline; independent G2 requests remain usable. Startup or cleanup
+failure retains the Guard pool hold and backing memory whenever native access
+has not been proven stopped for both Agents.
 
 NIXLShard is an optional dependency: `kvcr[nixlshard]` declares
 `nixlshard>=0.1.0,<0.2` without changing existing dependency pins. For a local

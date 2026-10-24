@@ -16,7 +16,6 @@ from .config import (
     KVCRBackendConfigs,
     KVCRConfig,
     KVCRGuardConfig,
-    NixlShardG3Options,
     TelemetryStats,
 )
 from .runtime.core import (  # noqa: F401 - public re-exports
@@ -99,13 +98,6 @@ class KVCR:
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
         _check_g3_backend(backend_configs._selected_g3)
-        if guard_config is not None and isinstance(
-            backend_configs._selected_g3, NixlShardG3Options
-        ):
-            raise ValueError(
-                "NIXLShard guarded recovery requires G2-only projection "
-                "and reconciliation, planned for Phase 6"
-            )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None

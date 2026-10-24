@@ -454,15 +454,36 @@ class _KVCRCore:
         g3 = self._g3
         if g3 is None and any(record.g3 is not None for record in records.values()):
             raise RecoveryMirrorError("recovered G3 residency has no configured G3")
-        if self._block_record_map:
-            raise RecoveryMirrorError("recovered records need a core that holds none")
+        from ..g3_adapters.nixlshard.backend import _NixlShardG3
 
-        # Transfer, not copy: rebuilding costs a second population of the set.
-        self._block_record_map = records
+        recovered_keys = set(records) if isinstance(g3, _NixlShardG3) else None
+        admitted_before_recovery: set[BlockKey] = set()
+        if self._block_record_map:
+            if not isinstance(g3, _NixlShardG3):
+                raise RecoveryMirrorError(
+                    "recovered records need a core that holds none"
+                )
+            # Startup callbacks may already have admitted native-only records.
+            # Retain their authoritative observations while adding recovered G2.
+            admitted_before_recovery = {
+                key
+                for key, record in self._block_record_map.items()
+                if record.g3 is not None or record.local_dram is not None
+            }
+            for key, record in records.items():
+                self._block_record_map[key] = record
+            records = self._block_record_map
+        else:
+            # Transfer, not copy: avoid a second population at normal handover.
+            self._block_record_map = records
 
         local_dram._pools.adopt_recovery_slots(records)
         if g3 is not None:
             g3.adopt_recovery_records(records)
+        if isinstance(g3, _NixlShardG3):
+            for key in tuple(records):
+                # A stale file slot is not proof of native SSD readability.
+                self._prune_block_record(key)
 
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
@@ -479,6 +500,10 @@ class _KVCRCore:
                 tier._residency_observer(key, record)
             if record.block_hash is not None:
                 self._update_block_hash_index(key, record)
+            if key in admitted_before_recovery or (
+                recovered_keys is not None and key not in recovered_keys
+            ):
+                continue
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
                 slot_size = local_dram._pools._size_bytes(record.local_dram)
