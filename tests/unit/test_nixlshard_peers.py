@@ -1,0 +1,308 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Correlated metadata and bounded membership across endpoint replacement."""
+
+from copy import deepcopy
+
+import pytest
+
+from kvcr.g3_adapters.nixlshard.peers import _PeerDirectory
+
+_FINGERPRINT = "f" * 64
+
+
+class MembershipAgent:
+    def __init__(self):
+        self.members = {}
+        self.removed = []
+        self.fail_add = False
+        self.fail_remove = False
+
+    def add_peer(self, owner, endpoint):
+        if self.fail_add:
+            raise RuntimeError("add failed")
+        assert owner not in self.members
+        self.members[owner] = deepcopy(endpoint)
+
+    def remove_peer(self, owner):
+        if self.fail_remove:
+            raise RuntimeError("remove failed")
+        self.members.pop(owner)
+        self.removed.append(owner)
+
+
+def directory(number, *, capacity=4, fingerprint=_FINGERPRINT):
+    result = _PeerDirectory(capacity, fingerprint)
+    lifetime = f"{number:032x}"
+    result.capability = {
+        "version": 1,
+        "owner": f"owner:{lifetime}",
+        "lifetime": lifetime,
+        "fingerprint": fingerprint,
+        "endpoint": {
+            "host": "127.0.0.1",
+            "port": 8000 + number,
+            "transfer": {"backend": "nixl", "metadata": b"opaque-" + bytes([number])},
+        },
+    }
+    result.agent = MembershipAgent()
+    return result
+
+
+def connect(left, right, *, left_endpoint="left", right_endpoint="right"):
+    request = left.begin(right_endpoint)
+    response = right.reply(left_endpoint, left.capability["lifetime"], request)
+    confirmation = left.receive(
+        right_endpoint, right.capability["lifetime"], {"g3_reply": response}
+    )
+    ready = right.receive(
+        left_endpoint, left.capability["lifetime"], confirmation.response
+    )
+    left.receive(right_endpoint, right.capability["lifetime"], ready.response)
+    return request, response, confirmation.response, ready.response
+
+
+def test_both_directions_are_registered_before_requester_ready():
+    left, right = directory(1), directory(2)
+    request = left.begin("right")
+    response = right.reply("left", left.capability["lifetime"], request)
+    assert not right.agent.members and not left.agent.members
+    assert left.acquire("right") == (False, None)
+    confirmation = left.receive(
+        "right", right.capability["lifetime"], {"g3_reply": response}
+    )
+    assert len(left.agent.members) == 1 and not right.agent.members
+    assert left.acquire("right") == (False, None)
+    ready = right.receive("left", left.capability["lifetime"], confirmation.response)
+    assert len(right.agent.members) == 1
+    left.receive("right", right.capability["lifetime"], ready.response)
+    resolved, peer = left.acquire("right")
+    assert resolved and peer.owner == right.capability["owner"]
+    assert (
+        left.agent.members[peer.owner]["transfer"]
+        == right.capability["endpoint"]["transfer"]
+    )
+    assert (
+        right.agent.members[left.capability["owner"]]["transfer"]
+        == left.capability["endpoint"]["transfer"]
+    )
+    left.release(peer)
+
+
+def test_stale_reply_and_ready_cannot_replace_new_generation():
+    left, old, new = directory(1), directory(2), directory(3)
+    _, old_response, _, old_ready = connect(left, old)
+    left.begin("right")
+    assert (
+        left.receive(
+            "right", old.capability["lifetime"], {"g3_reply": old_response}
+        ).response
+        is None
+    )
+    left.receive("right", old.capability["lifetime"], old_ready)
+    assert left.acquire("right") == (False, None)
+    connect(left, new)
+    left.receive("right", old.capability["lifetime"], {"g3_reply": old_response})
+    left.receive("right", old.capability["lifetime"], old_ready)
+    assert left.current["right"].owner == new.capability["owner"]
+    assert old.capability["owner"] in left.agent.removed
+
+
+def test_old_accepted_generation_is_retired_only_after_last_user():
+    left, old, new = directory(1, capacity=2), directory(2), directory(3)
+    connect(left, old)
+    _, snapshot = left.acquire("right")
+    connect(left, new)
+    assert len(left.agent.members) == 2
+    assert snapshot.owner in left.retired
+    assert snapshot.owner not in left.agent.removed
+    left.release(snapshot)
+    assert snapshot.owner in left.agent.removed
+    assert len(left.agent.members) == 1 and not left.retired
+
+
+def test_capacity_exhaustion_never_removes_accepted_generation():
+    left, old, new = directory(1, capacity=1), directory(2), directory(3)
+    connect(left, old)
+    _, snapshot = left.acquire("right")
+    request = left.begin("right")
+    response = new.reply("left", left.capability["lifetime"], request)
+    assert (
+        left.receive(
+            "right", new.capability["lifetime"], {"g3_reply": response}
+        ).response
+        is None
+    )
+    assert left.acquire("right") == (True, None)
+    assert len(left.agent.members) == len(left.retired) == 1
+    left.release(snapshot)
+    assert not left.agent.members
+    connect(left, new)
+    assert len(left.agent.members) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"fingerprint": "0" * 64},
+        {"version": 2},
+        {"owner": "wrong-owner"},
+        {"endpoint": {"host": "hostname", "port": 123}},
+        {"endpoint": {"host": "0.0.0.0", "port": 123}},
+        {"endpoint": {"host": "127.0.0.1", "port": True}},
+        {
+            "endpoint": {
+                "host": "127.0.0.1",
+                "port": 123,
+                "transfer": {"backend": "nixl", "metadata": "not-bytes"},
+            }
+        },
+    ],
+)
+def test_invalid_or_incompatible_capability_preserves_only_dram_path(change):
+    left, right = directory(1), directory(2)
+    right.capability.update(change)
+    request = left.begin("right")
+    response = right.reply("left", left.capability["lifetime"], request)
+    left.receive("right", right.capability["lifetime"], {"g3_reply": response})
+    assert left.acquire("right") == (True, None)
+    assert not left.agent.members
+
+
+def test_legacy_ack_cannot_authorize_ssd_connection():
+    left = directory(1)
+    left.begin("legacy")
+    left.receive("legacy", "0" * 32, {})
+    assert left.acquire("legacy") == (True, None)
+    assert not left.agent.members
+
+
+def test_metadata_and_peer_counts_are_bounded():
+    left = directory(1, capacity=2)
+    for index in range(8):
+        right = directory(2 + index)
+        connect(left, right, right_endpoint=str(index))
+        assert len(left.current) + len(left.retired) <= 2
+        assert len(left.agent.members) <= 2
+        assert len(left.outgoing) <= 2 and len(left.challenges) <= 2
+    for index in range(8):
+        left.begin("pending-" + str(index))
+    assert len(left.outgoing) == 2
+    assert len(left.unavailable) <= 2
+
+
+def test_membership_failure_keeps_ownership_and_capacity_accounting():
+    left, right = directory(1), directory(2)
+    connect(left, right)
+    left.agent.fail_remove = True
+    with pytest.raises(RuntimeError, match="remove failed"):
+        left.invalidate("right")
+    assert len(left.current) == len(left.agent.members) == 1
+    assert left.acquire("right") == (True, None)
+    left.agent.fail_remove = False
+    left.invalidate("right")
+    assert not left.current and not left.agent.members
+    left.agent.fail_add = True
+    request = left.begin("right")
+    response = right.reply("left", left.capability["lifetime"], request)
+    left.receive("right", right.capability["lifetime"], {"g3_reply": response})
+    assert left.acquire("right") == (True, None)
+    assert not left.current and not left.agent.members
+
+
+@pytest.mark.parametrize("drop", ["request", "reply", "confirm", "ready"])
+def test_lost_exchange_message_is_retried_without_rotating_nonce(drop):
+    left, right = directory(1), directory(2)
+    now = [0.0]
+    left.clock = right.clock = lambda: now[0]
+    request = left.begin("right")
+    response = (
+        None
+        if drop == "request"
+        else right.reply("left", left.capability["lifetime"], request)
+    )
+    confirmation = None
+    ready = None
+    if response is not None and drop != "reply":
+        confirmation = left.receive(
+            "right", right.capability["lifetime"], {"g3_reply": response}
+        ).response
+    if confirmation is not None and drop != "confirm":
+        ready = right.receive(
+            "left", left.capability["lifetime"], confirmation
+        ).response
+    if ready is not None and drop != "ready":
+        left.receive("right", right.capability["lifetime"], ready)
+    assert left.acquire("right") == (False, None)
+    now[0] = 0.2
+    retries = left.poll()
+    assert len(retries) == 1
+    endpoint, payload = retries[0]
+    assert endpoint == "right"
+    if "g3_request" in payload:
+        repeated = left.begin("right")
+        assert repeated["token"] == request["token"]
+        response = right.reply("left", left.capability["lifetime"], repeated)
+        confirmation = left.receive(
+            "right", right.capability["lifetime"], {"g3_reply": response}
+        ).response
+    else:
+        confirmation = {"g3_confirm": payload["g3_confirm"]}
+    ready = right.receive("left", left.capability["lifetime"], confirmation).response
+    left.receive("right", right.capability["lifetime"], ready)
+    resolved, peer = left.acquire("right")
+    assert resolved and peer is not None
+    left.release(peer)
+    assert len(left.agent.members) == len(right.agent.members) == 1
+
+
+def test_exchange_expiry_recovers_capacity_for_reachable_endpoint():
+    left, right = directory(1, capacity=1), directory(2)
+    now = [0.0]
+    left.clock = lambda: now[0]
+    left.timeout = 1.0
+    left.begin("unreachable")
+    now[0] = 1.0
+    connect(left, right)
+    assert "unreachable" not in left.outgoing
+    resolved, peer = left.acquire("right")
+    assert resolved and peer is not None
+    left.release(peer)
+
+
+def test_delayed_old_inbound_confirmation_cannot_restore_retired_generation():
+    left, old, new = directory(1), directory(2), directory(3)
+    old_request = old.begin("left")
+    old_reply = left.reply("right", old.capability["lifetime"], old_request)
+    old_confirm = old.receive(
+        "left", left.capability["lifetime"], {"g3_reply": old_reply}
+    ).response
+    connect(left, new)
+    stale = left.receive("right", old.capability["lifetime"], old_confirm)
+    assert not stale.accepted
+    assert left.current["right"].owner == new.capability["owner"]
+    assert old.capability["owner"] not in left.agent.members
+
+
+def test_known_local_read_can_pin_ready_current_peer_during_refresh():
+    left, old, new = directory(1), directory(2), directory(3)
+    connect(left, old)
+    left.begin("right")
+    assert left.acquire("right") == (False, None)
+    resolved, snapshot = left.acquire("right", allow_current=True)
+    assert resolved and snapshot.owner == old.capability["owner"]
+    connect(left, new)
+    assert snapshot.owner in left.retired
+    assert snapshot.owner not in left.agent.removed
+    left.release(snapshot)
+    assert snapshot.owner in left.agent.removed
+    assert left.current["right"].owner == new.capability["owner"]
+
+
+def test_known_local_read_never_pins_an_unready_new_generation():
+    left, right = directory(1), directory(2)
+    request = left.begin("right")
+    reply = right.reply("left", left.capability["lifetime"], request)
+    left.receive("right", right.capability["lifetime"], {"g3_reply": reply})
+    assert left.acquire("right", allow_current=True) == (False, None)
+    assert not left.current["right"].users

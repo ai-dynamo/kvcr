@@ -314,6 +314,9 @@ class FakeNixlAgent:
         self.telemetry_handles: list[int] = []
         self.state = "PROC"
 
+    def get_reg_descs(self, descs, mem_type="DRAM"):
+        return list(descs)
+
     def register_memory(self, descs, mem_type="DRAM"):
         self.registrations.append((list(descs), mem_type))
         return len(self.registrations)

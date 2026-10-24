@@ -1063,14 +1063,15 @@ def test_delayed_g3_fill_waves_use_private_transfer_ids(tmp_path) -> None:
             == 2
         ),
     )
-    fill_ids = {op.op_id for op in kvcr._core._g3._active.values() if op.kind == "fill"}
-    assert len(fill_ids) == 2
-    assert all(op_id[1] < 0 for op_id in fill_ids)
+    fill_ops = [op for op in kvcr._core._g3._active.values() if op.kind == "fill"]
+    assert len({op.op_id for op in fill_ops}) == 2
+    assert len({op.completion_handle for op in fill_ops}) == 2
+    assert all(op.completion_handle < 0 for op in fill_ops)
     assert fetch not in dict(kvcr.poll_completed())
 
     now = 0.75
     agent.allow_reads = True
-    _wait_until(lambda: kvcr._core._progress._completed.qsize() == len(fill_ids))
+    _wait_until(lambda: kvcr._core._progress._completed.qsize() == len(fill_ops))
     now = 1.5
     result = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
     assert all(entry.success for entry in result[fetch].values())
@@ -1426,7 +1427,7 @@ def test_timed_out_g3_delivery_retains_memory_until_native_completion(
     agent.state = "PEND"
     deliver = kvcr.deliver({first: [_mem_descriptor(2)]})
     g3 = kvcr._core._g3
-    op = g3._active[("g3_deliver", deliver)]
+    op = next(op for op in g3._active.values() if op.completion_handle == deliver)
     _poll_until(kvcr, lambda _: op.transfer_id is not None)
     native_handle = agent.transfers[-1]
     now[0] = 2.0
@@ -1574,3 +1575,45 @@ def test_g3_preserves_local_and_hinted_peer_source_order(
             assert local.raw == b"a" * page_size
         else:
             assert primary.raw[2 * page_size :] == b"a" * page_size
+
+
+def test_file_g3_reads_share_public_handle_without_sharing_internal_ids(tmp_path):
+    from kvcr.progress import _TransferRef
+
+    page = os.sysconf("SC_PAGE_SIZE")
+    primary = ctypes.create_string_buffer(page * 5)
+    local = ctypes.create_string_buffer(page)
+    agent = _FakeG3Agent()
+    kvcr = _new_g3_kvcr(
+        tmp_path, local, agent=agent, framework_regions=[_buffer_region(primary, page)]
+    )
+    first, second, third = (
+        BlockKey(value) for value in (b"first", b"second", b"third")
+    )
+    assert _deposit(kvcr, first, 0).success
+    assert _deposit(kvcr, second, 1).success
+    assert _deposit(kvcr, third, 2).success
+    assert kvcr.query([first, second]) == [(QueryStatus.FETCHABLE, CacheTier.G3)] * 2
+    core = kvcr._core
+    g3 = core._g3
+    core._clock = lambda: 0.0
+    handle = 7070
+    core._joined_completions[handle] = ({first, second}, {})
+    agent.state = "PEND"
+    assert g3.start_deliver(
+        handle, {first: _TransferRef(core.nixl_agent_name, 3)}, 10.0
+    ) == {first}
+    assert g3.start_deliver(
+        handle, {second: _TransferRef(core.nixl_agent_name, 4)}, 10.0
+    ) == {second}
+    operations = tuple(g3._active.values())
+    assert len(operations) == 2 and len({op.op_id for op in operations}) == 2
+    assert all(op.completion_handle == handle for op in operations)
+    _poll_until(kvcr, lambda _: all(op.transfer_id is not None for op in operations))
+    assert all(op.claims[0].residency.claim_count == 1 for op in operations)
+    agent.state = "DONE"
+    completed = _poll_until(kvcr, bool)
+    assert len(completed) == 1 and completed[0][0] == handle
+    assert all(result.success for result in completed[0][1].values())
+    assert all(op.claims[0].residency.claim_count == 0 for op in operations)
+    assert not g3._active

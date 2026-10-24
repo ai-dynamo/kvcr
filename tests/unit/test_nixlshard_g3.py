@@ -3,45 +3,50 @@
 """Phase 2 doubles establish adapter ownership, not native storage correctness."""
 
 import ctypes
+import itertools
+import os
+import tempfile
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from kvcr import nixlshard_g3 as shard
 from kvcr.config import NixlShardG3Options
+from kvcr.g3_adapters.nixlshard import backend as shard
 from kvcr.progress import _KVCRProgress
 from kvcr.types import BlockKey, RegionDescriptor
+
+_DISK_IDENTITIES = itertools.count()
 
 
 class AgentDouble:
     def __init__(self, config):
         self.config = config
+        for disk in config.get("disks", []):
+            if disk.get("create"):
+                Path(disk["path"]).touch(exist_ok=True)
         self.registrations = []
         self.handles = {}
         self.submitted = []
         self.released = []
         self.pending = False
         self.fail_close = False
-        self.fail_retire = False
         self.next_handle = 1
         self.closed = False
+        self.lifecycle = []
+        self.register_calls = 0
 
-    def endpoint(self):
+    def info(self):
         return {"host": "127.0.0.1", "port": 12345}
 
-    def register_memory(self, address, length, **kwargs):
-        assert isinstance(address, ctypes.c_void_p)
-        self.registrations.append((address.value, length, kwargs))
-        return object()
-
-    def deregister_memory(self, address, length):
-        if self.fail_retire:
-            raise RuntimeError("retirement failed")
-        for entry in list(self.registrations):
-            if entry[:2] == (address.value, length):
-                self.registrations.remove(entry)
+    def register_memory(self, regions):
+        self.register_calls += 1
+        assert self.register_calls == 1
+        assert isinstance(regions, list)
+        self.lifecycle.append("register")
+        self.registrations.extend(regions)
 
     def batch_exists(self, objects):
         handle = self.next_handle
@@ -60,17 +65,18 @@ class AgentDouble:
         assert not self.pending
         return {
             "status": "SUCCESS",
-            "objects": {
-                (obj.get("namespace", ""), obj["key"].encode()): {
-                    "status": "SUCCESS",
-                    "owner": self.config["name"],
-                }
+            "objects": [
+                (
+                    (obj.get("namespace", ""), obj["key"]),
+                    {"status": "SUCCESS", "owner": self.config["name"]},
+                )
                 for obj in self.handles[handle]
-            },
+            ],
         }
 
     def release(self, handle):
         assert not self.pending
+        self.lifecycle.append("release")
         self.released.append(handle)
         del self.handles[handle]
 
@@ -78,16 +84,27 @@ class AgentDouble:
         assert handle in self.handles
 
     def close(self):
+        self.lifecycle.append("close")
         if self.fail_close:
             raise RuntimeError("close failed")
-        assert not self.registrations
+        assert not self.handles
+        self.registrations.clear()
         self.closed = True
 
 
 def options(**kwargs):
     native = {
         "name": "worker",
-        "disks": [{"path": "/assigned/cache", "unit_bytes": 4096}],
+        "disks": [
+            {
+                "path": str(
+                    Path(tempfile.gettempdir())
+                    / f"kvcr-unit-{os.getpid()}-{next(_DISK_IDENTITIES)}.bin"
+                ),
+                "unit_bytes": 4096,
+                "create": True,
+            }
+        ],
         "staging_slot_bytes": 4096,
         "numa_node": 3,
         "max_inflight": 1,
@@ -95,6 +112,15 @@ def options(**kwargs):
     native.update(kwargs.pop("agent_config", {}))
     namespace = kwargs.pop("namespace", "model.layout.hex-v1")
     return NixlShardG3Options(agent_config=native, namespace=namespace, **kwargs)
+
+
+def staging_region(adapter):
+    return (
+        adapter._staging.address,
+        adapter._staging.size,
+        0,
+        adapter._native_config.get("numa_node"),
+    )
 
 
 def backend(monkeypatch, config=None, regions=None):
@@ -112,15 +138,27 @@ def backend(monkeypatch, config=None, regions=None):
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=regions or ({}, {}),
     )
+    from kvcr.core import _KVCRCore
+
+    core._block_record_map = {}
+    core._block_record = lambda key: _KVCRCore._block_record(core, key)
+    core._block_meta = lambda key, record, size: _KVCRCore._block_meta(
+        core, key, record, size
+    )
+    core._prune_block_record = lambda key: _KVCRCore._prune_block_record(core, key)
+    core._on_ingest = lambda *args: None
+    core._on_remove = lambda *args: None
+    core._publish_inventory = lambda *args, **kwargs: True
     result = shard._create_backend(core, config or options(), 4096)
     result.initialize_progress(None)
+    result.pump_startup()
     return result, created[0]
 
 
 @pytest.mark.parametrize("raw", [b"\x00", b"\x00\xff\x80binary", bytes(range(128))])
 def test_full_binary_codec_round_trip(raw):
     encoded = shard._encode_key(BlockKey(raw))
-    assert shard._decode_key(encoded.encode()) == raw
+    assert shard._decode_key(encoded) == raw
 
 
 @pytest.mark.parametrize("raw", [b"", b"x" * 129])
@@ -142,7 +180,6 @@ def test_noncanonical_callback_key_is_rejected(encoded):
         {"callback_queue_capacity": 0},
         {"callback_enqueue_timeout_ms": 1001},
         {"gpu_staging_slots": -1},
-        {"remote_source_order": "unknown"},
         {"agent_config": {"metadata_provider": None}},
         {"agent_config": {"staging_slot_bytes": 1024}},
         {"agent_config": {"disks": []}},
@@ -167,12 +204,12 @@ def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
     second, another = backend(monkeypatch)
     try:
         assert first.owner != second.owner
-        assert first.endpoint == agent.endpoint()
+        assert first.endpoint == agent.info()
         assert agent.config["metadata_provider"] is None
         assert agent.config["replay_existing_keys"] is True
         assert agent.config["migration_policy"] == {"type": None}
         assert agent.config["placement_policy"] == {"type": "ALWAYS_LOCAL"}
-        assert agent.registrations == [(8192, 640, {"numa_node": 3})]
+        assert agent.registrations == [(8192, 640, 0, 3), staging_region(first)]
         assert agent.released == [1]
         assert not first._handles
         first.pump_startup()
@@ -243,7 +280,7 @@ def test_callback_overflow_is_bounded(monkeypatch):
 def test_native_batches_split_join_and_release(monkeypatch, count, sizes):
     adapter, agent = backend(monkeypatch)
     agent.submitted.clear()
-    objects = tuple({"key": f"{index:04x}"} for index in range(count))
+    objects = tuple({"key": f"{index:04x}".encode()} for index in range(count))
     operation = shard._NativeBatchOp(
         ("test", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
     )
@@ -268,7 +305,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         frozenset(),
         adapter,
         "exists",
-        ({"key": "01"},),
+        ({"key": b"01"},),
         time.monotonic() + 10,
     )
     second = shard._NativeBatchOp(
@@ -276,7 +313,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         frozenset(),
         adapter,
         "exists",
-        ({"key": "02"},),
+        ({"key": b"02"},),
         time.monotonic() + 10,
     )
     try:
@@ -296,18 +333,18 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         adapter.close_progress()
 
 
-@pytest.mark.parametrize("failure", ["fail_close", "fail_retire"])
-def test_failed_close_retains_native_ownership(monkeypatch, failure):
+def test_failed_close_retains_native_ownership(monkeypatch):
     adapter, agent = backend(
         monkeypatch, regions=({}, {"host": RegionDescriptor(addr=8192, size=4096)})
     )
-    setattr(agent, failure, True)
+    agent.fail_close = True
     with pytest.raises(RuntimeError):
         adapter.close_progress()
     assert not adapter.is_quiescent()
+    assert adapter._storage_ownership.active
     with pytest.raises(RuntimeError, match="still owned"):
         adapter.close_main()
-    setattr(agent, failure, False)
+    agent.fail_close = False
     adapter.close_progress()
     assert adapter.is_quiescent()
 
@@ -346,7 +383,7 @@ def test_startup_pump_runs_while_progress_initializes():
 @pytest.mark.parametrize("kind", ["store", "load", "exists"])
 def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
     adapter, agent = backend(monkeypatch)
-    objects = tuple({"key": f"{index:04x}"} for index in range(129))
+    objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
     operation = shard._NativeBatchOp(
         ("test", 3), frozenset(), adapter, kind, objects, time.monotonic() + 10
     )
@@ -354,7 +391,7 @@ def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
 
     def partial(handle):
         result = original(handle)
-        for index, item in enumerate(result["objects"].values()):
+        for index, (_, item) in enumerate(result["objects"]):
             item["status"] = ("SUCCESS", "NOT_FOUND", "ERROR")[index % 3]
         return result
 
@@ -380,12 +417,12 @@ def test_terminal_result_conversion_failure_still_releases(monkeypatch):
         frozenset(),
         adapter,
         "exists",
-        ({"key": "01"},),
+        ({"key": b"01"},),
         time.monotonic() + 10,
     )
     try:
         operation.progress(None, None)
-        agent.get_results = lambda handle: {"objects": []}
+        agent.get_results = lambda handle: {"status": "SUCCESS", "objects": {}}
         with pytest.raises(RuntimeError, match="invalid object"):
             operation.progress(None, None)
         assert operation.handle is None
@@ -401,7 +438,7 @@ def test_release_failure_retains_handle_for_retry(monkeypatch):
         frozenset(),
         adapter,
         "exists",
-        ({"key": "01"},),
+        ({"key": b"01"},),
         time.monotonic() + 10,
     )
     release = agent.release
@@ -583,7 +620,7 @@ def test_startup_replay_larger_than_queue_drains_during_registration(monkeypatch
             assert not worker.is_alive()
 
 
-def test_failed_startup_native_close_retains_core_and_caller_memory(monkeypatch):
+def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
     from _kvcr_test_utils import FakeNixlAgent, FakePrimaryPinning, _use_nixl_agent
 
     from kvcr import KVCR, KVCRBindings
@@ -627,6 +664,9 @@ def test_failed_startup_native_close_retains_core_and_caller_memory(monkeypatch)
     assert hold is None
     assert not core.is_quiescent()
     assert core._local_dram is not None
+    assert core._g3._registration_pending
+    assert core._g3._registrations
+    assert created[0].lifecycle[-1] == "close"
     created[0].fail_close = False
     # Fake-only cleanup of intentionally retained resources. Real nonquiescent
     # startup is terminal for the process; it must keep its pool hold until exit.
@@ -671,7 +711,15 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     def create(config):
         agent = AgentDouble(config)
         created.append(agent)
-        for name in ("batch_exists", "poll", "get_results", "release", "close"):
+        for name in (
+            "info",
+            "register_memory",
+            "batch_exists",
+            "poll",
+            "get_results",
+            "release",
+            "close",
+        ):
             original = getattr(agent, name)
 
             def record(*args, _original=original, _name=name, **kwargs):
@@ -694,8 +742,11 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
         lambda: [],
         adapter.close_progress,
     )
+    from _kvcr_test_utils import FakeNixlAgent
+
+    progress._nixl_agent = FakeNixlAgent()
     progress.start(startup_pump=adapter.pump_startup)
-    objects = tuple({"key": f"{index:04x}"} for index in range(129))
+    objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
     operation = shard._NativeBatchOp(
         ("native", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
     )
@@ -711,3 +762,249 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     assert adapter.is_quiescent()
     assert calls and len({thread for _, thread in calls}) == 1
     assert all(thread != owner for _, thread in calls)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_agent_initialization_occurs_once_per_lifetime(monkeypatch, closed):
+    adapter, agent = backend(monkeypatch)
+    if closed:
+        adapter.close_progress()
+    try:
+        with pytest.raises(RuntimeError, match="initialized twice"):
+            adapter.initialize_progress(None)
+        assert agent.next_handle == 2  # Only the first replay marker was admitted.
+    finally:
+        adapter.close_progress()
+
+
+def test_native_admission_waits_for_owner_startup_reconciliation(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+    adapter._startup_reconciled = False
+    operation = shard._NativeBatchOp(
+        ("startup-gated", 1),
+        frozenset(),
+        adapter,
+        "exists",
+        ({"key": b"01"},),
+        time.monotonic() + 10,
+    )
+    try:
+        assert operation.progress(None, None) == (False, False)
+        assert agent.next_handle == 2
+        adapter.pump_startup()
+        assert not operation.progress(None, None)[0]
+        assert operation.progress(None, None)[0]
+    finally:
+        adapter.close_progress()
+
+
+def test_native_work_cannot_start_after_close_begins(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+    operation = shard._NativeBatchOp(
+        ("close-gated", 1),
+        frozenset(),
+        adapter,
+        "exists",
+        ({"key": b"01"},),
+        time.monotonic() + 10,
+    )
+    adapter.close_progress()
+    # The owning progress scheduler normally closes unadmitted operations first.
+    assert operation.close(None)
+    assert agent.next_handle == 2
+
+
+@pytest.mark.parametrize("node", [None, 4])
+def test_bulk_host_registration_preserves_extents_numa_and_deduplicates(
+    monkeypatch, node
+):
+    host = RegionDescriptor(addr=8192, size=128, count=3, stride=256)
+    regions = (
+        {"host": host, "gpu": RegionDescriptor(addr=32768, size=4096, mem_type="VRAM")},
+        {"duplicate": host, "other": RegionDescriptor(addr=16384, size=4096)},
+    )
+    config = options(agent_config={"numa_node": node})
+    if node is None:
+        config = NixlShardG3Options(
+            agent_config={
+                k: v for k, v in config.agent_config.items() if k != "numa_node"
+            },
+            namespace=config.namespace,
+        )
+    adapter, agent = backend(monkeypatch, config, regions)
+    assert agent.register_calls == 1
+    assert agent.registrations == [
+        (8192, 640, 0, node),
+        (16384, 4096, 0, node),
+        staging_region(adapter),
+    ]
+    adapter.close_progress()
+    adapter.close_progress()
+    assert agent.lifecycle.count("close") == 1
+    assert agent.lifecycle == ["register", "release", "close"]
+    assert adapter.is_quiescent()
+
+
+def test_empty_host_set_registers_and_closes_once(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+    assert agent.register_calls == 1
+    assert agent.registrations == [staging_region(adapter)]
+    assert adapter._registration_pending
+    adapter.close_progress()
+    adapter.close_progress()
+    assert agent.lifecycle.count("close") == 1
+    assert not adapter._registration_pending
+    assert agent.lifecycle == ["register", "release", "close"]
+
+
+def test_failed_close_retains_registrations_staging_and_storage_until_retry(
+    monkeypatch,
+):
+    adapter, agent = backend(
+        monkeypatch, regions=({}, {"host": RegionDescriptor(addr=8192, size=4096)})
+    )
+    agent.fail_close = True
+    with pytest.raises(RuntimeError, match="close failed"):
+        adapter.close_progress()
+    assert adapter._registration_pending
+    assert adapter._registrations == [(8192, 4096, 0, 3), staging_region(adapter)]
+    assert agent.registrations == adapter._registrations
+    assert adapter._storage_ownership.active
+    assert adapter._staging._mapping is not None
+    assert not adapter.is_quiescent()
+    with pytest.raises(RuntimeError, match="still owned by Agent"):
+        adapter.close_main()
+    agent.fail_close = False
+    adapter.close_progress()
+    adapter.close_progress()
+    assert not adapter._registration_pending
+    assert not adapter._registrations and not agent.registrations
+    assert not adapter._storage_ownership.active
+    assert adapter.is_quiescent()
+    assert agent.lifecycle == ["register", "release", "close", "close"]
+    adapter.close_main()
+    assert adapter._staging._mapping is None
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_bulk_registration_retains_possible_partial_resources(
+    monkeypatch, cleanup_fails
+):
+    created = []
+
+    def create(config):
+        agent = AgentDouble(config)
+        created.append(agent)
+        original = agent.register_memory
+
+        def partial(regions):
+            original(regions[:1])
+            raise RuntimeError("uncertain registration rollback")
+
+        agent.register_memory = partial
+        agent.fail_close = cleanup_fails
+        return agent
+
+    monkeypatch.setattr(
+        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+    )
+    core = SimpleNamespace(
+        config=SimpleNamespace(startup_timeout_seconds=1),
+        _memory_regions=(
+            {},
+            {
+                "one": RegionDescriptor(addr=8192, size=4096),
+                "two": RegionDescriptor(addr=16384, size=4096),
+            },
+        ),
+    )
+    adapter = shard._create_backend(core, options(), 4096)
+    with pytest.raises(RuntimeError, match="startup/registration"):
+        adapter.initialize_progress(None)
+    agent = created[0]
+    assert agent.register_calls == 1
+    assert adapter._registration_pending
+    assert len(adapter._registrations) == 3
+    assert adapter._registrations[-1] == staging_region(adapter)
+    assert not adapter.is_quiescent()
+    with pytest.raises(RuntimeError, match="initialized twice"):
+        adapter.initialize_progress(None)
+    if cleanup_fails:
+        with pytest.raises(RuntimeError, match="close failed"):
+            adapter.close_progress()
+        assert agent.lifecycle[-1] == "close"
+        assert adapter._registrations
+        assert adapter._storage_ownership.active
+        assert not adapter.is_quiescent()
+        agent.fail_close = False
+    adapter.close_progress()
+    assert adapter.is_quiescent() and agent.closed
+    assert agent.register_calls == 1
+
+
+def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+    operation = shard._NativeBatchOp(
+        ("drain", 1),
+        frozenset(),
+        adapter,
+        "exists",
+        ({"key": b"01"},),
+        time.monotonic() + 10,
+    )
+    operation.progress(None, None)
+    agent.pending = True
+    with pytest.raises(RuntimeError, match="retained handles"):
+        adapter.close_progress()
+    assert "close" not in agent.lifecycle
+    assert not operation.close(None)
+    assert not operation.progress(None, None)[0]
+    assert "close" not in agent.lifecycle
+    agent.pending = False
+    assert operation.progress(None, None)[0]
+    adapter.close_progress()
+    assert agent.lifecycle == ["register", "release", "release", "close"]
+    assert adapter.is_quiescent()
+
+
+@pytest.mark.parametrize(
+    "objects",
+    [
+        [
+            (("", b"01"), {"status": "SUCCESS", "owner": None}),
+            (("", b"01"), {"status": "SUCCESS", "owner": None}),
+        ],
+        [],
+        [(("wrong", b"01"), {"status": "SUCCESS", "owner": None})],
+    ],
+)
+def test_native_result_identity_must_be_complete_and_unambiguous(objects):
+    with pytest.raises(RuntimeError, match="identity"):
+        shard._normalize_results(
+            {"status": "SUCCESS", "objects": objects}, [("", b"01")]
+        )
+
+
+def test_successful_agent_close_is_not_repeated_after_storage_cleanup_failure(
+    monkeypatch,
+):
+    adapter, agent = backend(monkeypatch)
+    release_storage = adapter._storage_ownership.close
+
+    def fail_storage_cleanup():
+        raise RuntimeError("storage cleanup failed")
+
+    monkeypatch.setattr(adapter._storage_ownership, "close", fail_storage_cleanup)
+    with pytest.raises(RuntimeError, match="storage cleanup failed"):
+        adapter.close_progress()
+    assert agent.closed and not agent.registrations
+    assert adapter._agent is None
+    assert not adapter._registration_pending and not adapter._registrations
+    assert adapter._storage_ownership.active
+    assert not adapter.is_quiescent()
+    monkeypatch.setattr(adapter._storage_ownership, "close", release_storage)
+    adapter.close_progress()
+    adapter.close_progress()
+    assert agent.lifecycle.count("close") == 1
+    assert adapter.is_quiescent()
+    adapter.close_main()

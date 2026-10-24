@@ -22,8 +22,8 @@ from kvcr.config import (
     KVCRGuardConfig,
     RemoteFWDramOptions,
 )
-from kvcr.g3_backend import _create_g3_backend
-from kvcr.local_disk import _G3
+from kvcr.g3_adapters.backend import _create_g3_backend
+from kvcr.g3_adapters.file.backend import _G3
 
 
 def test_existing_options_select_the_original_backend_with_identical_defaults(
@@ -44,7 +44,8 @@ def test_existing_options_select_the_original_backend_with_identical_defaults(
 
 @pytest.mark.parametrize("selection", ["disabled", "file", "nixlshard"])
 def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> None:
-    from kvcr import local_disk, nixlshard_g3
+    from kvcr.g3_adapters.file import backend as local_disk
+    from kvcr.g3_adapters.nixlshard import backend as nixlshard_g3
 
     file_backend = Mock()
     shard_backend = Mock()
@@ -74,7 +75,7 @@ def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> N
 def test_nixlshard_options_have_bounded_defaults() -> None:
     options = NixlShardG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
     assert KVCRBackendConfigs(nixlshard_g3=options)._selected_g3 is options
-    assert options.remote_source_order == "dram_then_g3"
+    assert not hasattr(options, "remote_source_order")
     assert options.gpu_staging_slots == 2
     assert options.callback_queue_capacity == 256
     assert options.callback_enqueue_timeout_ms == 10
@@ -85,7 +86,7 @@ def test_nixlshard_options_have_bounded_defaults() -> None:
 def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch, guarded, dependency
 ) -> None:
-    from kvcr import nixlshard_g3
+    from kvcr.g3_adapters.nixlshard import backend as nixlshard_g3
 
     def import_dependency(name):
         assert name == "nixlshard"
