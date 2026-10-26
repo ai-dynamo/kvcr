@@ -384,13 +384,15 @@ class _PeerDirectory:
         return endpoint in self.unavailable, None
 
     def release(self, peer: _Peer) -> None:
-        peer.users -= 1
-        if peer.users < 0:
+        if peer.users <= 0:
             raise RuntimeError("NIXLShard peer released more than once")
-        if not peer.users and self.retired.get(peer.owner) is peer:
+        if peer.users == 1 and self.retired.get(peer.owner) is peer:
+            # Retain the last lease if native removal fails, so cleanup can
+            # retry without losing ownership or decrementing the count twice.
             if self.agent is not None:
                 self.agent.remove_peer(peer.owner)
             self.retired.pop(peer.owner)
+        peer.users -= 1
 
     def clear(self) -> None:
         if any(peer.users for peer in (*self.current.values(), *self.retired.values())):

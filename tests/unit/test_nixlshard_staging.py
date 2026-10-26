@@ -345,7 +345,8 @@ def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
         adapter.close_main()
     assert adapter._staging._mapping is not None
     native.deregister_memory = original
-    progress._close_nixl()
+    progress.close()
+    assert progress.is_quiescent()
     adapter.close_main()
     assert adapter._staging._mapping is None
 
@@ -402,8 +403,9 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
     with pytest.raises(RuntimeError, match="still owned by"):
         adapter.close_main()
     created[0].fail_close = False
-    adapter.close_progress()
     common.deregister_memory = original_deregister
-    progress._close_nixl()
+    with pytest.raises(RuntimeError, match="startup/registration failed"):
+        progress.close()
+    assert adapter.is_quiescent() and progress.is_quiescent()
     adapter.close_main()
     assert adapter._staging._mapping is None

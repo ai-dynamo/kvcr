@@ -668,9 +668,10 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
     assert core._g3._registrations
     assert created[0].lifecycle[-1] == "close"
     created[0].fail_close = False
-    # Fake-only cleanup of intentionally retained resources. Real nonquiescent
-    # startup is terminal for the process; it must keep its pool hold until exit.
-    core._g3.close_progress()
+    # Retry the complete owner cleanup; the original startup failure remains
+    # visible even when all retained native resources have now retired.
+    with pytest.raises(RuntimeError, match="startup/registration failed"):
+        core.close()
     assert core.is_quiescent()
     _NONQUIESCENT_STARTUP_RESOURCES.pop()
 

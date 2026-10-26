@@ -306,3 +306,24 @@ def test_known_local_read_never_pins_an_unready_new_generation():
     left.receive("right", right.capability["lifetime"], {"g3_reply": reply})
     assert left.acquire("right", allow_current=True) == (False, None)
     assert not left.current["right"].users
+
+
+def test_failed_retired_peer_removal_preserves_last_lease_for_retry():
+    left, old, new = directory(1, capacity=2), directory(2), directory(3)
+    connect(left, old)
+    _, snapshot = left.acquire("right")
+    connect(left, new)
+    left.agent.fail_remove = True
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="remove failed"):
+            left.release(snapshot)
+        assert snapshot.users == 1
+        assert left.retired[snapshot.owner] is snapshot
+        assert len(left.agent.members) == 2
+    left.agent.fail_remove = False
+    left.release(snapshot)
+    assert snapshot.users == 0 and snapshot.owner not in left.retired
+    assert left.agent.removed.count(snapshot.owner) == 1
+    with pytest.raises(RuntimeError, match="more than once"):
+        left.release(snapshot)
+    assert snapshot.users == 0

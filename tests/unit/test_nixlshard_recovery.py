@@ -321,11 +321,9 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
     created[0].fail_close = False
     common.register_memory = original_register
     common.deregister_memory = original_deregister
-    core._g3.close_progress()
-    core._progress._close_nixl()
-    assert core.is_quiescent()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="startup/registration failed"):
         core.close()
+    assert core.is_quiescent()
     hold.release.assert_not_called()
     hold.release(activated=False)
     assert core._g3._staging._mapping is None

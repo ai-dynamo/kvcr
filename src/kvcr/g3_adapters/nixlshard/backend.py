@@ -848,6 +848,13 @@ class _NixlShardG3:
             self._kvcr._remove_block_dependencies(op)
         self._active.clear()
         self._observations.clear()
+        # Agent.close has joined callback delivery. Discard its final queued
+        # observations rather than advertising residency during shutdown.
+        while True:
+            try:
+                self._handoff.queue.get_nowait()
+            except queue.Empty:
+                break
         self._peers.clear()
         self._staging.close()
 
