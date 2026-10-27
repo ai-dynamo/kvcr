@@ -82,12 +82,15 @@ class Client:
         *,
         worker: str | None = None,
         rank: int | None = None,
+        prefill: str | None = None,
         max_tokens: int | None = None,
         extra_fields: list[str] | None = None,
     ) -> Response:
         headers = {"Content-Type": "application/json"}
         if worker is not None:
             headers["x-dynamo-worker-instance-id"] = str(worker)
+        if prefill is not None:
+            headers["x-dynamo-prefill-instance-id"] = str(prefill)
         if rank is not None:
             headers["x-dynamo-dp-rank"] = str(rank)
         body = {
