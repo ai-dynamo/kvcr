@@ -14,7 +14,7 @@ on:
       - Dockerfile.ci
       - pyproject.toml
       - src/**
-      - tests/e2e/**
+      - .ci/**
   # The nightly and release workflows call this to test the wheel they staged.
   workflow_call:
     inputs:
