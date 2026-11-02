@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from kvcr.g3_adapters.nixlshard.ownership import _StorageOwnership
+from kvcr.g3_adapters.nixlmosaic.ownership import _StorageOwnership
 
 
 def disk(path, create=False):
@@ -127,7 +127,7 @@ def test_new_media_creation_fence_does_not_depend_on_process_tmpdir(tmp_path):
     separate_tmp = tmp_path / "other-tmp"
     separate_tmp.mkdir()
     script = """
-from kvcr.g3_adapters.nixlshard.ownership import _StorageOwnership
+from kvcr.g3_adapters.nixlmosaic.ownership import _StorageOwnership
 import sys
 owner = _StorageOwnership()
 try:

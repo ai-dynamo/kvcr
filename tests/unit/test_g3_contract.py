@@ -18,11 +18,11 @@ from _kvcr_test_utils import (
     _wait_until,
 )
 from test_g3 import _FakeG3Agent
-from test_nixlshard_g3 import AgentDouble, options
+from test_nixlmosaic_g3 import AgentDouble, options
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import G3Options, KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-from kvcr.g3_adapters.nixlshard import backend as shard
+from kvcr.g3_adapters.nixlmosaic import backend as mosaic
 from kvcr.types import BlockKey, CacheTier, MemoryRef, QueryStatus
 
 
@@ -45,7 +45,7 @@ def runner(request, tmp_path, monkeypatch):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     events, sink_failure = [], [False]
 
@@ -77,7 +77,7 @@ def runner(request, tmp_path, monkeypatch):
                 )
                 if selection == "file"
                 else None,
-                nixlshard_g3=options() if selection == "native" else None,
+                nixlmosaic_g3=options() if selection == "native" else None,
             ),
         )
     cache._core._clock = lambda: 0.0
@@ -220,7 +220,7 @@ def test_public_abort_keeps_accepted_native_load_and_partial_batch_results(monke
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     primary, local = (
         ctypes.create_string_buffer(4096 * 129),
@@ -240,7 +240,7 @@ def test_public_abort_keeps_accepted_native_load_and_partial_batch_results(monke
             KVCRBackendConfigs(
                 framework_regions=[_buffer_region(primary, 4096)],
                 local_dram=LocalDramOptions([("", ctypes.addressof(local), 4096)]),
-                nixlshard_g3=options(),
+                nixlmosaic_g3=options(),
             ),
         )
     cache._core._clock = lambda: 0.0

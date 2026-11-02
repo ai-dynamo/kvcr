@@ -7,15 +7,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_nixlshard_local import finish, publish
-from test_nixlshard_local import local_backend as local_backend
-from test_nixlshard_peers import directory
+from test_nixlmosaic_local import finish, publish
+from test_nixlmosaic_local import local_backend as local_backend
+from test_nixlmosaic_peers import directory
 
-from kvcr.config import NixlShardG3Options, RemoteFWDramOptions
+from kvcr.config import NixlMosaicG3Options, RemoteFWDramOptions
 from kvcr.core import _KVCRCore, _RemoteReadContext, _StoppedRemoteRead
 from kvcr.g3_adapters.backend import _OwnershipHint
-from kvcr.g3_adapters.nixlshard.backend import _NativeTransferOp
-from kvcr.g3_adapters.nixlshard.peers import _Peer
+from kvcr.g3_adapters.nixlmosaic.backend import _NativeTransferOp
+from kvcr.g3_adapters.nixlmosaic.peers import _Peer
 from kvcr.progress import _MemDescriptor, _TransferRef
 from kvcr.remote_fw_dram import (
     _RemoteFWDram,
@@ -308,7 +308,7 @@ def test_query_stays_hint_only_and_source_order_option_is_removed(remote):
     assert backend.query(BlockKey(b"key"), "req")
     assert len(agent.submitted) == 1 and len(submitted) == before
     with pytest.raises(TypeError, match="remote_source_order"):
-        NixlShardG3Options(
+        NixlMosaicG3Options(
             agent_config={}, namespace="x.hex-v1", remote_source_order="g3_then_dram"
         )
 
@@ -326,15 +326,15 @@ def test_actual_local_dram_quarantine_retains_slot_until_terminal(monkeypatch):
         _wait_until,
         _write_done_notification,
     )
-    from test_nixlshard_g3 import AgentDouble, options
+    from test_nixlmosaic_g3 import AgentDouble, options
 
     from kvcr import KVCR, KVCRBindings
     from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-    from kvcr.g3_adapters.nixlshard import backend as shard
+    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
     from kvcr.types import MemoryRef, RegionDescriptor
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=AgentDouble)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=AgentDouble)
     )
     primary, local = (
         ctypes.create_string_buffer(4096),
@@ -363,7 +363,7 @@ def test_actual_local_dram_quarantine_retains_slot_until_terminal(monkeypatch):
                     RegionDescriptor(addr=ctypes.addressof(primary), size=4096)
                 ],
                 local_dram=LocalDramOptions([("", ctypes.addressof(local), 4096)]),
-                nixlshard_g3=options(),
+                nixlmosaic_g3=options(),
             ),
         )
     clock = [0.0]

@@ -3,12 +3,12 @@
 """Controlled stage completion proves scratch ownership and per-key joining."""
 
 import pytest
-from test_nixlshard_g3 import backend, options
-from test_nixlshard_local import local_backend as local_backend
-from test_nixlshard_local import publish
+from test_nixlmosaic_g3 import backend, options
+from test_nixlmosaic_local import local_backend as local_backend
+from test_nixlmosaic_local import publish
 
-from kvcr.g3_adapters.nixlshard.backend import _StagedDeliveryOp
-from kvcr.g3_adapters.nixlshard.staging import _StagingPool
+from kvcr.g3_adapters.nixlmosaic.backend import _StagedDeliveryOp
+from kvcr.g3_adapters.nixlmosaic.staging import _StagingPool
 from kvcr.progress import _MemDescriptor, _TransferRef
 from kvcr.types import BlockKey, OpEntryStatus, TransferError
 
@@ -284,13 +284,13 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
 ):
     from _kvcr_test_utils import FakeNixlAgent
 
-    from kvcr.g3_adapters.nixlshard import backend as shard
+    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
     from kvcr.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
     adapter.close_main()
-    adapter = shard._create_backend(adapter._kvcr, options(), 4096)
+    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
     native = FakeNixlAgent()
     progress = _KVCRProgress(
         adapter.initialize_progress,
@@ -318,13 +318,13 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
 def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
     from _kvcr_test_utils import FakeNixlAgent
 
-    from kvcr.g3_adapters.nixlshard import backend as shard
+    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
     from kvcr.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
     adapter.close_main()
-    adapter = shard._create_backend(adapter._kvcr, options(), 4096)
+    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
     native = FakeNixlAgent()
     original = native.deregister_memory
     native.deregister_memory = lambda registration: False
@@ -356,9 +356,9 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
     from types import SimpleNamespace
 
     from _kvcr_test_utils import FakeNixlAgent
-    from test_nixlshard_g3 import AgentDouble
+    from test_nixlmosaic_g3 import AgentDouble
 
-    from kvcr.g3_adapters.nixlshard import backend as shard
+    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
     from kvcr.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
@@ -373,9 +373,9 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
         return native
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
-    adapter = shard._create_backend(adapter._kvcr, options(), 4096)
+    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
     common = FakeNixlAgent()
 
     def fail_registration(*args, **kwargs):

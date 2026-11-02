@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded, correlated private capability exchange; never a peer key catalog."""
 
-import ipaddress
 import re
 import time
 import uuid
@@ -77,23 +76,9 @@ def _parse_capability(
         or not isinstance(endpoint, Mapping)
     ):
         return None
-    host, port, transfer = (
-        endpoint.get("host"),
-        endpoint.get("port"),
-        endpoint.get("transfer"),
-    )
-    try:
-        address = ipaddress.IPv4Address(host)
-    except (ipaddress.AddressValueError, TypeError):
-        return None
+    transfer = endpoint.get("transfer")
     if (
-        not isinstance(host, str)
-        or str(address) != host
-        or address.is_unspecified
-        or address.is_multicast
-        or type(port) is not int
-        or not 1 <= port <= 65535
-        or not isinstance(transfer, Mapping)
+        not isinstance(transfer, Mapping)
         or not isinstance(transfer.get("backend"), str)
         or not 1 <= len(transfer["backend"]) <= 64
         or not isinstance(transfer.get("metadata"), bytes)
@@ -105,8 +90,6 @@ def _parse_capability(
         lifetime,
         incarnation,
         {
-            "host": host,
-            "port": port,
             "transfer": {
                 "backend": transfer["backend"],
                 "metadata": transfer["metadata"],
@@ -385,7 +368,7 @@ class _PeerDirectory:
 
     def release(self, peer: _Peer) -> None:
         if peer.users <= 0:
-            raise RuntimeError("NIXLShard peer released more than once")
+            raise RuntimeError("NIXL Mosaic peer released more than once")
         if peer.users == 1 and self.retired.get(peer.owner) is peer:
             # Retain the last lease if native removal fails, so cleanup can
             # retry without losing ownership or decrementing the count twice.
@@ -396,7 +379,7 @@ class _PeerDirectory:
 
     def clear(self) -> None:
         if any(peer.users for peer in (*self.current.values(), *self.retired.values())):
-            raise RuntimeError("NIXLShard peers still have accepted users")
+            raise RuntimeError("NIXL Mosaic peers still have accepted users")
         self.current.clear()
         self.retired.clear()
         self.outgoing.clear()

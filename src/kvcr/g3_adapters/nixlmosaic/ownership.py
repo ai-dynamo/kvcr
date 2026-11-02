@@ -3,7 +3,7 @@
 """Cooperative ownership fence for selected KVCR primaries, without media writes.
 
 Current standalone Agents do not take these locks. Keep this lifetime fence
-separate from NIXLShard's allocation/index and native registration ownership.
+separate from NIXL Mosaic's allocation/index and native registration ownership.
 """
 
 import fcntl
@@ -28,10 +28,12 @@ class _StorageOwnership:
 
     def acquire(self, disks: Sequence[Mapping[str, object]]) -> None:
         if self._fds:
-            raise RuntimeError("NIXLShard G3 storage ownership is already initialized")
+            raise RuntimeError(
+                "NIXL Mosaic G3 storage ownership is already initialized"
+            )
         paths = tuple(sorted(Path(disk["path"]).resolve() for disk in disks))
         if len(set(paths)) != len(paths):
-            raise ValueError("NIXLShard G3 assigned storage paths alias one another")
+            raise ValueError("NIXL Mosaic G3 assigned storage paths alias one another")
         allow_create = {
             Path(disk["path"]).resolve(): disk.get("create", False) for disk in disks
         }
@@ -61,7 +63,7 @@ class _StorageOwnership:
         # The parent volume is shared across containers. Hash only its filename,
         # so different mount prefixes/UIDs/temp directories use the same inode.
         name = hashlib.sha256(os.fsencode(path.name)).hexdigest()
-        return path.parent / (".kvcr-nixlshard-" + name + ".lock")
+        return path.parent / (".kvcr-nixlmosaic-" + name + ".lock")
 
     def _existing_sidecar(self, path: Path) -> bool:
         try:
@@ -84,7 +86,9 @@ class _StorageOwnership:
     def _lock_sidecar(self, descriptor: int, path: Path) -> None:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             os.close(descriptor)
-            raise RuntimeError(f"NIXLShard G3 ownership sidecar is not regular: {path}")
+            raise RuntimeError(
+                f"NIXL Mosaic G3 ownership sidecar is not regular: {path}"
+            )
         self._lock(descriptor, path)
         self._sidecars.add(path)
 
@@ -102,7 +106,7 @@ class _StorageOwnership:
             os.close(descriptor)
             if isinstance(error, BlockingIOError):
                 raise RuntimeError(
-                    f"NIXLShard G3 storage is already owned: {path}"
+                    f"NIXL Mosaic G3 storage is already owned: {path}"
                 ) from error
             raise
         self._fds.append(descriptor)
@@ -114,13 +118,15 @@ class _StorageOwnership:
             if allow_missing:
                 return
             raise RuntimeError(
-                f"NIXLShard G3 assigned storage does not exist: {path}"
+                f"NIXL Mosaic G3 assigned storage does not exist: {path}"
             ) from None
         details = os.fstat(descriptor)
         identity = details.st_dev, details.st_ino
         if identity in self._inodes:
             os.close(descriptor)
-            raise ValueError(f"NIXLShard G3 assigned storage aliases an inode: {path}")
+            raise ValueError(
+                f"NIXL Mosaic G3 assigned storage aliases an inode: {path}"
+            )
         self._lock(descriptor, path)
         self._inodes.add(identity)
         self._media_paths.add(path)

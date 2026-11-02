@@ -8,12 +8,12 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
-from test_nixlshard_local import local_backend as local_backend
-from test_nixlshard_local import publish
+from test_nixlmosaic_local import local_backend as local_backend
+from test_nixlmosaic_local import publish
 
 from kvcr.core import _BlockRecord, _KVCRCore
 from kvcr.g3_adapters.file.backend import _G3Residency
-from kvcr.g3_adapters.nixlshard.backend import _NativeResidency
+from kvcr.g3_adapters.nixlmosaic.backend import _NativeResidency
 from kvcr.local_dram import _LocalDramResidency, _LocalDramState
 from kvcr.recovery_journal import (
     _attach_journal,
@@ -123,7 +123,7 @@ def test_authoritative_callbacks_merge_g2_without_duplicate_policy_admission(
     elif arrival == "during":
         core._local_dram.adopt_recovery_slots.side_effect = lambda records: callbacks()
     elif arrival == "queued":
-        from test_nixlshard_g3 import event
+        from test_nixlmosaic_g3 import event
 
         for sequence, key in enumerate((overlap, ssd_only), 1):
             callback = event(adapter, sequence=sequence)
@@ -171,7 +171,7 @@ def test_empty_native_index_never_interprets_old_file_slots(local_backend):
 
 
 def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypatch):
-    from test_nixlshard_g3 import options
+    from test_nixlmosaic_g3 import options
 
     from kvcr import recovery_journal as recovery
     from kvcr.config import (
@@ -183,7 +183,7 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
 
     selected = options()
     config = KVCRConfig("primary", [("", 4096)])
-    backend = KVCRBackendConfigs(nixlshard_g3=selected)
+    backend = KVCRBackendConfigs(nixlmosaic_g3=selected)
     hold = SimpleNamespace(
         _attachment=object(), _pools=(), local_dram=LocalDramOptions([("", 4096, 4096)])
     )
@@ -203,7 +203,7 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
     monkeypatch.setattr(recovery, "_KVCRCore", build)
     recovery.claimed_core(config, bindings, backend, claimed)
     received = build.call_args.args[2]
-    assert received.nixlshard_g3 is selected and received.g3 is None
+    assert received.nixlmosaic_g3 is selected and received.g3 is None
     assert received.local_dram is hold.local_dram
 
 
@@ -218,7 +218,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
         FakePrimaryPinning,
         _use_nixl_agent,
     )
-    from test_nixlshard_g3 import AgentDouble, options
+    from test_nixlmosaic_g3 import AgentDouble, options
 
     from kvcr import api
     from kvcr import recovery_journal as recovery
@@ -229,7 +229,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
         KVCRGuardConfig,
         LocalDramOptions,
     )
-    from kvcr.g3_adapters.nixlshard import backend as shard
+    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
     from kvcr.types import KVCRStartupError
 
     backing = ctypes.create_string_buffer(4096)
@@ -279,7 +279,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
             return result
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=FailingAgent)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=FailingAgent)
     )
     common = FakeNixlAgent()
     original_register = common.register_memory
@@ -306,7 +306,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
                 pinning.release_pin,
                 framework_control=FakeBytesControl(),
             ),
-            KVCRBackendConfigs(nixlshard_g3=selected),
+            KVCRBackendConfigs(nixlmosaic_g3=selected),
             KVCRGuardConfig("socket", 0, "digest"),
         )
     assert len(api._NONQUIESCENT_STARTUP_RESOURCES) == before + 1

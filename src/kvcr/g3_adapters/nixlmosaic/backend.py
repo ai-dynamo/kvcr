@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Embedded Agent lifecycle and progress ownership for optional NIXLShard G3."""
+"""Embedded Agent lifecycle and progress ownership for optional NIXL Mosaic G3."""
 
 import hashlib
 import logging
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
-from ...config import NixlShardG3Options
+from ...config import NixlMosaicG3Options
 from ...progress import _KVCRProgress, _MemDescriptor, _OpId, _ProgressOp, _TransferRef
 from ...types import (
     BlockKey,
@@ -90,16 +90,16 @@ class _Agent(Protocol):
 
 def _check_available() -> None:
     try:
-        import_module("nixlshard")
+        import_module("nixlmosaic")
     except ModuleNotFoundError as exc:
-        if exc.name != "nixlshard":
-            raise RuntimeError("NIXLShard G3 dependency failed to import") from exc
+        if exc.name != "nixlmosaic":
+            raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
         raise RuntimeError(
-            "NIXLShard G3 requires the optional nixlshard dependency; "
-            "install a compatible completed NIXLShard package"
+            "NIXL Mosaic G3 requires the optional nixlmosaic dependency; "
+            "install a compatible completed NIXL Mosaic package"
         ) from exc
     except ImportError as exc:
-        raise RuntimeError("NIXLShard G3 dependency failed to import") from exc
+        raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
 
 
 def _encode_key(key: BlockKey) -> bytes | None:
@@ -108,7 +108,7 @@ def _encode_key(key: BlockKey) -> bytes | None:
 
 def _decode_key(key: bytes) -> BlockKey:
     if not re.fullmatch(rb"(?:[0-9a-f]{2}){1,128}", key):
-        raise ValueError("NIXLShard G3 callback key is not canonical hex-v1")
+        raise ValueError("NIXL Mosaic G3 callback key is not canonical hex-v1")
     return BlockKey(bytes.fromhex(key.decode("ascii")))
 
 
@@ -117,14 +117,14 @@ def _normalize_results(
 ) -> dict[_Identity, _ObjectResult]:
     """Normalize the native ordered pair list; reject ambiguous object identity."""
     if result.get("status") not in ("SUCCESS", "NOT_FOUND", "ERROR"):
-        raise RuntimeError("NIXLShard G3 returned invalid terminal status")
+        raise RuntimeError("NIXL Mosaic G3 returned invalid terminal status")
     entries = result.get("objects")
     if not isinstance(entries, list):
-        raise RuntimeError("NIXLShard G3 returned invalid object results")
+        raise RuntimeError("NIXL Mosaic G3 returned invalid object results")
     normalized: dict[_Identity, _ObjectResult] = {}
     for entry in entries:
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
-            raise RuntimeError("NIXLShard G3 returned invalid object result pair")
+            raise RuntimeError("NIXL Mosaic G3 returned invalid object result pair")
         identity, value = entry
         if (
             not isinstance(identity, tuple)
@@ -134,24 +134,28 @@ def _normalize_results(
             or not isinstance(value, dict)
             or value.get("status") not in ("SUCCESS", "NOT_FOUND", "ERROR")
         ):
-            raise RuntimeError("NIXLShard G3 returned invalid object identity/result")
+            raise RuntimeError("NIXL Mosaic G3 returned invalid object identity/result")
         if identity in normalized:
-            raise RuntimeError("NIXLShard G3 returned duplicate object identity")
+            raise RuntimeError("NIXL Mosaic G3 returned duplicate object identity")
         normalized[identity] = value
     if normalized.keys() != set(expected):
         raise RuntimeError(
-            "NIXLShard G3 returned missing or unexpected object identity"
+            "NIXL Mosaic G3 returned missing or unexpected object identity"
         )
     return normalized
 
 
-def _validate_options(config: NixlShardG3Options, block_size: int) -> dict[str, object]:
+def _validate_options(
+    config: NixlMosaicG3Options, block_size: int
+) -> dict[str, object]:
     if not re.fullmatch(r"[A-Za-z0-9,.:_-]+", config.namespace):
         raise ValueError(
-            "NIXLShard G3 namespace must be nonempty ASCII [A-Za-z0-9,.:_-]"
+            "NIXL Mosaic G3 namespace must be nonempty ASCII [A-Za-z0-9,.:_-]"
         )
     if len(config.namespace) > 256 or not config.namespace.endswith(".hex-v1"):
-        raise ValueError("NIXLShard G3 namespace must fit 256 bytes and end in .hex-v1")
+        raise ValueError(
+            "NIXL Mosaic G3 namespace must fit 256 bytes and end in .hex-v1"
+        )
     for name, value, limit in (
         ("gpu_staging_slots", config.gpu_staging_slots, 4096),
         ("remote_peer_capacity", config.remote_peer_capacity, 1024),
@@ -159,7 +163,7 @@ def _validate_options(config: NixlShardG3Options, block_size: int) -> dict[str, 
         ("callback_enqueue_timeout_ms", config.callback_enqueue_timeout_ms, 1000),
     ):
         if type(value) is not int or not 1 <= value <= limit:
-            raise ValueError(f"NIXLShard G3 {name} must be in 1-{limit}")
+            raise ValueError(f"NIXL Mosaic G3 {name} must be in 1-{limit}")
     native = deepcopy(dict(config.agent_config))
     reserved = {
         "key_change_callback",
@@ -170,22 +174,22 @@ def _validate_options(config: NixlShardG3Options, block_size: int) -> dict[str, 
     }
     if reserved.intersection(native):
         raise ValueError(
-            "NIXLShard G3 owns callbacks, replay, metadata "
+            "NIXL Mosaic G3 owns callbacks, replay, metadata "
             "and placement/migration policies"
         )
     if type(native.get("name")) is not str or not native["name"]:
-        raise ValueError("NIXLShard G3 agent_config requires a nonempty name")
+        raise ValueError("NIXL Mosaic G3 agent_config requires a nonempty name")
     slot = native.get("staging_slot_bytes", 33554432)
     if type(slot) is not int or slot < block_size or slot % 4096:
         raise ValueError(
-            "NIXLShard G3 staging_slot_bytes must fit a block and align to 4096"
+            "NIXL Mosaic G3 staging_slot_bytes must fit a block and align to 4096"
         )
     inflight = native.get("max_inflight", 64)
     if type(inflight) is not int or not 1 <= inflight <= 4096:
-        raise ValueError("NIXLShard G3 max_inflight must be in 1-4096")
+        raise ValueError("NIXL Mosaic G3 max_inflight must be in 1-4096")
     disks = native.get("disks")
     if not isinstance(disks, (list, tuple)) or not 1 <= len(disks) <= 128:
-        raise ValueError("NIXLShard G3 requires 1-128 explicitly assigned disks")
+        raise ValueError("NIXL Mosaic G3 requires 1-128 explicitly assigned disks")
     paths = []
     for disk in disks:
         if (
@@ -193,11 +197,11 @@ def _validate_options(config: NixlShardG3Options, block_size: int) -> dict[str, 
             or not isinstance(disk.get("path"), str)
             or not disk["path"]
         ):
-            raise ValueError("NIXLShard G3 disk requires an explicit path")
+            raise ValueError("NIXL Mosaic G3 disk requires an explicit path")
         paths.append(disk["path"])
         if disk.get("key_bytes", 256) != 256:
             raise ValueError(
-                "NIXLShard G3 disk key_bytes must be 256 for full binary keys"
+                "NIXL Mosaic G3 disk key_bytes must be 256 for full binary keys"
             )
         minimum = disk.get("min_object_bytes", 0)
         maximum = disk.get("max_object_bytes", 0) or slot
@@ -206,9 +210,9 @@ def _validate_options(config: NixlShardG3Options, block_size: int) -> dict[str, 
             or type(maximum) is not int
             or not minimum <= block_size <= maximum
         ):
-            raise ValueError("NIXLShard G3 disk object bounds must fit a whole block")
+            raise ValueError("NIXL Mosaic G3 disk object bounds must fit a whole block")
     if len(paths) != len(set(paths)):
-        raise ValueError("NIXLShard G3 disks must have distinct paths")
+        raise ValueError("NIXL Mosaic G3 disks must have distinct paths")
     return native
 
 
@@ -243,7 +247,7 @@ class _CallbackHandoff:
 class _NativeBatchOp(_ProgressOp):
     """Join batches on progress; accepted buffers remain owned until terminal."""
 
-    backend: "_NixlShardG3"
+    backend: "_NixlMosaicG3"
     kind: Literal["store", "load", "exists"]
     objects: tuple[_Object, ...]
     deadline: float
@@ -259,7 +263,7 @@ class _NativeBatchOp(_ProgressOp):
         self, progress: _KVCRProgress, event: object | None
     ) -> tuple[bool, bool]:
         if event is not None:
-            raise RuntimeError("unexpected NIXLShard progress event")
+            raise RuntimeError("unexpected NIXL Mosaic progress event")
         if self.handle is None and self.backend._closing:
             self.failed = True
             self._fail_remaining()
@@ -280,7 +284,7 @@ class _NativeBatchOp(_ProgressOp):
                 expected = [(obj.get("namespace", ""), obj["key"]) for obj in batch]
                 objects = _normalize_results(result, expected)
                 if result["status"] != status:
-                    raise RuntimeError("NIXLShard G3 terminal status changed")
+                    raise RuntimeError("NIXL Mosaic G3 terminal status changed")
                 for identity, native_result in objects.items():
                     key = _decode_key(identity[1])
                     self.native_statuses[key] = native_result["status"]
@@ -440,7 +444,7 @@ class _NativeTransferOp(_NativeBatchOp):
     ) -> None:
         progress._completed_backlog.append(
             TransferError(
-                "KVCR NIXLShard delivery memory",
+                "KVCR NIXL Mosaic delivery memory",
                 self.lifecycle_handle,
                 state=state,
                 destination_regions=[
@@ -481,7 +485,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
         self, progress: _KVCRProgress, event: object | None
     ) -> tuple[bool, bool]:
         if event is not None:
-            raise RuntimeError("unexpected NIXLShard staged delivery event")
+            raise RuntimeError("unexpected NIXL Mosaic staged delivery event")
         if not self._prepare_remote():
             return False, False
         if self.clock() >= self.deadline or self.backend._closing:
@@ -585,7 +589,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
             self._finish_block(block, False)
             return True, True
         if block.slot is None:
-            raise RuntimeError("NIXLShard staged read lost its slot")
+            raise RuntimeError("NIXL Mosaic staged read lost its slot")
         source = self.backend._staging.descriptor(block.slot)
         try:
             block.transfer_id, submitted = progress.submit_transfer(
@@ -596,7 +600,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
             )
             block.copy_failed = not submitted
         except Exception:
-            logger.warning("NIXLShard GPU copy could not start", exc_info=True)
+            logger.warning("NIXL Mosaic GPU copy could not start", exc_info=True)
             self._finish_block(block, False)
             return True, True
         return False, True
@@ -624,9 +628,9 @@ class _StagedDeliveryOp(_NativeTransferOp):
         return done
 
 
-class _NixlShardG3:
+class _NixlMosaicG3:
     def __init__(
-        self, kvcr: "_KVCRCore", config: NixlShardG3Options, block_size: int
+        self, kvcr: "_KVCRCore", config: NixlMosaicG3Options, block_size: int
     ) -> None:
         self._kvcr = kvcr
         self._config = config
@@ -638,7 +642,9 @@ class _NixlShardG3:
         self.lifetime = uuid.uuid4().hex
         self.owner = str(self._native_config["name"]) + ":" + self.lifetime
         if len(self.owner.encode()) > 512:
-            raise ValueError("NIXLShard G3 owner name with lifetime exceeds 512 bytes")
+            raise ValueError(
+                "NIXL Mosaic G3 owner name with lifetime exceeds 512 bytes"
+            )
         self.fingerprint = hashlib.sha256(
             f"{config.namespace}:{block_size}".encode("ascii")
         ).hexdigest()
@@ -674,13 +680,13 @@ class _NixlShardG3:
     @property
     def agent(self) -> _Agent:
         if self._agent is None:
-            raise RuntimeError("NIXLShard G3 Agent is not initialized")
+            raise RuntimeError("NIXL Mosaic G3 Agent is not initialized")
         return self._agent
 
     def initialize_progress(self, progress: _KVCRProgress) -> None:
         if self._initialization_attempted or self._closing:
             raise RuntimeError(
-                "NIXLShard G3 Agent lifetime cannot be initialized twice"
+                "NIXL Mosaic G3 Agent lifetime cannot be initialized twice"
             )
         self._initialization_attempted = True
         config = dict(self._native_config)
@@ -694,10 +700,8 @@ class _NixlShardG3:
         )
         try:
             self._storage_ownership.acquire(config["disks"])
-            self._agent = import_module("nixlshard").Agent(config)
+            self._agent = import_module("nixlmosaic").Agent(config)
             self._storage_ownership.attach_created_media()
-            info = self.agent.info()
-            self.endpoint = {"host": info["host"], "port": info["port"]}
             seen: set[tuple[int, int]] = set()
             for regions in self._kvcr._memory_regions:
                 for region in regions.values():
@@ -727,7 +731,7 @@ class _NixlShardG3:
             self.agent.register_memory(list(self._registrations))
             if progress is not None:
                 # Keep the registration in common progress cleanup, independently
-                # of NIXLShard's bulk registration of the same host allocation.
+                # of NIXL Mosaic's bulk registration of the same host allocation.
                 registration = progress.nixl_agent.get_reg_descs(
                     [(self._staging.address, self._staging.size, 0, "")],
                     mem_type="DRAM",
@@ -738,11 +742,7 @@ class _NixlShardG3:
                 progress.nixl_agent.register_memory(registration)
             # Transfer metadata is exported only after registration.
             info = dict(self.agent.info())
-            self.endpoint = {
-                name: info[name]
-                for name in ("host", "port", "transfer")
-                if name in info
-            }
+            self.endpoint = {name: info[name] for name in ("transfer",) if name in info}
             self._peers.agent = self.agent
             self._peers.capability = (
                 {
@@ -760,7 +760,7 @@ class _NixlShardG3:
             )
             while self._startup_handle is None:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXLShard G3 replay admission timed out")
+                    raise RuntimeError("NIXL Mosaic G3 replay admission timed out")
                 try:
                     self._startup_handle = self.agent.batch_exists([])
                     self._handles.add(self._startup_handle)
@@ -768,24 +768,26 @@ class _NixlShardG3:
                     time.sleep(0.001)
             while self.agent.poll(self._startup_handle) == "IN_PROG":
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXLShard G3 replay marker timed out")
+                    raise RuntimeError("NIXL Mosaic G3 replay marker timed out")
                 time.sleep(0.001)
             result = self._release_startup_handle()
             _normalize_results(result, ())
             if result["status"] != "SUCCESS":
-                raise RuntimeError("NIXLShard G3 empty replay marker failed")
+                raise RuntimeError("NIXL Mosaic G3 empty replay marker failed")
             # Out-of-band marker follows replay delivery. The owner drains queued
             # batches before reconciling; a full callback queue cannot block this.
             self._replay_done.set()
         except Exception as exc:
             raise RuntimeError(
-                "NIXLShard G3 Agent startup/registration failed"
+                "NIXL Mosaic G3 Agent startup/registration failed"
             ) from exc
 
     def pump_startup(self) -> None:
         self.poll_main(())
         if self._handoff.incomplete.is_set():
-            raise RuntimeError("NIXLShard G3 callback stream incomplete during startup")
+            raise RuntimeError(
+                "NIXL Mosaic G3 callback stream incomplete during startup"
+            )
         if self._replay_done.is_set() and self._handoff.queue.empty():
             self._startup_reconciled = True
 
@@ -801,7 +803,7 @@ class _NixlShardG3:
     def _release_startup_handle(self) -> _BatchResult:
         handle = self._startup_handle
         if handle is None:
-            raise RuntimeError("NIXLShard G3 startup handle is missing")
+            raise RuntimeError("NIXL Mosaic G3 startup handle is missing")
         try:
             return self.agent.get_results(handle)
         finally:
@@ -819,12 +821,12 @@ class _NixlShardG3:
             deadline = time.monotonic() + 5
             while self.agent.poll(self._startup_handle) == "IN_PROG":
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXLShard G3 startup handle did not drain")
+                    raise RuntimeError("NIXL Mosaic G3 startup handle did not drain")
                 time.sleep(0.001)
             self._release_startup_handle()
         if self._handles:
             raise RuntimeError(
-                "NIXLShard G3 cannot retire memory with retained handles"
+                "NIXL Mosaic G3 cannot retire memory with retained handles"
             )
         # Agent.close retires its caller registrations and internal staging.
         # Keep every candidate extent and the storage fence if close fails.
@@ -836,10 +838,10 @@ class _NixlShardG3:
 
     def close_main(self) -> None:
         if not self.is_quiescent():
-            raise RuntimeError("NIXLShard G3 memory is still owned by Agent")
+            raise RuntimeError("NIXL Mosaic G3 memory is still owned by Agent")
         progress = getattr(self._kvcr, "_progress", None)
         if isinstance(progress, _KVCRProgress) and not progress.is_quiescent():
-            raise RuntimeError("NIXLShard staging memory is still owned by KVCR NIXL")
+            raise RuntimeError("NIXL Mosaic staging memory is still owned by KVCR NIXL")
         for op in tuple(self._active.values()):
             if op.transfer_kind == "store":
                 self._kvcr._release_local_dram_sources(op.op_id)
@@ -903,7 +905,7 @@ class _NixlShardG3:
         if key not in sources:
             return (PlacementAction.KEEP, None), False
         if _encode_key(key) is None:
-            self._recover_store(key, "key is ineligible for NIXLShard G3")
+            self._recover_store(key, "key is ineligible for NIXL Mosaic G3")
             self._kvcr._local_dram.retire_sources((key,))
             self._kvcr._release_local_dram_sources(op_id)
             return (PlacementAction.KEEP, None), False
@@ -911,9 +913,9 @@ class _NixlShardG3:
             ref = self._kvcr._local_dram.source_refs(sources[key], [0])[0]
             self._start_transfer("store", key, {key: ref}, deadline)
         except Exception:
-            logger.warning("NIXLShard G3 store could not start", exc_info=True)
+            logger.warning("NIXL Mosaic G3 store could not start", exc_info=True)
             try:
-                self._recover_store(key, "NIXLShard store could not start")
+                self._recover_store(key, "NIXL Mosaic store could not start")
                 self._kvcr._local_dram.retire_sources((key,))
             finally:
                 self._kvcr._release_local_dram_sources(op_id)
@@ -1001,7 +1003,7 @@ class _NixlShardG3:
         try:
             control.send(endpoint, msgspec.msgpack.encode(envelope))
         except Exception:
-            logger.warning("NIXLShard peer control send failed", exc_info=True)
+            logger.warning("NIXL Mosaic peer control send failed", exc_info=True)
 
     def _start_read(
         self,
@@ -1049,7 +1051,7 @@ class _NixlShardG3:
                     remote_endpoint=remote_endpoint,
                 )
             except (ValueError, RuntimeError):
-                logger.warning("NIXLShard G3 read could not start", exc_info=True)
+                logger.warning("NIXL Mosaic G3 read could not start", exc_info=True)
             else:
                 admitted.update(batch)
         return frozenset(admitted)
@@ -1084,7 +1086,7 @@ class _NixlShardG3:
                 or descriptor.size != self.block_size_bytes
             ):
                 raise ValueError(
-                    "NIXLShard G3 requires a whole host block and an eligible key"
+                    "NIXL Mosaic G3 requires a whole host block and an eligible key"
                 )
             if descriptor.mem_type == "VRAM":
                 gpu_blocks[key] = _StagedBlock(key, descriptor)
@@ -1188,14 +1190,14 @@ class _NixlShardG3:
                 return
             try:
                 for key in op.keys - set(successful):
-                    self._recover_store(key, "NIXLShard store failed")
+                    self._recover_store(key, "NIXL Mosaic store failed")
                 self._kvcr._local_dram.retire_sources(op.keys)
             finally:
                 self._kvcr._release_local_dram_sources(op.op_id)
             return
         for key, status in op.native_statuses.items():
             if status != "SUCCESS":
-                logger.warning("NIXLShard G3 load %s for key %s", status, key.hex())
+                logger.warning("NIXL Mosaic G3 load %s for key %s", status, key.hex())
                 if (
                     status == "NOT_FOUND"
                     and key in op.source_sequences
@@ -1211,7 +1213,9 @@ class _NixlShardG3:
                 self._kvcr._record_access(successful)
             if not op.uncertain:
                 if op.completion_handle is None:
-                    raise RuntimeError("NIXLShard delivery lost its completion handle")
+                    raise RuntimeError(
+                        "NIXL Mosaic delivery lost its completion handle"
+                    )
                 self._kvcr._complete(op.completion_handle, op.results)
 
     def _install_observation(self, key: BlockKey, event: _Event) -> None:
@@ -1276,7 +1280,7 @@ class _NixlShardG3:
         if self._handoff.incomplete.is_set():
             if self._observations:
                 logger.error(
-                    "NIXLShard G3 callback stream incomplete; "
+                    "NIXL Mosaic G3 callback stream incomplete; "
                     "invalidating local observations"
                 )
             for key in tuple(self._observations):
@@ -1288,7 +1292,9 @@ class _NixlShardG3:
                 continue
             if item.completion_snapshot:
                 if item.completion_handle is None:
-                    raise RuntimeError("NIXLShard delivery lost its completion handle")
+                    raise RuntimeError(
+                        "NIXL Mosaic delivery lost its completion handle"
+                    )
                 self._kvcr._complete(
                     item.completion_handle,
                     {
@@ -1332,7 +1338,7 @@ class _NixlShardG3:
 
 
 def _create_backend(
-    kvcr: "_KVCRCore", config: NixlShardG3Options, block_size_bytes: int
-) -> _NixlShardG3:
+    kvcr: "_KVCRCore", config: NixlMosaicG3Options, block_size_bytes: int
+) -> _NixlMosaicG3:
     _check_available()
-    return _NixlShardG3(kvcr, config, block_size_bytes)
+    return _NixlMosaicG3(kvcr, config, block_size_bytes)

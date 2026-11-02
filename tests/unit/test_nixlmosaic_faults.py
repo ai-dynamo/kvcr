@@ -7,12 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_nixlshard_g3 import AgentDouble, backend, event, options
-from test_nixlshard_local import finish, publish
-from test_nixlshard_local import local_backend as local_backend
+from test_nixlmosaic_g3 import AgentDouble, backend, event, options
+from test_nixlmosaic_local import finish, publish
+from test_nixlmosaic_local import local_backend as local_backend
 
 from kvcr.core import _KVCRCore
-from kvcr.g3_adapters.nixlshard import backend as shard
+from kvcr.g3_adapters.nixlmosaic import backend as mosaic
 from kvcr.types import BlockKey
 
 
@@ -22,12 +22,12 @@ def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waitin
     adapter, agent = backend(monkeypatch)
     now = [0.0]
     objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
-    op = shard._NativeBatchOp(
+    op = mosaic._NativeBatchOp(
         ("queued", 1), frozenset(), adapter, kind, objects, 1.0, clock=lambda: now[0]
     )
     holder = None
     if waiting == "handles":
-        holder = shard._NativeBatchOp(
+        holder = mosaic._NativeBatchOp(
             ("holder", 1),
             frozenset(),
             adapter,
@@ -58,7 +58,7 @@ def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waitin
 def test_poll_and_cancel_faults_keep_accepted_handle_until_terminal(monkeypatch):
     adapter, agent = backend(monkeypatch)
     objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
-    op = shard._NativeBatchOp(
+    op = mosaic._NativeBatchOp(
         ("fault", 1), frozenset(), adapter, "load", objects, 10.0, clock=lambda: 0.0
     )
     op.progress(None, None)
@@ -113,10 +113,10 @@ def test_replay_timeout_retains_only_accepted_marker_until_cleanup(
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     monkeypatch.setattr(
-        shard,
+        mosaic,
         "time",
         SimpleNamespace(
             monotonic=lambda: now[0],
@@ -126,7 +126,7 @@ def test_replay_timeout_retains_only_accepted_marker_until_cleanup(
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
     )
-    adapter = shard._create_backend(core, options(), 4096)
+    adapter = mosaic._create_backend(core, options(), 4096)
     with pytest.raises(RuntimeError, match="startup/registration failed"):
         adapter.initialize_progress(None)
     agent = created[0]

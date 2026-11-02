@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import pytest
 
-from kvcr.g3_adapters.nixlshard.peers import _PeerDirectory
+from kvcr.g3_adapters.nixlmosaic.peers import _PeerDirectory
 
 _FINGERPRINT = "f" * 64
 
@@ -40,9 +40,7 @@ def directory(number, *, capacity=4, fingerprint=_FINGERPRINT):
         "lifetime": lifetime,
         "fingerprint": fingerprint,
         "endpoint": {
-            "host": "127.0.0.1",
-            "port": 8000 + number,
-            "transfer": {"backend": "nixl", "metadata": b"opaque-" + bytes([number])},
+            "transfer": {"backend": "UCX", "metadata": b"opaque-" + bytes([number])},
         },
     }
     result.agent = MembershipAgent()
@@ -147,14 +145,13 @@ def test_capacity_exhaustion_never_removes_accepted_generation():
         {"fingerprint": "0" * 64},
         {"version": 2},
         {"owner": "wrong-owner"},
-        {"endpoint": {"host": "hostname", "port": 123}},
-        {"endpoint": {"host": "0.0.0.0", "port": 123}},
-        {"endpoint": {"host": "127.0.0.1", "port": True}},
+        {"endpoint": {}},
+        {"endpoint": {"transfer": {"backend": "UCX", "metadata": "not-bytes"}}},
+        {"endpoint": {"transfer": {"backend": "", "metadata": b"opaque"}}},
+        {"endpoint": {"transfer": {"backend": "UCX", "metadata": b""}}},
         {
             "endpoint": {
-                "host": "127.0.0.1",
-                "port": 123,
-                "transfer": {"backend": "nixl", "metadata": "not-bytes"},
+                "transfer": {"backend": "UCX", "metadata": b"x" * ((1 << 20) + 1)}
             }
         },
     ],

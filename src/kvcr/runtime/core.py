@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from ..api import KVCRBindings
     from ..backends.remote_sources import _FwMemResidency
     from ..hints.hint_handler import _HintFetch
-    from ..g3_adapters.nixlshard.backend import _NativeResidency
+    from ..g3_adapters.nixlmosaic.backend import _NativeResidency
 
 logger = logging.getLogger(__name__)
 
@@ -426,19 +426,19 @@ class _KVCRCore:
         )
 
     def start(self) -> None:
-        from .g3_adapters.nixlshard.backend import _NixlShardG3
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-        if isinstance(self._g3, _NixlShardG3):
+        if isinstance(self._g3, _NixlMosaicG3):
             self._progress.start(startup_pump=self._g3.pump_startup)
         else:
             self._progress.start()
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        from .g3_adapters.nixlshard.backend import _NixlShardG3
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         return self._progress.is_quiescent() and (
-            not isinstance(self._g3, _NixlShardG3) or self._g3.is_quiescent()
+            not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent()
         )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
@@ -454,12 +454,12 @@ class _KVCRCore:
         g3 = self._g3
         if g3 is None and any(record.g3 is not None for record in records.values()):
             raise RecoveryMirrorError("recovered G3 residency has no configured G3")
-        from ..g3_adapters.nixlshard.backend import _NixlShardG3
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-        recovered_keys = set(records) if isinstance(g3, _NixlShardG3) else None
+        recovered_keys = set(records) if isinstance(g3, _NixlMosaicG3) else None
         admitted_before_recovery: set[BlockKey] = set()
         if self._block_record_map:
-            if not isinstance(g3, _NixlShardG3):
+            if not isinstance(g3, _NixlMosaicG3):
                 raise RecoveryMirrorError(
                     "recovered records need a core that holds none"
                 )
@@ -480,7 +480,7 @@ class _KVCRCore:
         local_dram._pools.adopt_recovery_slots(records)
         if g3 is not None:
             g3.adopt_recovery_records(records)
-        if isinstance(g3, _NixlShardG3):
+        if isinstance(g3, _NixlMosaicG3):
             for key in tuple(records):
                 # A stale file slot is not proof of native SSD readability.
                 self._prune_block_record(key)
@@ -1380,9 +1380,9 @@ class _KVCRCore:
         return self._ownership_hints.get(request_id) if request_id is not None else None
 
     def _query_remote(self, key: BlockKey, request_id: str | None) -> bool:
-        from .g3_adapters.nixlshard.backend import _NixlShardG3
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-        if not isinstance(self._g3, _NixlShardG3):
+        if not isinstance(self._g3, _NixlMosaicG3):
             return self._remote_fw_dram.query(key, request_id)
         hint = self._read_hint(request_id)
         if hint is not None and hint.source == getattr(
@@ -1425,10 +1425,10 @@ class _KVCRCore:
             dict(blocks), deadline, self._read_hint(request_id), local_fill
         )
         self._remote_reads[("target", handle)] = context
-        from .g3_adapters.nixlshard.backend import _NixlShardG3
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         own_source = (
-            isinstance(self._g3, _NixlShardG3)
+            isinstance(self._g3, _NixlMosaicG3)
             and context.hint is not None
             and context.hint.source == getattr(self.framework_control, "endpoint", None)
         )
@@ -1516,20 +1516,20 @@ class _KVCRCore:
     def _poll_progress(
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
-        from .g3_adapters.nixlshard.backend import _NixlShardG3
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
         from .remote_fw_dram import _TargetPullOp, _TargetPullState
 
         work = self._control_dispatcher.poll() if self._control_dispatcher else False
         dram_items = []
         for item in submissions:
             if isinstance(item, _PeerMetadataRequest):
-                if isinstance(self._g3, _NixlShardG3):
+                if isinstance(self._g3, _NixlMosaicG3):
                     self._g3.request_peer(item.endpoint, refresh=item.refresh)
             else:
                 dram_items.append(item)
         if self._g3_control is not None:
             messages = self._g3_control.recv()
-            if isinstance(self._g3, _NixlShardG3):
+            if isinstance(self._g3, _NixlMosaicG3):
                 work |= self._g3.poll_peer_control(messages)
             else:
                 # A current KVCR without native G3 explicitly declines capability.

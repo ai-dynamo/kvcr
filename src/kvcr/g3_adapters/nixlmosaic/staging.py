@@ -26,7 +26,7 @@ class _StagingPool:
 
     def acquire(self) -> int | None:
         if self._mapping is None:
-            raise RuntimeError("NIXLShard staging is closed")
+            raise RuntimeError("NIXL Mosaic staging is closed")
         if not self._available:
             return None
         slot = self._available.popleft()
@@ -35,7 +35,7 @@ class _StagingPool:
 
     def descriptor(self, slot: int) -> _MemDescriptor:
         if slot not in self._leased:
-            raise RuntimeError("NIXLShard staging slot is not leased")
+            raise RuntimeError("NIXL Mosaic staging slot is not leased")
         return _MemDescriptor(
             "DRAM", self.address + slot * self.stride, self.block_size, 0
         )
@@ -46,7 +46,7 @@ class _StagingPool:
 
     def close(self) -> None:
         if self._leased:
-            raise RuntimeError("NIXLShard staging still has leased slots")
+            raise RuntimeError("NIXL Mosaic staging still has leased slots")
         if self._mapping is not None:
             self._mapping.close()
             self._mapping = None

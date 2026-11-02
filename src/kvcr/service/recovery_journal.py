@@ -446,9 +446,9 @@ def _attach_journal(
             with suppress(Exception):
                 journal.invalidate()
 
-    from ..g3_adapters.nixlshard.backend import _NixlShardG3
+    from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-    if g3 is not None and not isinstance(g3, _NixlShardG3):
+    if g3 is not None and not isinstance(g3, _NixlMosaicG3):
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)

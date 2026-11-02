@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_nixlshard_g3 import backend, event
+from test_nixlmosaic_g3 import backend, event
 
 from kvcr.core import _KVCRCore
-from kvcr.g3_adapters.nixlshard.backend import _CallbackBatch
+from kvcr.g3_adapters.nixlmosaic.backend import _CallbackBatch
 from kvcr.progress import _MemDescriptor, _TransferRef
 from kvcr.types import (
     BlockKey,
@@ -250,7 +250,7 @@ def test_deliver_deadline_holds_memory_until_terminal(local_backend):
 
 
 def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
-    from test_nixlshard_g3 import options
+    from test_nixlmosaic_g3 import options
 
     from kvcr import api
     from kvcr.api import KVCR
@@ -263,7 +263,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
             None,
-            KVCRBackendConfigs(nixlshard_g3=options()),
+            KVCRBackendConfigs(nixlmosaic_g3=options()),
             guard_config=object(),
         )
     claim.assert_called_once()

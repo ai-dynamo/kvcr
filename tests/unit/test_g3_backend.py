@@ -12,7 +12,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import FakePrimaryPinning
 
-from kvcr import KVCR, KVCRBindings, NixlShardG3Options
+from kvcr import KVCR, KVCRBindings, NixlMosaicG3Options
 from kvcr import progress as kvcr_progress
 from kvcr import recovery_journal as recovery
 from kvcr.config import (
@@ -42,20 +42,20 @@ def test_existing_options_select_the_original_backend_with_identical_defaults(
         backend.close_main()
 
 
-@pytest.mark.parametrize("selection", ["disabled", "file", "nixlshard"])
+@pytest.mark.parametrize("selection", ["disabled", "file", "nixlmosaic"])
 def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> None:
     from kvcr.g3_adapters.file import backend as local_disk
-    from kvcr.g3_adapters.nixlshard import backend as nixlshard_g3
+    from kvcr.g3_adapters.nixlmosaic import backend as nixlmosaic_g3
 
     file_backend = Mock()
-    shard_backend = Mock()
+    mosaic_backend = Mock()
     monkeypatch.setattr(local_disk, "_G3", file_backend)
-    monkeypatch.setattr(nixlshard_g3, "_create_backend", shard_backend)
+    monkeypatch.setattr(nixlmosaic_g3, "_create_backend", mosaic_backend)
     config = (
         G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096)
         if selection == "file"
-        else NixlShardG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
-        if selection == "nixlshard"
+        else NixlMosaicG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+        if selection == "nixlmosaic"
         else None
     )
     core = object()
@@ -63,18 +63,18 @@ def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> N
     if selection == "disabled":
         assert backend is None
         file_backend.assert_not_called()
-        shard_backend.assert_not_called()
+        mosaic_backend.assert_not_called()
     else:
-        selected = file_backend if selection == "file" else shard_backend
-        other = shard_backend if selection == "file" else file_backend
+        selected = file_backend if selection == "file" else mosaic_backend
+        other = mosaic_backend if selection == "file" else file_backend
         selected.assert_called_once_with(core, config, 4096)
         other.assert_not_called()
         assert backend is selected.return_value
 
 
-def test_nixlshard_options_have_bounded_defaults() -> None:
-    options = NixlShardG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
-    assert KVCRBackendConfigs(nixlshard_g3=options)._selected_g3 is options
+def test_nixlmosaic_options_have_bounded_defaults() -> None:
+    options = NixlMosaicG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+    assert KVCRBackendConfigs(nixlmosaic_g3=options)._selected_g3 is options
     assert not hasattr(options, "remote_source_order")
     assert options.gpu_staging_slots == 2
     assert options.callback_queue_capacity == 256
@@ -86,25 +86,25 @@ def test_nixlshard_options_have_bounded_defaults() -> None:
 def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch, guarded, dependency
 ) -> None:
-    from kvcr.g3_adapters.nixlshard import backend as nixlshard_g3
+    from kvcr.g3_adapters.nixlmosaic import backend as nixlmosaic_g3
 
     def import_dependency(name):
-        assert name == "nixlshard"
+        assert name == "nixlmosaic"
         if dependency == "missing":
-            raise ModuleNotFoundError("nixlshard is absent", name="nixlshard")
+            raise ModuleNotFoundError("nixlmosaic is absent", name="nixlmosaic")
         if dependency == "broken":
-            raise ModuleNotFoundError("native binding is absent", name="_nixlshard")
+            raise ModuleNotFoundError("native binding is absent", name="_nixlmosaic")
         return SimpleNamespace(Agent=native_work)
 
     def native_work(*args, **kwargs):
         pytest.fail("unavailable selection started a Guard claim or native work")
 
-    monkeypatch.setattr(nixlshard_g3, "import_module", import_dependency)
+    monkeypatch.setattr(nixlmosaic_g3, "import_module", import_dependency)
     monkeypatch.setattr(kvcr_progress, "nixl_agent", native_work)
     monkeypatch.setattr(recovery, "claim_guarded_pool", native_work)
     pinning = FakePrimaryPinning()
     error, message = (
-        (RuntimeError, "optional nixlshard dependency")
+        (RuntimeError, "optional nixlmosaic dependency")
         if dependency == "missing"
         else (RuntimeError, "dependency failed to import")
     )
@@ -115,7 +115,7 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
                 pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
             ),
             KVCRBackendConfigs(
-                nixlshard_g3=NixlShardG3Options(
+                nixlmosaic_g3=NixlMosaicG3Options(
                     agent_config={"name": "owner"}, namespace="kv.hex-v1"
                 )
             ),
@@ -123,7 +123,7 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
         )
 
 
-def test_original_backend_and_import_work_when_nixlshard_is_unavailable() -> None:
+def test_original_backend_and_import_work_when_nixlmosaic_is_unavailable() -> None:
     # A fresh interpreter catches accidental eager imports, even on developer
     # machines where the optional dependency happens to be installed.
     script = r"""
@@ -134,12 +134,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-class RejectNixlShard(importlib.abc.MetaPathFinder):
+class RejectNixlMosaic(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "nixlshard" or fullname.startswith("nixlshard."):
-            raise AssertionError("default backend attempted a nixlshard import")
+        if fullname == "nixlmosaic" or fullname.startswith("nixlmosaic."):
+            raise AssertionError("default backend attempted a nixlmosaic import")
 
-sys.meta_path.insert(0, RejectNixlShard())
+sys.meta_path.insert(0, RejectNixlMosaic())
 import kvcr
 from _kvcr_test_utils import FakeBytesControl, FakeNixlAgent, FakePrimaryPinning
 from _kvcr_test_utils import _buffer_region, _new_kvcr
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert runner.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
     finally:
         runner.close()
-assert "nixlshard" not in sys.modules
+assert "nixlmosaic" not in sys.modules
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -185,11 +185,11 @@ def test_existing_configuration_decoding_remains_compatible(codec, payload) -> N
 
 def test_optional_configuration_decodes_without_native_dependency() -> None:
     config = msgspec.json.decode(
-        b'{"nixlshard_g3":{"agent_config":{"name":"owner"},"namespace":"kv.hex-v1"}}',
+        b'{"nixlmosaic_g3":{"agent_config":{"name":"owner"},"namespace":"kv.hex-v1"}}',
         type=KVCRBackendConfigs,
     )
-    assert isinstance(config.nixlshard_g3, NixlShardG3Options)
-    assert config._selected_g3 is config.nixlshard_g3
+    assert isinstance(config.nixlmosaic_g3, NixlMosaicG3Options)
+    assert config._selected_g3 is config.nixlmosaic_g3
     assert config.g3 is None
 
 
@@ -197,7 +197,7 @@ def test_configuration_rejects_two_selected_backends(tmp_path) -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
         KVCRBackendConfigs(
             g3=G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096),
-            nixlshard_g3=NixlShardG3Options(
+            nixlmosaic_g3=NixlMosaicG3Options(
                 agent_config={"name": "owner"}, namespace="kv.hex-v1"
             ),
         )
@@ -229,4 +229,4 @@ def test_existing_backend_configuration_positional_arguments_are_unchanged() -> 
     config = KVCRBackendConfigs([], None, options, remote)
     assert config.g3 is options
     assert config.remote_fw_dram is remote
-    assert config.nixlshard_g3 is None
+    assert config.nixlmosaic_g3 is None

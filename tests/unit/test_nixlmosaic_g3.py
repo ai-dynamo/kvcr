@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from kvcr.config import NixlShardG3Options
-from kvcr.g3_adapters.nixlshard import backend as shard
+from kvcr.config import NixlMosaicG3Options
+from kvcr.g3_adapters.nixlmosaic import backend as mosaic
 from kvcr.progress import _KVCRProgress
 from kvcr.types import BlockKey, RegionDescriptor
 
@@ -39,7 +39,15 @@ class AgentDouble:
         self.register_calls = 0
 
     def info(self):
-        return {"host": "127.0.0.1", "port": 12345}
+        return {
+            "name": self.config["name"],
+            "incarnation": "native-instance",
+            **(
+                {"transfer": {"backend": "UCX", "metadata": b"opaque"}}
+                if self.register_calls
+                else {}
+            ),
+        }
 
     def register_memory(self, regions):
         self.register_calls += 1
@@ -111,7 +119,7 @@ def options(**kwargs):
     }
     native.update(kwargs.pop("agent_config", {}))
     namespace = kwargs.pop("namespace", "model.layout.hex-v1")
-    return NixlShardG3Options(agent_config=native, namespace=namespace, **kwargs)
+    return NixlMosaicG3Options(agent_config=native, namespace=namespace, **kwargs)
 
 
 def staging_region(adapter):
@@ -132,7 +140,7 @@ def backend(monkeypatch, config=None, regions=None):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
@@ -149,7 +157,7 @@ def backend(monkeypatch, config=None, regions=None):
     core._on_ingest = lambda *args: None
     core._on_remove = lambda *args: None
     core._publish_inventory = lambda *args, **kwargs: True
-    result = shard._create_backend(core, config or options(), 4096)
+    result = mosaic._create_backend(core, config or options(), 4096)
     result.initialize_progress(None)
     result.pump_startup()
     return result, created[0]
@@ -157,19 +165,19 @@ def backend(monkeypatch, config=None, regions=None):
 
 @pytest.mark.parametrize("raw", [b"\x00", b"\x00\xff\x80binary", bytes(range(128))])
 def test_full_binary_codec_round_trip(raw):
-    encoded = shard._encode_key(BlockKey(raw))
-    assert shard._decode_key(encoded) == raw
+    encoded = mosaic._encode_key(BlockKey(raw))
+    assert mosaic._decode_key(encoded) == raw
 
 
 @pytest.mark.parametrize("raw", [b"", b"x" * 129])
 def test_ineligible_keys_do_not_alias(raw):
-    assert shard._encode_key(BlockKey(raw)) is None
+    assert mosaic._encode_key(BlockKey(raw)) is None
 
 
 @pytest.mark.parametrize("encoded", [b"00FF", b"0", b"", b"gg", b"00 "])
 def test_noncanonical_callback_key_is_rejected(encoded):
     with pytest.raises(ValueError, match="canonical"):
-        shard._decode_key(encoded)
+        mosaic._decode_key(encoded)
 
 
 @pytest.mark.parametrize(
@@ -189,7 +197,7 @@ def test_noncanonical_callback_key_is_rejected(encoded):
 )
 def test_configuration_validation(kwargs):
     with pytest.raises(ValueError):
-        shard._validate_options(options(**kwargs), 4096)
+        mosaic._validate_options(options(**kwargs), 4096)
 
 
 def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
@@ -204,7 +212,7 @@ def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
     second, another = backend(monkeypatch)
     try:
         assert first.owner != second.owner
-        assert first.endpoint == agent.info()
+        assert first.endpoint == {"transfer": agent.info()["transfer"]}
         assert agent.config["metadata_provider"] is None
         assert agent.config["replay_existing_keys"] is True
         assert agent.config["migration_policy"] == {"type": None}
@@ -245,7 +253,7 @@ def test_callbacks_only_enqueue_and_owner_consumes(monkeypatch):
         adapter.poll_main(())
         assert BlockKey(b"\x00\xff") in adapter._observations
         adapter._handoff.queue.put(
-            shard._CallbackBatch("old-lifetime", (event(adapter, 2),))
+            mosaic._CallbackBatch("old-lifetime", (event(adapter, 2),))
         )
         adapter.poll_main(())
         assert adapter._sequence == 1
@@ -281,7 +289,7 @@ def test_native_batches_split_join_and_release(monkeypatch, count, sizes):
     adapter, agent = backend(monkeypatch)
     agent.submitted.clear()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(count))
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("test", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
     )
     try:
@@ -300,7 +308,7 @@ def test_native_batches_split_join_and_release(monkeypatch, count, sizes):
 
 def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    first = shard._NativeBatchOp(
+    first = mosaic._NativeBatchOp(
         ("test", 1),
         frozenset(),
         adapter,
@@ -308,7 +316,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
-    second = shard._NativeBatchOp(
+    second = mosaic._NativeBatchOp(
         ("test", 2),
         frozenset(),
         adapter,
@@ -384,7 +392,7 @@ def test_startup_pump_runs_while_progress_initializes():
 def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
     adapter, agent = backend(monkeypatch)
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("test", 3), frozenset(), adapter, kind, objects, time.monotonic() + 10
     )
     original = agent.get_results
@@ -412,7 +420,7 @@ def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
 
 def test_terminal_result_conversion_failure_still_releases(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("test", 3),
         frozenset(),
         adapter,
@@ -433,7 +441,7 @@ def test_terminal_result_conversion_failure_still_releases(monkeypatch):
 
 def test_release_failure_retains_handle_for_retry(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("test", 3),
         frozenset(),
         adapter,
@@ -462,7 +470,7 @@ def test_release_failure_retains_handle_for_retry(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failure_stage", ["construct", "shard_register", "kvcr_register"]
+    "failure_stage", ["construct", "mosaic_register", "kvcr_register"]
 )
 def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage):
     from _kvcr_test_utils import FakeNixlAgent, FakePrimaryPinning, _use_nixl_agent
@@ -479,14 +487,14 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
             raise RuntimeError("construct failed")
         agent = AgentDouble(config)
         created.append(agent)
-        if failure_stage == "shard_register":
+        if failure_stage == "mosaic_register":
             agent.register_memory = lambda *args, **kwargs: (_ for _ in ()).throw(
                 RuntimeError("register failed")
             )
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     if failure_stage == "kvcr_register":
         native.register_memory = lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -501,7 +509,7 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlshard_g3=options(),
+                nixlmosaic_g3=options(),
             ),
         )
     assert all(agent.closed and not agent.registrations for agent in created)
@@ -522,7 +530,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     allocation = ctypes.create_string_buffer(4096)
     pinning = FakePrimaryPinning()
@@ -534,7 +542,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlshard_g3=options(),
+                nixlmosaic_g3=options(),
             ),
         )
     try:
@@ -594,7 +602,7 @@ def test_startup_replay_larger_than_queue_drains_during_registration(monkeypatch
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     allocation = ctypes.create_string_buffer(4096)
     pinning = FakePrimaryPinning()
@@ -606,7 +614,7 @@ def test_startup_replay_larger_than_queue_drains_during_registration(monkeypatch
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlshard_g3=options(callback_queue_capacity=2),
+                nixlmosaic_g3=options(callback_queue_capacity=2),
             ),
         )
     try:
@@ -637,7 +645,7 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     allocation = ctypes.create_string_buffer(4096)
     native = FakeNixlAgent()
@@ -656,7 +664,7 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlshard_g3=options(),
+                nixlmosaic_g3=options(),
             ),
         )
     assert len(_NONQUIESCENT_STARTUP_RESOURCES) == initial + 1
@@ -690,12 +698,12 @@ def test_startup_result_failure_releases_handle_then_closes(monkeypatch):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
     )
-    adapter = shard._create_backend(core, options(), 4096)
+    adapter = mosaic._create_backend(core, options(), 4096)
     with pytest.raises(RuntimeError, match="startup/registration"):
         adapter.initialize_progress(None)
     assert created[0].released == [1]
@@ -731,12 +739,12 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
     )
-    adapter = shard._create_backend(core, options(), 4096)
+    adapter = mosaic._create_backend(core, options(), 4096)
     progress = _KVCRProgress(
         adapter.initialize_progress,
         lambda p, items: ({}, False),
@@ -748,7 +756,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     progress._nixl_agent = FakeNixlAgent()
     progress.start(startup_pump=adapter.pump_startup)
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("native", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
     )
     try:
@@ -781,7 +789,7 @@ def test_agent_initialization_occurs_once_per_lifetime(monkeypatch, closed):
 def test_native_admission_waits_for_owner_startup_reconciliation(monkeypatch):
     adapter, agent = backend(monkeypatch)
     adapter._startup_reconciled = False
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("startup-gated", 1),
         frozenset(),
         adapter,
@@ -801,7 +809,7 @@ def test_native_admission_waits_for_owner_startup_reconciliation(monkeypatch):
 
 def test_native_work_cannot_start_after_close_begins(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("close-gated", 1),
         frozenset(),
         adapter,
@@ -826,7 +834,7 @@ def test_bulk_host_registration_preserves_extents_numa_and_deduplicates(
     )
     config = options(agent_config={"numa_node": node})
     if node is None:
-        config = NixlShardG3Options(
+        config = NixlMosaicG3Options(
             agent_config={
                 k: v for k, v in config.agent_config.items() if k != "numa_node"
             },
@@ -907,7 +915,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
         return agent
 
     monkeypatch.setattr(
-        shard, "import_module", lambda name: SimpleNamespace(Agent=create)
+        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
@@ -919,7 +927,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
             },
         ),
     )
-    adapter = shard._create_backend(core, options(), 4096)
+    adapter = mosaic._create_backend(core, options(), 4096)
     with pytest.raises(RuntimeError, match="startup/registration"):
         adapter.initialize_progress(None)
     agent = created[0]
@@ -945,7 +953,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
 
 def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = shard._NativeBatchOp(
+    operation = mosaic._NativeBatchOp(
         ("drain", 1),
         frozenset(),
         adapter,
@@ -981,7 +989,7 @@ def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
 )
 def test_native_result_identity_must_be_complete_and_unambiguous(objects):
     with pytest.raises(RuntimeError, match="identity"):
-        shard._normalize_results(
+        mosaic._normalize_results(
             {"status": "SUCCESS", "objects": objects}, [("", b"01")]
         )
 

@@ -12,7 +12,7 @@ from .api import (
     UNSERVED_BLOCKS_METRIC,
     KVCRBindings,
 )
-from .config import NixlShardG3Options
+from .config import NixlMosaicG3Options
 from .hints import ROUTER_HINT_CAPABILITIES, ROUTER_HINT_KEY
 from .runtime.control_channels import (
     KVCRGuardProtocolError,
@@ -34,7 +34,7 @@ __all__ = [
     "TRANSFER_BYTES_METRIC",
     "UNSERVED_BLOCKS_METRIC",
     "KVCRBindings",
-    "NixlShardG3Options",
+    "NixlMosaicG3Options",
     "KVCRClient",
     "KVCRMsgFramingError",
     "KVCRGuardProtocolError",

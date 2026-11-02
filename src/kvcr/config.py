@@ -62,10 +62,10 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
-class NixlShardG3Options(msgspec.Struct, frozen=True, kw_only=True):
-    """Opt into the optional NIXLShard G3 adapter.
+class NixlMosaicG3Options(msgspec.Struct, frozen=True, kw_only=True):
+    """Opt into the optional NIXL Mosaic G3 adapter.
 
-    Agent options follow NIXLShard's AgentConfig; KVCR owns callbacks, replay,
+    Agent options follow NIXL Mosaic's AgentConfig; KVCR owns callbacks, replay,
     metadata mode, local placement and disabled migration. The namespace must
     identify the model/layout and end in .hex-v1. Raw keys of 1-128 bytes are
     eligible for this backend; other keys remain valid for ordinary G2 use.
@@ -88,15 +88,15 @@ class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     )
     # Keep g3's original untagged msgspec schema decodable. A union of two
     # untagged Structs is unsupported, even when decoding an omitted field.
-    nixlshard_g3: NixlShardG3Options | None = None
+    nixlmosaic_g3: NixlMosaicG3Options | None = None
 
     def __post_init__(self) -> None:
-        if self.g3 is not None and self.nixlshard_g3 is not None:
-            raise ValueError("g3 and nixlshard_g3 are mutually exclusive")
+        if self.g3 is not None and self.nixlmosaic_g3 is not None:
+            raise ValueError("g3 and nixlmosaic_g3 are mutually exclusive")
 
     @property
-    def _selected_g3(self) -> G3Options | NixlShardG3Options | None:
-        return self.nixlshard_g3 if self.nixlshard_g3 is not None else self.g3
+    def _selected_g3(self) -> G3Options | NixlMosaicG3Options | None:
+        return self.nixlmosaic_g3 if self.nixlmosaic_g3 is not None else self.g3
 
 
 class TelemetryStats(Protocol):
