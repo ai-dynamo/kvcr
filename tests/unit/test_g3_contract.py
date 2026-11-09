@@ -191,8 +191,8 @@ def test_public_close_retries_failed_retirement_without_reinitializing(runner, o
     hold.release.assert_called_once_with()
 
 
-def test_public_abort_keeps_accepted_native_load_and_partial_batch_results(monkeypatch):
-    first_terminal, second_terminal = threading.Event(), threading.Event()
+def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
+    terminal = threading.Event()
     created = []
     payloads = {index: bytes([index]) * 4096 for index in range(129)}
 
@@ -206,11 +206,8 @@ def test_public_abort_keeps_accepted_native_load_and_partial_batch_results(monke
             return handle
 
         def poll(self, handle):
-            objects = self.handles[handle]
-            if objects:
-                gate = first_terminal if len(objects) == 128 else second_terminal
-                if not gate.is_set():
-                    return "IN_PROG"
+            if self.handles[handle] and not terminal.is_set():
+                return "IN_PROG"
             return "SUCCESS"
 
     def create(config):
@@ -269,24 +266,20 @@ def test_public_abort_keeps_accepted_native_load_and_partial_batch_results(monke
         assert cache.abort(handle, keys[:1]) is False
         assert accepted in native.handles
         assert not list(cache.poll_completed())
-        first_terminal.set()
-        _wait_until(
-            lambda: len(operation.results) == 128 and operation.handle is not None
-        )
+        assert len(native.handles[accepted]) == len(keys)
         assert cache.abort(handle) is False
         assert not list(cache.poll_completed())
-        assert all(entry.success for entry in operation.results.values())
+        assert not operation.results
         native.cancel.assert_not_called()
-        second_terminal.set()
+        terminal.set()
         results = dict(_poll_until(cache, bool))[handle]
         assert len(results) == 129 and all(entry.success for entry in results.values())
         for index in range(129):
             assert primary.raw[index * 4096 : (index + 1) * 4096] == payloads[index]
-        assert len(native.released) == len(set(native.released)) == 3
+        assert len(native.released) == len(set(native.released)) == 2
         assert not native.handles and not cache._core._g3._handles
     finally:
-        first_terminal.set()
-        second_terminal.set()
+        terminal.set()
         cache.close()
 
 

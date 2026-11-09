@@ -245,13 +245,12 @@ class _CallbackHandoff:
 
 @dataclass
 class _NativeBatchOp(_ProgressOp):
-    """Join batches on progress; accepted buffers remain owned until terminal."""
+    """Submit one native request; accepted buffers stay owned until terminal."""
 
     backend: "_NixlMosaicG3"
     kind: Literal["store", "load", "exists"]
     objects: tuple[_Object, ...]
     deadline: float
-    offset: int = 0
     handle: int | None = None
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     failed: bool = False
@@ -280,8 +279,9 @@ class _NativeBatchOp(_ProgressOp):
             joined: dict[BlockKey, OpEntryResult] = {}
             try:
                 result = agent.get_results(self.handle)
-                batch = self.objects[self.offset : self.offset + 128]
-                expected = [(obj.get("namespace", ""), obj["key"]) for obj in batch]
+                expected = [
+                    (obj.get("namespace", ""), obj["key"]) for obj in self.objects
+                ]
                 objects = _normalize_results(result, expected)
                 if result["status"] != status:
                     raise RuntimeError("NIXL Mosaic G3 terminal status changed")
@@ -300,36 +300,33 @@ class _NativeBatchOp(_ProgressOp):
                 self.backend._handles.remove(self.handle)
                 self.handle = None
             self.results.update(joined)
-            self.offset += min(128, len(self.objects) - self.offset)
             self.failed |= status != "SUCCESS" or self.canceled
-            if self.canceled:
-                self._fail_remaining()
-            return self.offset == len(self.objects) or self.canceled, True
+            return True, True
         if expired or self.canceled or self.backend._closing:
             self.failed = True
             self._fail_remaining()
             return True, True
         if not self.backend._startup_reconciled:
             return False, False
-        if self.offset == len(self.objects):
+        if not self.objects:
             return True, True
         if len(self.backend._handles) >= self.backend._max_inflight:
             return False, False
-        batch = list(self.objects[self.offset : self.offset + 128])
+        objects = list(self.objects)
         try:
             if self.kind == "store":
-                self.handle = agent.batch_store(batch)
+                self.handle = agent.batch_store(objects)
             elif self.kind == "load":
-                self.handle = agent.batch_load(batch)
+                self.handle = agent.batch_load(objects)
             else:
-                self.handle = agent.batch_exists(batch)
+                self.handle = agent.batch_exists(objects)
         except RuntimeError:
             return False, False  # Bounded by the original request deadline.
         self.backend._handles.add(self.handle)
         return False, True
 
     def _fail_remaining(self) -> None:
-        for descriptor in self.objects[self.offset :]:
+        for descriptor in self.objects:
             key = _decode_key(descriptor["key"])
             self.results.setdefault(key, OpEntryResult(OpEntryStatus.FAILED))
 

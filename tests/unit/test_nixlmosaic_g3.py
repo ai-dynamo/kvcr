@@ -282,23 +282,22 @@ def test_callback_overflow_is_bounded(monkeypatch):
         adapter.close_progress()
 
 
-@pytest.mark.parametrize(
-    "count, sizes", [(0, []), (1, [1]), (129, [128, 1]), (300, [128, 128, 44])]
-)
-def test_native_batches_split_join_and_release(monkeypatch, count, sizes):
+@pytest.mark.parametrize("kind", ["store", "load", "exists"])
+@pytest.mark.parametrize("count", [0, 1, 128, 129, 300, 2048])
+def test_native_request_is_submitted_whole_and_released(monkeypatch, count, kind):
     adapter, agent = backend(monkeypatch)
     agent.submitted.clear()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(count))
     operation = mosaic._NativeBatchOp(
-        ("test", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
+        ("test", 1), frozenset(), adapter, kind, objects, time.monotonic() + 10
     )
     try:
-        for _ in range(12):
+        for _ in range(2):
             done, _ = operation.progress(None, None)
             if done:
                 break
         assert done
-        assert [len(batch) for batch in agent.submitted] == sizes
+        assert agent.submitted == ([list(objects)] if count else [])
         assert len(operation.results) == count
         assert all(result.success for result in operation.results.values())
         assert not adapter._handles and not agent.handles

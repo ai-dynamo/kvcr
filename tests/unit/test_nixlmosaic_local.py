@@ -269,7 +269,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
     claim.assert_called_once()
 
 
-def test_abandoned_later_batch_preserves_completed_keys(local_backend):
+def test_abandoned_large_request_retains_handle_until_terminal(local_backend):
     adapter, agent, core, submitted = local_backend
     keys = tuple(BlockKey(i.to_bytes(2, "big")) for i in range(129))
     for key in keys:
@@ -282,9 +282,7 @@ def test_abandoned_later_batch_preserves_completed_keys(local_backend):
     op.clock = lambda: now[0]
     progress = SimpleNamespace(_completed_backlog=[])
     op.progress(progress, None)
-    assert not op.progress(progress, None)[0]
-    assert len(op.results) == 128
-    op.progress(progress, None)
+    assert len(agent.handles[op.handle]) == len(keys)
     agent.pending = True
     now[0] = 11
     op.progress(progress, None)
@@ -292,8 +290,7 @@ def test_abandoned_later_batch_preserves_completed_keys(local_backend):
     assert snapshot.results is not op.results
     adapter.poll_main([snapshot])
     joined = core._complete.call_args.args[1]
-    assert all(joined[key].success for key in keys[:128])
-    assert not joined[keys[-1]].success
+    assert all(not joined[key].success for key in keys)
     assert agent.handles
     agent.pending = False
     assert op.progress(progress, None)[0]
