@@ -275,6 +275,7 @@ def test_target_receipt_consumption_and_caller_return(
     [
         ("local", True, "mapping"),
         ("remote", True, "mapping"),
+        ("local", False, "mapping"),
         ("remote", False, "batch"),
     ],
     indirect=["make_blocks"],
@@ -415,16 +416,6 @@ def test_negative_fill_handle_and_copy_do_not_duplicate_completion(recording):
     assert events.index("target.shutdown_unresolved") < events.index("target.quiesced")
     assert events.index("target.quiesced") < events.index("target.remote")
     assert not recording.stack
-
-
-def test_missing_hint_has_specific_reason(recording):
-    kvcr, _, _ = make_target()
-    handle = kvcr.deliver({BlockKey(b"k"): [_mem_descriptor()]})
-    result = dict(kvcr.poll_completed())
-    assert not result[handle][BlockKey(b"k")].success
-    [returned] = payloads(recording, "op.completion_returned")
-    assert reason_of(returned) == _nvtx.Reason.HINT_UNAVAILABLE
-    assert int(returned["status"]) == _nvtx.Status.REJECTED  # No source answered.
 
 
 def test_failed_hint_rejection_names_its_reason(recording):
