@@ -190,6 +190,14 @@ def _wait_until(predicate, *, timeout: float = 1) -> None:
     raise AssertionError("KVCR progress condition was not reached")
 
 
+def _await_control_turn(kvcr: KVCR, control, name: str = "ack") -> None:
+    """Return once progress has handled a peer control message queued now."""
+    endpoint = f"tcp://{name}:9"
+    ack = {"type": "target_metadata_ack", "sender_control_endpoint": endpoint}
+    control.incoming.append(msgspec.msgpack.encode(ack))
+    _wait_until(lambda: endpoint in kvcr._core._remote_fw_dram._metadata_acked_sources)
+
+
 def _block_op_ids(kvcr: KVCR) -> set[tuple[str, Any]]:
     return {
         op_id
@@ -464,9 +472,8 @@ class FakeBytesControl:
         return self.send_result
 
     def recv(self) -> list[tuple[bytes, float]]:
-        incoming = self.incoming
-        self.incoming = []
-        return [(message, self._clock()) for message in incoming]
+        incoming = self.incoming  # Drained in place: a concurrent append is kept.
+        return [(incoming.pop(0), self._clock()) for _ in range(len(incoming))]
 
     def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
         # Appends to incoming signal nothing, so keep the thread polling.

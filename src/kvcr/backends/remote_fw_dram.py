@@ -14,6 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -23,6 +24,7 @@ import msgspec
 
 from .. import _nvtx
 from ..config import RemoteFWDramOptions
+from ..runtime.control_channels import _CONTROL_POLL_BYTES, _MAX_RECV_BATCH
 from ..runtime.core import (
     DURATION_METRIC,
     TRANSFER_BYTES_METRIC,
@@ -45,8 +47,8 @@ from ..types import (
 )
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
 from .remote_ops import (
-    _CONTROL_DECODER,
     _ControlMessage,
+    _decode_control_message,
     _decode_notif,
     _failed_result,
     _Invalidate,
@@ -75,13 +77,20 @@ if TYPE_CHECKING:
     from .local_dram import _NamedSource
 
 
+@dataclass(slots=True)
+class _HintState:
+    """A pull may fail its own submission, including after replacement."""
+
+    failed: bool = False
+
+
 @dataclass(frozen=True)
 class _RequestHint:
     source: str | None
     block_hashes: frozenset[int]
     submitted_at: float | None
     evict_on_finish: bool = False
-    failed: bool = False
+    state: _HintState = field(default_factory=_HintState)
     missing_keys: frozenset[BlockKey] = frozenset()
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
 
@@ -95,10 +104,9 @@ class _TargetMetadataRequest:
 
 @dataclass
 class _ProgressUpdate:
-    """Bounded progress-only telemetry and gauges returned to main."""
+    """Bounded progress-only telemetry returned to main."""
 
     metrics: list[tuple[str, str, int | float, tuple[str, ...]]]
-    connected_remote_count: int
 
 
 class _RemoteFWDram:
@@ -139,10 +147,13 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
-        self._connected_remote_count = 0
+        # The caller records missing keys from successful pulls in completion order.
+        self._request_hint_completions: deque[_TargetPullOp] = deque()
         self._sources = _RemoteSources(self, kvcr)
 
         # Progress-thread state: G2 control and outbound events.
+        self._received_control: deque[tuple[bytes, float]] = deque()
+        self._undecodable_logged = False
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
@@ -152,7 +163,6 @@ class _RemoteFWDram:
         # handle back for a reused name, so queued operations from the dead
         # generation must be fenced by number, not by handle.
         self._route_generation: dict[str, int] = {}
-        self._published_remote_count = 0
         self._metadata_acked_sources: set[str] = set()
         self._metadata_retry_after: dict[str, float] = {}
         # When each source last answered this target, pruned once stale.
@@ -179,7 +189,7 @@ class _RemoteFWDram:
         if request_id is not None:
             previous = self._request_hints.get(request_id)
             if previous is not None and previous.source != src:
-                self._request_hints[request_id] = replace(previous, failed=True)
+                previous.state.failed = True
                 if previous.trace is not None:
                     previous.trace.mark(
                         "hint.rejected",
@@ -224,7 +234,7 @@ class _RemoteFWDram:
         if (
             request_hint is None
             or request_hint.source is None
-            or request_hint.failed
+            or request_hint.state.failed
             or key in request_hint.missing_keys
             or adapter is None
         ):
@@ -242,7 +252,7 @@ class _RemoteFWDram:
         if named is not None:
             return named.move_keys is not None
         hint = self._request_hints.get(request_id)
-        return hint is not None and hint.evict_on_finish and not hint.failed
+        return hint is not None and hint.evict_on_finish and not hint.state.failed
 
     def _start_target_pull(
         self,
@@ -266,16 +276,16 @@ class _RemoteFWDram:
             source, keys = named_source.source, tuple(blocks)
         else:
             current_hint = self._request_hints.get(request_id)
-            if current_hint is not None and (
-                current_hint.failed or current_hint.missing_keys.issuperset(blocks)
+            failed = current_hint is not None and current_hint.state.failed
+            if failed or (
+                current_hint is not None
+                and current_hint.missing_keys.issuperset(blocks)
             ):
                 return self._reject_pull(
                     scope,
                     started_at,
                     blocks,
-                    Reason.HINT_INVALIDATED
-                    if current_hint.failed
-                    else Reason.REMEMBERED_MISS,
+                    Reason.HINT_INVALIDATED if failed else Reason.REMEMBERED_MISS,
                 )
             if current_hint is None or current_hint.source is None:
                 return self._reject_pull(
@@ -309,7 +319,12 @@ class _RemoteFWDram:
                     for key in blocks
                     if key not in kept
                 }
-            if current_hint.submitted_at is not None:
+            if (
+                current_hint.submitted_at is not None
+                # Request advice is caller-owned; a pull resumed on progress
+                # leaves the first-use sample to the next caller-side pull.
+                and not kvcr._progress.on_thread()
+            ):
                 self._request_hints[request_id] = replace(
                     current_hint, submitted_at=None
                 )
@@ -330,6 +345,7 @@ class _RemoteFWDram:
             dst_descriptors=tuple(tuple(blocks[key]) for key in keys),
             # Explicit operations have no request advice to update on completion.
             request_id=request_id if current_hint is not None else None,
+            hint_state=current_hint.state if current_hint is not None else None,
             move=evict_on_finish,
             g2_only=named_source is not None,
             unserved=unserved,
@@ -460,8 +476,19 @@ class _RemoteFWDram:
         )
         return None if reason is None else _failed_result(reason)
 
-    def poll_main(self, items: Collection[object]) -> None:
-        self._sources.retry_releases()
+    def poll_main(self, items: Collection[object], on_caller: bool = True) -> None:
+        # Request advice and framework pin callbacks stay on the caller thread.
+        if on_caller:
+            while self._request_hint_completions:
+                op = self._request_hint_completions.popleft()
+                hint = self._request_hints.get(op.request_id)
+                if hint is not None and hint.state is op.hint_state:
+                    self._request_hints[op.request_id] = replace(
+                        hint,
+                        missing_keys=hint.missing_keys.union(op.ordered_keys)
+                        - op.completed_keys,
+                    )
+            self._sources.retry_releases()
         for item in items:
             if isinstance(item, _SourcePinOp):
                 self._sources.start_source_pin(item)
@@ -473,14 +500,27 @@ class _RemoteFWDram:
                         raise RuntimeError(
                             "non-local target pull is waiting for terminal state"
                         )
+                    # A caller may have finalized an uncertain pull before this
+                    # deferred snapshot. Never discard a replacement's fill.
                     self._kvcr._discard_local_dram_fill(
-                        item.keys, failures=item.key_results()
+                        tuple(
+                            key
+                            for key in item.keys
+                            if (record := self._kvcr._block_record_map.get(key))
+                            is not None
+                            and item.op_id in record.active_op_ids
+                        ),
+                        failures=item.key_results(),
                     )
                 elif item.state is _TargetPullState.QUARANTINED:
                     self._finish_target_pull(item)
                 elif item.state is _TargetPullState.FINISHED and item.uncertain:
                     self._release_target_dependencies(item)
                     if item.local_fill:
+                        # The earlier cancellation snapshot may still be deferred.
+                        self._kvcr._discard_local_dram_fill(
+                            item.keys, failures=item.key_results()
+                        )
                         self._kvcr._complete_local_dram_fill(item.keys, success=False)
                 elif item.state is _TargetPullState.FINISHED:
                     self._finish_target_pull(item)
@@ -497,24 +537,17 @@ class _RemoteFWDram:
                     item.keys, key_layout=item.key_layout
                 )
             elif isinstance(item, _KeysToFetch):
-                # A source resolved its hashes; fetch them once outside the lock.
-                self._kvcr._independent_hint_handler.receive(item)
+                self._kvcr._independent_hint_handler.requested(item)
             else:
                 raise TypeError(f"unsupported KVCR main item: {type(item)!r}")
-        if not self._closed:
+        # G2-only source acquisition submits or fails immediately above.
+        if on_caller and not self._closed:
             self._sources.poll()
 
     def discard_hint(self, request_id: str) -> None:
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
-
-    def _fail_request_hint(self, request_id: str | None) -> None:
-        if request_id is None:
-            return
-        request_hint = self._request_hints.get(request_id)
-        if request_hint is not None:
-            self._request_hints[request_id] = replace(request_hint, failed=True)
 
     def close_main(self) -> None:
         if self._closed:
@@ -524,6 +557,7 @@ class _RemoteFWDram:
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
+        self._request_hint_completions.clear()
         self._sources.close()
 
     # -------------------------------------------------------------------------
@@ -550,17 +584,6 @@ class _RemoteFWDram:
                     CacheTier.REMOTE_G2,
                     request_id=op.request_id,
                     op_handle=cast(OpHandle, op.op_id[1]),
-                )
-            if not op.success:
-                self._fail_request_hint(op.request_id)
-            elif (
-                op.request_id is not None
-                and (hint := self._request_hints.get(op.request_id)) is not None
-            ):
-                self._request_hints[op.request_id] = replace(
-                    hint,
-                    missing_keys=hint.missing_keys.union(op.ordered_keys)
-                    - completed_keys,
                 )
             if op.local_fill:
                 if op.state is _TargetPullState.QUARANTINED:
@@ -675,17 +698,24 @@ class _RemoteFWDram:
         return bool(self._pending_local_sources)
 
     def flush_progress(self) -> list[object]:
-        remote_count = len(self._remote_agents_by_target)
-        if self._progress_metrics or remote_count != self._published_remote_count:
-            self._progress_outbound.insert(
-                0,
-                _ProgressUpdate(
-                    self._progress_metrics,
-                    remote_count,
-                ),
-            )
+        if self._progress_metrics:
+            update = _ProgressUpdate(self._progress_metrics)
+            kvcr = self._kvcr
+            # An idle framework never polls, so record metrics here unless a caller
+            # is active.
+            if kvcr._state_lock.acquire(blocking=False):
+                try:
+                    self._apply_progress_update(update)
+                except Exception as error:
+                    # As on the caller: the next poll_completed() raises it.
+                    logger.warning("KVCR telemetry update failed", exc_info=True)
+                    if kvcr._background_error is None:
+                        kvcr._background_error = error
+                finally:
+                    kvcr._state_lock.release()
+            else:
+                self._progress_outbound.insert(0, update)
             self._progress_metrics = []
-            self._published_remote_count = remote_count
         outbound = self._progress_outbound
         self._progress_outbound = []
         return outbound
@@ -703,6 +733,7 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
+        self._received_control.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
             close_control()
@@ -710,19 +741,43 @@ class _RemoteFWDram:
     def _process_control_messages(self, progress: _KVCRProgress) -> bool:
         if self._control is None:
             return False
-        try:
-            messages = self._control.recv()
-        except Exception:
-            logger.warning("KVCR control receive failed", exc_info=True)
-            return False
-        handled = False
-        for message, received_at in messages:
+        messages = self._received_control
+        if not messages:
             try:
-                payload = _CONTROL_DECODER.decode(message)
-            except msgspec.ValidationError as error:
-                handled |= self._handle_malformed_start_write(progress, message, error)
+                messages.extend(self._control.recv())
+            except Exception:
+                logger.warning("KVCR control receive failed", exc_info=True)
+                return False
+        handled = False
+        # Custom channels may return larger batches than the built-in socket.
+        # Bound routing work before parsing hints so native completions get a turn.
+        budget = _CONTROL_POLL_BYTES
+        for _ in range(min(len(messages), _MAX_RECV_BATCH)):
+            if budget <= 0:
+                break
+            message, received_at = messages.popleft()
+            budget -= len(message)
+            try:
+                payload = _decode_control_message(message)
+            except Exception as error:  # Any undecodable input.
+                if isinstance(
+                    error, msgspec.ValidationError
+                ) and self._handle_malformed_start_write(progress, message, error):
+                    handled = True
+                    continue
+                # Neither a peer message nor a hint envelope: warn once.
+                logger.log(
+                    logging.DEBUG if self._undecodable_logged else logging.WARNING,
+                    "KVCR control frame dropped: undecodable; bytes=%d head=%r: %s",
+                    len(message),
+                    bytes(message[:16]),
+                    error,
+                )
+                self._undecodable_logged = True
                 continue
-            except (TypeError, msgspec.DecodeError):
+            if payload is message:
+                self._kvcr._hints_dispatcher.submit_raw(message)
+                handled = True
                 continue
             handled_at = self._kvcr._timer()
             if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
@@ -731,7 +786,7 @@ class _RemoteFWDram:
             if isinstance(payload, _StartWrite):
                 self._handle_start_write(progress, payload, received_at)
             elif isinstance(payload, (_Invalidate, _KeysToFetch)):
-                # Owner-thread work: the main poll applies or starts it.
+                # The locked progress phase applies or starts this work.
                 self._progress_outbound.append(payload)
             elif isinstance(payload, _WriteAccepted):
                 status = self._dangling_ops.source_writes.get(
@@ -760,7 +815,7 @@ class _RemoteFWDram:
                 self._record_progress_duration(
                     f"control_{payload.__struct_config__.tag}", handled_at, "handled"
                 )
-        return handled
+        return handled or bool(messages)
 
     def _send_control(
         self,
@@ -1098,8 +1153,7 @@ class _RemoteFWDram:
             else None,
         )
         if payload.move and payload.g2_only:
-            # A move closes owner-side admission for its keys, so the owner
-            # thread admits it; the write itself still runs on progress.
+            # A move changes shared admission; queue it for the locked phase.
             self._queue_source_pin(source_write, payload.key_layout, move=True)
             return
         source_write.evictions = {} if payload.move else None
@@ -1274,7 +1328,7 @@ class _RemoteFWDram:
         # Recover routing fields even when the request body fails typed decoding.
         try:
             payload = msgspec.msgpack.decode(message)
-        except (TypeError, msgspec.DecodeError):
+        except Exception:
             return False
         if not isinstance(payload, dict) or payload.get("type") != "start_write":
             return False
@@ -1545,7 +1599,6 @@ class _RemoteFWDram:
             self._progress_metrics.append(("counter", name, value, labels))
 
     def _apply_progress_update(self, update: _ProgressUpdate) -> None:
-        self._connected_remote_count = update.connected_remote_count
         stats = self._kvcr._stats
         if stats is None:
             return

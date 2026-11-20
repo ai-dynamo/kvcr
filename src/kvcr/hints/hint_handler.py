@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -23,19 +23,25 @@ from .parser import _LOGGED_HINT_ISSUES, reject_hint
 from .results import HintResult, HintStatus
 
 if TYPE_CHECKING:
+    from ..backends.local_dram import _PendingResidencyOp
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
-    from ..types import BlockKey, OpEntryResult, OpHandle
+    from ..types import BlockKey, OpEntryResult, OpHandle, ReleaseHandle
     from .dispatcher import HintDispatcher
 
+    _CachedHit = tuple[BlockKey, tuple[str, ...]]
+
 logger = logging.getLogger(__name__)
+# Keys progress finalizes per hold of the state lock; an operation is never split.
+# A destination admits a larger hint in slices of this size, one per hold.
+_HOLD_KEYS = 256
 
 
 class _HintHandler(ABC):
     """Base for handlers of one or more action types.
 
-    ``submit`` runs on the caller's thread without the state lock and reports
-    admission once. Handlers acquire the lock as needed for cache operations.
+    Fetch advice runs on the caller. Independent actions run on progress;
+    cache mutations, destination admission, and cleanup take the state lock.
     """
 
     @abstractmethod
@@ -132,6 +138,8 @@ class _NoRetainHintHandler(_HintHandler):
 class _PendingHint:
     receipt: HintResult
     remaining: int
+    # A later slice must not evict an earlier one's blocks.
+    slice_claims: list[ReleaseHandle] | None = None
 
 
 class _IndependentHintHandler(_HintHandler):
@@ -139,11 +147,16 @@ class _IndependentHintHandler(_HintHandler):
 
     def __init__(self, core: _KVCRCore) -> None:
         self._core = core
-        self._received: deque[_KeysToFetch] = deque()
+        self._completed: deque[tuple[OpHandle, dict[BlockKey, OpEntryResult]]] = deque()
+        self._deferred: dict[tuple[OpHandle, BlockKey], _PendingResidencyOp] = {}
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[
             OpHandle, tuple[_PendingHint, dict[int, BlockKey]]
         ] = {}
+        # The queue or current batch owns each slice until its lock hold ends.
+        self._slices: dict[int, tuple[_PendingHint | None, tuple[_CachedHit, ...]]] = {}
+        # Overlapping hints can reserve the same cached hit independently.
+        self._reserved_hits: Counter[_CachedHit] = Counter()
 
     # Source: the hint's recipient.
 
@@ -191,9 +204,15 @@ class _IndependentHintHandler(_HintHandler):
                     if targets[h] not in op.results:
                         failures[h] = "protected"
                         by_hash.pop(h, None)
-            with core._state_lock:
-                queued = set(core._invalidation_handler.submit(by_hash.values()))
-                core._drain_invalidation()
+            if self._reserved_hits:
+                # A queued slice would fetch a dropped hit back.
+                for (layout, _), keys in groups.items():
+                    for key, h in keys.items():
+                        if (key, layout) in self._reserved_hits:
+                            failures[h] = "protected"
+                            by_hash.pop(h, None)
+            queued = set(core._invalidation_handler.submit(by_hash.values()))
+            core._drain_invalidation()
             for h, key in by_hash.items():
                 if key not in queued:
                     failures[h] = "protected"
@@ -227,15 +246,75 @@ class _IndependentHintHandler(_HintHandler):
             )
         )
 
+    def _finish_slices(self, batch: list[object]) -> None:
+        core = self._core
+        pools = core._local_dram._pools
+        for item in batch:
+            continuation = self._slices.pop(id(item), None)
+            if continuation is None:
+                continue
+            lost, hits = continuation
+            for hit in hits:
+                users = self._reserved_hits.pop(hit)
+                if users > 1:
+                    self._reserved_hits[hit] = users - 1
+                    continue
+                # An admitted hit normally has a fetch claim. Restore only a
+                # copy still eligible for the reservation that just ended.
+                key, layout = hit
+                record = core._block_record_map.get(key)
+                if record is None or record.pending_invalidation:
+                    continue
+                copy = record.local_dram
+                if (
+                    copy is not None
+                    and copy.key_layout == layout
+                    and not copy.claim_count
+                ):
+                    try:
+                        pools._make_evictable(key)
+                    except Exception as error:
+                        pools._unscored.add(key)
+                        core._record_background_error(error)
+            if lost is not None:
+                # A backend error dropped this slice before its fetches ran.
+                for group in item.groups:
+                    try:
+                        self._complete(
+                            lost, dict(zip(group.block_hashes, group.keys)), {}
+                        )
+                    except Exception as error:
+                        core._record_background_error(error)
+
     # Destination: the request's recipient.
 
-    def receive(self, request: _KeysToFetch) -> None:
-        """Queue a source's request; ``poll`` starts it outside the state lock."""
-        self._received.append(request)
+    def defer(self, key: BlockKey, op: _PendingResidencyOp) -> bool:
+        """Hand off an independent waiter woken by a caller-side release/fill."""
+        handle = op.op_id[1]
+        if handle not in self._pending_operations or self._core._progress.on_thread():
+            return False
+        self._deferred[handle, key] = op
+        return True
 
-    def poll(self) -> None:
-        while self._received:
-            self.requested(self._received.popleft())
+    def poll_locked(self) -> None:
+        """On progress, under the state lock: continue the waiters a caller
+        handed over, then complete hints whose fetch ended."""
+        local = self._core._local_dram
+        deferred, self._deferred = self._deferred, {}
+        for (_, key), op in deferred.items():
+            if (
+                local._pending_residency_ops.get(op.op_id) is op
+                and key not in op.results
+                and key not in op.capacity_waiters
+            ):
+                local._resolve_fetch_waiter(key, op)
+                local._finish_residency_if_ready(op)
+        if deferred:
+            # A deferred capacity waiter paused the caller's pass; continue it.
+            local._resume_capacity_waiters()
+        while self._completed:
+            handle, entries = self._completed.popleft()
+            self._complete(*self._pending_operations.pop(handle), entries)
 
     def requested(self, request: _KeysToFetch) -> None:
         """Fetch the requested blocks through the existing copy/move path."""
@@ -285,34 +364,79 @@ class _IndependentHintHandler(_HintHandler):
             )
             return
 
-        pending = _PendingHint(receipt, len(groups))
+        pending, cached = self._slices.get(id(request), (None, ()))
+        if pending is not None:
+            self._slices[id(request)] = None, cached  # Admitted in this hold.
+        elif key_count <= _HOLD_KEYS:
+            pending = _PendingHint(receipt, len(groups))
+        else:
+            # Admit _HOLD_KEYS keys per hold of the state lock, splitting a layout
+            # group if needed. Later slices queue behind work that arrived since.
+            slices, room = [[]], _HOLD_KEYS
+            for group in groups:
+                start = 0
+                while start < len(group.keys):
+                    if not room:
+                        slices.append([])
+                        room = _HOLD_KEYS
+                    end = min(start + room, len(group.keys))
+                    slices[-1].append(
+                        msgspec.structs.replace(
+                            group,
+                            keys=group.keys[start:end],
+                            block_hashes=group.block_hashes[start:end],
+                        )
+                    )
+                    room -= end - start
+                    start = end
+            pending = _PendingHint(receipt, sum(map(len, slices)), slice_claims=[])
+            records, pools = core._block_record_map, core._local_dram._pools
+            for part in slices[1:]:
+                later = msgspec.structs.replace(request, groups=tuple(part))
+                # Earlier fetches and callers between holds can both evict a hit
+                # before its slice gets a fetch claim: keep it out of the queue.
+                cached = []
+                for group in part:
+                    layout = group.key_layout
+                    if self._layout_sizes(layout) != group.sizes:
+                        continue
+                    for key in group.keys:
+                        record = records.get(key)
+                        local = record.local_dram if record is not None else None
+                        if local is not None and local.key_layout == layout:
+                            cached.append((key, layout))
+                            pools._remove_evictable(key, local, suspend=True)
+                self._reserved_hits.update(cached)
+                self._slices[id(later)] = pending, tuple(cached)
+                core._background_items.append(later)
+            groups = slices[0]
         for group in groups:
             operation = pending, dict(zip(group.block_hashes, group.keys))
             if self._layout_sizes(group.key_layout) != group.sizes:
                 self._complete(*operation, {}, reason="incompatible_layout")
                 continue
+            handle = next(core._op_handles)
+            self._pending_operations[handle] = operation
             try:
-                handle = core.fetch(
+                core.fetch(
                     group.keys,
                     expected_layout=list(group.key_layout),
                     source_endpoint=source,
                     source_hashes=dict(zip(group.keys, group.block_hashes)),
                     move=request.move,
+                    _op_handle=handle,
                 )
             except Exception as error:
+                self._pending_operations.pop(handle, None)
                 # Fatal progress failures retain their ordinary API behavior.
                 core._progress.raise_if_failed()
-                # Fail this group without escaping the owner's poll. Layout
+                # Fail this group without escaping progress. Layout
                 # conflicts are expected; anything else warns once.
                 if not isinstance(error, ValueError):
                     core._hints_dispatcher.warn_handler_error(
                         receipt.action_type, "admission"
                     )
                 self._complete(*operation, {})
-            else:
-                # Synchronous hits are queued until polling, so registration
-                # after fetch returns is safe.
-                self._pending_operations[handle] = operation
 
     def _layout_sizes(self, layout: tuple[str, ...]) -> tuple[int, ...] | None:
         """Return piece sizes for a layout this destination can store."""
@@ -323,17 +447,6 @@ class _IndependentHintHandler(_HintHandler):
             return None
         return tuple(core._block_sizes[label.partition(":")[0]] for label in layout)
 
-    def finish(self, completed):
-        """Consume independent completions and return framework operations."""
-        framework = []
-        for handle, entries in completed:
-            operation = self._pending_operations.pop(handle, None)
-            if operation is None:
-                framework.append((handle, entries))
-                continue
-            self._complete(*operation, entries)
-        return framework
-
     def _complete(
         self,
         pending: _PendingHint,
@@ -342,14 +455,20 @@ class _IndependentHintHandler(_HintHandler):
         *,
         reason: str = "operation_failed",
     ) -> None:
-        """Release this group's claims; report once all groups have settled."""
-        handles = tuple(
+        """Settle the group and report once the entire hint has finished."""
+        core = self._core
+        victim = core._local_dram._pools._capacity_eviction_key
+        claims = pending.slice_claims if pending.slice_claims is not None else []
+        claims.extend(
             result.release_handle
-            for result in results.values()
-            if result.release_handle is not None
+            for key, result in results.items()
+            if result.release_handle is not None and key != victim
         )
-        if handles:
-            self._core.release(handles)
+        spilling = results.get(victim)
+        if spilling is not None and spilling.release_handle is not None:
+            # Its spill to G3 ends at the last release: holding it would
+            # block every admission queued behind that eviction.
+            core.release([spilling.release_handle])
         receipt = pending.receipt
         failures = receipt.failures
         assert failures is not None
@@ -358,6 +477,8 @@ class _IndependentHintHandler(_HintHandler):
             if result is None or not result.success:
                 failures[block_hash] = reason
         pending.remaining -= 1
+        if claims and (pending.slice_claims is None or not pending.remaining):
+            core.release(claims)
         if pending.remaining:
             return
         self._core._hints_dispatcher.report(
@@ -369,5 +490,8 @@ class _IndependentHintHandler(_HintHandler):
         )
 
     def close(self) -> None:
-        self._received.clear()
+        self._completed.clear()
+        self._deferred.clear()
         self._pending_operations.clear()
+        self._slices.clear()
+        self._reserved_hits.clear()

@@ -8,6 +8,7 @@ import logging
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
@@ -18,6 +19,7 @@ from _kvcr_test_utils import (
     FakeNixlAgent,
     FakePrimaryPinning,
     FakeTelemetryStats,
+    _await_control_turn,
     _block_op_ids,
     _buffer_region,
     _ConstantHashAdapter,
@@ -89,6 +91,39 @@ def test_submit_hint_filters_unlisted_hash():
     target.submit_hint(_router_hint("tcp://source:1", (999,)), request_id="req")
 
     assert target.query((BlockKey(b"k"),), "req") == [(QueryStatus.MISS, None)]
+
+
+@pytest.mark.parametrize("when", ["running", "failed", "partial"])
+def test_replacing_request_advice_isolates_old_pull(when):
+    agent, control = FakeNixlAgent(), FakeBytesControl()
+    target = _new_kvcr(
+        agent, FakePrimaryPinning(), control, key_adapter=_ConstantHashAdapter()
+    )
+    first, key = BlockKey(b"first"), BlockKey(b"retry")
+    hint = _router_hint("tcp://old:1")
+    target.submit_hint(hint, "req")
+    old = target.deliver({first: [_mem_descriptor()], key: [_mem_descriptor(1)]}, "req")
+    wire = _start_write_sent(control)["op_handle"]
+    if when == "running":
+        target.submit_hint(hint, "req")
+    agent.notifs["source"] = [_write_done_notification(wire, success=when == "partial")]
+    _wait_until(lambda: not target._core._progress._completed.empty())
+    if when == "failed":
+        assert target.query([key], "req") == [(QueryStatus.MISS, None)]
+        target.discard_hint("req")
+        hint = _router_hint("tcp://new:1")
+    if when != "running":
+        target.submit_hint(hint, "req")
+
+    available = [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
+    assert target.query([key], "req") == available
+    new = target.deliver({key: [_mem_descriptor(1)]}, "req")
+    new_wire = _start_write_sent(control, 1)["op_handle"]
+    failed = dict(_poll_until(target, bool))[old][key]
+    after_poll = target.query([key], "req")
+    agent.notifs["source"] = [_write_done_notification(new_wire)]
+    assert dict(_poll_until(target, bool))[new][key].success
+    assert not failed.success and after_poll == available
 
 
 def test_kvcr_opportunistic_query_accepts_key_outside_hint(monkeypatch, caplog):
@@ -442,7 +477,7 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(peer, queued_succe
     if queued_success:
         local[16:32] = primary[16:]
         agent.notifs["source"] = [_write_done_notification(message["op_handle"])]
-        _wait_until(lambda: not target._core._progress._completed.empty())
+        _wait_until(lambda: fetch in dict(target._core._completion_queue))
     peer.now = 1.5
     fetched = dict(_poll_until(target, bool))[fetch][key]
     assert fetched.success is queued_success
@@ -528,6 +563,38 @@ def test_inline_retry_finishes_a_waiting_delivery_once(peer, monkeypatch):
     assert kvcr.poll_completed() == [] and key not in kvcr._core._block_record_map
 
 
+def test_waiting_delivery_finishes_once_when_a_retry_is_rejected_inline(
+    peer, monkeypatch
+):
+    kvcr, core, key = peer.kvcr, peer.kvcr._core, BlockKey(b"k")
+    for request in ("r1", "r2"):
+        kvcr.submit_hint(_router_hint("tcp://source:1"), request)
+    kvcr.fetch((key,), "r1")  # Owns the remote fill.
+    kvcr.fetch((key,), "r2")  # Waits on it; its retry is rejected once discarded.
+    kvcr.deliver({key: [peer.ref()]})
+    kvcr.discard_hint("r2")
+
+    class DeliveryFirst(set):  # Set order otherwise depends on the hash seed.
+        def __iter__(self):
+            return iter(sorted(set(self), key=lambda op: op[0] != "local_deliver"))
+
+    record = core._block_record_map[key]
+    record.in_flight_ops = DeliveryFirst(record.in_flight_ops)
+    retry = core._remote_fw_dram.fetch
+
+    def late_retry(*args, **kwargs):  # The delivery's deadline passes first.
+        peer.now = 1.5
+        return retry(*args, **kwargs)
+
+    monkeypatch.setattr(core._remote_fw_dram, "fetch", late_retry)
+    handle = _start_write_sent(peer.control)["op_handle"]
+    peer.agent.notifs["source"] = [_write_done_notification(handle, success=False)]
+    completed = dict(_poll_until(kvcr, lambda done: len(done) == 3))
+    assert not any(entries[key].success for entries in completed.values())
+    _wait_until(lambda: not core._progress._in_flight_ops)
+    assert kvcr.poll_completed() == [] and key not in core._block_record_map
+
+
 def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
     monkeypatch.setenv("KVCR_KEY_HISTORY", "1")
     caplog.set_level(logging.DEBUG, logger="kvcr.runtime.core")
@@ -550,10 +617,11 @@ def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
     assert (
         target.query(keys, "req") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)] * 5
     )
+    delivery = target.deliver({keys[1]: [_mem_descriptor()]}, "req")
     fetch = target.fetch(keys, request_id="req")
     # A second fetch of the same request shares the fill and its failures.
     second = target.fetch(keys, request_id="req")
-    message = _start_write_sent(control)
+    message = _start_write_sent(control, 1)
     assert message["key_layout"] == [""]  # One declaration for the whole batch.
     # Malformed handles must not fail the fill or discard its valid completion.
     agent.notifs["source"] = [
@@ -563,6 +631,7 @@ def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
         )
         for handle in (str(message["op_handle"]), float("inf"))
     ] + [
+        _write_done_notification(delivery),
         _write_done_notif(
             message["op_handle"],
             True,
@@ -575,14 +644,18 @@ def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
                 "none": [4],
                 "bad": [4],
             },
-        )
+        ),
     ]
 
-    completed = _poll_until(target, lambda results: bool(results))
-    assert [handle for handle, _ in completed] == [fetch, second]
+    # The older delivery succeeded before the fill learned keys[1] was missing.
+    # Both replies precede the caller's poll, and its query must remember the miss.
+    _wait_until(lambda: bool(events))
+    completed = dict(_poll_until(target, lambda results: len(results) == 3))
+    assert completed.pop(delivery)[keys[1]].success
+    assert list(completed) == [fetch, second]
     available = (keys[0], keys[2])
     release_handles = []
-    for _, results in completed:
+    for results in completed.values():
         for key in keys:
             if key in available:
                 assert results[key].success
@@ -721,9 +794,9 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
     now = deadline - 0.01
     assert list(target.poll_completed()) == []
     if resolution == "queued":
-        # Progress accepts success before expiry; main consumes it after expiry.
+        # Progress finalizes success before expiry; the caller collects it afterward.
         agent.notifs["source"] = [_write_done_notification(message["op_handle"])]
-        _wait_until(lambda: not target._core._progress._completed.empty())
+        _wait_until(lambda: bool(target._core._completion_queue))
 
     now = deadline  # Expired, but still before abandonment.
     completed = dict(_poll_until(target, lambda completed: len(completed) == 2))
@@ -796,8 +869,14 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
     assert local.raw == primary.raw
 
 
-def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted():
+@pytest.mark.parametrize("deferred", [False, True])
+def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted(deferred):
     now, errors = 0.0, []
+
+    def notify(error):
+        assert target._core._block_record_map[key].local_dram is not None
+        errors.append(error)
+
     local = ctypes.create_string_buffer(16)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     target = _new_kvcr(
@@ -811,7 +890,7 @@ def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted():
             abandon_timeout_ms=2000,
             enable_telemetry=True,
         ),
-        on_resilience_event=errors.append,
+        on_resilience_event=notify,
         key_adapter=_ConstantHashAdapter(),
         remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
@@ -822,25 +901,47 @@ def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted():
     fetch = target.fetch((key,), request_id="req")
     handle = _start_write_sent(control)["op_handle"]
     # A delivery of the same key waits for that fill.
-    delivery = target.deliver({key: [_mem_descriptor()]})
+    delivery = None if deferred else target.deliver({key: [_mem_descriptor()]})
 
-    # The source gives up before its transfer is known to be quiescent.
-    agent.notifs["source"] = [
-        _write_done_notif(handle, False, terminal=False, reason="cancelled")
-    ]
-    results = dict(_poll_until(target, bool))
-    assert results[fetch][key].status is OpEntryStatus.ABORTED
-    assert results[delivery][key] == results[fetch][key]
-    # The destination stays quarantined until the source proves quiescence.
-    now = 2.5
-    _poll_until(target, lambda _: bool(errors))
-    agent.notifs["source"] = [_write_done_notif(handle, False, reason="cancelled")]
-    _poll_until(target, lambda _: not _has_outstanding_operations(target))
-    assert [error.state for error in errors] == ["uncertain", "quiesced"]
-    # The block is counted once, when the pull is quarantined.
-    assert _unserved_counts(target.get_stats().records) == {
-        ("remote_fetch", "cancelled"): 1
-    }
+    core = target._core
+    terminal = _write_done_notif(handle, False, reason="cancelled")
+    with core._state_lock if deferred else nullcontext():
+        # The source gives up before its transfer is known to be quiescent.
+        agent.notifs["source"] = [
+            _write_done_notif(handle, False, terminal=False, reason="cancelled")
+        ]
+        if deferred:
+            _wait_until(lambda: core._background_items)
+            now = 2.5
+            operation = core._progress._in_flight_ops[("target", handle)]
+            _wait_until(lambda: operation.uncertain)
+            delivery = target.deliver({key: [_mem_descriptor()]})
+            agent.notifs["source"] = [terminal]
+            _wait_until(lambda: not core._progress._in_flight_ops)
+            # A later control turn proves the uncertain final has been published.
+            _await_control_turn(target, control)
+        results = dict(_poll_until(target, bool))
+        assert results[fetch][key].status is OpEntryStatus.ABORTED
+        assert results[delivery][key] == results[fetch][key]
+        if not deferred:
+            # The destination stays quarantined until the source proves quiescence.
+            now = 2.5
+            _poll_until(target, lambda _: bool(errors))
+            agent.notifs["source"] = [terminal]
+        _poll_until(target, lambda _: not _has_outstanding_operations(target))
+        assert [error.state for error in errors] == ["uncertain", "quiesced"]
+        assert _unserved_counts(target.get_stats().records) == {
+            ("remote_fetch", "cancelled"): 1,
+        }
+        # Replace the same key before the old background snapshot can run.
+        target.submit_hint(_router_hint("tcp://source:1"), request_id="retry")
+        replacement = target.fetch((key,), request_id="retry")
+    _wait_until(lambda: bool(core._progress._in_flight_ops))
+    operation = next(iter(core._progress._in_flight_ops.values()))
+    agent.notifs["source"] = [_write_done_notification(operation.op_id[1])]
+    result = dict(_poll_until(target, bool))[replacement][key]
+    assert result.success
+    assert target.release([result.release_handle]) == [(result.release_handle, True)]
 
 
 @pytest.mark.parametrize("failure_first", [True, False])
@@ -1615,7 +1716,7 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
         assert "did not answer" not in caplog.text
     if source in ("silent", "unreachable"):
         assert "start_write" not in sent_types()
-        assert kvcr._core._remote_fw_dram._request_hints["load"].failed
+        assert kvcr._core._remote_fw_dram._request_hints["load"].state.failed
     assert errors == []
     assert not _has_outstanding_operations(kvcr)
 
@@ -2272,11 +2373,12 @@ class _Pair:
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
 
-    def pump(self):
+    def pump(self, *, poll=True):
         for index, (peer, other) in enumerate(
             ((self.source, self.target), (self.target, self.source))
         ):
-            peer.results.update(peer.kvcr.poll_completed())
+            if poll:
+                peer.results.update(peer.kvcr.poll_completed())
             sent, notified = self.offsets[index]
             # Only what is addressed to the other peer arrives there; a message
             # addressed elsewhere (a third endpoint, or the sender itself) is lost.
@@ -2299,9 +2401,9 @@ class _Pair:
                     if data[5] and peer.agent.state == "DONE":
                         other.agent.notifs.setdefault("peer", []).append(data[5])
 
-    def until(self, predicate):
+    def until(self, predicate, *, poll=True):
         def ready():
-            self.pump()
+            self.pump(poll=poll)
             return predicate()
 
         _wait_until(ready, timeout=3)
@@ -2310,6 +2412,10 @@ class _Pair:
         return not any(
             _has_outstanding_operations(peer.kvcr)
             or peer.kvcr._core._progress._in_flight_ops
+            or peer.kvcr._core._hints_dispatcher.needs_progress_poll()
+            or peer.control.incoming
+            or peer.kvcr._core._remote_fw_dram._received_control
+            or not peer.kvcr._core._progress._submissions.empty()
             for peer in (self.source, self.target)
         )
 
@@ -2380,12 +2486,12 @@ def test_move_rejects_invalid_source_before_admission(pair, endpoint):
     key = BlockKey(b"cached")
     target.deposit(key)
     core = target.kvcr._core
-    before = core._next_op_handle
+    before = next(core._op_handles)
     if endpoint == "self":
         endpoint = target.control.endpoint
     with pytest.raises(ValueError, match="move source"):
         core.fetch((key,), source_endpoint=endpoint, move=True)
-    assert core._next_op_handle == before and not target.control.sent
+    assert next(core._op_handles) == before + 1 and not target.control.sent
     assert target.kvcr.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert core._block_record_map[key].local_dram.claim_count == 0
 
@@ -2473,7 +2579,7 @@ def test_pending_removal_rejects_new_work_and_frees_after_reader(pair, protected
     fetched = kvcr.fetch((key,))
     claim = dict(kvcr.poll_completed())[fetched][key].release_handle
     kvcr.submit_hint(_router_hint(None, (123, 123), action_type="kv.invalidate"))
-    assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
+    _wait_until(lambda: kvcr.query((key,)) == [(QueryStatus.MISS, None)])
     handles = [
         kvcr.fetch((key,)),
         kvcr.deliver({key: [source.ref(1)]}),

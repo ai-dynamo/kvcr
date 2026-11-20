@@ -37,13 +37,13 @@ class _PolicyInvoker:
     ) -> float | None:
         try:
             score = self._policy.eviction_score(meta, source)
+            if type(score) in (int, float) and math.isfinite(score):
+                return float(score)
         except Exception:
             logger.warning("KVCR eviction_score failed", exc_info=True)
             return previous_score
-        if type(score) not in (int, float) or not math.isfinite(score):
-            logger.warning("KVCR eviction_score returned invalid score %r", score)
-            return previous_score
-        return float(score)
+        logger.warning("KVCR eviction_score returned invalid score %r", score)
+        return previous_score
 
     def decide_ingest(
         self,
@@ -155,13 +155,16 @@ class _EvictionQueue:
     def __init__(self) -> None:
         self._heap: list[tuple[float, int, BlockKey]] = []
         self._live: dict[BlockKey, tuple[float, int, BlockKey]] = {}
+        self._suspended: dict[BlockKey, tuple[float, int, BlockKey]] = {}
         self._next_sequence = 0
 
     def __len__(self) -> int:
         return len(self._live)
 
-    def score(self, key: BlockKey) -> float | None:
+    def score(self, key: BlockKey, *, include_suspended: bool = False) -> float | None:
         entry = self._live.get(key)
+        if entry is None and include_suspended:
+            entry = self._suspended.get(key)
         return entry[0] if entry is not None else None
 
     def insert(self, key: BlockKey, score: float) -> bool:
@@ -169,8 +172,14 @@ class _EvictionQueue:
         previous = self._live.get(key)
         if previous is not None and previous[0] == score:
             return False
-        entry = (score, self._next_sequence, key)
-        self._next_sequence += 1
+        prior = self._suspended.pop(key, None) if self._suspended else None
+        if prior is not None and prior[0] == score:
+            # The old heap entry may already be gone. A new tuple also makes a
+            # stale entry with the same rank distinguishable by identity.
+            entry = (score, prior[1], key)
+        else:
+            entry = (score, self._next_sequence, key)
+            self._next_sequence += 1
         self._live[key] = entry
         heapq.heappush(self._heap, entry)
         if len(self._heap) > 2 * len(self._live):
@@ -184,8 +193,15 @@ class _EvictionQueue:
             heapq.heapify(self._heap)
         return previous is None
 
-    def remove(self, key: BlockKey) -> bool:
-        return self._live.pop(key, None) is not None
+    def remove(self, key: BlockKey, *, suspend: bool = False) -> bool:
+        entry = self._live.pop(key, None)
+        if suspend:
+            if entry is not None:
+                self._suspended[key] = entry
+        elif self._suspended:
+            # A real claim or removal ends this occupancy's old queue rank.
+            self._suspended.pop(key, None)
+        return entry is not None
 
     def candidates(
         self, excluded: frozenset[BlockKey]
