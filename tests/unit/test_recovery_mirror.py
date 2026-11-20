@@ -48,7 +48,7 @@ _FULLY_LOADED_RECORD = _BlockRecord(
 
 
 @pytest.mark.parametrize(
-    ("record", "pool_names", "wire", "recovered"),
+    ("record", "pool_names", "legacy_wire", "recovered"),
     [
         (
             _FULLY_LOADED_RECORD,
@@ -66,7 +66,7 @@ _FULLY_LOADED_RECORD = _BlockRecord(
                 g2=[("full", 7), ("full", 2), ("swa", 9)], g3=5, g3_pool="full"
             ),
         ),
-        (_BlockRecord(), _ONE_POOL, [None, None, -1], _BlockRecord()),
+        (_BlockRecord(block_hash=123), _ONE_POOL, [None, None, -1], _BlockRecord()),
         (
             replace(_recovered_record(g2=[(":a", 3), (":part:b:", 2)]), position=4),
             _ONE_POOL,
@@ -74,10 +74,10 @@ _FULLY_LOADED_RECORD = _BlockRecord(
             replace(_recovered_record(g2=[(":a", 3), (":part:b:", 2)]), position=4),
         ),
         (
-            replace(_recovered_record(g3=5), position=6),
+            replace(_recovered_record(g3=5), position=6, block_hash=b"advertised"),
             _ONE_POOL,
             [None, [[""], [5]], 6],
-            replace(_recovered_record(g3=5), position=6),
+            replace(_recovered_record(g3=5), position=6, block_hash=b"advertised"),
         ),
         (
             _BlockRecord(
@@ -126,15 +126,17 @@ _FULLY_LOADED_RECORD = _BlockRecord(
 def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     record: _BlockRecord,
     pool_names: tuple[str, ...],
-    wire: list[object],
+    legacy_wire: list[object],
     recovered: _BlockRecord,
 ) -> None:
     """Complete residencies survive; decode rebuilds other live state."""
     encoded = _payload(record)
 
     # The outer record stays positional; G2 locations carry their pool names.
-    assert msgspec.msgpack.decode(encoded) == wire
+    assert msgspec.msgpack.decode(encoded) == [*legacy_wire, recovered.block_hash]
     assert _decode_recovery_record(encoded, pool_names) == recovered
+    old = _decode_recovery_record(msgspec.msgpack.encode(legacy_wire), pool_names)
+    assert old == replace(recovered, block_hash=None)
 
 
 def test_recovery_encoding_accepts_a_field_appended_later() -> None:
@@ -154,7 +156,7 @@ def test_recovery_encoding_accepts_a_field_appended_later() -> None:
     assert upgraded.g3 == (("",), (5,))
     assert upgraded.position == 6
     assert upgraded.appended == 0
-    future = msgspec.msgpack.encode(_RecoveryBlockV2([("", 3)], (("",), (5,)), 6, 42))
+    future = msgspec.msgpack.encode(replace(upgraded, appended=42))
     assert _decode_recovery_record(future, _ONE_POOL) == positioned
 
 

@@ -416,11 +416,12 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         BlockKey(b"g3-only"),
         BlockKey(b"fresh"),
     )
+    on_disk = _BlockRecord(g3=_G3Residency(("",), (9,)), position=3, block_hash=98)
     journal = _Journal(
         [
             _frame(first, _recovered_record(g2=[("", 0)], g3=7)),
             _frame(second, _recovered_record(g2=[("", 1)])),
-            _frame(g3_only, _BlockRecord(g3=_G3Residency(("",), (9,)), position=3)),
+            _frame(g3_only, on_disk),
         ]
     )
     closed: list[str] = []
@@ -554,7 +555,7 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         assert guard._recovery.mirror._records == {
             first: _BlockRecord(g3=_G3Residency(("",), (7,)), position=2),
             second: _recovered_record(g2=[("", 1)]),
-            g3_only: _BlockRecord(g3=_G3Residency(("",), (9,)), position=3),
+            g3_only: on_disk,
         }
         assert guard._recovery._g3_records == {}
 

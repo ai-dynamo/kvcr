@@ -418,39 +418,32 @@ def test_remote_fetch_preserves_block_layout_and_bytes(
     _poll_until(source, lambda _: (key not in source._core._block_record_map) is gone)
 
 
+@pytest.fixture
+def peer():
+    peer = _Peer("target", slots=4, key_adapter=_ConstantHashAdapter())
+    peer.control.answers = True
+    return peer
+
+
 @pytest.mark.parametrize("queued_success", [False, True])
-def test_remote_fetch_timeout_preserves_committed_local_piece(queued_success) -> None:
-    primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
-    local = ctypes.create_string_buffer(32)
-    agent, control, events = FakeNixlAgent(), FakeBytesControl(), []
-    target = _new_kvcr(
-        agent,
-        FakePrimaryPinning(),
-        control,
-        KVCRConfig(nixl_agent_name="target", pool_layouts=[("p", 16)]),
-        key_adapter=_ConstantHashAdapter(),
-        remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
-        framework_regions=[_buffer_region(primary, 16, "p:*")],
-        local_dram=LocalDramOptions([("p", ctypes.addressof(local), 32)]),
-        inventory_sink=events.append,
-    )
-    now = 0.0
-    target._core._clock = lambda: now
+def test_remote_fetch_timeout_preserves_committed_local_piece(peer, queued_success):
+    target, agent, control = peer.kvcr, peer.agent, peer.control
+    primary, local, events = peer.primary, peer.local, peer.events
     agent.state = "DONE"
     key = BlockKey(b"partial")
-    first = target.deposit(
-        {key: [_mem_descriptor(0, label="p:a")]}, expected_layout=["p:a", "p:b"]
-    )
+    layout = [":a", ":b"]
+    refs = [peer.ref(0, ":a"), peer.ref(1, ":b")]
+    first = target.deposit({key: refs[:1]}, expected_layout=layout)
     assert dict(_poll_until(target, bool))[first][key].success
     residency = target._core._block_record_map[key].local_dram
     target.submit_hint(_router_hint("tcp://source:1"), request_id="req")
-    fetch = target.fetch([key], "req", expected_layout=["p:a", "p:b"])
+    fetch = target.fetch([key], "req", expected_layout=layout)
     message = _start_write_sent(control)
     if queued_success:
-        local[16:] = primary[16:]
+        local[16:32] = primary[16:]
         agent.notifs["source"] = [_write_done_notification(message["op_handle"])]
         _wait_until(lambda: not target._core._progress._completed.empty())
-    now = 1.5
+    peer.now = 1.5
     fetched = dict(_poll_until(target, bool))[fetch][key]
     assert fetched.success is queued_success
     if queued_success:
@@ -459,9 +452,9 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(queued_success) ->
         assert target.release([claim]) == [(claim, True)]
     assert target._core._block_record_map[key].local_dram is residency
     assert (residency.remote_indices is not None) is not queued_success
-    assert ("p:b" in (residency.pending_labels or ())) is not queued_success
+    assert (":b" in (residency.pending_labels or ())) is not queued_success
     primary[:16] = b"\0" * 16
-    cached = target.deliver({key: [_mem_descriptor(0, label="p:a")]})
+    cached = target.deliver({key: refs[:1]})
     result = dict(_poll_until(target, bool))[cached][key]
     assert result.success and primary.raw[:16] == b"a" * 16
     assert events == (
@@ -472,10 +465,67 @@ def test_remote_fetch_timeout_preserves_committed_local_piece(queued_success) ->
             _write_done_notification(message["op_handle"], success=False)
         ]
         _poll_until(target, lambda _: not _has_outstanding_operations(target))
-        retry = target.deposit({key: [_mem_descriptor(1, label="p:b")]})
+        retry = target.deposit({key: refs[1:]})
         assert dict(_poll_until(target, bool))[retry][key].success
-    assert local.raw == primary.raw
+    assert local[:32] == primary.raw
     assert events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
+
+
+def test_remote_failure_preserves_a_claimed_fetch_result(peer):
+    key, other = BlockKey(b"filled"), BlockKey(b"waiting")
+    kvcr = peer.kvcr
+    layout = [":a", ":b"]
+    refs = [peer.ref(0, ":a"), peer.ref(1, ":b")]
+    kvcr.submit_hint(_router_hint("tcp://source:1"), "req")
+    first = kvcr.deposit({key: refs[:1]}, expected_layout=layout)
+    peer.now = 0.5
+    fetch = kvcr.fetch([key, other], "req", expected_layout=layout)
+    peer.now = 1.0  # Only the first deposit expires.
+    peer.agent.state = "DONE"
+    assert not dict(_poll_until(kvcr, bool))[first][key].success
+    remote = _start_write_sent(peer.control)["op_handle"]
+    full = kvcr.deposit({key: refs}, expected_layout=layout)
+    assert dict(_poll_until(kvcr, bool))[full][key].success
+    backend = kvcr._core._local_dram
+    claimed = backend._pending_residency_ops[("fetch", fetch)].results[key]
+    assert claimed.success and claimed.descriptors == refs
+
+    peer.agent.notifs["source"] = [_write_done_notification(remote, success=False)]
+    results = dict(_poll_until(kvcr, bool))[fetch]
+    assert results[other].status is OpEntryStatus.FAILED
+    assert results[key] == claimed
+    handle = results[key].release_handle
+    assert kvcr.release([handle, handle]) == [(handle, True), (handle, False)]
+    assert not backend._pools._public_claims
+
+
+def test_inline_retry_finishes_a_waiting_delivery_once(peer, monkeypatch):
+    kvcr = peer.kvcr
+    key = BlockKey(b"k")
+    deposit = kvcr.deposit({key: [_mem_descriptor()]})
+    delivery = kvcr.deliver({key: [_mem_descriptor()]})
+    _wait_until(lambda: peer.agent.transfers)
+    peer.now = 0.5
+    kvcr.submit_hint(_router_hint("tcp://source:1"), "req")
+    fetch = kvcr.fetch([key], "req")
+    kvcr.discard_hint("req")  # A retry after the failed copy is rejected inline.
+
+    # Visit the delivery before the fetch, independently of the hash seed.
+    record = kvcr._core._block_record_map[key]
+    monkeypatch.setattr(
+        type(record),
+        "active_op_ids",
+        property(lambda r: sorted(r.in_flight_ops or (), reverse=True)),
+    )
+    peer.now = 1.25  # Only the later fetch can still retry.
+    peer.agent.state = "DONE"
+    _wait_until(lambda: peer.agent.released_xfers)
+    completed = _poll_until(kvcr, lambda done: len(done) >= 3)
+    assert Counter(handle for handle, _ in completed) == Counter(
+        [deposit, fetch, delivery]
+    )
+    assert all(not entries[key].success for _, entries in completed)
+    assert kvcr.poll_completed() == [] and key not in kvcr._core._block_record_map
 
 
 def test_remote_staging_commits_available_keys(monkeypatch, caplog) -> None:
@@ -2177,10 +2227,10 @@ def _unserved_counts(records) -> dict[tuple[str, ...], int]:
 
 
 class _Peer:
-    def __init__(self, name):
+    def __init__(self, name, slots=2, key_adapter=None):
         self.name = name
         self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
-        self.local = ctypes.create_string_buffer(32)
+        self.local = ctypes.create_string_buffer(16 * slots)
         self.agent = _CopyingWriteAgent(metadata=name.encode())
         self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
         self.events, self.results = [], {}
@@ -2189,14 +2239,18 @@ class _Peer:
             FakePrimaryPinning(),
             self.control,
             name=name,
+            key_adapter=key_adapter,
             framework_regions=[
                 _buffer_region(self.primary, 16),
                 _buffer_region(self.primary, 16, ":*"),
             ],
-            local_dram=LocalDramOptions([("", ctypes.addressof(self.local), 32)]),
+            local_dram=LocalDramOptions(
+                [("", ctypes.addressof(self.local), len(self.local))]
+            ),
             inventory_sink=self.events.append,
         )
-        self.kvcr._core._clock = lambda: 0.0
+        self.now = 0.0
+        self.kvcr._core._clock = lambda: self.now
 
     def ref(self, index=0, label=""):
         return _mem_descriptor(index, label=label, end_point_name=self.name)
@@ -2411,12 +2465,13 @@ def test_pending_removal_rejects_new_work_and_frees_after_reader(pair, protected
     source = pair.source
     kvcr = source.kvcr
     key = BlockKey(b"reader")
+    hashes = {key: 123, b"other": 456}
+    kvcr._core._key_adapter = SimpleNamespace(encode_to_router=hashes.__getitem__)
     source.deposit(key)
     other = BlockKey(b"other")
     source.deposit(other, 1)
     fetched = kvcr.fetch((key,))
     claim = dict(kvcr.poll_completed())[fetched][key].release_handle
-    kvcr._core._key_adapter = SimpleNamespace(decode_from_router={123: key}.__getitem__)
     kvcr.submit_hint(_router_hint(None, (123, 123), action_type="kv.invalidate"))
     assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
     handles = [
