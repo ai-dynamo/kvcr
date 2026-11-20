@@ -120,7 +120,9 @@ Claims are attached to concrete residencies. They prevent KVCR-owned memory from
 
 ### Asynchronous Execution
 
-The event loop owns most KVCR metadata mutations and never performs blocking external calls. A dedicated progress thread owns the NIXL agent, submits and polls transfers, and posts completions back to the event loop. It may also claim ready local DRAM sources under a shared lock. Framework-agent and storage work follow the same asynchronous completion pattern.
+The event loop owns most KVCR metadata mutations and never performs blocking external calls. A dedicated progress thread owns the NIXL agent, submits and polls transfers, and posts completions back to the event loop. It may also claim ready local DRAM sources under a shared lock. It finalizes deposits, cache fills, and independent hints itself, so this work does not wait for the framework to poll. Framework-agent and storage work follow the same asynchronous completion pattern.
+
+The policy, key adapter, and telemetry callbacks may therefore run on the progress thread while framework code is running. They must be thread-safe, must not block, and must not call `close()`. The inventory sink runs only inside the framework's own calls: KVCR holds the events of work the progress thread finalized and delivers them in order by the next `poll_completed()` or `close()`. An operation's events reach the sink before its completion is returned. A deposit without `no_evict` may be evicted before the framework collects its completion.
 
 The active in-process KVCR owns the NIXL agent used for KVCR-owned memory and framework memory exposed through the KVCR bindings. A future integration may instead coordinate with a framework-owned agent. When resilience is enabled, the backup KVCR has its own agent but uses it only after a fenced takeover.
 
@@ -277,7 +279,7 @@ Each hint in an envelope is parsed and handled independently. `discard_hint` nor
 
 `kv.prefetch` copies cached KV blocks; `kv.move` also requests removal of the source copy. Hints are sent to the source with `destination_control_endpoint` and `block_hashes` as advertised by the router. They run independently of their carrier request's keys and lifetime, work without a request ID, and can share an envelope with request advice.
 
-During submission, the source resolves hashes into full keys and sends one control message asking the destination to fetch them. The destination reuses cached copies and allocates KVCR-owned DRAM space for missing data, then asks the source to write into those locations through the existing transfer path. Both peers must have KVCR-owned DRAM pools configured and use compatible cache layouts.
+The source resolves hashes into full keys and sends one control message asking the destination to fetch them. The destination reuses cached copies and allocates KVCR-owned DRAM space for missing data, then asks the source to write into those locations through the existing transfer path. Both peers must have KVCR-owned DRAM pools configured and use compatible cache layouts.
 
 KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when a DRAM fill completes. When resolving `block_hashes` for `kv.prefetch` or `kv.move`, KVCR looks up each hash independently. If no local `BlockKey` matches, KVCR reports `not_found` for that hash. If two or more distinct `BlockKey` values map to the same hash, KVCR reports `ambiguous_hash` and skips that hash.
 
@@ -285,6 +287,8 @@ KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
 `kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and waits for existing readers to drain.
+
+Independent hints do not depend on framework polling: each peer advances them on its progress thread and reports their results in its local log. A router can also send them directly to a KVCR's control endpoint; on this path, request-scoped hints are rejected and envelopes over the size or backlog limit are dropped. Each peer's next `poll_completed()` hands the resulting inventory events to its sink. After an uncertain transfer, each peer still reclaims the affected memory through `poll_completed()` once native access has stopped.
 
 ### Peer control and liveness
 

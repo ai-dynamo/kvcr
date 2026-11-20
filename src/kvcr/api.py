@@ -56,7 +56,14 @@ _NONQUIESCENT_STARTUP_RESOURCES: list[tuple[_KVCRCore, KVCRPoolHold | None]] = [
 
 
 class KVCRBindings(msgspec.Struct, frozen=True):
-    """Framework services and integration callbacks used by KVCR."""
+    """Framework services and integration callbacks used by KVCR.
+
+    KVCR also calls ``key_adapter``, ``policy`` and the stats objects from its
+    progress thread, while the framework's own code runs. They must be
+    thread-safe and nonblocking and must not call ``close()``. The pin, capacity,
+    resilience and inventory callbacks run only inside the framework's calls;
+    inventory that progress produces waits for the next ``poll_completed()``.
+    """
 
     # Framework-owned source pinning, if used; cancellation is optional.
     request_pin: Callable[[Collection[BlockKey]], PinRequestId] | None = None

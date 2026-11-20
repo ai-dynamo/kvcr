@@ -45,7 +45,14 @@ from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
 from kvcr.service.protocol import KVCRPoolHold
-from kvcr.types import BlockKey, KVCRStartupError, MemoryRef, RegionDescriptor
+from kvcr.types import (
+    BlockKey,
+    CacheTier,
+    InventoryEvent,
+    KVCRStartupError,
+    MemoryRef,
+    RegionDescriptor,
+)
 
 
 def _fake_hold(**fields: Any) -> SimpleNamespace:
@@ -654,6 +661,8 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
 
     def set_gauge(*args):
         _assert_state_lock_available(core)
+        # Updates during gauge emission belong to the next snapshot.
+        core._stats.increase_counter("background-transfer")
         original_gauge(*args)
 
     def factory():
@@ -667,6 +676,7 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
     assert isinstance(stats, FakeTelemetryStats)
     assert {record[1] for record in stats.records} == {"kvcr_state"}
     assert core._stats is not stats
+    assert ("counter", "background-transfer", 1, ()) in kvcr.get_stats().records
 
 
 @pytest.mark.parametrize(
@@ -878,6 +888,9 @@ class _StubProgress:
     def is_quiescent(self) -> bool:
         return self._quiescent
 
+    def on_thread(self) -> bool:
+        return False
+
     def take_completed(self) -> list[object]:
         return []
 
@@ -920,12 +933,21 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
         core._remote_fw_dram, "close_main", lambda: cleaned.append("remote")
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
+    removal = InventoryEvent((BlockKey(b"last"),), CacheTier.LOCAL_G2, True)
+    delivered = []
+    monkeypatch.setattr(core, "_inventory_sink_callback", delivered.append)
+    core._inventory_events.append(removal)
 
     expected = str(error) if error is not None else "not quiescent"
     for _ in range(2):
         with pytest.raises(RuntimeError, match=expected):
             kvcr.close()
     assert cleaned == []
+    assert delivered == []
+
+    monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
+    kvcr.close()
+    assert delivered == [removal]
 
 
 def test_block_record_holds_no_set_while_no_operation_is_in_flight() -> None:
