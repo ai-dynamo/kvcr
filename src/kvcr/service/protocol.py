@@ -14,12 +14,13 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import gcd
+from pathlib import Path
 from typing import Annotated, Literal
 
 import msgspec
 
 from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
+from ..config import G3Options, G4Options, LocalDramOptions, _validate_pool_layouts
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -58,6 +59,43 @@ class _G3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError("G3 file paths must be unique")
 
 
+class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Serializable G4 configuration shared with a replacement Guard.
+
+    G4 is shared storage, so a Guard that takes a pool over keeps serving the
+    blocks its worker wrote. The claimant that opens G4 under these terms may
+    start long after this claim was accepted, so the root is resolved here.
+    """
+
+    root: str
+    backend: Annotated[str, msgspec.Meta(min_length=1)] = "POSIX"
+    backend_options: dict[str, str] = msgspec.field(default_factory=dict)
+    use_direct_io: bool = False
+
+    def __post_init__(self) -> None:
+        if not os.path.isabs(self.root):
+            raise ValueError("G4 file root must be absolute")
+        # Reuse the public validation rather than repeating it on the wire.
+        self.options()
+
+    @classmethod
+    def from_options(cls, options: G4Options) -> "_G4Config":
+        return cls(
+            root=str(options.root.expanduser().resolve()),
+            backend=options.backend,
+            backend_options=dict(options.backend_options),
+            use_direct_io=options.use_direct_io,
+        )
+
+    def options(self) -> G4Options:
+        return G4Options(
+            root=Path(self.root),
+            backend=self.backend,
+            backend_options=self.backend_options,
+            use_direct_io=self.use_direct_io,
+        )
+
+
 class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One ordered pool region within a Guard-owned allocation."""
 
@@ -74,6 +112,7 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
+    g4: _G4Config | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
@@ -314,6 +353,7 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        g4: G4Options | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -332,6 +372,7 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
+                    "g4": _G4Config.from_options(g4) if g4 else None,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

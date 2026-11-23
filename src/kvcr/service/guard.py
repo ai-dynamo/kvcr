@@ -1078,6 +1078,9 @@ class _Guard:
                 remote_fw_dram=RemoteFWDramOptions(
                     backend=self._configured.remote_fw_dram_backend
                 ),
+                # G3 is this worker's own disk, but G4 is shared: a Guard keeps
+                # serving and writing the blocks its worker left there.
+                g4=self._configured.g4.options() if self._configured.g4 else None,
             ),
         )
         self._core = core
