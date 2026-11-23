@@ -162,6 +162,29 @@ See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api)
 
 For `kv.prefetch` and `kv.move`, configure the key adapter's reverse lookup at the source and keep polling both peers. See [independent hints](design_overview.md#independent-hints) for the payload and managed-G2 contract.
 
+### Configure G4 file storage
+
+G4 file storage is a shared directory used by its own NIXL client. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread creates an agent named `{nixl_agent_name}-g4` and opens that file backend alone. It registers `<root>/{nixl_agent_name}-g4_test` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. That creates the file, then closes the registration and deletes the file. A missing or unwritable root fails that create. The caller's wait for this startup is bounded by `startup_timeout_seconds`.
+
+```python
+from pathlib import Path
+
+from kvcr.config import G4Options, KVCRBackendConfigs
+
+backend_configs = KVCRBackendConfigs(
+    g4=G4Options(root=Path("/mnt/kvcr-g4")),
+)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `root` | Mounted directory. KVCR writes blocks as `<root>/<path>`. Startup creates and deletes `<root>/{nixl_agent_name}-g4_test` there. |
+| `backend` | NIXL file backend. `POSIX` is the default. A missing plugin fails startup with `RuntimeError`. |
+| `backend_options` | String options passed to that backend. For `POSIX`, KVCR sets `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
+| `use_direct_io` | POSIX only. Default false. When true, the startup probe opens with `O_DIRECT`. A non-POSIX backend rejects true. |
+
+`root` must be a `Path`, `backend` must be a non-empty string, and `backend_options` must map strings to strings. The file client does not use the worker's DRAM agent. If its backend is already open with different options, startup raises `ValueError`.
+
 ### Development loop
 
 Run a focused test while iterating, then the complete standalone validation before finishing. If an adapter or router contract changed, run the optional integration validation separately.
