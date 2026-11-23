@@ -499,6 +499,7 @@ def test_service_journal_is_attached_before_primary_start(
         g3_config,
         "REMOTE",
         {"num_threads": "8"},
+        g4=None,
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
