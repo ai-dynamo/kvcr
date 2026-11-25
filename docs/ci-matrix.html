@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KVCR per-PR CI coverage matrix</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --border: #dfe3e8;
+    --text: #1b1f24;
+    --muted: #5d6673;
+    --accent: #2f6f1e;
+    --row-hover: #f1f4f7;
+    --chip-bg: #eef1f4;
+    --automated-bg: #e3f4dc; --automated-fg: #24611a;
+    --pending-bg: #fdf0d2;   --pending-fg: #7a5200;
+    --na-bg: #e9ecef;        --na-fg: #4a525c;
+    --skipped-bg: #e2ebfb;   --skipped-fg: #244c9a;
+    --warn-bg: #fdf0d2; --warn-fg: #7a5200; --error-bg: #fbe3e1; --error-fg: #8f1d15;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171b;
+      --surface: #1c2026;
+      --border: #303742;
+      --text: #e6e9ed;
+      --muted: #9aa4b1;
+      --accent: #8fd47a;
+      --row-hover: #232830;
+      --chip-bg: #2a303a;
+      --automated-bg: #1f3a1a; --automated-fg: #a6e293;
+      --pending-bg: #40300c;   --pending-fg: #f1cd7a;
+      --na-bg: #2d333c;        --na-fg: #b7c0cc;
+      --skipped-bg: #1c2f55;   --skipped-fg: #a9c4f7;
+      --warn-bg: #40300c; --warn-fg: #f1cd7a; --error-bg: #4a1c18; --error-fg: #f5b1ab;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1280px; margin: 0 auto; padding: 28px 20px 48px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 30px 0 10px; }
+  p { margin: 0 0 8px; }
+  a { color: var(--accent); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  .muted { color: var(--muted); }
+  .banner { padding: 10px 14px; border-radius: 8px; margin: 14px 0; }
+  .banner.warn { background: var(--warn-bg); color: var(--warn-fg); }
+  .banner.error { background: var(--error-bg); color: var(--error-fg); }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; text-align: left; color: inherit; font: inherit; cursor: pointer;
+  }
+  .card:hover { border-color: var(--muted); }
+  .card[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .card .count { font-size: 26px; font-weight: 650; line-height: 1.1; margin: 6px 0 4px; }
+  .card .meaning { color: var(--muted); font-size: 13px; }
+
+  .badge { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+  .s-automated { background: var(--automated-bg); color: var(--automated-fg); }
+  .s-pending { background: var(--pending-bg); color: var(--pending-fg); }
+  .s-not_applicable { background: var(--na-bg); color: var(--na-fg); }
+  .s-skipped { background: var(--skipped-bg); color: var(--skipped-fg); }
+
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-size: 12.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+  tbody tr:last-child > td { border-bottom: 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  th.num { text-align: right; }
+  .linkbtn { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: end; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .filters label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: var(--muted); }
+  .filters select, .filters input {
+    font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; min-width: 130px;
+  }
+  .filters input { min-width: 200px; }
+  .filters .spacer { flex: 1; }
+  .filters button.reset {
+    font: inherit; color: var(--text); background: var(--chip-bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer;
+  }
+  #count { font-size: 13px; color: var(--muted); padding-bottom: 6px; }
+
+  #rows tr.row { cursor: pointer; }
+  #rows tr.row:hover { background: var(--row-hover); }
+  #rows tr.row.open > td { border-bottom-color: transparent; }
+  .toggle { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 12px; padding: 2px 4px; }
+  .id { font-weight: 600; white-space: nowrap; }
+  .placeholder { color: var(--muted); font-style: italic; }
+  .chip { display: inline-block; background: var(--chip-bg); border-radius: 5px; padding: 0 6px; margin: 1px 4px 1px 0; font-size: 12.5px; white-space: nowrap; }
+  tr.detail > td { padding: 2px 12px 16px 44px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 5px 18px; margin: 0; font-size: 14px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+  dd ul { margin: 0; padding-left: 18px; }
+  .empty { padding: 26px; text-align: center; color: var(--muted); }
+  footer { margin-top: 26px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>KVCR per-PR CI coverage matrix</h1>
+  <p>Which engine, model, mode and topology combinations are tested for every pull request, and which are not yet.</p>
+  <p class="muted">A combination that is not listed is not claimed.</p>
+
+  <div id="messages" aria-live="polite"><p class="muted">Loading the matrix…</p></div>
+
+  <div id="content" hidden>
+    <h2>Status</h2>
+    <div class="cards" id="cards"></div>
+
+    <h2>Lanes</h2>
+    <div class="panel scroll"><table id="lanes"></table></div>
+
+    <h2>Combinations</h2>
+    <div class="panel">
+      <div class="filters" id="filters"></div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th></th><th>Combination</th><th>Lane</th><th>Model</th><th>Mode</th>
+              <th>Topology</th><th>Cases</th><th>Status</th><th>Owner</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" hidden>No combination matches these filters.</div>
+    </div>
+  </div>
+
+  <footer id="footer"></footer>
+</main>
+
+<script>
+"use strict";
+
+// Where the matrix is read from. The page holds no data of its own: it reads
+// the JSON from the repository each time it is opened.
+// Preview: the matrix is not on main yet, so this points at the PR branch.
+// Once it is merged, set DATA_REPO to "ai-dynamo/kvcr" and DATA_REF to "main".
+const DATA_REPO = "ygamous/kvcr";
+const DATA_REF = "per-pr-coverage";
+const DATA_PATH = "tests/e2e/ci_matrix.json";
+// Workflow files named by a combination are linked in the upstream repository.
+const UPSTREAM_REPO = "ai-dynamo/kvcr";
+// The file structure this viewer understands.
+const SUPPORTED_SCHEMA = 1;
+
+const DATA_URL = `https://raw.githubusercontent.com/${DATA_REPO}/${DATA_REF}/${DATA_PATH}`;
+const SOURCE_URL = `https://github.com/${DATA_REPO}/blob/${DATA_REF}/${DATA_PATH}`;
+
+const DIMENSIONS = ["lane", "model_profile", "mode", "topology"];
+const FILTERS = [
+  { key: "lane", label: "Lane", vocabulary: "lanes" },
+  { key: "model_profile", label: "Model", vocabulary: "model_profiles" },
+  { key: "mode", label: "Mode", vocabulary: "modes" },
+  { key: "topology", label: "Topology", vocabulary: "topologies" },
+  { key: "status", label: "Status", vocabulary: "statuses" },
+];
+const ANY = "any";
+const NONE = "none";
+
+let matrix = null;
+const state = { lane: "", model_profile: "", mode: "", topology: "", status: "", q: "" };
+const open = new Set();
+
+// -- small helpers ------------------------------------------------------------
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (value !== false && value != null) node.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child == null) continue;
+    node.append(child);
+  }
+  return node;
+}
+
+function link(url, text) {
+  // Only plain https links are turned into links; anything else stays text.
+  if (typeof url !== "string" || !url.startsWith("https://")) return document.createTextNode(text);
+  return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text });
+}
+
+// Turns "owner/repo#123" inside free text into a link to that pull request or issue.
+function withReferences(text) {
+  text = String(text);
+  const parts = [];
+  const pattern = /([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    parts.push(text.slice(last, match.index));
+    parts.push(link(`https://github.com/${match[1]}/issues/${match[2]}`, match[0]));
+    last = match.index + match[0].length;
+  }
+  parts.push(text.slice(last));
+  return parts;
+}
+
+function statusLabel(status) { return status.replace(/_/g, " "); }
+
+function badge(status) {
+  return el("span", { class: `badge s-${status}`, text: statusLabel(status) });
+}
+
+// A vocabulary entry may carry a `label`, a display name for a short value
+// such as `agg`. Without one, the value itself is shown.
+function labelOf(vocabulary, value) {
+  return matrix[vocabulary]?.[value]?.label || value;
+}
+
+// An entry's description: the entry itself when it is plain text, else its summary.
+function summaryOf(vocabulary, value) {
+  const entry = matrix[vocabulary]?.[value];
+  return typeof entry === "string" ? entry : entry?.summary || "";
+}
+
+function dimensionCell(vocabulary, value) {
+  if (value === ANY) return el("span", { class: "placeholder", title: matrix.placeholders?.any || "", text: "any" });
+  if (value === NONE) return el("span", { class: "placeholder", title: matrix.placeholders?.none || "", text: "–" });
+  const label = labelOf(vocabulary, value);
+  // The value used in the file and by the harness stays visible on hover.
+  return label === value ? document.createTextNode(value) : el("span", { title: value, text: label });
+}
+
+// -- filtering ----------------------------------------------------------------
+
+// A combination's `any` matches every value of that field.
+function matches(combination) {
+  for (const key of DIMENSIONS) {
+    if (state[key] && combination[key] !== state[key] && combination[key] !== ANY) return false;
+  }
+  if (state.status && combination.status !== state.status) return false;
+  if (state.q) {
+    const haystack = [
+      combination.id, combination.owner, combination.reason, combination.notes,
+      combination.issue, (combination.cases || []).join(" "),
+    ].join(" ").toLowerCase();
+    if (!haystack.includes(state.q.toLowerCase())) return false;
+  }
+  return true;
+}
+
+function readHash() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  for (const key of Object.keys(state)) state[key] = params.get(key) || "";
+}
+
+function writeHash() {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(state)) if (value) params.set(key, value);
+  const hash = params.toString();
+  history.replaceState(null, "", hash ? `#${hash}` : location.pathname + location.search);
+}
+
+function setState(changes) {
+  Object.assign(state, changes);
+  writeHash();
+  render();
+}
+
+// -- rendering ----------------------------------------------------------------
+
+function renderCards() {
+  const cards = document.getElementById("cards");
+  cards.replaceChildren();
+  for (const [status, meaning] of Object.entries(matrix.statuses)) {
+    const count = matrix.combinations.filter((c) => c.status === status).length;
+    cards.append(el("button", {
+      class: "card", type: "button", "aria-pressed": String(state.status === status),
+      title: "Show only these combinations",
+      onclick: () => setState({ status: state.status === status ? "" : status }),
+    },
+      badge(status),
+      el("div", { class: "count", text: String(count) }),
+      el("div", { class: "meaning", text: meaning }),
+    ));
+  }
+}
+
+function renderLanes() {
+  const table = document.getElementById("lanes");
+  const statuses = Object.keys(matrix.statuses);
+  const head = el("tr", {},
+    el("th", { text: "Lane" }), el("th", { text: "What it is" }), el("th", { text: "Runs per PR today" }),
+    statuses.map((s) => el("th", { class: "num", text: statusLabel(s) })),
+  );
+  const body = el("tbody");
+  const rows = Object.entries(matrix.lanes).map(([name, lane]) => ({ name, lane }));
+  if (matrix.combinations.some((c) => c.lane === ANY)) rows.push({ name: ANY, lane: null });
+  for (const { name, lane } of rows) {
+    const cells = statuses.map((status) => {
+      const count = matrix.combinations.filter((c) => c.lane === name && c.status === status).length;
+      if (!count) return el("td", { class: "num muted", text: "" });
+      // Rows written for "any" lane have no lane of their own to filter on.
+      const changes = name === ANY ? { lane: "", status } : { lane: name, status };
+      return el("td", { class: "num" }, el("button", {
+        class: "linkbtn", type: "button", text: String(count), onclick: () => setState(changes),
+      }));
+    });
+    body.append(el("tr", {},
+      el("td", {}, name === ANY ? el("span", { class: "placeholder", text: "all lanes" }) : el("span", { class: "mono", text: name })),
+      el("td", {}, lane ? withReferences(lane.summary || "") : "Statements that hold for every lane."),
+      el("td", { text: lane ? (lane.enabled ? "yes" : "no") : "" }),
+      cells,
+    ));
+  }
+  table.replaceChildren(el("thead", {}, head), body);
+}
+
+const controls = {};
+
+// Built once, so typing in the search box does not lose the cursor.
+function buildFilters() {
+  const bar = document.getElementById("filters");
+  bar.replaceChildren();
+  for (const { key, label, vocabulary } of FILTERS) {
+    controls[key] = el("select", { onchange: (event) => setState({ [key]: event.target.value }) },
+      el("option", { value: "", text: "All" }),
+      Object.keys(matrix[vocabulary] || {}).map((value) =>
+        el("option", { value, text: key === "status" ? statusLabel(value) : labelOf(vocabulary, value) })),
+    );
+    bar.append(el("label", {}, label, controls[key]));
+  }
+  controls.q = el("input", {
+    type: "search", placeholder: "ID, owner, reason…",
+    oninput: (event) => setState({ q: event.target.value }),
+  });
+  bar.append(
+    el("label", {}, "Search", controls.q),
+    el("button", {
+      class: "reset", type: "button", text: "Clear filters",
+      onclick: () => setState({ lane: "", model_profile: "", mode: "", topology: "", status: "", q: "" }),
+    }),
+    el("span", { class: "spacer" }),
+    el("span", { id: "count" }),
+  );
+}
+
+function syncFilters() {
+  for (const [key, control] of Object.entries(controls)) {
+    if (control.value !== state[key]) control.value = state[key];
+  }
+}
+
+function detailList(combination) {
+  const items = [];
+  const add = (term, ...content) => items.push(el("dt", { text: term }), el("dd", {}, ...content));
+
+  if (combination.reason) add("Reason", withReferences(combination.reason));
+  if (combination.notes) add("Notes", withReferences(combination.notes));
+
+  const profile = matrix.model_profiles?.[combination.model_profile];
+  if (profile) add("Model", el("span", { class: "mono", text: profile.model }), ` (${profile.summary})`);
+  if (summaryOf("modes", combination.mode)) add("Mode", summaryOf("modes", combination.mode));
+  if (summaryOf("topologies", combination.topology)) add("Topology", summaryOf("topologies", combination.topology));
+
+  if ((combination.cases || []).length) {
+    add("Cases", el("ul", {}, combination.cases.map((name) => {
+      const summary = matrix.test_cases?.[name]?.summary;
+      return el("li", {}, el("span", { class: "mono", text: name }), summary ? `: ${summary}` : "");
+    })));
+  }
+
+  const job = combination.job;
+  if (job) {
+    const where = job.source === "candidate" ? ` (only on ${job.ref}, not on main)` : "";
+    add("Job",
+      (job.jobs || []).map((name, i) => [i ? ", " : "", el("span", { class: "mono", text: name })]).flat(),
+      " in ",
+      link(`https://github.com/${UPSTREAM_REPO}/blob/main/${job.workflow}`, job.workflow),
+      where,
+    );
+  }
+  if ((combination.evidence || []).length) {
+    add("Evidence", el("ul", {}, combination.evidence.map((item) =>
+      el("li", {}, link(item.url, item.kind === "ci" ? "CI run" : "Manual run"), `, checked ${item.checked}`))));
+  }
+  if (combination.issue) add("Issue", withReferences(combination.issue));
+  if (combination.owner) add("Owner", combination.owner);
+
+  return el("dl", {}, items);
+}
+
+function renderRows() {
+  const body = document.getElementById("rows");
+  const shown = matrix.combinations.filter(matches);
+  body.replaceChildren();
+  for (const combination of shown) {
+    const isOpen = open.has(combination.id);
+    const toggle = () => {
+      if (isOpen) open.delete(combination.id); else open.add(combination.id);
+      renderRows();
+    };
+    body.append(el("tr", { class: isOpen ? "row open" : "row", onclick: toggle },
+      el("td", {}, el("button", {
+        class: "toggle", type: "button", "aria-expanded": String(isOpen),
+        "aria-label": `Details for ${combination.id}`, text: isOpen ? "▼" : "▶",
+      })),
+      el("td", { class: "id mono", text: combination.id }),
+      el("td", {}, dimensionCell("lanes", combination.lane)),
+      el("td", {}, dimensionCell("model_profiles", combination.model_profile)),
+      el("td", {}, dimensionCell("modes", combination.mode)),
+      el("td", {}, dimensionCell("topologies", combination.topology)),
+      el("td", {}, (combination.cases || []).map((name) =>
+        el("span", { class: "chip", title: matrix.test_cases?.[name]?.summary || "", text: name }))),
+      el("td", {}, badge(combination.status)),
+      el("td", { text: combination.owner || "" }),
+    ));
+    if (isOpen) {
+      body.append(el("tr", { class: "detail" }, el("td", { colspan: "9" }, detailList(combination))));
+    }
+  }
+  document.getElementById("empty").hidden = shown.length > 0;
+  document.getElementById("count").textContent =
+    `Showing ${shown.length} of ${matrix.combinations.length}`;
+}
+
+function render() {
+  renderCards();
+  syncFilters();
+  renderRows();
+}
+
+// -- loading ------------------------------------------------------------------
+
+function showMessage(kind, ...content) {
+  const box = document.getElementById("messages");
+  box.replaceChildren(el("div", { class: `banner ${kind}` }, ...content));
+}
+
+async function load() {
+  let data;
+  try {
+    const response = await fetch(DATA_URL);
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    data = await response.json();
+  } catch (error) {
+    showMessage("error", "The matrix could not be loaded (", String(error.message || error), "). The file is at ", link(SOURCE_URL, DATA_PATH), ".");
+    return;
+  }
+  if (!data || !Array.isArray(data.combinations) || !data.statuses || !data.lanes) {
+    showMessage("error", "The matrix file does not have the structure this page expects. The file is at ", link(SOURCE_URL, DATA_PATH), ".");
+    return;
+  }
+
+  matrix = data;
+  document.getElementById("messages").replaceChildren();
+  if (data.schema_version !== SUPPORTED_SCHEMA) {
+    showMessage("warn", `The matrix file is schema version ${data.schema_version}, and this page was written for version ${SUPPORTED_SCHEMA}. Some fields may be missing or shown wrongly until the page is updated.`);
+  }
+
+  readHash();
+  renderLanes();
+  buildFilters();
+  render();
+  document.getElementById("content").hidden = false;
+  document.getElementById("footer").replaceChildren(
+    "Read from ", link(SOURCE_URL, `${DATA_REPO}@${DATA_REF}:${DATA_PATH}`),
+    ` on ${new Date().toLocaleString()}. To change what this page shows, change that file. `,
+    "A change can take about five minutes to appear here.",
+  );
+}
+
+window.addEventListener("hashchange", () => { if (matrix) { readHash(); render(); } });
+load();
+</script>
+</body>
+</html>
