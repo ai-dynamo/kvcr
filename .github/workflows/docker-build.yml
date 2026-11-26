@@ -19,15 +19,15 @@ on:
   workflow_dispatch:
     inputs:
       base_image:
-        description: vLLM image reference (nightly or PR image)
-        required: true
+        description: vLLM image reference. Leave empty for the PR pin or use vllm/vllm-openai:nightly for the moving nightly.
+        required: false
         type: string
-        default: vllm/vllm-openai:nightly
+        default: ""
       dynamo_version:
-        description: Dynamo wheel version, or nightly for the newest dev wheel
-        required: true
+        description: Dynamo wheel version. Leave empty for the PR pin or use nightly for the newest dev wheel.
+        required: false
         type: string
-        default: nightly
+        default: ""
       kvcr_ref:
         description: KVCR ref to test (optional; e.g. refs/pull/23/merge)
         required: false
@@ -50,6 +50,9 @@ jobs:
       ECR_REGISTRY: 210086341041.dkr.ecr.us-west-2.amazonaws.com
       ECR_REPOSITORY: ai-dynamo/kvcr
       BUILDER_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}
+      # Keep the per-PR pair aligned with the release validation pins on main.
+      PR_VLLM_IMAGE: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+      PR_DYNAMO_VERSION: 1.7.0.dev20261110
     outputs:
       image: ${{ steps.published.outputs.image }}
       image_tag: ${{ steps.source.outputs.image_tag }}
@@ -94,7 +97,8 @@ jobs:
         id: source
         shell: bash
         env:
-          BASE_IMAGE: ${{ inputs.base_image || 'vllm/vllm-openai:nightly' }}
+          BASE_IMAGE: ${{ inputs.base_image || env.PR_VLLM_IMAGE }}
+          DYNAMO_VERSION: ${{ inputs.dynamo_version || env.PR_DYNAMO_VERSION }}
         run: |
           set -euo pipefail
           kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
@@ -107,9 +111,11 @@ jobs:
             base_name="${base_name%:*}"
           fi
           base_image="${base_name}@${base_digest}"
-          image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}"
-          printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\n' \
-            "$kvcr_sha" "$base_image" "$image_tag" >> "$GITHUB_OUTPUT"
+          image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\ndynamo_version=%s\n' \
+            "$kvcr_sha" "$base_image" "$image_tag" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'Base image: `%s`\nDynamo wheel selection: `%s`\n' \
+            "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       # Built on the shared BuildKit builder and pushed straight to ECR; nothing
       # is loaded into a local docker daemon (the runner is a thin client without
@@ -127,7 +133,7 @@ jobs:
           tags: ${{ steps.source.outputs.image_tag }}
           build-args: |
             VLLM_IMAGE=${{ steps.source.outputs.base_image }}
-            DYNAMO_VERSION=${{ inputs.dynamo_version || 'nightly' }}
+            DYNAMO_VERSION=${{ steps.source.outputs.dynamo_version }}
             KVCR_COMMIT=${{ steps.source.outputs.kvcr_sha }}
 
       - name: Record published image
@@ -160,3 +166,16 @@ jobs:
     uses: ./.github/workflows/vllm-e2e.yml
     with:
       image: ${{ needs.build.outputs.image }}
+
+  gpu-verdict:
+    name: GPU E2E verdict
+    if: always()
+    needs: [build, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful build and complete E2E matrix
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: test "$BUILD_RESULT" = success && test "$E2E_RESULT" = success
