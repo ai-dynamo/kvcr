@@ -123,7 +123,7 @@ class Settings:
     # Extra environment for every worker process (engine experiments).
     worker_env: dict[str, str] = field(default_factory=dict)
     # "agg": two decode workers, worker 0 KVCR source, worker 1 target.
-    # "disagg": 2P+1D on three GPUs: workers 0/1 are prefill workers (KVCR
+    # "disagg": 2P+1D: workers 0/1 are prefill workers (KVCR
     # source/target, the P->D hop uses NixlConnector), worker 2 is the single
     # decode worker. Requests pin the prefill worker; the decode is shared.
     topology: str = "agg"
@@ -910,6 +910,7 @@ class Stack:
             str(port),
         ]
         env = self.base_env()
+        env.setdefault("DYN_ROUTER_WORKER_SELECTION_POLICY", "kvcr")
         env.update(self.settings.frontend_env)
         self.frontend = self._spawn(name, command, env)
         return self.frontend
@@ -998,7 +999,7 @@ class Stack:
         else:
             save_json(
                 self.evidence / f"{name}.kv-transfer-config.json",
-                self.transfer_config(index) if kvcr else None,
+                self.kv_transfer_config(index, kvcr=kvcr),
             )
         agent = self.remote_agent(index)
         if agent is not None:
