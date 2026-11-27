@@ -689,7 +689,6 @@ class _NixlMosaicG3:
         config = dict(self._native_config)
         config.update(
             name=self.owner,
-            metadata_provider=None,
             key_change_callback=self._handoff,
             replay_existing_keys=True,
             placement_policy={"type": "ALWAYS_LOCAL"},

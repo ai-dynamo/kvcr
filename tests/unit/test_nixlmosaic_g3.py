@@ -213,7 +213,7 @@ def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
     try:
         assert first.owner != second.owner
         assert first.endpoint == {"transfer": agent.info()["transfer"]}
-        assert agent.config["metadata_provider"] is None
+        assert "metadata_provider" not in agent.config
         assert agent.config["replay_existing_keys"] is True
         assert agent.config["migration_policy"] == {"type": None}
         assert agent.config["placement_policy"] == {"type": "ALWAYS_LOCAL"}
