@@ -80,17 +80,27 @@ jobs:
     # lane exists.
     needs: peer-transfer
     runs-on: prod-kvcr-tester-amd-gpu-2-v1
+    environment: gpu-e2e
     container:
-      image: ${{ inputs.image }}
+      image: ${{ vars.KVCR_ECR_REGISTRY }}/ai-dynamo/kvcr@${{ inputs.image_digest }}
     timeout-minutes: 60
     env:
       HF_HOME: /scratch/huggingface
       VLLM_CACHE_ROOT: /scratch/vllm
       XDG_CACHE_HOME: /scratch/cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Show NVIDIA devices
         run: nvidia-smi
+      # TC-01's read-back step needs the measured prompt gone from every cache
+      # in front of the KVCR pool. --num-gpu-blocks-override caps the GPU prefix
+      # cache at 128 blocks (8k tokens; every Phase 1 prompt is under 2k, hence
+      # --max-model-len 4096) and --cpu-bytes-to-use caps vLLM's own host tier at
+      # 1 GB (~136 blocks); TC-01's 10 filler prompts (~210-260 blocks) evict
+      # both while the 2 GiB KVCR pool (292 slots) keeps the blocks, so the
+      # re-request has to read them back through KVCR (local_deliver).
       - name: Run Phase 1 (TC-01) in Guard mode
         shell: bash
         env:
@@ -99,10 +109,12 @@ jobs:
           set -euo pipefail
           python3 -u .ci/e2e/run_phase1.py --output-dir artifacts/phase1/run \
             --model "$MODEL" --mode guard --batch-invariant --timeout 2400 \
+            --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
+            --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
             --cases TC-01
       - name: Save Phase 1 evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: kvcr-phase1-${{ github.run_attempt }}
           path: artifacts/phase1/

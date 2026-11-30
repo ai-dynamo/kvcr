@@ -340,6 +340,7 @@ class Runner:
             index_wait=self.args.index_wait,
             telemetry_timeout=self.args.telemetry_timeout,
             hit_block_tokens=self.args.hit_block_tokens,
+            tc01_evict_filler=self.args.tc01_evict_filler,
         )
         for name in self.args.cases:
             self.check_deadline()
@@ -457,6 +458,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument(
+        "--tc01-evict-filler",
+        type=int,
+        default=0,
+        help="TC-01: after the warm request send this many never-seen prompts "
+        "(~20 blocks each) to worker 0 to evict its GPU prefix cache, then "
+        "request the TC-01 prompt again and require the hit to be read back "
+        "from the KVCR pool (local_deliver == hit blocks); 0 = skip. Size it "
+        "above the GPU cache (--worker-arg=--num-gpu-blocks-override) and "
+        "vLLM's host tier (--cpu-bytes-to-use), which answers before KVCR, and "
+        "below the KVCR pool (--pool-gb)",
+    )
+    parser.add_argument(
         "--hit-block-tokens",
         type=int,
         default=64,
@@ -535,6 +548,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("two workers on one GPU need --gpu-memory-utilization <= 0.45")
     if not 0.05 <= args.gpu_memory_utilization <= 0.95:
         parser.error("--gpu-memory-utilization must be within 0.05..0.95")
+    if not 0 <= args.tc01_evict_filler <= 512:
+        parser.error("--tc01-evict-filler must be 0..512")
     cases = [part.strip().upper() for part in args.cases.split(",") if part.strip()]
     unknown = [case for case in cases if case not in CASES]
     if unknown or not cases:
