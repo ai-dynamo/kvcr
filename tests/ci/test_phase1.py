@@ -384,3 +384,14 @@ def test_zero_hit_replacement_recovery_fails():
     assert not cases.hit_verdict(1472, 64, max_blocks=10)[0], (
         "above the shared-prefix bound"
     )
+
+
+def test_filler_prompts_are_never_seen_and_distinct():
+    # Eviction fillers must not share a prefix with the measured prompt or each
+    # other, or they would be cache hits instead of evicting anything.
+    prompts = cases.Prompts("run")
+    fillers = [prompts.filler(i) for i in range(4)]
+    assert len(set(fillers)) == 4
+    assert prompts.tc01 not in fillers
+    assert all(not f.startswith(prompts.tc01[:40]) for f in fillers)
+    assert all(f.count(" section") >= 80 for f in fillers)

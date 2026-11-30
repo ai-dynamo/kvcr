@@ -10,6 +10,7 @@ BlockedError marks the combination BLOCKED with the missing condition.
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -29,6 +30,7 @@ from .stack import Stack
 from .telemetry import (
     LOCAL_DELIVER,
     LOCAL_FILL,
+    TIER_READ_BYTES,
     TIER_WRITE_BYTES,
     Window,
     read_window,
@@ -56,6 +58,12 @@ class Prompts:
     def tc01(self) -> str:
         return self.prefix(self.tag + "a", 0, 80) + self.tail
 
+    def filler(self, index: int) -> str:
+        """A never-seen prompt of ~20 full blocks. Enough of them push the
+        oldest blocks out of a capped GPU prefix cache; they are generated with
+        one token and never compared to a reference."""
+        return self.prefix(f"{self.tag}x{index}", 0, 80) + self.tail
+
     def all(self) -> dict[str, str]:
         return {"tc01": self.tc01}
 
@@ -77,6 +85,7 @@ class Context:
         index_wait: float,
         telemetry_timeout: float,
         hit_block_tokens: int = BLOCK_SIZE,
+        tc01_evict_filler: int = 0,
     ) -> None:
         self.stack = stack
         self.client = client
@@ -84,6 +93,9 @@ class Context:
         self.references = references
         self.index_wait = index_wait
         self.telemetry_timeout = telemetry_timeout
+        # TC-01: filler prompts sent to worker 0 to evict its GPU prefix cache
+        # before the read-back request; 0 skips that step.
+        self.tc01_evict_filler = tc01_evict_filler
         # Tokens per prefix-cache hit block. 64 (vLLM --block-size) for dense
         # models; hybrid models (Qwen3.5) raise the attention block to 576 so
         # cached_tokens is a multiple of that.
@@ -248,9 +260,15 @@ def tc01(ctx: Context) -> CaseResult:
     ctx.check_cold(result, cold)
     ctx.local_commit_checks(result, 0, cold.started_at, "tc01 store->commit")
     time.sleep(ctx.index_wait)
+    # Warm path: the same prompt again on worker 0. This checks that the output
+    # stays equal to the reference when a prefix hit is in play and that KVCR
+    # reports no failure; the hit itself normally comes from vLLM's GPU prefix
+    # cache, so local_deliver is recorded here and asserted in the read-back
+    # step below.
     reuse = ctx.request("tc01-reuse-w0", prompt, 0)
     result.evidence += [reuse.request_file, reuse.response_file]
-    if ctx.require_ok(result, reuse, 0):
+    reuse_ok = ctx.require_ok(result, reuse, 0)
+    if reuse_ok:
         ctx.compare(result, reuse, "tc01")
         ctx.check_hit(result, reuse)
         window = ctx.settle(0, reuse.started_at)
@@ -263,8 +281,78 @@ def tc01(ctx: Context) -> CaseResult:
         result.measurements["reuse_kvcr_local_deliver_blocks"] = window.blocks(
             LOCAL_DELIVER
         )
+    if reuse_ok and ctx.tc01_evict_filler > 0:
+        tc01_read_back(ctx, result, prompt)
     result.finish()
     return result
+
+
+def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
+    """Evict worker 0's GPU prefix cache, then request the TC-01 prompt again.
+
+    With the GPU cache gone, vLLM's lookup misses and the KVCR connector has
+    to deliver the committed blocks from its DRAM pool (local_deliver). This is
+    the same-worker read path; the warm request above cannot show it because
+    the GPU prefix cache answers first. The filler count comes from
+    --tc01-evict-filler and must exceed the GPU cache (see
+    --num-gpu-blocks-override) while staying below the KVCR pool, or the pool
+    evicts the TC-01 blocks too.
+    """
+    fillers = [
+        (f"filler_{i}", ctx.prompts.filler(i)) for i in range(ctx.tc01_evict_filler)
+    ]
+    evict_start = utc_now()
+    pin = ctx.stack.pin(0)
+
+    def one(item: tuple[str, str]) -> Response:
+        name, text = item
+        return ctx.client.completion(f"tc01-evict-{name}", text, max_tokens=1, **pin)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(one, fillers))
+    prompt_tokens = sum(
+        ((r.body or {}).get("usage") or {}).get("prompt_tokens") or 0 for r in responses
+    )
+    result.check(
+        "tc01 evict: every filler request succeeded on worker 0",
+        all(r.ok for r in responses),
+        f"{sum(r.ok for r in responses)} of {len(responses)} ok, "
+        f"{prompt_tokens} prompt tokens",
+    )
+    # The fillers commit their own blocks; wait for that sample so the
+    # read-back window below is not confused with it.
+    ctx.wait_window(0, evict_start, lambda w: w.blocks(LOCAL_FILL) > 0)
+    time.sleep(ctx.index_wait)
+    again = ctx.request("tc01-dram-w0", prompt, 0)
+    result.evidence += [again.request_file, again.response_file]
+    if not ctx.require_ok(result, again, 0):
+        return
+    ctx.compare(result, again, "tc01")
+    hit_blocks = ctx.check_hit(result, again)
+    window = ctx.wait_window(
+        0,
+        again.started_at,
+        lambda w: w.blocks(LOCAL_DELIVER) >= hit_blocks and hit_blocks > 0,
+    )
+    delivered = window.blocks(LOCAL_DELIVER)
+    result.check(
+        "tc01-dram-w0: hit read back from the KVCR pool (local_deliver == hit blocks)",
+        delivered == hit_blocks and hit_blocks > 0,
+        f"local_deliver blocks={delivered}, hit blocks={hit_blocks}, "
+        f"local_deliver bytes={window.bytes(LOCAL_DELIVER)}, "
+        f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}, "
+        f"host load bytes={window.get('vllm:kv_offload_load_bytes')}",
+    )
+    result.check(
+        "tc01-dram-w0: no positive KVCR failed/partial metrics",
+        not window.peer_failures,
+        str(window.peer_failures),
+    )
+    result.measurements["dram_window"] = window.totals
+    result.measurements["dram_eviction"] = {
+        "filler_prompts": len(fillers),
+        "filler_prompt_tokens": prompt_tokens,
+    }
 
 
 CASES = {"TC-01": tc01}
