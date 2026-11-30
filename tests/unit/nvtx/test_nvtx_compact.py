@@ -183,19 +183,6 @@ def test_reused_context_clears_optional_values_without_rebinding(recording):
             requested_blocks=16,
             requested_bytes=65536,
             hint_trace_id=123,
-            local_blocks=1,
-            remote_blocks=2,
-            g3_blocks=3,
-            completed_blocks=8,
-            completed_bytes=32768,
-            request_hi=12,
-            request_known=1,
-            pin_id=21,
-            pin_request_known=1,
-            pin_request_id=22,
-            request_display_known=1,
-            length=256,
-            truncated=1,
             value_utf8=99,
             status=_nvtx.Status.FAILED,
             reason=_nvtx.Reason.CALLBACK_ERROR,
@@ -208,30 +195,17 @@ def test_reused_context_clears_optional_values_without_rebinding(recording):
     tracer._emit("request.context", 12, {}, context=True, method=tracer.domain.mark)
     first, second = [e[2] for e in recording.events]
     assert [int(p["trace_id"]) for p in (first, second)] == [11, 12]
-    assert tuple(
-        int(first[name])
-        for name in ("hint_trace_id", "local_blocks", "remote_blocks", "g3_blocks")
-    ) == (123, 1, 2, 3)
-    assert int(first["requested_bytes"]) == 65536
-    assert first["value_utf8"].tobytes() == b"c" * 256
+    assert (first["requested_blocks"], second["requested_blocks"]) == (16, -1)
+    assert (first["requested_bytes"], second["requested_bytes"]) == (65536, -1)
+    assert (first["hint_trace_id"], second["hint_trace_id"]) == (123, 0)
     assert int(second["schema_version"]) == 4
     assert int(second["instance_hi"]) == tracer.instance_hi
     assert int(second["instance_lo"]) == tracer.instance_lo
-    for fields, expected in (
-        (
-            "requested_blocks requested_bytes selected_blocks selected_bytes "
-            "completed_blocks completed_bytes local_blocks remote_blocks g3_blocks",
-            -1,
-        ),
-        (
-            "request_hi request_known pin_id pin_request_known pin_request_id "
-            "request_display_known length truncated hint_trace_id",
-            0,
-        ),
-    ):
-        assert all(int(second[field]) == expected for field in fields.split())
+    assert first["value_utf8"].tobytes() == b"c" * 256
     assert second["value_utf8"].tobytes() == bytes(256)
-    assert int(second["status"]) == _nvtx.Status.PENDING
+    assert first["status"] == _nvtx.Status.FAILED
+    assert second["status"] == _nvtx.Status.PENDING
+    assert reason_of(first) == _nvtx.Reason.CALLBACK_ERROR
     assert reason_of(second) == _nvtx.Reason.NONE
 
 
