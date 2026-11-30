@@ -7,6 +7,7 @@ import os
 import resource
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -861,23 +862,38 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     assert exc_info.value is expected
 
 
-def test_loop_failure_is_reported_to_main() -> None:
+def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
     expected = RuntimeError("loop failed")
-    stepped = threading.Event()
+    wake_write_started = threading.Event()
 
     def poll(
         _progress: _KVCRProgress,
         items: list[object],
     ) -> tuple[dict[object, object], bool]:
         if items:
-            stepped.set()
+            assert wake_write_started.wait(5)
             raise expected
         return {}, False
 
     progress = _KVCRProgress(lambda _: None, poll, lambda: [], lambda: None)
     progress.start()
-    progress.submit(object())
-    assert stepped.wait(timeout=1)
+    reader_ref, writer_ref = map(weakref.ref, progress._wake_pipe[:2])
+    writer_fd = progress._wake_pipe[2]
+    write = os.write
+
+    def write_after_exit(fd, data):
+        if fd == writer_fd:
+            # The worker consumes the queued item and exits before this wake write.
+            wake_write_started.set()
+            progress._thread.join(5)
+            assert not progress._thread.is_alive()
+        return write(fd, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", write_after_exit)
+        progress.submit(object())
+    assert wake_write_started.is_set()
+    assert reader_ref() is None and writer_ref() is None
 
     with pytest.raises(RuntimeError, match="loop failed") as exc_info:
         progress.close()
