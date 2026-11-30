@@ -75,6 +75,67 @@ TRANSFER_BLOCKS_METRIC = "kvcr_transfer_blocks"
 UNSERVED_BLOCKS_METRIC = "kvcr_unserved_blocks"
 STATE_METRIC = "kvcr_state"
 
+# Metric name -> label names. Frameworks register the external set by name and
+# label count; an unregistered name or label count fails their metrics logger.
+# Add new metrics as internal, and move one to external only once frameworks
+# register it.
+EXTERNAL_METRICS: Mapping[str, tuple[str, ...]] = {
+    DURATION_METRIC: ("scope", "result"),
+    TRANSFER_BYTES_METRIC: ("operation",),
+    TRANSFER_BLOCKS_METRIC: ("operation",),
+    STATE_METRIC: ("resource",),
+}
+INTERNAL_METRICS: Mapping[str, tuple[str, ...]] = {
+    UNSERVED_BLOCKS_METRIC: ("scope", "reason"),
+}
+_unclassified = {
+    value
+    for name, value in tuple(globals().items())
+    if name.endswith("_METRIC") and isinstance(value, str)
+} ^ (EXTERNAL_METRICS.keys() | INTERNAL_METRICS.keys())
+if _unclassified or EXTERNAL_METRICS.keys() & INTERNAL_METRICS.keys():
+    raise ImportError(
+        "every *_METRIC must be in exactly one of EXTERNAL_METRICS and "
+        f"INTERNAL_METRICS: {sorted(_unclassified)}"
+    )
+
+
+class _FrameworkStats:
+    """Forward external metrics to the framework's stats; drop internal ones."""
+
+    def __init__(self, raw: TelemetryStats) -> None:
+        self.raw = raw
+
+    def _forwards(self, name: str, labelvalues: tuple[str, ...]) -> bool:
+        labelnames = EXTERNAL_METRICS.get(name)
+        internal = labelnames is None
+        if internal:
+            labelnames = INTERNAL_METRICS.get(name)
+        if labelnames is None:
+            raise ValueError(f"unknown KVCR metric {name!r}")
+        if len(labelvalues) != len(labelnames):
+            raise ValueError(f"{name} takes labels {labelnames}, got {labelvalues}")
+        return not internal
+
+    def increase_counter(
+        self, name: str, value: int | float, labelvalues: tuple[str, ...] = ()
+    ) -> None:
+        if self._forwards(name, labelvalues):
+            self.raw.increase_counter(name, value, labelvalues)
+
+    def set_gauge(
+        self, name: str, value: int | float, labelvalues: tuple[str, ...] = ()
+    ) -> None:
+        if self._forwards(name, labelvalues):
+            self.raw.set_gauge(name, value, labelvalues)
+
+    def observe_histogram(
+        self, name: str, value: int | float, labelvalues: tuple[str, ...] = ()
+    ) -> None:
+        if self._forwards(name, labelvalues):
+            self.raw.observe_histogram(name, value, labelvalues)
+
+
 _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
@@ -280,7 +341,7 @@ class _KVCRCore:
         self._clock: _Clock = time.monotonic
         stats_factory = self._stats_factory if self.config.enable_telemetry else None
         telemetry_enabled = stats_factory is not None
-        self._stats = stats_factory() if stats_factory is not None else None
+        self._stats = _FrameworkStats(stats_factory()) if stats_factory else None
         self._timer: _Timer = time.monotonic if telemetry_enabled else _noop_timer
         self._record_duration: _RecordDuration = (
             self._record_duration_enabled
@@ -952,8 +1013,9 @@ class _KVCRCore:
                 resources.update(self._g3.telemetry_state())
         for resource, value in resources.items():
             stats.set_gauge(STATE_METRIC, value, (resource,))
-        self._stats = self._stats_factory() if self._stats_factory else None
-        return stats
+        factory = self._stats_factory
+        self._stats = _FrameworkStats(factory()) if factory else None
+        return stats.raw
 
     def close(self) -> None:
         if self._closed:

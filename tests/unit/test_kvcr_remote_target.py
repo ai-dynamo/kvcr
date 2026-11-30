@@ -51,6 +51,7 @@ from kvcr.backends.remote_ops import (
     _WriteProbeAck,
 )
 from kvcr.config import KVCRConfig, LocalDramOptions, RemoteFWDramOptions
+from kvcr.runtime.core import EXTERNAL_METRICS
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -746,7 +747,15 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
     assert local.raw == primary.raw
 
 
-def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted():
+@pytest.fixture
+def forward_unserved(monkeypatch):
+    """Forward the internal unserved metric so tests can read it."""
+    monkeypatch.setitem(EXTERNAL_METRICS, UNSERVED_BLOCKS_METRIC, ("scope", "reason"))
+
+
+def test_remote_fetch_reports_a_nonterminal_source_cancellation_as_aborted(
+    forward_unserved,
+):
     now, errors = 0.0, []
     local = ctypes.create_string_buffer(16)
     agent, control = FakeNixlAgent(), FakeBytesControl()
@@ -806,7 +815,7 @@ def test_merged_notifications_keep_the_first_failure_reason(failure_first):
     assert event["reason"] == "deadline"
 
 
-def test_kvcr_deliver_propagates_source_pin_miss():
+def test_kvcr_deliver_propagates_source_pin_miss(forward_unserved):
     target_agent = FakeNixlAgent(metadata=b"target-md")
     source_agent = FakeNixlAgent(metadata=b"source-md")
     target_control = FakeBytesControl("tcp://target:1")
