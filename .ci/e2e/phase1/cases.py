@@ -1045,9 +1045,25 @@ def tc04(ctx: Context) -> CaseResult:
     if ctx.require_ok(result, again, 0):
         ctx.compare(result, again, "tc04")
         # The preserved prefix must be served from the reclaimed pool, not
-        # recomputed: a positive, block-aligned hit with no KVCR failures.
-        ctx.check_hit(result, again)
-        window = ctx.settle(0, again.started_at)
+        # recomputed: a positive, block-aligned hit, the blocks read back
+        # through KVCR (local_deliver) and no KVCR failures. The replacement is
+        # a fresh process with empty GPU and host tiers, so nothing else can
+        # answer this hit.
+        hit_blocks = ctx.check_hit(result, again)
+        window = ctx.wait_window(
+            0,
+            again.started_at,
+            lambda w: w.blocks(LOCAL_DELIVER) >= hit_blocks and hit_blocks > 0,
+        )
+        delivered = window.blocks(LOCAL_DELIVER)
+        result.check(
+            "tc04-preserved-w0-replacement: preserved blocks read back from the "
+            "reclaimed pool (local_deliver == hit blocks)",
+            delivered == hit_blocks and hit_blocks > 0,
+            f"local_deliver blocks={delivered}, hit blocks={hit_blocks}, "
+            f"local_deliver bytes={window.bytes(LOCAL_DELIVER)}, "
+            f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}",
+        )
         result.check(
             "tc04-preserved-w0-replacement: no positive KVCR failed/partial metrics",
             not window.peer_failures,
