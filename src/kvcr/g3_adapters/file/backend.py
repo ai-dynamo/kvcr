@@ -381,6 +381,9 @@ class _G3:
         self._active.clear()
         self._close_files()
 
+    def local_contains(self, key: BlockKey) -> bool | None:
+        return self.is_ready(key)
+
     def is_ready(self, key: BlockKey, layout: tuple[str, ...] | None = None) -> bool:
         record = self._kvcr._block_record_map.get(key)
         return (

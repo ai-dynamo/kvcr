@@ -82,7 +82,7 @@ def test_nixlmosaic_options_have_bounded_defaults() -> None:
 
 
 @pytest.mark.parametrize("guarded", [False, True])
-@pytest.mark.parametrize("dependency", ["missing", "broken"])
+@pytest.mark.parametrize("dependency", ["missing", "broken", "old"])
 def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch, guarded, dependency
 ) -> None:
@@ -107,6 +107,8 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
         (RuntimeError, "optional nixlmosaic dependency")
         if dependency == "missing"
         else (RuntimeError, "dependency failed to import")
+        if dependency == "broken"
+        else (RuntimeError, "Agent.local_contains")
     )
     with pytest.raises(error, match=message):
         KVCR(

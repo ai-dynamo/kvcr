@@ -36,6 +36,7 @@ class AgentDouble:
         self.next_handle = 1
         self.closed = False
         self.lifecycle = []
+        self.local_keys = set()
         self.register_calls = 0
 
     def info(self):
@@ -55,6 +56,9 @@ class AgentDouble:
         assert isinstance(regions, list)
         self.lifecycle.append("register")
         self.registrations.extend(regions)
+
+    def local_contains(self, namespace, key):
+        return (namespace, key) in self.local_keys
 
     def batch_exists(self, objects):
         handle = self.next_handle
@@ -139,6 +143,7 @@ def backend(monkeypatch, config=None, regions=None):
         created.append(agent)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -159,7 +164,6 @@ def backend(monkeypatch, config=None, regions=None):
     core._publish_inventory = lambda *args, **kwargs: True
     result = mosaic._create_backend(core, config or options(), 4096)
     result.initialize_progress(None)
-    result.pump_startup()
     return result, created[0]
 
 
@@ -214,14 +218,13 @@ def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
         assert first.owner != second.owner
         assert first.endpoint == {"transfer": agent.info()["transfer"]}
         assert "metadata_provider" not in agent.config
-        assert agent.config["replay_existing_keys"] is True
+        assert "replay_existing_keys" not in agent.config
         assert agent.config["migration_policy"] == {"type": None}
         assert agent.config["placement_policy"] == {"type": "ALWAYS_LOCAL"}
         assert agent.registrations == [(8192, 640, 0, 3), staging_region(first)]
-        assert agent.released == [1]
+        assert agent.released == []
         assert not first._handles
-        first.pump_startup()
-        assert first._startup_reconciled
+        assert first._initialized
     finally:
         first.close_progress()
         second.close_progress()
@@ -276,8 +279,6 @@ def test_callback_overflow_is_bounded(monkeypatch):
         assert adapter._handoff.incomplete.is_set()
         adapter.poll_main(())
         assert not adapter._observations
-        with pytest.raises(RuntimeError, match="incomplete"):
-            adapter.pump_startup()
     finally:
         adapter.close_progress()
 
@@ -492,6 +493,7 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
             )
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -528,6 +530,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
         created.append(agent)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -545,7 +548,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
             ),
         )
     try:
-        assert runner._core._g3._startup_reconciled
+        assert runner._core._g3._initialized
         assert runner.query([BlockKey(b""), BlockKey(b"x" * 129)]) == [
             (QueryStatus.MISS, None),
             (QueryStatus.MISS, None),
@@ -554,77 +557,6 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
     finally:
         runner.close()
     assert len(created) == 1 and created[0].closed
-
-
-def test_startup_replay_larger_than_queue_drains_during_registration(monkeypatch):
-    from _kvcr_test_utils import FakeNixlAgent, FakePrimaryPinning, _use_nixl_agent
-
-    from kvcr import KVCR, KVCRBindings
-    from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-
-    begin = threading.Event()
-    replay_done = threading.Event()
-    created = []
-    threads = []
-
-    def create(config):
-        agent = AgentDouble(config)
-        created.append(agent)
-        register = agent.register_memory
-
-        def replay():
-            assert begin.wait(1)
-            for index in range(20):
-                config["key_change_callback"](
-                    [
-                        {
-                            "kind": "STORED",
-                            "namespace": "model.layout.hex-v1",
-                            "key": f"{index:04x}".encode(),
-                            "owner": config["name"],
-                            "numa_node": 3,
-                            "sequence": index + 1,
-                        }
-                    ]
-                )
-            replay_done.set()
-
-        def registration(*args, **kwargs):
-            register(*args, **kwargs)
-            begin.set()
-            assert replay_done.wait(1), "startup callback pump deadlocked"
-
-        agent.register_memory = registration
-        worker = threading.Thread(target=replay)
-        worker.start()
-        threads.append(worker)
-        return agent
-
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
-    allocation = ctypes.create_string_buffer(4096)
-    pinning = FakePrimaryPinning()
-    with _use_nixl_agent(FakeNixlAgent()):
-        runner = KVCR(
-            KVCRConfig("target", [("", 4096)], nixl_listen_port=1),
-            KVCRBindings(
-                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
-            ),
-            KVCRBackendConfigs(
-                local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlmosaic_g3=options(callback_queue_capacity=2),
-            ),
-        )
-    try:
-        assert len(runner._core._g3._observations) == 20
-        assert runner._core._g3._startup_reconciled
-        assert not runner._core._g3._handoff.incomplete.is_set()
-    finally:
-        runner.close()
-        for worker in threads:
-            worker.join(timeout=1)
-            assert not worker.is_alive()
 
 
 def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
@@ -643,6 +575,7 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
         created.append(agent)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -683,34 +616,6 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
     _NONQUIESCENT_STARTUP_RESOURCES.pop()
 
 
-def test_startup_result_failure_releases_handle_then_closes(monkeypatch):
-    created = []
-
-    def create(config):
-        agent = AgentDouble(config)
-        created.append(agent)
-
-        def fail_result(handle):
-            raise RuntimeError("result conversion failed")
-
-        agent.get_results = fail_result
-        return agent
-
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
-    core = SimpleNamespace(
-        config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
-    )
-    adapter = mosaic._create_backend(core, options(), 4096)
-    with pytest.raises(RuntimeError, match="startup/registration"):
-        adapter.initialize_progress(None)
-    assert created[0].released == [1]
-    assert not adapter._handles
-    adapter.close_progress()
-    assert adapter.is_quiescent() and created[0].closed
-
-
 def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     calls = []
     owner = threading.get_ident()
@@ -737,6 +642,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
             setattr(agent, name, record)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -753,7 +659,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     from _kvcr_test_utils import FakeNixlAgent
 
     progress._nixl_agent = FakeNixlAgent()
-    progress.start(startup_pump=adapter.pump_startup)
+    progress.start()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
     operation = mosaic._NativeBatchOp(
         ("native", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
@@ -780,28 +686,7 @@ def test_agent_initialization_occurs_once_per_lifetime(monkeypatch, closed):
     try:
         with pytest.raises(RuntimeError, match="initialized twice"):
             adapter.initialize_progress(None)
-        assert agent.next_handle == 2  # Only the first replay marker was admitted.
-    finally:
-        adapter.close_progress()
-
-
-def test_native_admission_waits_for_owner_startup_reconciliation(monkeypatch):
-    adapter, agent = backend(monkeypatch)
-    adapter._startup_reconciled = False
-    operation = mosaic._NativeBatchOp(
-        ("startup-gated", 1),
-        frozenset(),
-        adapter,
-        "exists",
-        ({"key": b"01"},),
-        time.monotonic() + 10,
-    )
-    try:
-        assert operation.progress(None, None) == (False, False)
-        assert agent.next_handle == 2
-        adapter.pump_startup()
-        assert not operation.progress(None, None)[0]
-        assert operation.progress(None, None)[0]
+        assert agent.next_handle == 1  # Startup submits no marker.
     finally:
         adapter.close_progress()
 
@@ -819,7 +704,7 @@ def test_native_work_cannot_start_after_close_begins(monkeypatch):
     adapter.close_progress()
     # The owning progress scheduler normally closes unadmitted operations first.
     assert operation.close(None)
-    assert agent.next_handle == 2
+    assert agent.next_handle == 1
 
 
 @pytest.mark.parametrize("node", [None, 4])
@@ -849,7 +734,7 @@ def test_bulk_host_registration_preserves_extents_numa_and_deduplicates(
     adapter.close_progress()
     adapter.close_progress()
     assert agent.lifecycle.count("close") == 1
-    assert agent.lifecycle == ["register", "release", "close"]
+    assert agent.lifecycle == ["register", "close"]
     assert adapter.is_quiescent()
 
 
@@ -862,7 +747,7 @@ def test_empty_host_set_registers_and_closes_once(monkeypatch):
     adapter.close_progress()
     assert agent.lifecycle.count("close") == 1
     assert not adapter._registration_pending
-    assert agent.lifecycle == ["register", "release", "close"]
+    assert agent.lifecycle == ["register", "close"]
 
 
 def test_failed_close_retains_registrations_staging_and_storage_until_retry(
@@ -889,7 +774,7 @@ def test_failed_close_retains_registrations_staging_and_storage_until_retry(
     assert not adapter._registrations and not agent.registrations
     assert not adapter._storage_ownership.active
     assert adapter.is_quiescent()
-    assert agent.lifecycle == ["register", "release", "close", "close"]
+    assert agent.lifecycle == ["register", "close", "close"]
     adapter.close_main()
     assert adapter._staging._mapping is None
 
@@ -913,6 +798,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
         agent.fail_close = cleanup_fails
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -971,7 +857,7 @@ def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
     agent.pending = False
     assert operation.progress(None, None)[0]
     adapter.close_progress()
-    assert agent.lifecycle == ["register", "release", "release", "close"]
+    assert agent.lifecycle == ["register", "release", "close"]
     assert adapter.is_quiescent()
 
 

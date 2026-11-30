@@ -185,7 +185,7 @@ def test_waiting_request_keeps_original_deadline(staged):
         assert op.progress(copy, None)[0]
         adapter.poll_main([op])
     assert adapter._staging.leased == len(agent.handles) == 2
-    assert len(agent.submitted) == 3  # Replay plus two accepted reads.
+    assert len(agent.submitted) == 2  # Two accepted reads.
     agent.pending = False
     for op in operations[:2]:
         advance(op, copy)
@@ -302,7 +302,7 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
     adapter._kvcr._progress = progress
     if prepare:
         progress.prepare()
-    progress.start(startup_pump=adapter.pump_startup)
+    progress.start()
     assert len(progress._memory_registrations) == 1
     assert adapter.agent.register_calls == 1
     assert progress._memory_regions == ({}, {})
@@ -336,7 +336,7 @@ def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
     )
     progress._nixl_agent = native
     adapter._kvcr._progress = progress
-    progress.start(startup_pump=adapter.pump_startup)
+    progress.start()
     with pytest.raises(RuntimeError, match="registrations did not close"):
         progress.close()
     assert adapter.is_quiescent()
@@ -372,6 +372,7 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
         created.append(native)
         return native
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -394,7 +395,7 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
     progress._nixl_agent = common
     adapter._kvcr._progress = progress
     with pytest.raises(RuntimeError, match="startup/registration failed"):
-        progress.start(startup_pump=adapter.pump_startup)
+        progress.start()
     with pytest.raises(RuntimeError):
         progress.close()
     assert not (adapter.is_quiescent() and progress.is_quiescent())

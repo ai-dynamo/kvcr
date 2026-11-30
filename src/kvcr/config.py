@@ -65,7 +65,7 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
 class NixlMosaicG3Options(msgspec.Struct, frozen=True, kw_only=True):
     """Opt into the optional NIXL Mosaic G3 adapter.
 
-    Agent options follow NIXL Mosaic's AgentConfig; KVCR owns callbacks, replay,
+    Agent options follow NIXL Mosaic's AgentConfig; KVCR owns callbacks,
     metadata mode, local placement and disabled migration. The namespace must
     identify the model/layout and end in .hex-v1. Raw keys of 1-128 bytes are
     eligible for this backend; other keys remain valid for ordinary G2 use.

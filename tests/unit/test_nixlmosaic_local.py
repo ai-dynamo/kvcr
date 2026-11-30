@@ -67,6 +67,11 @@ def publish(adapter, key=b"\x00\xff", kind="STORED", sequence=None):
         kind=kind,
         sequence=sequence or adapter._sequence + 1,
     )
+    identity = (value["namespace"], value["key"])
+    if kind == "STORED":
+        adapter.agent.local_keys.add(identity)
+    else:
+        adapter.agent.local_keys.discard(identity)
     adapter._handoff([value])
     adapter.poll_main(())
 
@@ -96,7 +101,7 @@ def test_store_completion_and_callback_order(local_backend, callback_first):
     adapter, agent, core, submitted = local_backend
     key = BlockKey(b"\x00\xff")
     record = core._block_record(key)
-    record.local_dram = object()
+    record.local_dram = SimpleNamespace(state=None)
     decision = (PlacementAction.MOVE_TO, CacheTier.G3)
     assert adapter.resolve_eviction(
         core._block_meta(key, record, 4096), CacheTier.LOCAL_G2, decision, 10
@@ -111,12 +116,160 @@ def test_store_completion_and_callback_order(local_backend, callback_first):
     agent.pending = False
     finish(op)
     adapter.poll_main([op])
-    core._local_dram.retire_sources.assert_called_once_with(op.keys)
-    core._release_local_dram_sources.assert_called_once_with(op.op_id)
     if not callback_first:
         assert not adapter.is_ready(key)
+        core._local_dram.retire_sources.assert_not_called()
+        core._release_local_dram_sources.assert_not_called()
+        assert core._outstanding_operations == 1
+
+        def check_metadata_order(*args, **kwargs):
+            # A consumer can drain inventory after each poll. Publish the G3
+            # store before G2 drops its last metadata reference.
+            core._local_dram.retire_sources.assert_not_called()
+
+        core._publish_inventory.side_effect = check_metadata_order
         publish(adapter, key)
+
+    if callback_first:
+        core._local_dram.retire_sources.assert_not_called()
+        core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+    else:
+        core._local_dram.retire_sources.assert_called_once_with(op.keys)
+    core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert adapter.is_ready(key) is not callback_first
+    assert core._outstanding_operations == 0
+
+
+@pytest.mark.parametrize("disposition", ["callback_gap", "close"])
+def test_unobserved_spill_releases_claim_without_removing_g2(
+    local_backend, disposition
+):
+    adapter, _, core, submitted = local_backend
+    key = BlockKey(b"pending")
+    record = core._block_record(key)
+    record.local_dram = SimpleNamespace(state=None)
+    assert adapter.resolve_eviction(
+        core._block_meta(key, record, 4096),
+        CacheTier.LOCAL_G2,
+        (PlacementAction.MOVE_TO, CacheTier.G3),
+        10,
+    )[1]
+    op = submitted[0]
+    finish(op)
+    adapter.poll_main([op])
+    core._release_local_dram_sources.assert_not_called()
+
+    if disposition == "close":
+        adapter.close_progress()
+        adapter.close_main()
+    else:
+        publish(adapter, key, sequence=3)
+        publish(adapter, key)
+
+    assert not adapter.is_ready(key)
+    core._publish_inventory.assert_not_called()
+    core._policy.decide_recovery.assert_not_called()
+    core._local_dram.retire_sources.assert_not_called()
+    core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+    core._release_local_dram_sources.assert_called_once_with(op.op_id)
+    assert core._outstanding_operations == 0
+
+
+@pytest.mark.parametrize("expired_on_first_poll", [False, True])
+def test_spill_observation_timeout_preserves_other_inventory_and_late_callback(
+    local_backend, expired_on_first_poll
+):
+    adapter, _, core, submitted = local_backend
+    resident = BlockKey(b"resident")
+    publish(adapter, resident)
+    key = BlockKey(b"pending")
+    record = core._block_record(key)
+    source = SimpleNamespace(state=None)
+    record.local_dram = source
+    decision = (PlacementAction.MOVE_TO, CacheTier.G3)
+    assert adapter.resolve_eviction(
+        core._block_meta(key, record, 4096), CacheTier.LOCAL_G2, decision, 10
+    )[1]
+
+    op = submitted[0]
+    finish(op)
+    if expired_on_first_poll:
+        op.clock = lambda: op.deadline
+        adapter.poll_main([op])
+    else:
+        adapter.poll_main([op])
+        core._release_local_dram_sources.assert_not_called()
+        op.clock = lambda: op.deadline
+        adapter.poll_main(())
+
+    assert adapter.is_ready(resident)
+    assert not adapter.is_ready(key)
+    assert record.local_dram is source
+    assert not adapter._handoff.incomplete.is_set()
+    core._publish_inventory.assert_called_once_with(
+        (resident,), CacheTier.G3, removed=False
+    )
+    core._policy.decide_recovery.assert_not_called()
+    core._local_dram.retire_sources.assert_not_called()
+    core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+    core._release_local_dram_sources.assert_called_once_with(op.op_id)
+    assert core._outstanding_operations == 0
+
+    next_key = BlockKey(b"next")
+    next_record = core._block_record(next_key)
+    next_record.local_dram = SimpleNamespace(state=None)
+    assert adapter.resolve_eviction(
+        core._block_meta(next_key, next_record, 4096),
+        CacheTier.LOCAL_G2,
+        decision,
+        10,
+    )[1]
+    next_op = submitted[1]
+    finish(next_op)
+    adapter.poll_main([next_op])
+
+    publish(adapter, key)
+    assert adapter.is_ready(key)
+    assert adapter.is_ready(resident)
+    assert record.local_dram is source
+    core._publish_inventory.assert_called_with((key,), CacheTier.G3, removed=False)
+    core._local_dram.retire_sources.assert_not_called()
+    core._release_local_dram_sources.assert_called_once_with(op.op_id)
+
+    publish(adapter, next_key)
+    assert adapter.is_ready(next_key)
+    core._local_dram.retire_sources.assert_called_once_with(next_op.keys)
+    assert core._outstanding_operations == 0
+
+
+def test_failed_spill_applies_recovery_without_waiting_for_callback(local_backend):
+    adapter, agent, core, submitted = local_backend
+    key = BlockKey(b"failed")
+    record = core._block_record(key)
+    record.local_dram = SimpleNamespace(state=None)
+    assert adapter.resolve_eviction(
+        core._block_meta(key, record, 4096),
+        CacheTier.LOCAL_G2,
+        (PlacementAction.MOVE_TO, CacheTier.G3),
+        10,
+    )[1]
+    op = submitted[0]
+    get_results = agent.get_results
+
+    def failed_result(handle):
+        result = get_results(handle)
+        result["objects"][0][1]["status"] = "ERROR"
+        return result
+
+    agent.get_results = failed_result
+    finish(op)
+    adapter.poll_main([op])
+
+    assert not adapter.is_ready(key)
+    core._publish_inventory.assert_not_called()
+    core._policy.decide_recovery.assert_called_once()
+    core._local_dram.retire_sources.assert_called_once_with(op.keys)
+    core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert core._outstanding_operations == 0
 
 
@@ -188,7 +341,7 @@ def test_gap_withdraws_only_g3_and_stops_unsubmitted_store(local_backend, accept
     key = BlockKey(b"\x00\xff")
     publish(adapter, key)
     record = core._block_record_map[key]
-    record.local_dram = object()
+    record.local_dram = SimpleNamespace(state=None)
     adapter._start_transfer("store", key, {key: _TransferRef("target", 0)}, 10)
     op = submitted[0]
     if accepted:
@@ -302,7 +455,7 @@ def test_submission_failure_recovers_placement_and_releases_claim(local_backend)
     adapter, _, core, submitted = local_backend
     key = BlockKey(b"x")
     record = core._block_record(key)
-    record.local_dram = object()
+    record.local_dram = SimpleNamespace(state=None)
     core._progress.submit = Mock(side_effect=RuntimeError("queue full"))
     decision, pending = adapter.resolve_eviction(
         core._block_meta(key, record, 4096),
@@ -315,3 +468,149 @@ def test_submission_failure_recovers_placement_and_releases_claim(local_backend)
     core._local_dram.retire_sources.assert_called_once_with((key,))
     core._release_local_dram_sources.assert_called_once_with(("g3_store", key))
     assert not adapter._active and core._outstanding_operations == 0
+
+
+def test_native_lookup_is_independent_of_observations_and_transient_retry(
+    local_backend,
+):
+    from kvcr.types import QueryStatus
+
+    adapter, agent, core, _ = local_backend
+    key, absent = BlockKey(b"ssd"), BlockKey(b"absent")
+    agent.local_keys.add((adapter._config.namespace, b"737364"))
+    core._g3 = adapter
+    core._remote_delivery_keys = {}
+    core._query_diagnostics = None
+    assert key not in adapter._observations
+    assert _KVCRCore.query(core, [key, absent]) == [
+        (QueryStatus.FETCHABLE, CacheTier.G3),
+        (QueryStatus.MISS, None),
+    ]
+    agent.local_contains = lambda namespace, encoded: None
+    assert _KVCRCore.query(core, [key]) == [(QueryStatus.FETCHING, CacheTier.G3)]
+    assert adapter.local_contains(key) is None
+    agent.local_contains = lambda namespace, encoded: False
+    publish(adapter, key)
+    assert _KVCRCore.query(core, [key]) == [(QueryStatus.MISS, None)]
+
+
+@pytest.mark.parametrize("advertised", [False, True])
+def test_spill_rechecks_native_membership_for_stale_residency(
+    local_backend, advertised
+):
+    adapter, agent, core, submitted = local_backend
+    key = BlockKey(b"stale")
+    record = core._block_record(key)
+    record.local_dram = SimpleNamespace(state=None)
+    if advertised:
+        publish(adapter, key)
+        agent.local_keys.clear()
+    else:
+        adapter._install_lazy(key)
+    decision = (PlacementAction.MOVE_TO, CacheTier.G3)
+    result = adapter.resolve_eviction(
+        core._block_meta(key, record, 4096), CacheTier.LOCAL_G2, decision, 10
+    )
+    assert result == ((PlacementAction.KEEP, None), True)
+    assert (record.g3 is not None) == advertised
+    assert len(submitted) == 1
+    finish(submitted[0])
+    publish(adapter, key)
+    adapter.poll_main([submitted[0]])
+
+
+def test_pending_store_blocks_drop_until_callback(local_backend):
+    adapter, agent, core, submitted = local_backend
+    key = BlockKey(b"pending-fence")
+    record = core._block_record(key)
+    record.local_dram = SimpleNamespace(state=None)
+    decision = (PlacementAction.MOVE_TO, CacheTier.G3)
+    meta = core._block_meta(key, record, 4096)
+    assert adapter.resolve_eviction(meta, CacheTier.LOCAL_G2, decision, 10)[1]
+    op = submitted[0]
+    agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
+    assert adapter.resolve_eviction(meta, CacheTier.LOCAL_G2, decision, 10) == (
+        (PlacementAction.KEEP, None),
+        False,
+    )
+    finish(op)
+    op.clock = lambda: op.deadline
+    adapter.poll_main([op])
+    assert adapter.resolve_eviction(meta, CacheTier.LOCAL_G2, decision, 10) == (
+        (PlacementAction.KEEP, None),
+        False,
+    )
+    agent.local_keys.clear()
+    publish(adapter, key, "REMOVED")
+    assert adapter.resolve_eviction(meta, CacheTier.LOCAL_G2, decision, 10) == (
+        (PlacementAction.KEEP, None),
+        False,
+    )
+    publish(adapter, key)
+    assert adapter.resolve_eviction(meta, CacheTier.LOCAL_G2, decision, 10) == (
+        (PlacementAction.DROP, None),
+        False,
+    )
+
+
+@pytest.mark.parametrize("state_name", ["FILLING", "DISCARDING"])
+def test_lazy_removal_during_pending_fill_removes_policy_without_inventory(
+    local_backend, state_name
+):
+    from kvcr.local_dram import _LocalDramState
+
+    adapter, _, core, _ = local_backend
+    core._policy.on_ingest = Mock()
+    core._policy.on_remove = Mock()
+    key = BlockKey(b"lazy-fill")
+    adapter._install_lazy(key)
+    core._block_record(key).local_dram = SimpleNamespace(
+        state=getattr(_LocalDramState, state_name)
+    )
+    publish(adapter, key, "REMOVED")
+    core._policy.on_remove.assert_called_once()
+    assert (
+        CacheTier.LOCAL_G2
+        not in core._policy.on_remove.call_args.args[0].resident_tiers
+    )
+    core._publish_inventory.assert_not_called()
+
+
+@pytest.mark.parametrize("owner", ["local", "remote"])
+def test_successful_read_only_admits_current_local_owner(local_backend, owner):
+    adapter, agent, core, submitted = local_backend
+    key = BlockKey(b"recovered")
+    agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
+    core._on_ingest = Mock()
+    original_results = agent.get_results
+    if owner == "remote":
+
+        def remote_result(handle):
+            result = original_results(handle)
+            for _, entry in result["objects"]:
+                entry["owner"] = "peer"
+            return result
+
+        agent.get_results = remote_result
+    assert adapter.start_deliver(73, {key: _TransferRef("target", 0)}, 10)
+    op = submitted[-1]
+    finish(op)
+    adapter.poll_main([op])
+    assert (key in adapter._lazy_residency) == (owner == "local")
+    assert core._on_ingest.call_count == (owner == "local")
+    core._publish_inventory.assert_not_called()
+
+
+def test_removed_callback_prevents_old_success_resurrection(local_backend):
+    adapter, agent, core, submitted = local_backend
+    key = BlockKey(b"removed-in-flight")
+    agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
+    assert adapter.start_deliver(74, {key: _TransferRef("target", 0)}, 10)
+    op = submitted[-1]
+    finish(op)
+    publish(adapter, key, "REMOVED")
+    # Simulate a newer native copy whose callback has not yet been delivered.
+    agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
+    adapter.poll_main([op])
+    assert key not in adapter._lazy_residency
+    core._publish_inventory.assert_not_called()

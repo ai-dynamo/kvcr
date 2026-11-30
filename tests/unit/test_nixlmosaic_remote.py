@@ -132,7 +132,7 @@ def test_dram_path_runs_first_then_only_terminal_misses_enter_g3(remote):
     adapter, agent, core, backend, submitted, _ = remote
     keys = tuple(BlockKey(bytes([index])) for index in range(3))
     operation = admit(remote, keys)
-    assert len(agent.submitted) == 1  # Only native replay, ordinary DRAM queued.
+    assert len(agent.submitted) == 0  # Ordinary DRAM queued.
     assert not any(isinstance(item, _NativeTransferOp) for item in submitted)
     dram_done(remote, operation, keys[:1])
     assert not core._completion_queue
@@ -306,7 +306,7 @@ def test_query_stays_hint_only_and_source_order_option_is_removed(remote):
     _, agent, _, backend, submitted, _ = remote
     before = len(submitted)
     assert backend.query(BlockKey(b"key"), "req")
-    assert len(agent.submitted) == 1 and len(submitted) == before
+    assert len(agent.submitted) == 0 and len(submitted) == before
     with pytest.raises(TypeError, match="remote_source_order"):
         NixlMosaicG3Options(
             agent_config={}, namespace="x.hex-v1", remote_source_order="g3_then_dram"
@@ -651,3 +651,31 @@ def test_independent_g3_hint_preserves_original_single_source_recovery(remote):
         assert own.failed == original.failed == expected_failed
     backend._fail_request_hint("req")
     assert not core._read_hint("req").failed
+
+
+def test_unobserved_local_and_transient_reads_preserve_peer_routing(remote):
+    adapter, agent, core, _, _, clock = remote
+    local, transient = BlockKey(b"unobserved"), BlockKey(b"transient")
+    adapter._peers.current.clear()
+    adapter._peers.begin("source")
+    agent.local_contains = lambda namespace, key: (
+        True if key == b"756e6f62736572766564" else None
+    )
+    core._joined_completions[7200] = ({local, transient}, {})
+    assert adapter.start_deliver(
+        7200,
+        {local: _TransferRef("target", 0), transient: _TransferRef("target", 1)},
+        10.0,
+        hint=core._read_hint("req"),
+    ) == frozenset((local, transient))
+    local_op = next(op for op in adapter._active.values() if local in op.keys)
+    transient_op = next(op for op in adapter._active.values() if transient in op.keys)
+    assert local not in adapter._observations and local_op.known_local
+    assert not transient_op.known_local
+    assert not transient_op.progress(None, None)[0]
+    native_done(remote, operation=local_op)
+    assert core._joined_completions[7200][1][local].success
+    clock[0] = 10.0
+    native_done(remote, operation=transient_op)
+    assert len(core._completion_queue) == 1
+    assert not core._completion_queue[0][1][transient].success

@@ -207,7 +207,7 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
     assert received.local_dram is hold.local_dram
 
 
-@pytest.mark.parametrize("stage", ["registration", "replay"])
+@pytest.mark.parametrize("stage", ["registration"])
 @pytest.mark.parametrize("cleanup_owner", ["native", "common"])
 def test_guard_hold_survives_failed_startup_until_both_agents_stop(
     monkeypatch, stage, cleanup_owner

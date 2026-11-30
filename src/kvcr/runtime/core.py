@@ -426,12 +426,7 @@ class _KVCRCore:
         )
 
     def start(self) -> None:
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
-
-        if isinstance(self._g3, _NixlMosaicG3):
-            self._progress.start(startup_pump=self._g3.pump_startup)
-        else:
-            self._progress.start()
+        self._progress.start()
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
@@ -463,8 +458,7 @@ class _KVCRCore:
                 raise RecoveryMirrorError(
                     "recovered records need a core that holds none"
                 )
-            # Startup callbacks may already have admitted native-only records.
-            # Retain their authoritative observations while adding recovered G2.
+            # Preserve any already-admitted records while adding recovered G2.
             admitted_before_recovery = {
                 key
                 for key, record in self._block_record_map.items()
@@ -617,13 +611,15 @@ class _KVCRCore:
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
                     if not self._has_complete_local(key):
-                        statuses.append((QueryStatus.MISS, None))
-                        continue
+                        residency = None
             if residency is not None and residency.state is _LocalDramState.READY:
                 statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
             elif residency is not None and residency.state is _LocalDramState.FILLING:
                 statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
-            elif record is not None and record.g3 is not None:
+            elif (
+                self._g3 is not None
+                and (membership := self._g3.local_contains(key)) is True
+            ):
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._query_remote(key, request_id):
@@ -633,6 +629,8 @@ class _KVCRCore:
                         request_id, set()
                     )
                 remote_keys.add(key)
+            elif self._g3 is not None and membership is None:
+                statuses.append((QueryStatus.FETCHING, CacheTier.G3))
             else:
                 statuses.append((QueryStatus.MISS, None))
         if self._query_diagnostics is not None:
@@ -739,8 +737,14 @@ class _KVCRCore:
                         remote_blocks[key] = destination
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
+                    elif self._g3 is not None:
+                        membership = self._g3.local_contains(key)
+                        if membership is True or (
+                            membership is None and not self._query_remote(key, request_id)
+                        ):
+                            g3_blocks[key] = destination
+                        else:
+                            remote_blocks[key] = destination
                     else:
                         remote_blocks[key] = destination
 
@@ -903,16 +907,17 @@ class _KVCRCore:
                     and residency.ready_indices(requested) is not None
                 ):
                     continue
+                membership = (
+                    self._g3.local_contains(key) if self._g3 is not None else False
+                )
                 if named_source is not None:
                     sources[key] = CacheTier.REMOTE_G2
-                elif self._g3 is not None and self._g3.is_ready(key):
-                    if not self._g3.is_ready(key, declaration):
-                        raise ValueError(
-                            "fetch layout must match existing G3 key layout"
-                        )
+                elif membership is True:
                     sources[key] = CacheTier.G3
                 elif request_id is not None and self._query_remote(key, request_id):
                     sources[key] = CacheTier.REMOTE_G2
+                elif membership is None:
+                    sources[key] = CacheTier.G3
             evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
             if hint_fetch is not None:
@@ -1185,7 +1190,7 @@ class _KVCRCore:
                 logger.debug(
                     "KVCR_EVENT query_decision request_id=%s agent=%s keys=%d "
                     "query_ordinal=%d sample_cap=4 sample_scope=request_lru128 "
-                    "local_ready=%d local_filling=%d g3_fetchable=%d "
+                    "local_ready=%d local_filling=%d g3_fetchable=%d g3_retry=%d "
                     "remote_fetchable=%d misses=%d opportunistic=%s "
                     "hint_present=%s hint_invalidated=%s",
                     request_id,
@@ -1195,6 +1200,7 @@ class _KVCRCore:
                     statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
                     statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
                     statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
+                    statuses.count((QueryStatus.FETCHING, CacheTier.G3)),
                     statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
                     statuses.count((QueryStatus.MISS, None)),
                     remote._options.opportunistic_query,

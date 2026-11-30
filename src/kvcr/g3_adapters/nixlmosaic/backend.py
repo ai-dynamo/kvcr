@@ -79,6 +79,7 @@ class _Agent(Protocol):
     def register_memory(self, regions: list[_HostRegion]) -> None: ...
     def batch_store(self, objects: list[_Object]) -> int: ...
     def batch_load(self, objects: list[_Object]) -> int: ...
+    def local_contains(self, namespace: str, key: bytes) -> bool | None: ...
     def batch_exists(self, objects: list[_Object]) -> int: ...
     def poll(self, handle: int) -> str: ...
     def get_results(self, handle: int) -> _BatchResult: ...
@@ -90,7 +91,7 @@ class _Agent(Protocol):
 
 def _check_available() -> None:
     try:
-        import_module("nixlmosaic")
+        module = import_module("nixlmosaic")
     except ModuleNotFoundError as exc:
         if exc.name != "nixlmosaic":
             raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
@@ -100,6 +101,12 @@ def _check_available() -> None:
         ) from exc
     except ImportError as exc:
         raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
+
+    if not callable(getattr(getattr(module, "Agent", None), "local_contains", None)):
+        raise RuntimeError(
+            "NIXL Mosaic G3 requires a nixlmosaic package with Agent.local_contains; "
+            "install a compatible newer NIXL Mosaic package"
+        )
 
 
 def _encode_key(key: BlockKey) -> bytes | None:
@@ -257,6 +264,7 @@ class _NativeBatchOp(_ProgressOp):
     canceled: bool = False
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     native_statuses: dict[BlockKey, str] = field(default_factory=dict)
+    native_owners: dict[BlockKey, str | None] = field(default_factory=dict)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -288,6 +296,7 @@ class _NativeBatchOp(_ProgressOp):
                 for identity, native_result in objects.items():
                     key = _decode_key(identity[1])
                     self.native_statuses[key] = native_result["status"]
+                    self.native_owners[key] = native_result.get("owner")
                     joined[key] = OpEntryResult(
                         OpEntryStatus.SUCCESS
                         if native_result["status"] == "SUCCESS"
@@ -306,7 +315,7 @@ class _NativeBatchOp(_ProgressOp):
             self.failed = True
             self._fail_remaining()
             return True, True
-        if not self.backend._startup_reconciled:
+        if not self.backend._initialized:
             return False, False
         if not self.objects:
             return True, True
@@ -355,9 +364,12 @@ class _NativeTransferOp(_NativeBatchOp):
     uncertain: bool = False
     completion_snapshot: bool = False
     completion_handle: OpHandle | None = None
+    store_observed: bool = False
     source_sequences: dict[BlockKey, int] = field(default_factory=dict)
+    removed_keys: set[BlockKey] = field(default_factory=set)
     remote_endpoint: str | None = None
     remote_peer: _Peer | None = None
+    known_local: bool = False
 
     def _prepare_remote(self) -> bool:
         if self.remote_endpoint is None or self.remote_peer is not None:
@@ -368,7 +380,7 @@ class _NativeTransferOp(_NativeBatchOp):
         if self.backend._peers.capability is None:
             self.remote_endpoint = None
             return True
-        known_local = self.keys.issubset(self.source_sequences)
+        known_local = self.known_local
         resolved, peer = self.backend._peers.acquire(
             self.remote_endpoint,
             allow_current=known_local,
@@ -420,6 +432,7 @@ class _NativeTransferOp(_NativeBatchOp):
                     self,
                     results=dict(self.results),
                     native_statuses=dict(self.native_statuses),
+                    native_owners=dict(self.native_owners),
                     completion_snapshot=True,
                 )
             )
@@ -500,6 +513,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
             if done:
                 self.results.update(self.host_read.results)
                 self.native_statuses.update(self.host_read.native_statuses)
+                self.native_owners.update(self.host_read.native_owners)
                 self.host_read = None
         for key, block in tuple(self.gpu_blocks.items()):
             done, block_work = self._progress_block(progress, block)
@@ -520,6 +534,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
                     self,
                     results=dict(self.results),
                     native_statuses=dict(self.native_statuses),
+                    native_owners=dict(self.native_owners),
                     completion_snapshot=True,
                 )
             )
@@ -577,6 +592,7 @@ class _StagedDeliveryOp(_NativeTransferOp):
         if not done:
             return False, work
         self.native_statuses.update(block.read.native_statuses)
+        self.native_owners.update(block.read.native_owners)
         result = block.read.results[block.key]
         if (
             result.status is not OpEntryStatus.SUCCESS
@@ -664,11 +680,13 @@ class _NixlMosaicG3:
         self._registration_pending = False
         self._handles: set[int] = set()
         self._max_inflight = int(self._native_config.get("max_inflight", 64))
-        self._startup_handle: int | None = None
-        self._replay_done = threading.Event()
-        self._startup_reconciled = False
+        self._initialized = False
+        self._lazy_residency: set[BlockKey] = set()
+        self._stream_invalidated = False
+        self._unobserved_stores: set[BlockKey] = set()
         self._observations: dict[BlockKey, _Event] = {}
         self._active: dict[_OpId, _NativeTransferOp] = {}
+        self._completed_stores: list[_NativeTransferOp] = []
         self._next_read_id = 0
         self._sequence = 0
         self._observer: Callable[[BlockKey, "_BlockRecord"], None] | None = None
@@ -690,7 +708,6 @@ class _NixlMosaicG3:
         config.update(
             name=self.owner,
             key_change_callback=self._handoff,
-            replay_existing_keys=True,
             placement_policy={"type": "ALWAYS_LOCAL"},
             migration_policy={"type": None},
         )
@@ -751,41 +768,11 @@ class _NixlMosaicG3:
                 if "transfer" in info
                 else None
             )
-            deadline = time.monotonic() + (
-                self._kvcr.config.startup_timeout_seconds or 30
-            )
-            while self._startup_handle is None:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXL Mosaic G3 replay admission timed out")
-                try:
-                    self._startup_handle = self.agent.batch_exists([])
-                    self._handles.add(self._startup_handle)
-                except RuntimeError:
-                    time.sleep(0.001)
-            while self.agent.poll(self._startup_handle) == "IN_PROG":
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXL Mosaic G3 replay marker timed out")
-                time.sleep(0.001)
-            result = self._release_startup_handle()
-            _normalize_results(result, ())
-            if result["status"] != "SUCCESS":
-                raise RuntimeError("NIXL Mosaic G3 empty replay marker failed")
-            # Out-of-band marker follows replay delivery. The owner drains queued
-            # batches before reconciling; a full callback queue cannot block this.
-            self._replay_done.set()
+            self._initialized = True
         except Exception as exc:
             raise RuntimeError(
                 "NIXL Mosaic G3 Agent startup/registration failed"
             ) from exc
-
-    def pump_startup(self) -> None:
-        self.poll_main(())
-        if self._handoff.incomplete.is_set():
-            raise RuntimeError(
-                "NIXL Mosaic G3 callback stream incomplete during startup"
-            )
-        if self._replay_done.is_set() and self._handoff.queue.empty():
-            self._startup_reconciled = True
 
     def is_quiescent(self) -> bool:
         return (
@@ -796,30 +783,11 @@ class _NixlMosaicG3:
             and not self._storage_ownership.active
         )
 
-    def _release_startup_handle(self) -> _BatchResult:
-        handle = self._startup_handle
-        if handle is None:
-            raise RuntimeError("NIXL Mosaic G3 startup handle is missing")
-        try:
-            return self.agent.get_results(handle)
-        finally:
-            self.agent.release(handle)
-            self._handles.remove(handle)
-            self._startup_handle = None
-
     def close_progress(self) -> None:
         self._closing = True
         if self._agent is None:
             self._storage_ownership.close()
             return
-        if self._startup_handle is not None:
-            self.agent.cancel(self._startup_handle)
-            deadline = time.monotonic() + 5
-            while self.agent.poll(self._startup_handle) == "IN_PROG":
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("NIXL Mosaic G3 startup handle did not drain")
-                time.sleep(0.001)
-            self._release_startup_handle()
         if self._handles:
             raise RuntimeError(
                 "NIXL Mosaic G3 cannot retire memory with retained handles"
@@ -845,7 +813,10 @@ class _NixlMosaicG3:
                     self._kvcr._local_dram.abandon_capacity_eviction(key)
             self._kvcr._remove_block_dependencies(op)
         self._active.clear()
+        self._completed_stores.clear()
         self._observations.clear()
+        self._lazy_residency.clear()
+        self._unobserved_stores.clear()
         # Agent.close has joined callback delivery. Discard its final queued
         # observations rather than advertising residency during shutdown.
         while True:
@@ -868,9 +839,18 @@ class _NixlMosaicG3:
     def refresh_recency(self, key: BlockKey) -> None:
         pass
 
+    def local_contains(self, key: BlockKey) -> bool | None:
+        encoded = _encode_key(key)
+        if encoded is None:
+            return False
+        agent = self._agent
+        if self._closing or agent is None or not self._initialized:
+            return None
+        return agent.local_contains(self._config.namespace, encoded)
+
     def is_ready(self, key: BlockKey) -> bool:
         return (
-            self._startup_reconciled
+            self._initialized
             and not self._handoff.incomplete.is_set()
             and key in self._observations
         )
@@ -888,14 +868,22 @@ class _NixlMosaicG3:
         ):
             return decision, False
         key = meta.block_key
-        if self.is_ready(key):
-            return (PlacementAction.DROP, None), False
         if (
-            not self._startup_reconciled
+            not self._initialized
             or self._handoff.incomplete.is_set()
             or ("g3_store", key) in self._active
         ):
             return (PlacementAction.KEEP, None), False
+        membership = self.local_contains(key)
+        if membership is None:
+            return (PlacementAction.KEEP, None), False
+        if key in self._unobserved_stores:
+            return (PlacementAction.KEEP, None), False
+        if membership:
+            self._install_lazy(key)
+            return (PlacementAction.DROP, None), False
+        if key in self._lazy_residency:
+            self._remove_observation(key)
         op_id = ("g3_store", key)
         sources = self._kvcr._claim_local_dram_sources(op_id, (key,))
         if key not in sources:
@@ -1011,12 +999,17 @@ class _NixlMosaicG3:
         hint: "_OwnershipHint | None" = None,
     ) -> frozenset[BlockKey]:
         remote_endpoint = self._hint_endpoint(hint)
-        candidates: dict[BlockKey, _TransferRef] = {}
+        local: dict[BlockKey, _TransferRef] = {}
+        remote: dict[BlockKey, _TransferRef] = {}
         for key, ref in blocks.items():
-            if _encode_key(key) is None or (
-                not self.is_ready(key) and remote_endpoint is None
-            ):
+            if _encode_key(key) is None:
                 continue
+            membership = self.local_contains(key)
+            if membership is False and remote_endpoint is None:
+                continue
+            local_candidate = membership is True or (
+                membership is None and remote_endpoint is None
+            )
             try:
                 descriptor = self._kvcr._address_descriptor(ref)
             except (ValueError, RuntimeError):
@@ -1026,14 +1019,12 @@ class _NixlMosaicG3:
                 descriptor.mem_type in allowed
                 and descriptor.size == self.block_size_bytes
             ):
-                candidates[key] = ref
-        if not candidates or self._kvcr._clock() >= deadline or self._closing:
+                (local if local_candidate else remote)[key] = ref
+        if not (local or remote) or self._kvcr._clock() >= deadline or self._closing:
             return frozenset()
         # Local service must not wait for an unresolved advisory peer. Keep
         # unknown remote keys in a separate native operation, sharing only the
         # caller's public completion handle.
-        local = {key: ref for key, ref in candidates.items() if self.is_ready(key)}
-        remote = {key: ref for key, ref in candidates.items() if key not in local}
         admitted: set[BlockKey] = set()
         for batch in (local, remote):
             if not batch:
@@ -1045,6 +1036,7 @@ class _NixlMosaicG3:
                     batch,
                     deadline,
                     remote_endpoint=remote_endpoint,
+                    known_local=batch is local,
                 )
             except (ValueError, RuntimeError):
                 logger.warning("NIXL Mosaic G3 read could not start", exc_info=True)
@@ -1060,6 +1052,7 @@ class _NixlMosaicG3:
         deadline: float,
         *,
         remote_endpoint: str | None = None,
+        known_local: bool = False,
     ) -> None:
         if remote_endpoint is not None:
             from ..backend import _PeerMetadataRequest
@@ -1067,7 +1060,7 @@ class _NixlMosaicG3:
             self._kvcr._progress.submit(
                 _PeerMetadataRequest(
                     remote_endpoint,
-                    refresh=any(key not in self._observations for key in blocks),
+                    refresh=not known_local,
                 )
             )
         objects: list[_Object] = []
@@ -1112,10 +1105,13 @@ class _NixlMosaicG3:
             transfer_kind=kind,
             started_at=self._kvcr._timer(),
             remote_endpoint=remote_endpoint,
+            known_local=known_local,
             source_sequences={
                 key: self._observations[key]["sequence"]
-                for key in blocks
                 if key in self._observations
+                else 0
+                for key in blocks
+                if key in self._observations or key in self._lazy_residency
             },
         )
         if isinstance(op, _StagedDeliveryOp):
@@ -1179,10 +1175,26 @@ class _NixlMosaicG3:
             len(successful) * self.block_size_bytes,
         )
         if op.transfer_kind == "store":
-            if self._handoff.incomplete.is_set():
-                self._kvcr._release_local_dram_sources(op.op_id)
+            stream_incomplete = self._handoff.incomplete.is_set()
+            if stream_incomplete or (successful and not op.store_observed):
+                if not stream_incomplete:
+                    logger.warning(
+                        "NIXL Mosaic G3 store observation timed out for key %s",
+                        successful[0].hex(),
+                    )
+                if not stream_incomplete:
+                    self._unobserved_stores.update(successful)
                 for key in op.keys:
                     self._kvcr._local_dram.abandon_capacity_eviction(key)
+                self._kvcr._release_local_dram_sources(op.op_id)
+                return
+            if any(
+                key not in self._observations or self.local_contains(key) is not True
+                for key in successful
+            ):
+                for key in op.keys:
+                    self._kvcr._local_dram.abandon_capacity_eviction(key)
+                self._kvcr._release_local_dram_sources(op.op_id)
                 return
             try:
                 for key in op.keys - set(successful):
@@ -1196,11 +1208,26 @@ class _NixlMosaicG3:
                 logger.warning("NIXL Mosaic G3 load %s for key %s", status, key.hex())
                 if (
                     status == "NOT_FOUND"
+                    and key not in op.removed_keys
                     and key in op.source_sequences
-                    and self._observations.get(key, {}).get("sequence")
-                    == op.source_sequences[key]
+                    and (
+                        self._observations.get(key, {}).get("sequence")
+                        == op.source_sequences[key]
+                        or (
+                            op.source_sequences[key] == 0
+                            and key in self._lazy_residency
+                        )
+                    )
                 ):
                     self._remove_observation(key)
+        for key in successful:
+            if (
+                not self._handoff.incomplete.is_set()
+                and key not in op.removed_keys
+                and op.native_owners.get(key) == self.owner
+                and self.local_contains(key) is True
+            ):
+                self._install_lazy(key)
         if op.transfer_kind == "fill":
             for key in op.keys:
                 self._kvcr._complete_local_dram_fill((key,), success=key in successful)
@@ -1214,30 +1241,84 @@ class _NixlMosaicG3:
                     )
                 self._kvcr._complete(op.completion_handle, op.results)
 
+    def _install_lazy(self, key: BlockKey) -> None:
+        if key in self._observations or key in self._lazy_residency:
+            return
+        self._lazy_residency.add(key)
+        record = self._kvcr._block_record(key)
+        record.g3 = _NativeResidency(0)
+        self.notify_residency(key, record)
+        self._admit_g3(key, record)
+
+    def _admit_g3(self, key: BlockKey, record: "_BlockRecord") -> None:
+        from ...local_dram import _LocalDramState
+
+        meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
+        if record.local_dram is not None and record.local_dram.state in (
+            _LocalDramState.FILLING,
+            _LocalDramState.DISCARDING,
+        ):
+            import msgspec
+
+            meta = msgspec.structs.replace(
+                meta, resident_tiers=meta.resident_tiers - {CacheTier.LOCAL_G2}
+            )
+            self._kvcr._policy.on_ingest(meta, CacheTier.G3)
+        else:
+            self._kvcr._on_ingest(meta, CacheTier.G3)
+
     def _install_observation(self, key: BlockKey, event: _Event) -> None:
+        self._unobserved_stores.discard(key)
         self._observations[key] = event
+        was_lazy = key in self._lazy_residency
+        self._lazy_residency.discard(key)
         record = self._kvcr._block_record(key)
         existed = record.g3 is not None
         record.g3 = _NativeResidency(event["sequence"])
         self.notify_residency(key, record)
         if not existed:
-            self._kvcr._on_ingest(
-                self._kvcr._block_meta(key, record, self.block_size_bytes), CacheTier.G3
-            )
+            self._admit_g3(key, record)
+        if not existed or was_lazy:
             self._kvcr._publish_inventory((key,), CacheTier.G3, removed=False)
+        if store := self._active.get(("g3_store", key)):
+            store.store_observed = True
 
     def _remove_observation(self, key: BlockKey) -> None:
-        if self._observations.pop(key, None) is None:
+        advertised = self._observations.pop(key, None) is not None
+        lazy = key in self._lazy_residency
+        self._lazy_residency.discard(key)
+        if not advertised and not lazy:
             return
         record = self._kvcr._block_record_map.get(key)
         if record is not None:
             record.g3 = None
             self.notify_residency(key, record)
-            self._kvcr._on_remove(
-                self._kvcr._block_meta(key, record, self.block_size_bytes)
-            )
-            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
+            from ...local_dram import _LocalDramState
+
+            meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
+            if record.local_dram is not None and record.local_dram.state in (
+                _LocalDramState.FILLING,
+                _LocalDramState.DISCARDING,
+            ):
+                import msgspec
+
+                meta = msgspec.structs.replace(
+                    meta, resident_tiers=meta.resident_tiers - {CacheTier.LOCAL_G2}
+                )
+                self._kvcr._policy.on_remove(meta)
+            else:
+                self._kvcr._on_remove(meta)
+            if advertised:
+                self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
             self._kvcr._prune_block_record(key)
+
+    def _complete_transfer(self, op: _NativeTransferOp) -> None:
+        if self._active.pop(op.op_id, None) is not op:
+            raise RuntimeError("unknown completed native G3 operation")
+        try:
+            self._finish_transfer(op)
+        finally:
+            self._kvcr._remove_block_dependencies(op)
 
     def poll_main(self, items: Collection[object]) -> list[object]:
         while True:
@@ -1269,18 +1350,35 @@ class _NixlMosaicG3:
                 if event.get("kind") == "STORED":
                     self._install_observation(key, event)
                 elif event.get("kind") == "REMOVED":
+                    for op in self._active.values():
+                        if op.transfer_kind != "store" and key in op.keys:
+                            op.removed_keys.add(key)
                     self._remove_observation(key)
                 else:
                     self._handoff.incomplete.set()
                     break
-        if self._handoff.incomplete.is_set():
-            if self._observations:
+        if self._handoff.incomplete.is_set() and not self._stream_invalidated:
+            self._stream_invalidated = True
+            self._unobserved_stores.clear()
+            if self._observations or self._lazy_residency:
                 logger.error(
                     "NIXL Mosaic G3 callback stream incomplete; "
                     "invalidating local observations"
                 )
-            for key in tuple(self._observations):
+            for key in set(self._observations) | self._lazy_residency:
                 self._remove_observation(key)
+        if self._completed_stores:
+            completed_stores = self._completed_stores
+            self._completed_stores = []
+            for op in completed_stores:
+                if (
+                    op.store_observed
+                    or self._handoff.incomplete.is_set()
+                    or op.clock() >= op.deadline
+                ):
+                    self._complete_transfer(op)
+                else:
+                    self._completed_stores.append(op)
         unhandled = []
         for item in items:
             if not isinstance(item, _NativeTransferOp) or item.backend is not self:
@@ -1299,12 +1397,19 @@ class _NixlMosaicG3:
                     },
                 )
                 continue
-            if self._active.pop(item.op_id, None) is not item:
-                raise RuntimeError("unknown completed native G3 operation")
-            try:
-                self._finish_transfer(item)
-            finally:
-                self._kvcr._remove_block_dependencies(item)
+            if (
+                item.transfer_kind == "store"
+                and not item.store_observed
+                and not self._handoff.incomplete.is_set()
+                and item.clock() < item.deadline
+                and any(result.success for result in item.results.values())
+            ):
+                # The native result can precede its callback. Publish the
+                # replacement residency before dropping the source so the
+                # framework can carry its event metadata across the move.
+                self._completed_stores.append(item)
+                continue
+            self._complete_transfer(item)
         return unhandled
 
     def telemetry_state(self) -> dict[str, int]:

@@ -342,7 +342,7 @@ from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
 The selected backend creates one embedded Agent on KVCR's progress thread,
 with a unique lifetime owner name and a NIXL notification channel. KVCR owns
 explicit-hint metadata mode, local placement, disabled migration, callbacks,
-and startup replay. Agent settings cannot override those fields.
+and the replay setting. KVCR does not request startup key replay; Agent settings cannot override these fields.
 
 ```python
 from kvcr import NixlMosaicG3Options
@@ -407,13 +407,14 @@ KVCR's other NIXL agent keeps its existing independent registration/deregistrati
 lifecycle. KVCR-owned staging and caller memory may be released only after both
 Agents are quiescent. Repeated successful KVCR close is a no-op.
 
-Initialization replay is available in the tested native build. The adapter requests
-constructor `replay_existing_keys=True` with a callback, drains the bounded
-callback handoff on the owning thread during registration, and uses the empty
-`batch_exists([])` admission marker to establish replay completion. It admits
-new native work only after owning-thread reconciliation. Overflow or sequence
-gaps invalidate adapter observations. Failed native shutdown keeps the backend
-nonquiescent so KVCR retains pool ownership.
+The native Agent opens its disk index during initialization. KVCR becomes ready
+after Agent initialization and memory registration, without enumerating recovered
+keys through callbacks. The binding must provide `Agent.local_contains(namespace,
+key)`; older packages without this API are rejected even if their version satisfies
+the optional dependency range. Native membership is advisory and a load remains
+authoritative. Live callbacks publish inventory in sequence. Overflow or sequence
+gaps invalidate observations and stop spills until restart. Failed native shutdown
+keeps the backend nonquiescent so KVCR retains pool ownership.
 
 Phase 3 connects local spills, DRAM fills and DRAM delivery to the public
 KVCR operations. Existing G3 placement policies choose G2 sources under pressure;
@@ -425,7 +426,7 @@ copy. Fetch returns ordinary DRAM descriptors and release handles. Reads do not
 publish a new SSD copy.
 
 Callback overflow or a sequence gap withdraws known G3 advertisements and
-disables further spills until restart/replay. Existing G2 remains usable;
+disables further spills until restart. Existing G2 remains usable;
 accepted native work drains normally. A stale native NOT_FOUND fails that
 key safely and withdraws its matching observation without invalidating a newer
 STORED observation. Native ERROR remains distinct in diagnostics.
@@ -500,16 +501,22 @@ same projection: complete G2 survives, and native G3 observations have no file-s
 representation. Retiring G2 still writes a tombstone so the Guard cannot serve a
 slot that has been reused. Original file-G3 recovery records are unchanged.
 
-A replacement adopts recovered G2, takes exclusive ownership of its assigned
-SSD paths, and rebuilds G3 from ordered Agent replay before startup completes.
-Replayed overlap preserves G2 and admits the key to policy only once. A clean
-restart can rediscover SSD-only keys; after an unclean native restart with an
-empty index, valid G2 remains and unverified G3 is absent. During primary absence,
-a stale SSD hint cannot make the G2-only Guard read SSD bytes. A Guard without
-an advertised capability endpoint may leave SSD capability unresolved until the
-request's original deadline; independent G2 requests remain usable. Startup or cleanup
-failure retains the Guard pool hold and backing memory whenever native access
-has not been proven stopped for both Agents.
+A replacement adopts recovered G2 and takes exclusive ownership of its assigned
+SSD paths. A clean native index reopen permits local lookups and loads without
+startup inventory replay. Recovered SSD-only keys enter policy lazily on a
+successful local access; an overlapping G2 copy avoids a redundant spill when
+the native index confirms the SSD copy. These discoveries do not publish SSD
+inventory. Live stores and removals continue to publish ordered changes. A fresh
+router therefore does not automatically learn recovered keys from startup;
+retained hints can still reach a replacement after a fresh peer handshake. The
+Phase 1 restart fixture observed no fresh hint from replay because its placeholder
+lacked block geometry. Native crash recovery depends on the installed build; an
+empty index after an unclean restart leaves recovered G2 usable. During primary
+absence, a stale SSD hint cannot make the G2-only Guard read SSD bytes. A Guard
+without an advertised capability endpoint may leave SSD capability unresolved
+until the request deadline. Startup or cleanup failure retains the Guard pool
+hold and backing memory whenever native access has not been proven stopped for
+both Agents.
 
 NIXL Mosaic is an optional dependency: `kvcr[nixlmosaic]` declares
 `nixlmosaic>=0.0.4,<0.1` without changing existing dependency pins. For a local
@@ -521,15 +528,10 @@ contains the version requirement without a private source URL.
 Native runtime libraries and SDK configuration
 remain required for the optional build.
 
-The native integration suite exercises registration, stores/loads,
-callbacks and startup replay. Phase 2 native tests validate 130-key byte-exact
-round trips and 1025 recovered keys through a callback queue of capacity one,
-retained-handle bounds, actual two-Agent KVCR startup, and selected-primary
-ownership/process replacement. Phase 3 native tests additionally exercise
-public pressure-driven spills, mixed G2/G3 DRAM delivery, fetch/release,
-130-key public delivery, replayed G3-only inventory, ineligible spill recovery,
-per-key SUCCESS/NOT_FOUND joining and real callback overflow. Phase 4 tests
-also verify actual SSD-to-GPU payloads, five concurrent deliveries with two
+The native integration suite exercises registration, stores, loads, callbacks,
+restart recovery, and peer reads. Earlier native integration tests also exercised
+startup replay in the then-current adapter. GPU tests verify actual SSD-to-GPU
+payloads, five concurrent deliveries with two
 private slots, and 4100-byte logical blocks with an 8192-byte physical stride
 and unaligned framework GPU pointers.
 See [native test instructions](../tests/integration/README.md).

@@ -3,11 +3,10 @@
 """Faults must preserve native ownership and the original admission budget."""
 
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_nixlmosaic_g3 import AgentDouble, backend, event, options
+from test_nixlmosaic_g3 import backend, event, options
 from test_nixlmosaic_local import finish, publish
 from test_nixlmosaic_local import local_backend as local_backend
 
@@ -85,59 +84,13 @@ def test_poll_and_cancel_faults_keep_accepted_handle_until_terminal(monkeypatch)
         finish(op)
         assert agent.released.count(handle) == 1
         assert not adapter._handles and not agent.handles
-        assert len(agent.submitted) == 2  # Replay marker + complete request.
+        assert len(agent.submitted) == 1  # Complete request.
         assert agent.submitted[-1] == list(objects)
         assert op.failed and all(result.success for result in op.results.values())
     finally:
         agent.poll, agent.cancel = poll, cancel
         adapter.close_progress()
         adapter.close_main()
-
-
-@pytest.mark.parametrize("accepted", [False, True])
-def test_replay_timeout_retains_only_accepted_marker_until_cleanup(
-    monkeypatch, accepted
-):
-    created = []
-    now = [0.0]
-
-    def create(config):
-        agent = AgentDouble(config)
-        agent.cancel = Mock(wraps=agent.cancel)
-        if accepted:
-            agent.pending = True
-        else:
-            agent.batch_exists = Mock(side_effect=RuntimeError("queue busy"))
-        created.append(agent)
-        return agent
-
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
-    monkeypatch.setattr(
-        mosaic,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: now[0],
-            sleep=lambda delay: now.__setitem__(0, now[0] + 0.5),
-        ),
-    )
-    core = SimpleNamespace(
-        config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
-    )
-    adapter = mosaic._create_backend(core, options(), 4096)
-    with pytest.raises(RuntimeError, match="startup/registration failed"):
-        adapter.initialize_progress(None)
-    agent = created[0]
-    assert not adapter._startup_reconciled
-    assert bool(adapter._handles) == accepted
-    assert not agent.closed
-    agent.pending = False
-    adapter.close_progress()
-    adapter.close_main()
-    assert adapter.is_quiescent() and agent.closed
-    assert len(agent.released) == int(accepted)
-    assert agent.cancel.call_count == int(accepted)
 
 
 def test_inventory_sink_exception_does_not_drop_later_native_callbacks(local_backend):

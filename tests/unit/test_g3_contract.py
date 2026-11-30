@@ -44,6 +44,7 @@ def runner(request, tmp_path, monkeypatch):
         created.append(agent)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -216,6 +217,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
         created.append(agent)
         return agent
 
+    create.local_contains = AgentDouble.local_contains
     monkeypatch.setattr(
         mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
     )
@@ -243,6 +245,9 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
     cache._core._clock = lambda: 0.0
     native = created[0]
     keys = tuple(BlockKey(str(index).encode()) for index in range(129))
+    native.local_keys.update(
+        (cache._core._g3._config.namespace, key.hex().encode()) for key in keys
+    )
     native.config["key_change_callback"](
         [
             {
@@ -276,7 +281,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
         assert len(results) == 129 and all(entry.success for entry in results.values())
         for index in range(129):
             assert primary.raw[index * 4096 : (index + 1) * 4096] == payloads[index]
-        assert len(native.released) == len(set(native.released)) == 2
+        assert len(native.released) == len(set(native.released)) == 1
         assert not native.handles and not cache._core._g3._handles
     finally:
         terminal.set()
