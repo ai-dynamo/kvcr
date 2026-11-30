@@ -39,7 +39,13 @@ from kvcr.config import (
     RemoteFWDramOptions,
 )
 from kvcr.runtime import progress as kvcr_progress
-from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.core import (
+    EXTERNAL_METRICS,
+    INTERNAL_METRICS,
+    UNSERVED_BLOCKS_METRIC,
+    _BlockRecord,
+    _FrameworkStats,
+)
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
@@ -1061,3 +1067,25 @@ def test_named_reference_validation_and_address_reporting():
             config,
             framework_regions=[regions[0], regions[0]],
         )
+
+
+def test_framework_stats_forward_only_external_metrics():
+    raw = FakeTelemetryStats()
+    stats = _FrameworkStats(raw)
+    for name, labels in EXTERNAL_METRICS.items():
+        stats.increase_counter(name, 1, ("x",) * len(labels))
+    # Internal metrics are computed but never reach the framework.
+    stats.increase_counter(UNSERVED_BLOCKS_METRIC, 1, ("scope", "reason"))
+    assert [name for _, name, _, _ in raw.records] == list(EXTERNAL_METRICS)
+    assert UNSERVED_BLOCKS_METRIC in INTERNAL_METRICS
+
+
+@pytest.mark.parametrize(
+    "name,labels",
+    [("kvcr_new_metric", ()), ("kvcr_duration_seconds", ("scope",))]
+    + [(UNSERVED_BLOCKS_METRIC, ("scope",))],
+    ids=["unknown name", "external label count", "internal label count"],
+)
+def test_framework_stats_reject_unknown_names_and_label_counts(name, labels):
+    with pytest.raises(ValueError):
+        _FrameworkStats(FakeTelemetryStats()).increase_counter(name, 1, labels)
