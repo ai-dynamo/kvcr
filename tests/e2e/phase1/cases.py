@@ -85,6 +85,7 @@ class Prompts:
         oldest blocks out of a capped GPU prefix cache; they are generated with
         one token and never compared to a reference."""
         return self.prefix(f"{self.tag}x{index}", 0, 80) + self.tail
+
     @property
     def tc02_p1(self) -> str:
         return self.prefix(self.tag + "b", 0, self.tc02_shared)
@@ -585,6 +586,18 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
 
 
 def tc02(ctx: Context) -> CaseResult:
+    """R2: the DRAM pool end to end, seen from a peer.
+
+    "Local DRAM" is worker 0's KVCR pool. Worker 1 never computed these
+    prompts, so every hit it reports is data read out of that pool and moved
+    over KVCR (remote_deliver == source_write == hit blocks, equal bytes); the
+    absent prompt shows a miss is not reported as a hit, and the release check
+    shows the source pins are dropped afterwards. The same-worker read path
+    (pool back into the owner's own GPU) is covered by TC-01's read-back step
+    and TC-04's replacement worker, not here: pages a worker receives stay in
+    vLLM's host tier on that worker, so the after-evict step below can only
+    record where a received prefix lives.
+    """
     result = CaseResult("TC-02", "Local DRAM full flow", "R2")
     p = ctx.prompts
     if ctx.tc02_seed_prefix:

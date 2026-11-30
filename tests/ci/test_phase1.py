@@ -425,6 +425,8 @@ def test_filler_prompts_are_never_seen_and_distinct():
     assert prompts.tc01 not in fillers
     assert all(not f.startswith(prompts.tc01[:40]) for f in fillers)
     assert all(f.count(" section") >= 80 for f in fillers)
+
+
 def test_missing_ssm_pages_fail_hybrid_delivery():
     page = 18874368  # Qwen3.5-4B KVCR page: 94371840 bytes / 5 pages
     strict = _ctx(hit_block_tokens=576, ssm_groups=3, page_bytes=page)
