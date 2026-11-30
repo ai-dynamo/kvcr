@@ -60,6 +60,7 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     capacity_bytes_per_file: int
     backend: str = "GDS_MT"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+    placement: Mapping[str, object] | None = None
 
 
 class NixlMosaicG3Options(msgspec.Struct, frozen=True, kw_only=True):
@@ -77,6 +78,7 @@ class NixlMosaicG3Options(msgspec.Struct, frozen=True, kw_only=True):
     remote_peer_capacity: int = 64
     callback_queue_capacity: int = 256
     callback_enqueue_timeout_ms: int = 10
+    placement: Mapping[str, object] | None = None
 
 
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):

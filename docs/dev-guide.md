@@ -546,6 +546,64 @@ Do not interpret accepted native policy dictionaries as proof that this build
 implements those policies. Local stores and disabled migration match its
 current behavior.
 
+### Automatic G3 placement
+
+For a single host with multiple replicas, put an optional `placement` mapping
+inside `g3` or `nixlmosaic_g3`. KVCR uses the port on the supplied framework
+control channel as the replica identifier. The launcher must provide the
+complete map from control ports to the physical GPU UUIDs assigned to each
+replica after any visibility remapping. Use the complete UUIDs from
+`nvidia-smi --query-gpu=uuid,pci.bus_id --format=csv,noheader`. KVCR resolves
+those UUIDs against the system GPU inventory and discovers NVMe locality through
+sysfs.
+
+This file G3 example assumes two replicas and two dedicated NVMe mounts.
+Substitute the actual UUIDs and mount paths for your launch.
+
+```json
+{
+  "g3": {
+    "paths": [],
+    "capacity_bytes_per_file": 2147483648,
+    "backend": "POSIX",
+    "placement": {
+      "deployment_id": "serving",
+      "state_dir": "/var/lib/kvcr/placement",
+      "bytes_per_replica": 2147483648,
+      "replicas": {"19000": ["GPU-<uuid-a>"], "19001": ["GPU-<uuid-b>"]},
+      "mounts": [
+        {"path": "/data/ssd0", "capacity_bytes": 2147483648},
+        {"path": "/data/ssd1", "capacity_bytes": 2147483648}
+      ]
+    }
+  }
+}
+```
+
+File G3 uses an empty `paths` list with placement. For Mosaic, put the same
+mapping alongside `agent_config` and `namespace` in `nixlmosaic_g3`. Supply one
+disk template with `capacity_bytes` equal to `bytes_per_replica`. KVCR supplies
+the disk path and its discovered NUMA node. Use the normal supported backend
+recovery settings when reopening existing data, including `create: false` for
+a clean Mosaic reopen.
+
+Mount entries must refer to distinct physical NVMe devices. Their capacities
+are operator-assigned budgets for the deployment. KVCR checks the whole
+assignment against those budgets, prefers local drives, and minimizes the
+sum of NUMA distances across the replica's GPUs. It spreads equal-score
+placements over the available drives. Set `allow_remote` to `true` to permit a
+nearest-node fallback when locality and capacity require it. To specify a drive
+directly, add an `overrides` map keyed by control port. Each value is a mount
+path or an object with `mount` and `path`. Use an override when a replica's
+locality is unknown.
+
+KVCR resolves all paths before claiming a Guard pool or opening storage. It
+uses `<mount>/kvcr-<deployment_id>/port-<port>.g3` unless a full path is supplied.
+Use the same persistent `state_dir` and deployment ID for all local replicas
+and across restarts. The manifest records the assignment and backend format.
+Use a new deployment ID to replan changed inputs. Existing explicit backend
+configurations can omit `placement`.
+
 ### Telemetry validation
 
 Enable telemetry in `KVCRConfig` and provide a framework-specific `stats_factory` through `KVCRBindings`. `get_stats()` should then expose bounded counters, gauges, and duration observations. Each call returns the current interval snapshot and starts a fresh one.

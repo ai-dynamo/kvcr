@@ -98,6 +98,13 @@ class KVCR:
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
         _check_g3_backend(backend_configs._selected_g3)
+        g3 = backend_configs._selected_g3
+        if g3 is not None and g3.placement is not None:
+            from .g3_adapters.placement import resolve_g3_placement
+
+            backend_configs = resolve_g3_placement(
+                backend_configs, bindings.framework_control, config.pool_layouts
+            )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None
