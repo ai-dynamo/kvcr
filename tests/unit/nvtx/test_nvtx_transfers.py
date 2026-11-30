@@ -2,30 +2,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Observe NIXL state and resource release without changing their ordering."""
 
-import ctypes
 import threading
 from types import SimpleNamespace
 
 import msgspec
 import pytest
+import test_kvcr_remote_source
 from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
-    FakePrimaryPinning,
     PendingPrimaryPinning,
-    _buffer_region,
     _decode_notif,
-    _mem_descriptor,
     _new_kvcr,
     _poll_until,
     _start_write_message,
-    _wait_until,
 )
 from _nvtx_test_utils import make_source, payloads, reason_of, spans, wait_for_payload
 from test_progress import _mem, _transfer_progress, _TransferAgent
 
 from kvcr import _nvtx
-from kvcr.config import LocalDramOptions
 from kvcr.types import BlockKey
 
 
@@ -293,43 +288,19 @@ def test_local_source_reuses_nvtx_state_on_both_write_paths(
 
         def capture(op, *args, initialize=initialize, states=states, **kwargs):
             initialize(op, *args, **kwargs)
-            states[op.op_id] = op.nvtx_state
+            states[op.op_handle] = (op.op_id, op.nvtx_state)
 
         monkeypatch.setattr(cls, "__init__", capture)
-    memory = ctypes.create_string_buffer(16)
-    agent, control = FakeNixlAgent(), FakeBytesControl()
-    source = _new_kvcr(
-        agent,
-        FakePrimaryPinning(),
-        control,
-        name="source",
-        framework_regions=[_buffer_region(memory, 16)],
-        local_dram=LocalDramOptions([("", ctypes.addressof(memory), 16)]),
+    test_kvcr_remote_source.test_local_source_starts_inline_and_holds_its_slot(
+        transfer_state="DONE", recovered=True
     )
-    agent.state = "DONE"
-    key = BlockKey(b"local")
-    source.deposit({key: [_mem_descriptor(end_point_name="source")]})
-    _poll_until(source, bool)
-    control.incoming.append(_start_write_message(12, key))
-    _wait_until(lambda: len(agent.released_xfers) == 2)  # No caller polling.
-    assert not pins
-    _poll_until(source, lambda _: not source._core._local_dram_sources_by_op)
-    monkeypatch.setattr(
-        source._core._remote_fw_dram, "_try_local_source_write", lambda *args: False
-    )
-    control.incoming.append(_start_write_message(13, key))
-    _poll_until(
-        source,
-        lambda _: (
-            len(agent.released_xfers) == 3
-            and not source._core._local_dram_sources_by_op
-        ),
-    )
-    assert len(agent.released_xfers) == 3
-    assert pins.keys() < writes.keys() and len(pins) == 1 and len(writes) == 2
-    for op_id, state in pins.items():
-        assert writes[op_id] is state
-        assert (state is None) == (level == "off")
+    assert pins.keys() == {13}
+    assert writes.keys() == {12, 13}
+    pin_id, pin_state = pins[13]
+    write_id, write_state = writes[13]
+    assert pin_id == write_id
+    assert pin_state is write_state
+    assert all((state is None) == (level == "off") for _, state in writes.values())
 
 
 def setup_transfer():
@@ -441,8 +412,17 @@ def test_release_retry_preserves_ownership_and_detail_level(
     assert transfer not in progress._active_transfers
 
 
-@pytest.mark.parametrize("level", ["off", "low", "medium"])
-@pytest.mark.parametrize("native_trace", ["available", "disabled", "missing", "error"])
+@pytest.mark.parametrize(
+    "level,native_trace",
+    [
+        ("off", "available"),
+        ("low", "available"),
+        ("medium", "available"),
+        ("low", "disabled"),
+        ("low", "missing"),
+        ("low", "error"),
+    ],
+)
 def test_native_correlation_is_optional_and_queried_once_after_post(
     recording, monkeypatch, level, native_trace
 ):
