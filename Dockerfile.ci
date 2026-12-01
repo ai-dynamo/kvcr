@@ -142,6 +142,37 @@ Path("/opt/kvcr-build-metadata.json").write_text(json.dumps({
 print(json.dumps(packages, indent=2))
 PY
 
+# Carry vllm-project/vllm#69317 until a pinned vLLM image ships it. KVCR
+# reports kvcr_unserved_blocks (#155); the adapter in vLLM 0.34.0 and on vLLM
+# main does not register it, so with telemetry on vLLM's Prometheus logger
+# stops the engine on the first remote operation that leaves blocks
+# undelivered (#209). No-op once the base image registers the metric; delete
+# this step with the bump that brings the fix.
+RUN python3 - <<'PY'
+from importlib import metadata
+
+adapter = metadata.distribution("vllm").locate_file(
+    "vllm/v1/kv_offload/tiering/kvcr/manager.py"
+)
+source = adapter.read_text()
+anchor = "        _vllm_metric_name(STATE_METRIC): OffloadingGaugeMetadata("
+if "kvcr_unserved_blocks" in source:
+    print("KVCR adapter already registers kvcr_unserved_blocks")
+elif source.count(anchor) == 1:
+    adapter.write_text(source.replace(anchor, (
+        '        _vllm_metric_name("kvcr_unserved_blocks"): OffloadingCounterMetadata(\n'
+        '            documentation="KV blocks a KVCR remote operation could not serve.",\n'
+        '            labelnames=("scope", "reason"),\n'
+        "        ),\n"
+    ) + anchor))
+    print("Registered kvcr_unserved_blocks in", adapter)
+else:
+    raise RuntimeError(
+        "vLLM's KVCR adapter neither registers kvcr_unserved_blocks nor matches "
+        "the patch anchor; update or drop the vllm#69317 carry in Dockerfile.ci"
+    )
+PY
+
 # A successful pip install alone does not prove the base's adapter supports
 # this KVCR API. Fail the build before handing an incompatible image to E2E.
 RUN kvcr-service --help
@@ -155,6 +186,22 @@ from vllm.v1.kv_offload.tiering.kvcr import manager
 print("kvcr==" + metadata.version("kvcr"))
 print("dynamo.vllm:", dynamo.vllm.__file__)
 print("KVCR adapter:", manager.__file__)
+
+# vLLM asserts that every metric a tier reports was registered up front, and a
+# failed assertion stops the engine. Check that here instead of in a request.
+registered = manager.KVCRSecondaryTierManager.build_metric_definitions(
+    {"enable_telemetry": True}
+)
+reported = sorted(
+    getattr(kvcr, name) for name in kvcr.__all__ if name.endswith("_METRIC")
+)
+missing = [name for name in reported if f"vllm:{name}" not in registered]
+if missing:
+    raise RuntimeError(
+        f"vLLM's KVCR adapter does not register {missing}; the engine would "
+        "stop the first time KVCR reports one of them"
+    )
+print("KVCR metrics registered by the adapter:", reported)
 PY
 
 # E2E launches Dynamo explicitly instead of using the image's entrypoint.
