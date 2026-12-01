@@ -146,8 +146,9 @@ PY
 # reports kvcr_unserved_blocks (#155); the adapter in vLLM 0.34.0 and on vLLM
 # main does not register it, so with telemetry on vLLM's Prometheus logger
 # stops the engine on the first remote operation that leaves blocks
-# undelivered (#209). No-op once the base image registers the metric; delete
-# this step with the bump that brings the fix.
+# undelivered (#209). No-op once the base image registers the metric.
+# TODO(#209): delete this step when the pinned vLLM image ships vllm#69317.
+# tests/unit/test_ci_recipe.py fails when that pin moves, as the reminder.
 RUN python3 - <<'PY'
 from importlib import metadata
 
