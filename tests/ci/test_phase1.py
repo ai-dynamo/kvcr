@@ -447,3 +447,47 @@ def test_missing_ssm_pages_fail_hybrid_delivery():
     assert lenient.delivery_covers(2, 2)
     lenient.bytes_match_pages(result, "skipped", 1, 5)
     assert len(result.checks) == 2
+
+
+@pytest.mark.parametrize("source_result", ["success", "partial"])
+def test_partial_delivery_accepts_both_source_write_labels(monkeypatch, source_result):
+    # KVCR 0.2.0 labels the source side of a partial delivery "success"; since
+    # kvcr#155 it is "partial", like the target side.
+    page = 7340032
+    source = {
+        telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.SOURCE_WRITE): 11,
+        telemetry.metric(telemetry.TRANSFER_BYTES, telemetry.SOURCE_WRITE): 11 * page,
+        telemetry.duration_count(telemetry.TRANSFER): 1,
+        telemetry.duration_count(telemetry.SOURCE_WRITE, source_result): 1,
+    }
+    target = {
+        telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.REMOTE_DELIVER): 11,
+        telemetry.TIER_READ_BYTES: 11 * page,
+        telemetry.duration_count(telemetry.REMOTE_DELIVER, "partial"): 1,
+    }
+    windows = {}
+    for worker, metrics in ((0, source), (1, target)):
+        snapshots, errors = telemetry.parse_log(sample(metrics))
+        windows[worker] = telemetry.window(snapshots, errors, at(0))
+    ctx = _ctx()
+    monkeypatch.setattr(
+        ctx, "wait_window", lambda worker, start, predicate, **kwargs: windows[worker]
+    )
+    stamp = "2026-09-25T10:00:00Z"
+    partial = common.CaseResult("TC-02", "x", "R2")
+    ctx.peer_transfer_checks(
+        partial,
+        source=0,
+        target=1,
+        start=stamp,
+        hit_blocks=11,
+        label="partial",
+        allow_partial=True,
+    )
+    assert [check.name for check in partial.checks if not check.passed] == []
+    # The same telemetry is not acceptable where a whole prefix was expected.
+    full = common.CaseResult("TC-03", "x", "R4")
+    ctx.peer_transfer_checks(
+        full, source=0, target=1, start=stamp, hit_blocks=11, label="full"
+    )
+    assert not all(check.passed for check in full.checks)
