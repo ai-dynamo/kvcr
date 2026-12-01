@@ -27,15 +27,16 @@ on:
       stage_path:
         required: true
         type: string
-      # Empty means the pins in Dockerfile.quick-start-vllm (see "Resolve build inputs").
+      # Callers keep the moving tags by default: the nightly lane in release.yml
+      # relies on that to track upstream; the release lane passes its pins.
       base_image:
         required: false
         type: string
-        default: ""
+        default: vllm/vllm-openai:nightly
       dynamo_version:
         required: false
         type: string
-        default: ""
+        default: nightly
   # Manual runs can override the vLLM image, Dynamo wheel, and KVCR ref.
   workflow_dispatch:
     inputs:
@@ -154,11 +155,12 @@ jobs:
         run: |
           set -euo pipefail
           kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
-          # Pull-request builds use the vLLM image and Dynamo wheel that
+          # Pull-request builds (push events carry no inputs) and manual runs
+          # that leave the inputs empty use the vLLM image and Dynamo wheel that
           # Dockerfile.quick-start-vllm pins (digest and exact version), so a
           # PR turns red only for its own change and a bump is a reviewed edit
-          # of that one file. Nightly, release and manual runs pass explicit
-          # values through the inputs.
+          # of that one file. workflow_call keeps the nightly defaults above,
+          # so the nightly lane still tracks upstream and release passes pins.
           pin() { sed -n "s/^ARG $1=//p" kvcr-source/Dockerfile.quick-start-vllm | head -1; }
           [[ -n "$BASE_IMAGE" ]] || BASE_IMAGE=$(pin VLLM_IMAGE)
           [[ -n "$DYNAMO_VERSION" ]] || DYNAMO_VERSION=$(pin DYNAMO_VERSION)
