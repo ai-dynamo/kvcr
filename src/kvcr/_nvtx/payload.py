@@ -18,7 +18,6 @@ class Status(IntEnum):
     TIMEOUT = 5
     CANCELLED = 6
     REJECTED = 7
-    AMBIGUOUS = 8
     UNRESOLVED = 9
     # The source answered but served none of the blocks; nothing broke.
     MISS = 10
