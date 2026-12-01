@@ -364,7 +364,11 @@ class Context:
 
         allow_partial accepts a delivery the target reports as 'partial' and the
         matching source pin miss for the uncovered key; both are the expected
-        signals when the request shares only part of the seeded prefix.
+        signals when the request shares only part of the seeded prefix. The
+        source labels its side of such a write 'success' in KVCR 0.2.0 and
+        'partial' since kvcr#155 (which also counts the blocks it could not
+        serve in kvcr_unserved_blocks); either is accepted, the block and byte
+        equalities above are what prove the transfer.
         """
         source_window = self.wait_window(
             source,
@@ -392,16 +396,21 @@ class Context:
             f"source_write={written}, remote_deliver={delivered}",
         )
         partial = target_window.get(duration_count(REMOTE_DELIVER, "partial"))
+        source_partial = source_window.get(duration_count(SOURCE_WRITE, "partial"))
         delivered_ok = target_window.successes(REMOTE_DELIVER) + (
             partial if allow_partial else 0
+        )
+        written_ok = source_window.successes(SOURCE_WRITE) + (
+            source_partial if allow_partial else 0
         )
         result.check(
             f"{label}: transfer/source_write/remote_deliver successes recorded",
             source_window.successes(TRANSFER) >= 1
-            and source_window.successes(SOURCE_WRITE) >= 1
+            and written_ok >= 1
             and delivered_ok >= 1,
             f"transfer={source_window.successes(TRANSFER)}, "
-            f"source_write={source_window.successes(SOURCE_WRITE)}, "
+            f"source_write success={source_window.successes(SOURCE_WRITE)} "
+            f"partial={source_partial}, "
             f"remote_deliver success={target_window.successes(REMOTE_DELIVER)} "
             f"partial={partial}",
         )
@@ -417,6 +426,7 @@ class Context:
         if allow_partial:
             expected = (
                 duration_count(REMOTE_DELIVER, "partial"),
+                duration_count(SOURCE_WRITE, "partial"),
                 duration_count("framework_pin_wait", "failed"),
             )
             failures = [
