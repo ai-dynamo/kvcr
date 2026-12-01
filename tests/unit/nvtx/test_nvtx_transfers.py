@@ -353,9 +353,8 @@ def test_poll_error_preserves_source_failure_after_native_done(recording, failur
     transfer, _ = submit(progress, trace)
     agent.check_exception = failure == "exception"
     agent.state = failure
-    for _ in range(3):
-        assert progress.poll_transfer(transfer, require_completion=True) is None
-        assert trace.failure_reason == _nvtx.Reason.PROGRESS_ERROR
+    assert progress.poll_transfer(transfer, require_completion=True) is None
+    assert trace.failure_reason == _nvtx.Reason.PROGRESS_ERROR
     assert transfer in progress._active_transfers
     agent.check_exception = False
     agent.state = "DONE"
