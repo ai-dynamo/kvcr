@@ -702,8 +702,8 @@ def test_group_allocation_evicts_enough_whole_keys(monkeypatch) -> None:
     result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
 
     assert result[grouped].success
-    # The older full-only rows must be scanned once while making room in swa.
-    assert pops.call_count <= len(full) + 2
+    # Making room in swa visits only swa holders, not the older full-only rows.
+    assert pops.call_count <= 3
     assert kvcr.query(full) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * len(full)
     assert kvcr.query((swa0, swa1, grouped)) == [
         (QueryStatus.MISS, None),

@@ -3,9 +3,10 @@
 """Internal machinery for invoking policies and ordering eviction candidates."""
 
 import heapq
+import itertools
 import logging
 import math
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Iterator
 
 from ..policy import KVCachePolicy
 from ..types import (
@@ -152,10 +153,11 @@ class _PolicyInvoker:
 
 
 class _EvictionQueue:
-    def __init__(self) -> None:
+    def __init__(self, sequence: Iterator[int] | None = None) -> None:
         self._heap: list[tuple[float, int, BlockKey]] = []
         self._live: dict[BlockKey, tuple[float, int, BlockKey]] = {}
-        self._next_sequence = 0
+        # Queues sharing a sequence order equal scores by insertion across them.
+        self._sequence = itertools.count() if sequence is None else sequence
 
     def __len__(self) -> int:
         return len(self._live)
@@ -169,8 +171,7 @@ class _EvictionQueue:
         previous = self._live.get(key)
         if previous is not None and previous[0] == score:
             return False
-        entry = (score, self._next_sequence, key)
-        self._next_sequence += 1
+        entry = (score, next(self._sequence), key)
         self._live[key] = entry
         heapq.heappush(self._heap, entry)
         if len(self._heap) > 2 * len(self._live):
@@ -208,3 +209,90 @@ class _EvictionQueue:
             for item in skipped:
                 if self._live.get(item[2]) is item:
                     heapq.heappush(self._heap, item)
+
+
+class _PoolPartitionedEvictionQueue:
+    """Evictable blocks partitioned by the set of pools they occupy.
+
+    A capacity scan merges, in score order, only the partitions whose blocks
+    hold a short pool. With one shared queue, a scan short of one pool popped
+    and restored every lower-scored block that held none of the short pools.
+    """
+
+    def __init__(self) -> None:
+        self._queues: dict[frozenset[str], _EvictionQueue] = {}
+        self._partition: dict[BlockKey, _EvictionQueue] = {}
+        # One sequence across partitions keeps (score, sequence) globally
+        # unique, so ties break in insertion order as with a single queue.
+        self._sequence = itertools.count()
+
+    def __len__(self) -> int:
+        return len(self._partition)
+
+    def score(self, key: BlockKey) -> float | None:
+        queue = self._partition.get(key)
+        return None if queue is None else queue.score(key)
+
+    def insert(self, key: BlockKey, score: float, pools: frozenset[str]) -> bool:
+        """Refresh a score, returning whether the key newly became evictable."""
+        queue = self._queues.get(pools)
+        if queue is None:
+            queue = self._queues[pools] = _EvictionQueue(self._sequence)
+        previous = self._partition.get(key)
+        if previous is not None and previous is not queue:
+            # Local DRAM never moves a key: it leaves the queue before it gets
+            # a new residency. A move returns False like any other refresh.
+            self._remove_from(previous, key)
+        self._partition[key] = queue
+        added = queue.insert(key, score)
+        return previous is None and added
+
+    def remove(self, key: BlockKey) -> bool:
+        queue = self._partition.pop(key, None)
+        return queue is not None and self._remove_from(queue, key)
+
+    @staticmethod
+    def _remove_from(queue: _EvictionQueue, key: BlockKey) -> bool:
+        removed = queue.remove(key)
+        if not queue._live:
+            # Only inserts compact a queue; drop the stale entries of an idle one.
+            queue._heap.clear()
+        return removed
+
+    def candidates(
+        self, excluded: frozenset[BlockKey], pools: Collection[str]
+    ) -> Generator[BlockKey, None, None]:
+        """Visit keys holding any of pools once, in score order; close to restore.
+
+        Like _EvictionQueue.candidates, this pops one live entry per step, so a
+        key removed during the scan is skipped, and a key rescored after it was
+        visited is not visited again. pools is read once, when the scan starts:
+        blocks holding none of them are never visited, even if another pool
+        becomes short during the scan.
+        """
+        wanted = set(pools)
+        seen: set[BlockKey] = set()
+        skipped: list[tuple[_EvictionQueue, tuple[float, int, BlockKey]]] = []
+        try:
+            while True:
+                best = None
+                for held, queue in self._queues.items():
+                    if wanted.isdisjoint(held):
+                        continue
+                    heap, live = queue._heap, queue._live
+                    while heap and live.get(heap[0][2]) is not heap[0]:
+                        heapq.heappop(heap)
+                    if heap and (best is None or heap[0] < best._heap[0]):
+                        best = queue
+                if best is None:
+                    return
+                item = heapq.heappop(best._heap)
+                skipped.append((best, item))
+                key = item[2]
+                if key not in excluded and key not in seen:
+                    seen.add(key)
+                    yield key
+        finally:
+            for queue, item in skipped:
+                if queue._live.get(item[2]) is item:
+                    heapq.heappush(queue._heap, item)
