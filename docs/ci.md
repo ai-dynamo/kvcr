@@ -1,8 +1,8 @@
 # Two-GPU vLLM CI
 
-`docker-build.yml` builds `Dockerfile.ci` from the selected vLLM image, installs
-Dynamo and KVCR from the tested commit, publishes to ECR, and passes the image
-by digest to `vllm-e2e.yml`. Manual builds can select the base image, Dynamo
+`docker-build.yml` calls `vllm-build.yml`, which builds `Dockerfile.ci` from the
+selected vLLM image, installs Dynamo and KVCR from the tested commit and
+publishes to ECR, then passes the image by digest to `vllm-e2e.yml`. Manual builds can select the base image, Dynamo
 version and KVCR ref. A newer run on the same branch cancels the older run.
 
 ## Coverage
