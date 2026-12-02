@@ -19,12 +19,12 @@ on:
   workflow_dispatch:
     inputs:
       base_image:
-        description: vLLM image reference. Leave empty for the PR pin or use vllm/vllm-openai:nightly for the moving nightly.
+        description: vLLM image reference; empty = the pull-request pin (PR_VLLM_IMAGE), vllm/vllm-openai:nightly = the moving nightly
         required: false
         type: string
         default: ""
       dynamo_version:
-        description: Dynamo wheel version. Leave empty for the PR pin or use nightly for the newest dev wheel.
+        description: Dynamo wheel version; empty = the pull-request pin (PR_DYNAMO_VERSION), nightly = the newest dev wheel
         required: false
         type: string
         default: ""
@@ -50,7 +50,9 @@ jobs:
       ECR_REGISTRY: 210086341041.dkr.ecr.us-west-2.amazonaws.com
       ECR_REPOSITORY: ai-dynamo/kvcr
       BUILDER_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}
-      # Keep the per-PR pair aligned with the release validation pins on main.
+      # Pull-request builds (push events carry no inputs) and manual runs that
+      # leave the inputs empty use this pair, so a PR turns red only for its
+      # own change. It is the release pair from release.yml; bump them together.
       PR_VLLM_IMAGE: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
       PR_DYNAMO_VERSION: 1.7.0.dev20261110
     outputs:
@@ -97,6 +99,8 @@ jobs:
         id: source
         shell: bash
         env:
+          # workflow_call keeps the nightly defaults above, so the nightly lane
+          # still tracks upstream and the release lane passes its own pins.
           BASE_IMAGE: ${{ inputs.base_image || env.PR_VLLM_IMAGE }}
           DYNAMO_VERSION: ${{ inputs.dynamo_version || env.PR_DYNAMO_VERSION }}
         run: |
@@ -114,8 +118,7 @@ jobs:
           image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\ndynamo_version=%s\n' \
             "$kvcr_sha" "$base_image" "$image_tag" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
-          printf 'Base image: `%s`\nDynamo wheel selection: `%s`\n' \
-            "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Base image: `%s`\nDynamo wheel: `%s`\n' "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       # Built on the shared BuildKit builder and pushed straight to ECR; nothing
       # is loaded into a local docker daemon (the runner is a thin client without
