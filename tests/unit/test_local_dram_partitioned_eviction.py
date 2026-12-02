@@ -101,3 +101,25 @@ def test_a_key_changes_partition_only_after_removal():
     assert queue.insert(key, 3.0, SWA) is True
     assert _scan(queue, {"swa"}) == ["key"]
     assert _scan(queue, {"full"}) == []
+
+
+def test_an_emptied_partition_is_dropped_even_while_a_scan_is_open():
+    """Scans visit only partitions that hold keys, so pool combinations that come
+    and go do not slow later scans."""
+    queue = _PoolPartitionedEvictionQueue()
+    for index in range(50):
+        queue.insert(_key(f"k{index}"), float(index), frozenset({f"p{index}", "swa"}))
+        queue.remove(_key(f"k{index}"))
+    assert queue._queues == {} and len(queue) == 0
+
+    queue.insert(_key("s1"), 0.0, SWA)
+    queue.insert(_key("s2"), 1.0, SWA)
+    with closing(queue.candidates(frozenset(), {"swa"})) as candidates:
+        assert next(candidates) == _key("s1")
+        queue.remove(_key("s1"))
+        queue.remove(_key("s2"))
+        assert SWA not in queue._queues
+        queue.insert(_key("s1"), 2.0, SWA)  # A new partition for the same pools.
+        assert list(candidates) == []  # s1 was visited already.
+    assert _scan(queue, {"swa"}) == ["s1"]
+    assert len(queue) == 1 and list(queue._queues) == [SWA]

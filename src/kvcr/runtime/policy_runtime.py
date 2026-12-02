@@ -189,11 +189,6 @@ class _EvictionQueue:
     def remove(self, key: BlockKey) -> bool:
         return self._live.pop(key, None) is not None
 
-    def clear_stale_if_empty(self) -> None:
-        """Only inserts compact the heap; drop the stale entries of an idle queue."""
-        if not self._live:
-            self._heap.clear()
-
     def peek(self) -> tuple[float, int, BlockKey] | None:
         """The lowest-scored live entry, dropping the stale entries above it."""
         heap, live = self._heap, self._live
@@ -258,8 +253,10 @@ class _PoolPartitionedEvictionQueue:
     """
 
     def __init__(self) -> None:
+        # Only partitions holding at least one key exist, so a scan visits no
+        # empty partitions however many pool combinations have come and gone.
         self._queues: dict[frozenset[str], _EvictionQueue] = {}
-        self._partition: dict[BlockKey, _EvictionQueue] = {}
+        self._partition: dict[BlockKey, frozenset[str]] = {}
         # One sequence across partitions keeps (score, sequence) globally
         # unique, so ties break in insertion order as with a single queue.
         self._sequence = itertools.count()
@@ -268,8 +265,8 @@ class _PoolPartitionedEvictionQueue:
         return len(self._partition)
 
     def score(self, key: BlockKey) -> float | None:
-        queue = self._partition.get(key)
-        return None if queue is None else queue.score(key)
+        pools = self._partition.get(key)
+        return None if pools is None else self._queues[pools].score(key)
 
     def insert(self, key: BlockKey, score: float, pools: frozenset[str]) -> bool:
         """Refresh a score, returning whether the key newly became evictable.
@@ -280,22 +277,26 @@ class _PoolPartitionedEvictionQueue:
         counts on the old pools, so a move raises.
         """
         previous = self._partition.get(key)
-        queue = self._queues.get(pools)
-        if previous is not None and previous is not queue:
+        if previous is not None and previous != pools:
             raise RuntimeError(
                 f"evictable key {key!r} cannot move to pools {sorted(pools)}"
             )
+        queue = self._queues.get(pools)
         if queue is None:
             queue = self._queues[pools] = _EvictionQueue(self._sequence)
-        self._partition[key] = queue
+        self._partition[key] = pools
         return queue.insert(key, score)
 
     def remove(self, key: BlockKey) -> bool:
-        queue = self._partition.pop(key, None)
-        if queue is None:
+        pools = self._partition.pop(key, None)
+        if pools is None:
             return False
+        queue = self._queues[pools]
         queue.remove(key)
-        queue.clear_stale_if_empty()
+        if not queue:
+            # Drop the emptied partition. An open scan restores only entries
+            # still live in the queue it popped them from, so it loses nothing.
+            del self._queues[pools]
         return True
 
     def candidates(
