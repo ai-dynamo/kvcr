@@ -200,6 +200,37 @@ def test_parse_log_reads_sglang_native_stats():
     assert snapshots[0].second_precision is False
 
 
+def test_sglang_release_telemetry_maps_to_vllm_metrics():
+    stats = {
+        "kvcr_transfer_blocks[local_fill].counter": 2,
+        "kvcr_transfer_bytes[local_fill].counter": 4096,
+        "kvcr_transfer_blocks[remote_deliver].counter": 22,
+        "kvcr_duration_seconds[remote_deliver,success].count": 1,
+        "kvcr_duration_seconds[remote_deliver,success].sum": 0.25,
+        "kvcr_duration_seconds[remote_deliver,success].max": 0.25,
+        "kvcr_state[local_g2_allocated_slots].gauge": 7,
+    }
+    text = (
+        "2026-09-25T10:00:10.500000Z INFO kvcr_store: KVCR L3 ready: endpoint=x\n"
+        "2026-09-25T10:00:15.500000Z INFO telemetry: KVCR telemetry rank=0 "
+        f"interval_s=5.000000 stats={json.dumps(stats, sort_keys=True)}\n"
+        "[2026-09-25 10:00:20 TP0] KVCR telemetry rank=0 interval_s=5.000000 "
+        f"stats={json.dumps({'kvcr_state[local_g2_allocated_slots].gauge': 3})}\n"
+    )
+    snapshots, errors = telemetry.parse_log(text)
+    assert errors == [] and len(snapshots) == 2
+    assert snapshots[0].second_precision is False
+    assert snapshots[1].second_precision is True
+    start = datetime(2026, 9, 25, 10, 0, 10, tzinfo=timezone.utc)
+    window = telemetry.window(snapshots, errors, start)
+    assert window.blocks(telemetry.REMOTE_DELIVER) == 22
+    assert window.get(telemetry.duration_count(telemetry.REMOTE_DELIVER)) == 1
+    # KVCR counts no bytes for remote_deliver: 22 blocks x (4096 / 2) per block.
+    assert window.get(telemetry.TIER_READ_BYTES) == 22 * 2048
+    assert window.get(telemetry.TIER_WRITE_BYTES) == 4096
+    assert window.gauge("local_g2_allocated_slots") == 3
+
+
 def test_window_sums_intervals_and_keeps_latest_gauge():
     blocks = telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.REMOTE_DELIVER)
     gauge = telemetry.metric(telemetry.STATE, "pinned_keys")
@@ -548,7 +579,11 @@ def test_kernel_release_parsing(monkeypatch):
 
 
 def test_vllm_ci_matrix(tmp_path):
-    profiles = run_ci_profile.load_profiles()
+    profiles = {
+        name: profile
+        for name, profile in run_ci_profile.load_profiles().items()
+        if profile["engine"] == "vllm"
+    }
     assert set(profiles) == {
         f"vllm-{family}-{topology}-{mode}"
         for family in ("dense", "gdn", "mamba")
@@ -560,6 +595,21 @@ def test_vllm_ci_matrix(tmp_path):
         args = runner.arguments(command[3:])  # Skip python -u run_e2e.py.
         assert args.mode == profile["mode"], name
         assert ("TC-04" in args.cases) == (args.mode == stack.GUARD), name
+
+
+def test_sglang_ci_matrix(tmp_path):
+    profiles = {
+        name: profile
+        for name, profile in run_ci_profile.load_profiles().items()
+        if profile["engine"] == "sglang"
+    }
+    assert "sglang-hicache-dense-agg" in profiles
+    for name, profile in profiles.items():
+        command = run_ci_profile.build_command(profile, tmp_path)
+        args = runner.arguments(command[3:])  # Skip python -u run_e2e.py.
+        assert args.engine == "sglang" and args.mode == stack.NON_GUARD, name
+        assert args.model_revision == profile["revision"], name
+        assert args.cases == ["TC-01", "TC-02", "TC-03"], name
 
 
 def test_arguments_validate_gpus_and_cases(tmp_path):

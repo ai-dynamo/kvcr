@@ -1,0 +1,126 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: SGLang Image Build
+
+# Builds the SGLang quick-start image (Dockerfile.quick-start-sglang) for one
+# integration (QS_MODE hicache or linker) from the KVCR commit under test, so CI
+# tests the stack users run: the quick start pins the SGLang image, the SGLang
+# commit and Dynamo per mode. Published to ECR and passed on by digest.
+on:
+  workflow_call:
+    inputs:
+      integration:
+        description: SGLang KVCR integration, hicache or linker
+        required: true
+        type: string
+      kvcr_ref:
+        description: KVCR ref to test (optional)
+        required: false
+        type: string
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+    outputs:
+      digest:
+        description: Digest of the published image (sha256:...)
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: prod-kvcr-builder-v1
+    timeout-minutes: 90
+    env:
+      AWS_DEFAULT_REGION: us-west-2
+      ECR_REPOSITORY: ai-dynamo/kvcr
+      BUILDER_NAME: kvcr-sglang-${{ inputs.integration }}-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      digest: ${{ steps.published.outputs.digest }}
+    steps:
+      # The quick-start Dockerfile and the build context both come from the KVCR
+      # ref, so a ref is tested with the stack its quick start documents.
+      - name: Check out KVCR source to test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.kvcr_ref || github.sha }}
+          path: kvcr-source
+          persist-credentials: false
+
+      - name: Log in to ECR
+        shell: bash
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || { echo "::error::repository secret AWS_ACCOUNT_ID is not set to an account ID"; exit 1; }
+          ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+          echo "ECR_REGISTRY=${ECR_REGISTRY}" >> "$GITHUB_ENV"
+          aws ecr get-login-password --region "$AWS_DEFAULT_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      # The shared vllm builder flavor serves this CUDA serving image too.
+      - name: Initialize shared BuildKit builder
+        id: builder
+        uses: ai-dynamo/.github/.github/actions/init-dynamo-builder@e8cb76eeca91bbac2ab5c2702bd8bd629b20dd3a
+        with:
+          builder_name: ${{ env.BUILDER_NAME }}
+          flavor: vllm
+          arch: linux/amd64
+          namespace: buildkit
+
+      - name: Resolve build inputs
+        id: source
+        shell: bash
+        env:
+          INTEGRATION: ${{ inputs.integration }}
+        run: |
+          set -euo pipefail
+          case "$INTEGRATION" in
+            hicache|linker) ;;
+            *) echo "::error::integration must be hicache or linker, not '$INTEGRATION'"; exit 1 ;;
+          esac
+          kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
+          image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}-sglang-${INTEGRATION}"
+          printf 'kvcr_sha=%s\nimage_tag=%s\n' "$kvcr_sha" "$image_tag" >> "$GITHUB_OUTPUT"
+          printf 'SGLang %s: `Dockerfile.quick-start-sglang` with `QS_MODE=%s` at KVCR `%s`\n\n' \
+            "$INTEGRATION" "$INTEGRATION" "$kvcr_sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and publish SGLang image
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          builder: ${{ env.BUILDER_NAME }}
+          context: ./kvcr-source
+          file: kvcr-source/Dockerfile.quick-start-sglang
+          platforms: linux/amd64
+          push: true
+          load: false
+          tags: ${{ steps.source.outputs.image_tag }}
+          build-args: |
+            QS_MODE=${{ inputs.integration }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/ai-dynamo/kvcr
+            org.opencontainers.image.revision=${{ steps.source.outputs.kvcr_sha }}
+
+      - name: Record published image
+        id: published
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Build did not return a published image digest"; exit 1; }
+          printf 'digest=%s\n' "$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'Image for downstream tests: `%s@%s`\n' "$ECR_REPOSITORY" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove builder configuration
+        if: always() && (steps.builder.outcome == 'success' || steps.builder.outcome == 'failure')
+        continue-on-error: true
+        shell: bash
+        run: |
+          if docker buildx inspect "$BUILDER_NAME" > /dev/null 2>&1; then
+            docker buildx rm "$BUILDER_NAME"
+          fi

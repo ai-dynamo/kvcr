@@ -115,7 +115,7 @@ class Settings:
     mode: str = GUARD
     # "vllm": dynamo.vllm with the OffloadingConnector KVCR tier (Guard or
     # non-Guard). "sglang": dynamo.sglang with HiCache and the KVCR storage
-    # backend (sgl-project/sglang#45647); KVCR runs inside the worker, so no
+    # backend (the SGLang quick-start stack); KVCR runs inside the worker, so no
     # Guard, no sidecars, TC-01..03 only.
     engine: str = "vllm"
     # KVCR NIXL listen ports of the SGLang workers (vLLM's tier picks its own).
@@ -498,9 +498,11 @@ class Stack:
         """``--hicache-storage-backend-extra-config`` for worker[index].
 
         Mirrors KVCR's SGLang quick start: KVCR DRAM inside the worker, remote
-        hints on, prefix keys passed to the storage layer, diagnostic telemetry
-        on so the worker logs the ``KVCR L3 native stats`` lines the cases read.
-        The control address must be routable (the backend rejects loopback).
+        hints on, prefix keys passed to the storage layer, telemetry on so the
+        worker logs the KVCR counters the cases read (``enable_telemetry`` in
+        the SGLang release, ``diagnostic_telemetry`` in older HiCache commits;
+        each warns about the other's key and ignores it). The control address
+        must be routable (the backend rejects loopback).
         """
         return {
             "publish_inventory": True,
@@ -514,6 +516,7 @@ class Stack:
             "combine_page_reads": True,
             "combine_page_writes": True,
             "diagnostic_telemetry": True,
+            "enable_telemetry": True,
             "verify_transfer_bytes": self.settings.sglang_verify_bytes,
             "startup_timeout_seconds": 300,
             "operation_timeout_ms": 20000,
@@ -526,7 +529,7 @@ class Stack:
             "-m",
             "dynamo.sglang",
             "--model-path",
-            self.settings.model,
+            self.model_snapshot or self.settings.model,
             "--served-model-name",
             self.settings.model,
             "--tp-size",
@@ -539,9 +542,19 @@ class Stack:
             "bfloat16",
             # Deterministic inference with the radix cache needs fa3/fa4/triton
             # (SGLang RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND); the
-            # quick start's trtllm_mha stays the default otherwise.
-            "--attention-backend",
-            "fa3" if self.settings.batch_invariant else "trtllm_mha",
+            # quick start's trtllm_mha stays the default otherwise. A
+            # --worker-arg --attention-backend replaces it (one flag only).
+            *(
+                []
+                if any(
+                    arg.startswith("--attention-backend")
+                    for arg in self.settings.extra_worker_args
+                )
+                else [
+                    "--attention-backend",
+                    "fa3" if self.settings.batch_invariant else "trtllm_mha",
+                ]
+            ),
             "--context-length",
             str(min(self.settings.max_model_len, 8192)),
             "--max-total-tokens",
@@ -554,8 +567,10 @@ class Stack:
             str(BLOCK_SIZE),
             "--mem-fraction-static",
             str(self.settings.gpu_memory_utilization),
-            "--disable-cuda-graph",
-            "--disable-piecewise-cuda-graph",
+            # SGLang 1.0 split --disable-cuda-graph (and the piecewise graph) into
+            # the decode and prefill graphs.
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--incremental-streaming-output",
             "--enable-metrics",
             # SGLang's batch-invariant mode; the token comparison against the

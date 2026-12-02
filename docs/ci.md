@@ -1,4 +1,4 @@
-# Two-GPU vLLM CI
+# Two-GPU vLLM and SGLang CI
 
 `docker-build.yml` publishes the KVCR integration image to ECR and passes its
 digest to `vllm-e2e.yml` for GPU testing.
@@ -50,6 +50,61 @@ specific run's prompts, generate the command for the same profile and append
 `--prompt-tag` with the `prompt_tag` value from `run/result.json`.
 For direct hybrid runs with `run_e2e.py`, set `--ssm-groups` to the model's
 group count to grade room questions by the expected room number.
+
+## SGLang
+
+> [!NOTE]
+> **HiCache blocks the GPU E2E verdict.** A lane whose integration is not in an
+> SGLang release yet is advisory: it runs on every PR, but a failure is a
+> warning in the run's annotations and summary.
+
+`build-sglang-<lane>` builds the [SGLang quick start](quick-start-sglang.md)
+image from the KVCR commit under test, once per lane, with `QS_MODE` set to the
+lane. CI therefore tests the stack users run: `Dockerfile.quick-start-sglang`
+pins the SGLang image, the SGLang commit of each integration and the Dynamo
+revision, and a change to them in a PR is tested by that PR. `sglang-e2e.yml`
+runs the image. The harness reads the backend's `KVCR telemetry` lines
+(`enable_telemetry`).
+
+Once Dynamo's `sglang-runtime-nightly` image carries an SGLang release with the
+integration, the lane moves to it, as the vLLM lane uses Dynamo's vLLM image.
+
+The rows in `tests/e2e/ci_profiles_sglang.json` reuse the pinned checkpoints from
+`ci_profiles.json`:
+
+| Integration | KVCR path | Rows when enabled |
+| --- | --- | --- |
+| `hicache` | HiCache storage backend: GPU -> host staging -> KVCR DRAM in the worker | dense, agg |
+
+### Lane settings
+
+- **Every PR:** `"enabled"` per integration in `tests/e2e/ci_profiles_sglang.json`
+  (on). `"blocking": true` makes a failure fail the GPU E2E verdict (HiCache);
+  it stays `false` until the integration is in an SGLang release.
+- **One run:** dispatch the Docker Build workflow with the `sglang` input
+  (`hicache`).
+- **More rows:** list more `models` (`mamba`, `gdn`; their launch settings are
+  already in the catalog) or `topologies` for the integration. Add a topology to
+  `topologies` first (GPU mapping); the harness runs SGLang aggregated only today.
+  Hybrid rows are `gating: false` and need the hybrid support in SGLang first.
+
+KVCR runs inside each SGLang worker, so there is no Guard mode and only TC-01–03
+run, aggregated on GPUs `0,1`. Hybrid rows use the Triton attention backend and
+the seeded TC-02 prompt layout.
+
+### When the integration merges upstream
+
+1. Move the quick start's pins for the integration to upstream: an SGLang
+   release, or Dynamo's SGLang image, that carries it.
+2. Run the lane once by dispatching the Docker Build workflow with `sglang=hicache`;
+   revalidate dense TC-01-03 and read the KVCR reuse evidence in the artifacts.
+3. Set `"blocking": true` for the integration, then add rows (hybrids, disagg) as
+   SGLang supports them.
+
+```bash
+python3 -u tests/e2e/run_ci_profile.py \
+  --profile sglang-hicache-dense-agg --output-dir artifacts/sglang-hicache-dense-agg
+```
 
 ## Results
 

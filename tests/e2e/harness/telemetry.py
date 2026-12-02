@@ -3,10 +3,12 @@
 """Parse per-interval KVCR telemetry from one worker's log.
 
 vLLM logs ``KV Transfer metrics:`` lines (reset-interval samples of the
-connector and KVCR counters). SGLang's KVCR HiCache backend logs
-``KVCR L3 native stats {json}`` lines every few seconds with the same KVCR
-counters under JSON tuple keys; they are mapped onto the vLLM metric names so
-the cases read both engines through one window API.
+connector and KVCR counters). SGLang's KVCR HiCache backend logs the same KVCR
+counters every few seconds: the SGLang release as ``KVCR telemetry rank=N
+interval_s=S stats={json}`` lines (``enable_telemetry``), older commits as
+``KVCR L3 native stats {json}`` lines (``diagnostic_telemetry``). Both are
+mapped onto the vLLM metric names so the cases read every engine through one
+window API.
 
 Each worker runs one data-parallel rank, so every metric line in a log
 belongs to that worker. Values are interval samples; a window sums the samples
@@ -67,6 +69,12 @@ TRANSFER = "transfer"
 
 VLLM_STAMP = re.compile(r"\b(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\b")
 SGLANG_STATS = "KVCR L3 native stats "
+# The SGLang release's telemetry line (sglang.srt.mem_cache.storage.kvcr.telemetry).
+SGLANG_TELEMETRY = re.compile(r"KVCR telemetry rank=\d+ interval_s=\S+ stats=(\{.*\})$")
+# Its stats keys: "name[label,...].kind"; histograms log count, sum and max.
+SGLANG_TELEMETRY_KEY = re.compile(r"^(.+?)\[(.*)\]\.(counter|gauge|count|sum|max)$")
+# SGLang's own log prefix, "[2026-12-30 10:00:10 TP0] ...", taken as UTC.
+SGLANG_STAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 
 
 def sglang_metrics(
@@ -115,6 +123,38 @@ def sglang_metrics(
     out[TIER_READ_BYTES] = int(read_bytes)
     out[TIER_WRITE_BYTES] = fill_bytes
     return out
+
+
+def sglang_telemetry_payload(stats: dict) -> dict:
+    """Rewrite a ``KVCR telemetry`` stats dict as an ``L3 native stats`` payload.
+
+    Both carry one interval of the backend's TelemetryStats; only the key
+    format differs, so sglang_metrics maps both onto the vLLM metric names.
+    """
+    metrics = {}
+    for key, value in stats.items():
+        found = SGLANG_TELEMETRY_KEY.match(key)
+        if found is None:
+            continue
+        name, labels, kind = found.groups()
+        labels = labels.split(",") if labels else []
+        if kind in ("counter", "gauge"):
+            metrics[json.dumps([kind, name, labels, "value"])] = value
+        elif kind in ("count", "sum"):
+            metrics[json.dumps(["histogram", name, labels, kind])] = value
+    return {"metrics": metrics}
+
+
+def sglang_stamp(line: str) -> tuple[datetime | None, bool]:
+    """Timestamp of an SGLang log line, and whether it is second-precision."""
+    stamp = precise_stamp(line)
+    if stamp is not None:
+        return stamp, False
+    found = SGLANG_STAMP.match(line)
+    if found is None:
+        return None, False
+    naive = datetime.strptime(found.group(1), "%Y-%m-%d %H:%M:%S")
+    return naive.replace(tzinfo=timezone.utc), True
 
 
 def parse_timestamp(stamp: str) -> datetime | None:
@@ -204,6 +244,27 @@ def parse_log(text: str) -> tuple[list[Snapshot], list[str]]:
                 continue
             snapshots.append(
                 Snapshot(stamp, number, sglang_metrics(payload, page_bytes))
+            )
+            continue
+        telemetry_line = SGLANG_TELEMETRY.search(line)
+        if telemetry_line is not None:
+            stamp, second_precision = sglang_stamp(line)
+            try:
+                stats = json.loads(telemetry_line.group(1))
+            except ValueError:
+                stats = None
+            if stamp is None or not isinstance(stats, dict):
+                errors.append(f"line {number}: unparsable SGLang KVCR telemetry line")
+                continue
+            values = sglang_metrics(sglang_telemetry_payload(stats), page_bytes)
+            snapshots.append(
+                Snapshot(
+                    stamp,
+                    number,
+                    values,
+                    second_precision,
+                    last_precise if second_precision else None,
+                )
             )
             continue
         if "KV Transfer metrics:" not in line:
