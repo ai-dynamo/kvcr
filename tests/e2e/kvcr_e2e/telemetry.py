@@ -6,7 +6,11 @@ vLLM logs ``KV Transfer metrics:`` lines (reset-interval samples of the
 connector and KVCR counters). SGLang's KVCR HiCache backend logs
 ``KVCR L3 native stats {json}`` lines every few seconds with the same KVCR
 counters under JSON tuple keys; they are mapped onto the vLLM metric names so
-the cases read both engines through one window API.
+the cases read both engines through one window API. SGLang's KVCR direct
+linker logs ``KVCR telemetry rank=N interval_s=S stats={json}`` instead, with
+``name[label,...].kind`` keys; its transfer block counts other than
+``local_fill`` are per (page, layer) and are divided by the model's layer count
+so a block is a page as in the other modes.
 
 Each harness worker runs one data-parallel rank, so every metric line in a log
 belongs to that worker. Values are interval samples; a window sums the samples
@@ -17,7 +21,9 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -76,7 +82,7 @@ def sglang_metrics(
     delivered blocks times the bytes per block. KVCR counts bytes for
     ``local_fill`` and ``source_write`` but only blocks for ``remote_deliver``
     and ``local_deliver``, so the per-block size is taken from this worker's own
-    ``local_fill`` samples (``page_bytes`` carries it between samples of one log;
+    ``local_fill`` samples (learn_page_bytes reads it from the whole log;
     every KVCR page of a model has the same size).
     """
     out: dict[str, int | float] = {}
@@ -94,6 +100,58 @@ def sglang_metrics(
                 out[f"{base}_{field}"] = value
         elif field == "value":
             out[base] = value
+    return derive_tier_bytes(out, page_bytes)
+
+
+LINKER_STATS = re.compile(r"KVCR telemetry rank=\d+ interval_s=\S+ stats=(\{.*\})")
+LINKER_KEY = re.compile(r"^(?P<name>[^\[]+)\[(?P<labels>[^\]]*)\]\.(?P<kind>\w+)$")
+
+
+def linker_metrics(
+    stats: dict, layers: int, page_bytes: dict[str, float] | None = None
+) -> dict[str, int | float]:
+    """Map one SGLang linker ``KVCR telemetry`` payload onto vLLM metric names.
+
+    Keys are ``name[label,...].kind`` (``counter``, ``gauge``, or a histogram's
+    ``count``/``sum``/``max``). The linker moves KV layer by layer: its
+    ``source_write`` and delivery block counts are pages times layers and are
+    divided by ``layers`` (the raw value is kept under ``_per_layer:<metric>``).
+    ``local_fill`` deposits whole pages and is counted per page (on Qwen3-0.6B,
+    9 local_fill blocks / 66060288 bytes match 252 = 9 * 28 source_write blocks
+    for the same bytes).
+    """
+    out: dict[str, int | float] = {}
+    for key, value in stats.items():
+        found = LINKER_KEY.match(key)
+        if found is None:
+            raise ValueError("invalid KVCR linker metric key")
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+        ):
+            raise ValueError("invalid KVCR linker metric value")
+        labels = [label for label in found["labels"].split(",") if label]
+        base = metric(found["name"], *labels)
+        kind = found["kind"]
+        if kind in ("count", "sum"):
+            out[f"{base}_{kind}"] = value
+        elif kind in ("counter", "gauge"):
+            if (
+                found["name"] == TRANSFER_BLOCKS
+                and labels[:1] != [LOCAL_FILL]
+                and layers > 1
+            ):
+                out[f"_per_layer:{base}"] = value
+                value = value // layers if value % layers == 0 else value / layers
+            out[base] = value
+    return derive_tier_bytes(out, page_bytes)
+
+
+def derive_tier_bytes(
+    out: dict[str, int | float], page_bytes: dict[str, float] | None
+) -> dict[str, int | float]:
+    """Add the tier read/write bytes SGLang lacks (see sglang_metrics)."""
     fill_blocks = out.get(metric(TRANSFER_BLOCKS, LOCAL_FILL), 0)
     fill_bytes = out.get(metric(TRANSFER_BYTES, LOCAL_FILL), 0)
     if page_bytes is not None and fill_blocks and fill_bytes:
@@ -177,12 +235,66 @@ class Snapshot:
     preceded_by: datetime | None = None
 
 
-def parse_log(text: str) -> tuple[list[Snapshot], list[str]]:
-    """Return interval snapshots and parse errors for complete log lines."""
+def learn_page_bytes(
+    text: str, layers: int, page_bytes: dict[str, float]
+) -> str | None:
+    """Set page_bytes["value"] from the log's local_fill samples.
+
+    SGLang reports no tier read bytes, so derive_tier_bytes multiplies
+    delivered blocks by the page size, which only local_fill reveals. A worker
+    has one page size; samples that disagree are reported as a parse error.
+    """
+    sizes: set[float] = set()
+    for raw in text.split("\n")[:-1]:
+        line = ANSI.sub("", raw).strip()
+        try:
+            if SGLANG_STATS in line:
+                payload = json.loads(line.split(SGLANG_STATS, 1)[1].strip())
+                values = sglang_metrics(payload)
+            elif (linker := LINKER_STATS.search(line)) is not None:
+                stats = json.loads(linker.group(1))
+                if not isinstance(stats, dict):
+                    continue
+                values = linker_metrics(stats, layers)
+            else:
+                continue
+        except (ValueError, KeyError, TypeError):
+            continue  # parse_log reports the unparsable line
+        blocks = values.get(metric(TRANSFER_BLOCKS, LOCAL_FILL), 0)
+        nbytes = values.get(metric(TRANSFER_BYTES, LOCAL_FILL), 0)
+        if blocks and nbytes:
+            sizes.add(nbytes / blocks)
+    if not sizes:
+        return None
+    first = min(sizes)
+    if any(not math.isclose(size, first) for size in sizes):
+        return f"inconsistent SGLang KVCR page sizes from local_fill: {sorted(sizes)}"
+    page_bytes["value"] = first
+    return None
+
+
+def parse_log(
+    text: str, layers: int = 1, page_size: float | None = None
+) -> tuple[list[Snapshot], list[str]]:
+    """Return interval snapshots and parse errors for complete log lines.
+
+    layers: the model's layer count, for SGLang linker logs (see linker_metrics).
+    page_size: SGLang bytes per KVCR page, when the caller already knows it
+    (see stack_page_size); otherwise it is learned from this log.
+    """
     snapshots: list[Snapshot] = []
     errors: list[str] = []
     last_precise: datetime | None = None
-    page_bytes: dict[str, float] = {}  # SGLang: bytes per KVCR page, from local_fill
+    # SGLang: bytes per KVCR page, from local_fill. Learned up front, so a
+    # delivery logged before the first local_fill sample still gets its tier
+    # read bytes.
+    page_bytes: dict[str, float] = {}
+    if page_size is not None:
+        page_bytes["value"] = page_size
+    else:
+        page_error = learn_page_bytes(text, layers, page_bytes)
+        if page_error is not None:
+            errors.append(page_error)
     for number, raw in enumerate(text.split("\n")[:-1], 1):
         line = ANSI.sub("", raw).strip()
         precise = precise_stamp(line)
@@ -199,6 +311,20 @@ def parse_log(text: str) -> tuple[list[Snapshot], list[str]]:
             snapshots.append(
                 Snapshot(stamp, number, sglang_metrics(payload, page_bytes))
             )
+            continue
+        linker = LINKER_STATS.search(line)
+        if linker is not None:
+            # SGLang linker: Dynamo's formatter stamps the line; the sample
+            # covers the interval_s seconds before it.
+            try:
+                stats = json.loads(linker.group(1))
+                if precise is None or not isinstance(stats, dict):
+                    raise ValueError("unstamped or malformed payload")
+                values = linker_metrics(stats, layers, page_bytes)
+            except ValueError:
+                errors.append(f"line {number}: unparsable SGLang linker telemetry")
+                continue
+            snapshots.append(Snapshot(precise, number, values))
             continue
         if "KV Transfer metrics:" not in line:
             continue
@@ -325,9 +451,34 @@ def window(
     return Window(totals, count, flushed, failures, list(errors))
 
 
-def read_window(log: Path, start: datetime, end: datetime | None = None) -> Window:
-    snapshots, errors = parse_log(log.read_text(errors="replace"))
+def read_window(
+    log: Path,
+    start: datetime,
+    end: datetime | None = None,
+    *,
+    layers: int = 1,
+    page_size: float | None = None,
+) -> Window:
+    snapshots, errors = parse_log(log.read_text(errors="replace"), layers, page_size)
     return window(snapshots, errors, start, end)
+
+
+def stack_page_size(logs: Iterable[Path], layers: int = 1) -> float | None:
+    """SGLang bytes per KVCR page, from the first worker log that reveals it.
+
+    The page size depends only on the model and launch flags, so it is the same
+    on every worker. A target can receive pages before it logs its own first
+    local_fill; another worker's local_fill (the source's, from earlier cases)
+    sizes them instead.
+    """
+    for log in logs:
+        if not log.exists():
+            continue
+        found: dict[str, float] = {}
+        if learn_page_bytes(log.read_text(errors="replace"), layers, found) is None:
+            if "value" in found:
+                return found["value"]
+    return None
 
 
 def latest_gauge(log: Path, resource: str) -> int | float | None:
