@@ -1,0 +1,78 @@
+{
+  "_comment": "SGLang lanes. Per integration: enabled runs the lane on every PR; blocking makes its failure fail the GPU E2E verdict (false = advisory, until the KVCR SGLang support is merged upstream); models and topologies list the rows it runs (defined below). To grow a lane add \"mamba\"/\"gdn\" to models or a topology to topologies. A manual dispatch can also run a disabled lane with its sglang input.",
+  "models": {
+    "dense": {
+      "gating": true,
+      "launch": {
+        "max_model_len": 8192,
+        "max_tokens": 32,
+        "pool_gb": 2,
+        "batch_invariant": true,
+        "hit_block_tokens": 64,
+        "tc02_shared_sections": 40,
+        "tc02_sections": 80,
+        "tc02_seed_prefix": false,
+        "timeout": 2400,
+        "request_timeout": 120,
+        "worker_args": []
+      }
+    },
+    "mamba": {
+      "gating": false,
+      "launch": {
+        "max_model_len": 8192,
+        "max_tokens": 32,
+        "pool_gb": 2,
+        "batch_invariant": true,
+        "hit_block_tokens": 64,
+        "tc02_shared_sections": 140,
+        "tc02_sections": 200,
+        "tc02_seed_prefix": true,
+        "timeout": 3600,
+        "request_timeout": 180,
+        "worker_args": [
+          "--attention-backend=triton",
+          "--trust-remote-code"
+        ]
+      }
+    },
+    "gdn": {
+      "gating": false,
+      "launch": {
+        "max_model_len": 8192,
+        "max_tokens": 32,
+        "pool_gb": 2,
+        "batch_invariant": true,
+        "hit_block_tokens": 64,
+        "tc02_shared_sections": 140,
+        "tc02_sections": 200,
+        "tc02_seed_prefix": true,
+        "timeout": 3600,
+        "request_timeout": 180,
+        "worker_args": [
+          "--attention-backend=triton",
+          "--trust-remote-code"
+        ]
+      }
+    }
+  },
+  "integrations": {
+    "hicache": {
+      "enabled": true,
+      "blocking": false,
+      "models": [
+        "dense"
+      ],
+      "topologies": [
+        "agg"
+      ]
+    }
+  },
+  "topologies": {
+    "agg": [
+      0,
+      1
+    ]
+  },
+  "gpu_memory_utilization": 0.8
+}

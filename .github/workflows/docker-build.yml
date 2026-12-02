@@ -12,7 +12,10 @@ on:
       - .github/workflows/docker-build.yml
       - .github/workflows/vllm-build.yml
       - .github/workflows/vllm-e2e.yml
+      - .github/workflows/sglang-build.yml
+      - .github/workflows/sglang-e2e.yml
       - Dockerfile.ci
+      - Dockerfile.ci-sglang
       - pyproject.toml
       - src/**
       - tests/e2e/**
@@ -33,6 +36,21 @@ on:
         description: KVCR ref to test (optional; e.g. refs/pull/23/merge)
         required: false
         type: string
+      sglang:
+        description: >-
+          Also run SGLang lanes that are disabled in
+          tests/e2e/ci_profiles_sglang.json
+        required: false
+        type: choice
+        options:
+          - none
+          - hicache
+        default: none
+      sglang_image:
+        description: SGLang image reference; empty = the pull-request pin (PR_SGLANG_IMAGE in sglang-build.yml)
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   # Runs for the same PR branch cancel each other.
@@ -57,15 +75,126 @@ jobs:
     with:
       image: ${{ needs.build.outputs.image }}
 
+  # SGLang lanes are ADVISORY until KVCR's SGLang support is merged upstream:
+  # they test the pinned SGLang PR commits (PR_SGLANG_* in sglang-build.yml) on
+  # every PR, but a failure is a warning, not a failed GPU E2E verdict. This job
+  # decides which lanes run and which block, and says so in the run's
+  # annotations and summary.
+  #   Per lane: "enabled" and "blocking" in tests/e2e/ci_profiles_sglang.json
+  #   Run a disabled lane once: dispatch this workflow with the `sglang` input
+  sglang-lanes:
+    name: SGLang lanes (advisory until supported upstream)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      hicache: ${{ steps.select.outputs.hicache }}
+      blocking: ${{ steps.select.outputs.blocking }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: select
+        name: Select SGLang lanes
+        env:
+          REQUESTED: ${{ inputs.sglang || 'none' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          configured = json.loads(subprocess.check_output(
+              ["python3", "tests/e2e/run_ci_profile.py", "--sglang-lanes"], text=True))
+          requested = os.environ["REQUESTED"]
+          lines = ["| Lane | Runs | Blocks the verdict | Why |", "| --- | --- | --- | --- |"]
+          selected, blocking = {}, []
+          for lane, config in configured.items():
+              forced = requested in (lane, "both")
+              selected[lane] = config["enabled"] or forced
+              if selected[lane] and config["blocking"]:
+                  blocking.append(lane)
+              why = (
+                  "enabled in tests/e2e/ci_profiles_sglang.json" if config["enabled"]
+                  else "manual dispatch" if forced
+                  else "disabled in tests/e2e/ci_profiles_sglang.json"
+              )
+              blocks = ("yes" if lane in blocking else "no (advisory)") if selected[lane] else "-"
+              lines.append(f"| `{lane}` | {'yes' if selected[lane] else 'no'} | {blocks} | {why} |")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for lane, run in selected.items():
+                  out.write(f"{lane}={str(run).lower()}\n")
+              out.write(f"blocking={' '.join(blocking)}\n")
+          advisory = [lane for lane, run in selected.items() if run and lane not in blocking]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## SGLang lanes\n\n" + "\n".join(lines) + "\n\n")
+              if advisory:
+                  summary.write(
+                      "Advisory lanes test the pinned SGLang PR commits (KVCR's SGLang "
+                      "support is not merged upstream yet) and do not block the GPU E2E "
+                      "verdict. See docs/ci.md.\n")
+          if advisory:
+              print("::notice title=SGLang lanes are advisory::Advisory lanes ("
+                    + ", ".join(advisory) + ") test the pinned SGLang PR commits and "
+                    "do not block the GPU E2E verdict until KVCR's SGLang support is "
+                    "merged upstream.")
+          PY
+
+  # One image per enabled SGLang lane: each lane is a different SGLang commit.
+  build-sglang-hicache:
+    needs: sglang-lanes
+    if: needs.sglang-lanes.outputs.hicache == 'true'
+    uses: ./.github/workflows/sglang-build.yml
+    with:
+      integration: hicache
+      sglang_image: ${{ inputs.sglang_image }}
+      dynamo_version: ${{ inputs.dynamo_version }}
+      kvcr_ref: ${{ inputs.kvcr_ref }}
+
+  e2e-sglang-hicache:
+    needs: [sglang-lanes, build-sglang-hicache]
+    if: needs.sglang-lanes.outputs.hicache == 'true'
+    uses: ./.github/workflows/sglang-e2e.yml
+    with:
+      integration: hicache
+      image: ${{ needs.build-sglang-hicache.outputs.image }}
+
   gpu-verdict:
     name: GPU E2E verdict
     if: always()
-    needs: [build, e2e]
+    needs:
+      - build
+      - e2e
+      - sglang-lanes
+      - build-sglang-hicache
+      - e2e-sglang-hicache
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require successful build and complete E2E matrix
+      - name: Require successful builds and complete E2E matrices
         env:
-          BUILD_RESULT: ${{ needs.build.result }}
-          E2E_RESULT: ${{ needs.e2e.result }}
-        run: test "$BUILD_RESULT" = success && test "$E2E_RESULT" = success
+          VLLM_RESULTS: ${{ needs.build.result }} ${{ needs.e2e.result }} ${{ needs.sglang-lanes.result }}
+          BLOCKING: ${{ needs.sglang-lanes.outputs.blocking }}
+          HICACHE_RESULTS: ${{ needs.build-sglang-hicache.result }} ${{ needs.e2e-sglang-hicache.result }}
+        run: |
+          set -euo pipefail
+          echo "vLLM and lane selection: $VLLM_RESULTS"
+          for result in $VLLM_RESULTS; do
+            test "$result" = success
+          done
+          # A lane that did not run is skipped. A lane that ran must succeed if it
+          # is blocking; an advisory lane's failure is only a warning.
+          check_sglang_lane() {
+            local lane=$1
+            shift
+            echo "SGLang $lane: $*"
+            for result in "$@"; do
+              if [ "$result" != success ] && [ "$result" != skipped ]; then
+                if [[ " $BLOCKING " == *" $lane "* ]]; then
+                  echo "::error::SGLang $lane lane $result"
+                  return 1
+                fi
+                echo "::warning title=SGLang $lane lane failed (advisory)::$result; it does not block the verdict until KVCR's SGLang support is merged upstream"
+                return 0
+              fi
+            done
+          }
+          check_sglang_lane hicache $HICACHE_RESULTS
