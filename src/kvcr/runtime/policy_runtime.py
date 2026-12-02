@@ -266,11 +266,11 @@ class _PoolPartitionedEvictionQueue:
 
         Like _EvictionQueue.candidates, this pops one live entry per step, so a
         key removed during the scan is skipped, and a key rescored after it was
-        visited is not visited again. pools is read once, when the scan starts:
-        blocks holding none of them are never visited, even if another pool
-        becomes short during the scan.
+        visited is not visited again. pools is read at every step, so the caller
+        can change it in place mid-scan: a pool that becomes short joins the
+        merge, and one that has room leaves it.
         """
-        wanted = set(pools)
+        wanted = pools
         seen: set[BlockKey] = set()
         skipped: list[tuple[_EvictionQueue, tuple[float, int, BlockKey]]] = []
         try:

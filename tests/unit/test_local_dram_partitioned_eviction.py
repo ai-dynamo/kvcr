@@ -131,6 +131,31 @@ def test_insert_refresh_move_remove_semantics():
     assert queue.remove(_key("never")) is False
 
 
+def test_candidates_follow_pools_changed_mid_scan():
+    """The scan reads pools at every step: a pool added mid-scan joins the merge
+    in score order, and a pool removed mid-scan leaves it."""
+    queue = _PoolPartitionedEvictionQueue()
+    s1, f1, s2, f2, d1 = (_key(name) for name in ("s1", "f1", "s2", "f2", "d1"))
+    for key, score, pools in (
+        (s1, 0.0, SWA),
+        (f1, 1.0, FULL),
+        (s2, 2.0, SWA),
+        (f2, 3.0, FULL),
+        (d1, 4.0, DRAFT),
+    ):
+        queue.insert(key, score, pools)
+
+    wanted = {"swa"}
+    with closing(queue.candidates(frozenset(), wanted)) as candidates:
+        assert next(candidates) == s1
+        wanted.add("full")  # f1 scores below s2, so it comes next.
+        assert next(candidates) == f1
+        wanted.discard("swa")  # s2 leaves the merge.
+        assert list(candidates) == [f2]
+    assert len(queue) == 5
+    assert _heap_holds_every_live_entry(queue)
+
+
 def test_removed_unvisited_key_is_not_yielded_like_the_shared_queue():
     """_EvictionQueue tolerates mutation while a scan is open; compare both."""
 
@@ -259,14 +284,14 @@ def test_fifo_ties_evict_oldest_swa_holder_across_partitions(monkeypatch):
     ]
 
 
-def test_pool_short_only_mid_scan_fails_admission_without_evicting(monkeypatch):
-    """A scan visits only the pools that were short when it started.
+def test_pool_short_only_mid_scan_joins_the_scan(monkeypatch):
+    """A pool that becomes short mid-scan joins the scan, as with the shared heap.
 
     grouped needs one full and one swa slot, and only swa is short at first.
     The decision to evict s1 also takes full's last free slot, standing in for a
-    policy callback that allocates again. f1 holds only full, so this scan never
-    offers it: grouped fails as a transient admission failure and nothing is
-    evicted, where the single shared heap would have gone on to evict f1.
+    policy callback that allocates again. f1 holds only full, so it was not a
+    candidate when the scan started; once full is short the scan offers it, and
+    grouped is admitted by evicting s1 and f1.
     """
     agent = FakeNixlAgent()
     agent.state = "DONE"
@@ -294,21 +319,12 @@ def test_pool_short_only_mid_scan_fails_admission_without_evicting(monkeypatch):
         patch.setattr(core, "_decide_eviction", decide_and_take_full_slot)
         operation = kvcr.deposit({grouped: [FULL_DESC, SWA_DESC]})
         result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))
-    assert not result[operation][grouped].success
-    assert visited == [s1]  # f1 holds no swa slot, so the scan never offers it.
+    assert result[operation][grouped].success
+    assert visited == [s1, f1]
     assert kvcr.query((f1, s1, grouped)) == [
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
         (QueryStatus.MISS, None),
+        (QueryStatus.MISS, None),
+        (QueryStatus.HIT, CacheTier.LOCAL_G2),
     ]
-
-    # The failure is transient: with full's slot back, a retry evicts only s1.
     dram_pools._free_slots["full"].extend(taken)
-    _assert_accounting(dram_pools, kvcr)
-    _deposit(kvcr, {grouped: [FULL_DESC, SWA_DESC]})
-    assert kvcr.query((f1, s1, grouped)) == [
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
-        (QueryStatus.MISS, None),
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
-    ]
     _assert_accounting(dram_pools, kvcr)

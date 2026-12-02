@@ -757,10 +757,16 @@ class _LocalDramPools:
                 if len(self._free_slots[name]) + freed[name] < count
             }
 
+        def refresh() -> None:
+            # In place: the scan below reads this set at every step, so a pool a
+            # policy callback leaves short mid-scan joins the scan.
+            now = short()
+            deficient.clear()
+            deficient.update(now)
+
         deficient = short()
         state = self._source_state
-        # Only holders of the pools short now are visited. If a policy callback
-        # makes another pool short mid-scan, the allocation can then fail.
+        # Only holders of the pools short at each step are visited.
         with closing(self._evictable.candidates(protected, deficient)) as candidates:
             while deficient:
                 key = next(candidates, None)
@@ -787,7 +793,7 @@ class _LocalDramPools:
                     CacheTier.LOCAL_G2,
                     deadline,
                 )
-                deficient = short()
+                refresh()
                 if not deficient:
                     break
                 if eviction_pending:
@@ -798,7 +804,7 @@ class _LocalDramPools:
                 victims.append((key, record, residency, size_bytes))
                 for pool, count in residency.pool_counts:
                     freed[pool] += count
-                deficient = short()
+                refresh()
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
