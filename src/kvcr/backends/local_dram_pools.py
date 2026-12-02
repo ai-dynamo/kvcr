@@ -773,22 +773,6 @@ class _LocalDramPools:
                 freed[pool] += count
             refresh_deficient()
 
-        def take_approved() -> bool:
-            for index, (key, record, residency, _) in enumerate(approved):
-                # Use it only if it is still the same queued copy and now helps.
-                if (
-                    self._kvcr._block_record_map.get(key) is record
-                    and record.local_dram is residency
-                    and self._queueable(residency)
-                    and self._evictable.score(key) is not None
-                    and not deficient.isdisjoint(
-                        pool for pool, _ in residency.pool_counts
-                    )
-                ):
-                    take(approved.pop(index))
-                    return True
-            return False
-
         refresh_deficient()
         state = self._source_state
         # Only holders of the pools short at each step are visited.
@@ -796,9 +780,7 @@ class _LocalDramPools:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
-                    if take_approved():
-                        continue
-                    return None, [], False
+                    break
                 record = self._kvcr._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
                 if (
@@ -831,6 +813,24 @@ class _LocalDramPools:
                     approved.append((key, record, residency, size_bytes))
                     continue
                 take((key, record, residency, size_bytes))
+
+        # No callback runs after the scan, so free slots and the approved victims
+        # stay as they are and deficient only shrinks: one pass is enough.
+        for victim in approved:
+            if not deficient:
+                break
+            key, record, residency, _ = victim
+            # Use it only if it is still the same queued copy and now helps.
+            if (
+                self._kvcr._block_record_map.get(key) is record
+                and record.local_dram is residency
+                and self._queueable(residency)
+                and self._evictable.score(key) is not None
+                and not deficient.isdisjoint(pool for pool, _ in residency.pool_counts)
+            ):
+                take(victim)
+        if deficient:
+            return None, [], False
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
