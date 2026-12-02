@@ -234,15 +234,21 @@ class _PoolPartitionedEvictionQueue:
         return None if queue is None else queue.score(key)
 
     def insert(self, key: BlockKey, score: float, pools: frozenset[str]) -> bool:
-        """Refresh a score, returning whether the key newly became evictable."""
+        """Refresh a score, returning whether the key newly became evictable.
+
+        A key keeps its partition until it is removed: local DRAM takes a key
+        out of the queue before it gets a new residency, and the caller counts a
+        key's pools once, when it becomes evictable. Moving it would leave those
+        counts on the old pools, so a move raises.
+        """
+        previous = self._partition.get(key)
         queue = self._queues.get(pools)
+        if previous is not None and previous is not queue:
+            raise RuntimeError(
+                f"evictable key {key!r} cannot move to pools {sorted(pools)}"
+            )
         if queue is None:
             queue = self._queues[pools] = _EvictionQueue(self._sequence)
-        previous = self._partition.get(key)
-        if previous is not None and previous is not queue:
-            # Local DRAM never moves a key: it leaves the queue before it gets
-            # a new residency. A move returns False like any other refresh.
-            self._remove_from(previous, key)
         self._partition[key] = queue
         added = queue.insert(key, score)
         return previous is None and added

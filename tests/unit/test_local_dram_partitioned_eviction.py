@@ -107,12 +107,11 @@ def test_insert_refresh_move_remove_semantics():
     assert queue.insert(key, 2.0, FULL) is False  # Refresh is not newly evictable.
     assert queue.score(key) == 2.0 and len(queue) == 1
 
-    assert queue.insert(key, 3.0, SWA) is False  # Move between partitions.
-    assert queue.score(key) == 3.0 and len(queue) == 1
-    assert list(queue.candidates(frozenset(), {"full"})) == []
-    assert list(queue.candidates(frozenset(), {"swa"})) == [key]
-    assert key not in queue._queues[FULL]._live
-    assert queue.insert(key, 3.0, FULL) is False  # Move back, same score.
+    # A key keeps its partition until removed: a move raises and changes nothing.
+    with pytest.raises(RuntimeError, match="cannot move"):
+        queue.insert(key, 3.0, SWA)
+    assert queue.score(key) == 2.0 and len(queue) == 1
+    assert SWA not in queue._queues
     assert list(queue.candidates(frozenset(), {"swa"})) == []
     assert list(queue.candidates(frozenset(), {"full"})) == [key]
 
