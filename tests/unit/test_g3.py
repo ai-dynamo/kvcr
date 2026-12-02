@@ -993,6 +993,36 @@ def test_waiting_g3_fetch_source_is_not_evicted(tmp_path) -> None:
     assert kvcr.query((second,)) == [(QueryStatus.MISS, None)]
 
 
+def test_local_dram_store_event_precedes_op_completion(tmp_path) -> None:
+    # Frameworks may keep a page's identity only while the IO that made it
+    # resident is in flight, so they must see the LOCAL_G2 store by the poll
+    # that returns that IO. Deposit and fetch are the ops that make DRAM resident.
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    primary = ctypes.create_string_buffer(page_size * 2)
+    local = ctypes.create_string_buffer(page_size)
+    first, second = BlockKey(b"first"), BlockKey(b"second")
+    events: list[InventoryEvent] = []
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        inventory_sink=events.append,
+        framework_regions=[_buffer_region(primary, page_size)],
+    )
+
+    def stored_by_return(key, submit, arg) -> bool:
+        start = len(events)
+        handle = submit(arg)
+        # _poll_until stops at the poll that returns the handle.
+        completed = dict(_poll_until(kvcr, lambda done: handle in dict(done)))
+        assert completed[handle][key].success
+        return InventoryEvent((key,), CacheTier.LOCAL_G2, False) in events[start:]
+
+    for index, key in enumerate((first, second)):
+        assert stored_by_return(key, kvcr.deposit, {key: [_mem_descriptor(index)]})
+    assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    assert stored_by_return(first, kvcr.fetch, (first,))
+
+
 def test_delayed_g3_fill_waves_use_private_transfer_ids(tmp_path) -> None:
     class _DelayedReadAgent(_FakeG3Agent):
         def __init__(self):
