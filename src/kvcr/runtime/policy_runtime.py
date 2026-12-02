@@ -6,7 +6,8 @@ import heapq
 import itertools
 import logging
 import math
-from collections.abc import Collection, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
+from collections.abc import Set as AbstractSet
 
 from ..policy import KVCachePolicy
 from ..types import (
@@ -188,27 +189,64 @@ class _EvictionQueue:
     def remove(self, key: BlockKey) -> bool:
         return self._live.pop(key, None) is not None
 
+    def clear_stale_if_empty(self) -> None:
+        """Only inserts compact the heap; drop the stale entries of an idle queue."""
+        if not self._live:
+            self._heap.clear()
+
+    def peek(self) -> tuple[float, int, BlockKey] | None:
+        """The lowest-scored live entry, dropping the stale entries above it."""
+        heap, live = self._heap, self._live
+        while heap and live.get(heap[0][2]) is not heap[0]:
+            heapq.heappop(heap)
+        return heap[0] if heap else None
+
+    def pop(self) -> tuple[float, int, BlockKey]:
+        """Pop the entry peek() returned; a scan restores it when it closes."""
+        return heapq.heappop(self._heap)
+
+    def restore(self, item: tuple[float, int, BlockKey]) -> None:
+        """Requeue a popped entry if it is still its key's live entry."""
+        if self._live.get(item[2]) is item:
+            heapq.heappush(self._heap, item)
+
     def candidates(
         self, excluded: frozenset[BlockKey]
     ) -> Generator[BlockKey, None, None]:
         """Visit each key once in score order; close to restore live entries."""
         # Reuse the immutable exclusion set to avoid copying it for each allocation.
-        seen: set[BlockKey] = set()
-        skipped: list[tuple[float, int, BlockKey]] = []
-        try:
-            while self._heap:
-                item = heapq.heappop(self._heap)
-                key = item[2]
-                if self._live.get(key) is not item:
-                    continue
-                skipped.append(item)
-                if key not in excluded and key not in seen:
-                    seen.add(key)
-                    yield key
-        finally:
-            for item in skipped:
-                if self._live.get(item[2]) is item:
-                    heapq.heappush(self._heap, item)
+        return _scan_in_score_order(lambda: (self,), excluded)
+
+
+def _scan_in_score_order(
+    queues: Callable[[], Iterable[_EvictionQueue]], excluded: frozenset[BlockKey]
+) -> Generator[BlockKey, None, None]:
+    """Merge queues in score order, visiting each key once; close to restore.
+
+    queues is called at every step, so the merged set can change mid-scan. Each
+    step pops one live entry, so a key removed during the scan is skipped, and a
+    key rescored after it was visited is not visited again.
+    """
+    seen: set[BlockKey] = set()
+    skipped: list[tuple[_EvictionQueue, tuple[float, int, BlockKey]]] = []
+    try:
+        while True:
+            best = best_item = None
+            for queue in queues():
+                item = queue.peek()
+                if item is not None and (best_item is None or item < best_item):
+                    best, best_item = queue, item
+            if best is None:
+                return
+            best.pop()
+            skipped.append((best, best_item))
+            key = best_item[2]
+            if key not in excluded and key not in seen:
+                seen.add(key)
+                yield key
+    finally:
+        for queue, item in skipped:
+            queue.restore(item)
 
 
 class _PoolPartitionedEvictionQueue:
@@ -260,45 +298,24 @@ class _PoolPartitionedEvictionQueue:
     @staticmethod
     def _remove_from(queue: _EvictionQueue, key: BlockKey) -> bool:
         removed = queue.remove(key)
-        if not queue._live:
-            # Only inserts compact a queue; drop the stale entries of an idle one.
-            queue._heap.clear()
+        queue.clear_stale_if_empty()
         return removed
 
     def candidates(
-        self, excluded: frozenset[BlockKey], pools: Collection[str]
+        self, excluded: frozenset[BlockKey], pools: AbstractSet[str]
     ) -> Generator[BlockKey, None, None]:
         """Visit keys holding any of pools once, in score order; close to restore.
 
-        Like _EvictionQueue.candidates, this pops one live entry per step, so a
-        key removed during the scan is skipped, and a key rescored after it was
-        visited is not visited again. pools is read at every step, so the caller
-        can change it in place mid-scan: a pool that becomes short joins the
-        merge, and one that has room leaves it.
+        It merges the matching partitions with the same scan as
+        _EvictionQueue.candidates. pools is read at every step, so the caller can
+        change it in place mid-scan: a pool that becomes short joins the merge,
+        and one that has room leaves it.
         """
-        wanted = pools
-        seen: set[BlockKey] = set()
-        skipped: list[tuple[_EvictionQueue, tuple[float, int, BlockKey]]] = []
-        try:
-            while True:
-                best = None
-                for held, queue in self._queues.items():
-                    if wanted.isdisjoint(held):
-                        continue
-                    heap, live = queue._heap, queue._live
-                    while heap and live.get(heap[0][2]) is not heap[0]:
-                        heapq.heappop(heap)
-                    if heap and (best is None or heap[0] < best._heap[0]):
-                        best = queue
-                if best is None:
-                    return
-                item = heapq.heappop(best._heap)
-                skipped.append((best, item))
-                key = item[2]
-                if key not in excluded and key not in seen:
-                    seen.add(key)
-                    yield key
-        finally:
-            for queue, item in skipped:
-                if queue._live.get(item[2]) is item:
-                    heapq.heappush(queue._heap, item)
+        return _scan_in_score_order(
+            lambda: (
+                queue
+                for held, queue in self._queues.items()
+                if not pools.isdisjoint(held)
+            ),
+            excluded,
+        )
