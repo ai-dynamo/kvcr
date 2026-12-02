@@ -1,0 +1,232 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SGLang CI image, the counterpart of Dockerfile.ci for vLLM: an SGLang image
+# plus the SGLang commit carrying the KVCR integration, the Dynamo wheel and the
+# KVCR checkout under test. Users build Dockerfile.quick-start-sglang instead.
+#
+# SGLANG_INTEGRATION selects the integration (hicache or linker) and SGLANG_REF
+# the SGLang commit that carries it. Until the integrations merge upstream these
+# are commits of the SGLang PRs (sgl-project/sglang#45647 HiCache, #45650 linker),
+# the ones the v0.2.0 SGLang quick start uses. CI (sglang-build.yml) passes the
+# pins; they are recorded in /opt/kvcr-build-metadata.json.
+ARG SGLANG_IMAGE=lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
+
+FROM ${SGLANG_IMAGE} AS sglang
+USER root
+RUN test "$(uname -m)" = x86_64 \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    git curl libatomic1 libhwloc15 libnuma1 libssl3t64 libudev1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# The SGLang commit with the KVCR integration, from the PR author's fork.
+ARG SGLANG_INTEGRATION
+ARG SGLANG_REPO=https://github.com/ziqifan617/sglang.git
+ARG SGLANG_REF
+RUN case "${SGLANG_INTEGRATION}" in \
+      hicache|linker) ;; \
+      *) echo "SGLANG_INTEGRATION must be hicache or linker" >&2; exit 1 ;; \
+    esac \
+ && test -n "${SGLANG_REF}" || { echo "SGLANG_REF is required" >&2; exit 1; } \
+ && git init /opt/sglang-src \
+ && git -C /opt/sglang-src remote add origin "${SGLANG_REPO}" \
+ && git -C /opt/sglang-src fetch --depth 1 origin "${SGLANG_REF}" \
+ && git -C /opt/sglang-src checkout --detach FETCH_HEAD \
+ && test "$(git -C /opt/sglang-src rev-parse HEAD)" = "${SGLANG_REF}"
+
+# Install layers, from least to most often changed: the SGLang commit and its
+# pinned stack (the quick-start pins), then Dynamo, then KVCR. Every step
+# installs under the same constraints, and the final pip check fails on any
+# conflict Dynamo or KVCR add to the SGLang layer's baseline.
+COPY <<'EOF' /opt/sglang-constraints.txt
+torch==2.14.1
+transformers==5.19.0
+flashinfer-python==0.7.2
+nvidia-cutlass-dsl==4.8.0
+sgl-deep-gemm==0.2.3
+sglang-kernel==0.4.10
+apache-tvm-ffi==0.1.11
+nixl==1.5.0
+msgspec==0.22.0
+pyzmq==27.1.0
+numpy==2.3.5
+protobuf==7.36.2
+EOF
+ENV SGLANG_BUILD_RUST_EXTS=none SGLANG_RUST_BUILD_MODE=never \
+    SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
+RUN python3 -m pip install --no-cache-dir 'setuptools-rust==1.11.1' 'setuptools-scm==9.2.2' 'hatchling==1.27.0' \
+ && python3 -m pip uninstall -y sglang \
+ && python3 -m pip install --no-cache-dir --no-build-isolation \
+      --constraint /opt/sglang-constraints.txt \
+      --find-links https://pypi.nvidia.com/aisimulate/ \
+      /opt/sglang-src/python 'nixl[cu13]==1.5.0' 'blake3==1.0.8' \
+ && python3 -m pip install --no-cache-dir --no-deps \
+      --index-url https://flashinfer.ai/whl 'flashinfer-cubin==0.7.2' \
+ && python3 -m pip install --no-cache-dir --no-deps \
+      --index-url https://flashinfer.ai/whl/cu130 'flashinfer-jit-cache==0.7.2' \
+ && { python3 -m pip check || true; } | sort > /opt/sglang-pip-check-baseline.txt
+
+# Dynamo from PyPI. Its build arg is declared here, not at the top of the stage:
+# a changed build arg invalidates every RUN after its declaration.
+ARG DYNAMO_VERSION
+RUN python3 - <<'PY'
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from packaging.version import Version
+
+version = os.environ.get("DYNAMO_VERSION", "")
+if not version:
+    raise RuntimeError("DYNAMO_VERSION is required (a version, or nightly)")
+if version == "nightly":
+    available = subprocess.check_output([
+        sys.executable, "-m", "pip", "index", "versions", "ai-dynamo",
+        "--pre", "--only-binary=:all:",
+    ], text=True)
+    match = re.search(r"^Available versions: (.+)$", available, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("Could not list available ai-dynamo versions")
+    version = str(max(
+        v for item in match.group(1).split(", ")
+        if (v := Version(item)).is_devrelease
+    ))
+print("Dynamo:", version, flush=True)
+Path("/tmp/dynamo-requirements.txt").write_text(f"ai-dynamo=={version}\n")
+PY
+RUN python3 -m pip install --no-cache-dir \
+      --constraint /opt/sglang-constraints.txt \
+      --extra-index-url https://pypi.nvidia.com/ \
+      --report /opt/kvcr-dynamo-install-report.json \
+      --find-links https://pypi.nvidia.com/aisimulate/ \
+      --find-links https://pypi.nvidia.com/aisim/ \
+      -r /tmp/dynamo-requirements.txt
+
+# KVCR from the checkout used as the Docker build context.
+COPY pyproject.toml README.md LICENSE /opt/kvcr-src/
+COPY src /opt/kvcr-src/src
+RUN python3 -m pip install --no-cache-dir --no-build-isolation \
+      --constraint /opt/sglang-constraints.txt \
+      --report /opt/kvcr-install-report.json /opt/kvcr-src \
+ && { python3 -m pip check || true; } | sort > /tmp/pip-check.txt \
+ && if comm -13 /opt/sglang-pip-check-baseline.txt /tmp/pip-check.txt | grep .; then \
+      echo "Dynamo/KVCR introduced the dependency conflicts above" >&2; exit 1; \
+    fi
+COPY <<'EOF' /opt/sglang-router-policy.yaml
+worker_selection:
+  aggregated: two-tier
+  instances:
+    - name: two-tier
+      type: dynamo-two-tier-cost-fn
+      parameters:
+        cache_threshold: 0.5
+        balance_abs_threshold: 4
+        balance_rel_threshold: 1.1
+EOF
+ENV DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq DYN_DISCOVERY_BACKEND=file \
+    DYN_FILE_KV=/tmp/dynamo-sglang-quick-start DYN_SYSTEM_HOST=127.0.0.1 \
+    DYN_RUNTIME_NUM_WORKER_THREADS=4 DYN_RUNTIME_MAX_BLOCKING_THREADS=8 \
+    TOKENIZERS_PARALLELISM=false PYTHONHASHSEED=0 RUST_LOG=info \
+    UCX_TLS=tcp,sm,self,cuda_copy OMP_NUM_THREADS=4 SGLANG_JIT_DEEPGEMM_PRECOMPILE=0 \
+    KVCR_SGLANG_INTEGRATION=${SGLANG_INTEGRATION}
+
+# Import/version canary: the pinned stack, Dynamo's SGLang hooks and the KVCR
+# integration of this lane must import. GPU behavior is the E2E job's.
+RUN python3 - <<'PY'
+import os
+from importlib import metadata
+from pathlib import Path
+import tomllib
+import dynamo.sglang
+import torch
+from dynamo.common.constants import KV_HINT_TRANSFER_CAPABILITY_KEY
+from kvcr import ZmqPeerControlChannel
+
+for line in Path('/opt/sglang-constraints.txt').read_text().splitlines():
+    name, expected = line.split('==')
+    actual = metadata.version(name)
+    assert actual.split('+', 1)[0] == expected, (name, actual, expected)
+    print(f'{name}=={actual}')
+assert torch.version.cuda == '13.0'
+assert KV_HINT_TRANSFER_CAPABILITY_KEY == 'router_hint'
+assert callable(ZmqPeerControlChannel)
+if os.environ['KVCR_SGLANG_INTEGRATION'] == 'hicache':
+    from dynamo.sglang import kv_hints
+    from dynamo.sglang.state_agent import StateAgentLifecycle
+    from sglang.srt.mem_cache.hicache_storage import HiCacheStorage
+    from sglang.srt.mem_cache.storage.kvcr.kvcr_store import KVCRStore
+
+    assert callable(KVCRStore.batch_get_v1)
+    assert callable(HiCacheStorage.get_kv_hint_source)
+    assert callable(StateAgentLifecycle.start)
+else:
+    from dynamo.sglang.kv_hints import is_supported_kvcr_linker_topology
+    from dynamo.sglang.state_agent import state_agent_descriptors
+    from kvcr.hints.fetch import KV_FETCH
+    from kvcr.hints.parser import parse_hints
+    from sglang.srt.managers.kv_hints import decode_kv_hints_envelope
+    from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import KVCRDirectLinker
+
+    assert callable(is_supported_kvcr_linker_topology) and callable(state_agent_descriptors)
+    assert KVCRDirectLinker.local_storage_ownership == 'kvcr'
+    hint = decode_kv_hints_envelope({
+        'protocol_version': '0.1', 'message_id': 'canary',
+        'actions': [{'action_id': 'fetch', 'action_type': 'kv.fetch',
+                     'action_version': '1.0', 'payload': {
+                         'source_control_endpoint': 'tcp://127.0.0.1:19500',
+                         'block_hashes': [1],
+                     }}],
+    })
+    parsed, rejected = parse_hints(hint, {'kv.fetch': KV_FETCH})
+    assert len(parsed) == 1 and not rejected
+dynamo_version = metadata.version('ai-dynamo')
+assert metadata.version('ai-dynamo-runtime') == dynamo_version
+print(f'ai-dynamo=={dynamo_version}')
+kvcr_project = tomllib.loads(Path('/opt/kvcr-src/pyproject.toml').read_text())['project']
+assert metadata.version('kvcr') == kvcr_project['version']
+print(f"{os.environ['KVCR_SGLANG_INTEGRATION']} import/version checks passed")
+PY
+RUN python3 -m pip freeze --all > /opt/sglang-installed-packages.txt
+
+# Build identity, read by run_e2e.py. KVCR_COMMIT changes on every commit, so
+# it is declared last: it invalidates only this layer.
+ARG SGLANG_IMAGE
+ARG KVCR_COMMIT
+RUN python3 - <<'PY'
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import subprocess
+
+packages = {
+    name: metadata.version(name)
+    for name in ("ai-dynamo", "ai-dynamo-runtime", "sglang", "kvcr", "nixl", "torch")
+}
+requested = os.environ["DYNAMO_VERSION"]
+if requested != "nightly":
+    for name in ("ai-dynamo", "ai-dynamo-runtime"):
+        assert packages[name] == requested, f"Resolved Dynamo changed: {name}"
+record = {
+    "integration": os.environ["SGLANG_INTEGRATION"],
+    "kvcr_sha": os.environ.get("KVCR_COMMIT", ""),
+    "base_image": os.environ["SGLANG_IMAGE"],
+    "sglang_repo": os.environ["SGLANG_REPO"],
+    "sglang_ref": subprocess.check_output(
+        ["git", "-C", "/opt/sglang-src", "rev-parse", "HEAD"], text=True
+    ).strip(),
+    "requested_dynamo_version": requested,
+    "packages": packages,
+    "installed_distributions": dict(sorted(
+        (dist.metadata["Name"], dist.version) for dist in metadata.distributions()
+        if dist.metadata["Name"]
+    )),
+}
+Path("/opt/kvcr-build-metadata.json").write_text(json.dumps(record, indent=2) + "\n")
+print(json.dumps(packages, indent=2))
+PY
+WORKDIR /workspace
+ENTRYPOINT []
