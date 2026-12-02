@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Local-DRAM eviction queues partitioned by the pools a block occupies."""
+"""The eviction queue's heaps per set of pools, as local DRAM uses them."""
 
 from contextlib import closing
 
 import pytest
 
-from kvcr.runtime.policy_runtime import _PoolPartitionedEvictionQueue
+from kvcr.runtime.policy_runtime import _EvictionQueue
 from kvcr.types import BlockKey
 
 FULL = frozenset({"full"})
@@ -25,8 +25,8 @@ def _scan(queue, pools, excluded=frozenset()) -> list[str]:
 
 def test_candidates_merge_matching_partitions_by_score_then_insertion():
     """Lower scores come first. Equal scores, such as FIFOPolicy's 0.0, keep
-    insertion order across partitions, as in the single shared queue."""
-    queue = _PoolPartitionedEvictionQueue()
+    insertion order across heaps, as in one shared heap."""
+    queue = _EvictionQueue()
     for name, score, pools in (
         ("s_late", 2.0, SWA),  # Inserted first, but scores highest.
         ("f_a", 0.0, FULL),
@@ -56,6 +56,16 @@ def test_candidates_merge_matching_partitions_by_score_then_insertion():
     ]
     assert _scan(queue, {"draft"}) == ["d_a"]
     assert _scan(queue, set()) == []
+    # Without pools, as G3 scans, every heap is merged.
+    assert _scan(queue, None, excluded) == [
+        "f_a",
+        "s_a",
+        "g_a",
+        "d_a",
+        "f_b",
+        "g_b",
+        "s_late",
+    ]
     # Every finished scan restored the entries it popped.
     assert _scan(queue, {"swa"}, excluded) == swa_order
     assert len(queue) == 8
@@ -64,7 +74,7 @@ def test_candidates_merge_matching_partitions_by_score_then_insertion():
 def test_candidates_follow_changes_made_while_a_scan_is_open():
     """The scan re-reads pools at every step, skips a key removed before it is
     reached, and does not revisit a key rescored after it was visited."""
-    queue = _PoolPartitionedEvictionQueue()
+    queue = _EvictionQueue()
     for name, score, pools in (
         ("s1", 0.0, SWA),
         ("f1", 1.0, FULL),
@@ -90,14 +100,14 @@ def test_candidates_follow_changes_made_while_a_scan_is_open():
 
 def test_a_key_changes_partition_only_after_removal():
     """The caller counts a key's pools once, so a queued key cannot move."""
-    queue = _PoolPartitionedEvictionQueue()
+    queue = _EvictionQueue()
     key = _key("key")
     assert queue.insert(key, 1.0, FULL) is True
     assert queue.insert(key, 1.0, FULL) is False  # Same score: nothing changes.
     assert queue.insert(key, 2.0, FULL) is False  # A refresh is not newly queued.
     with pytest.raises(RuntimeError, match="cannot move"):
         queue.insert(key, 3.0, SWA)
-    assert queue.score(key) == 2.0 and SWA not in queue._queues
+    assert queue.score(key) == 2.0 and SWA not in queue._heaps
 
     assert queue.remove(key) is True
     assert queue.remove(key) is False and queue.score(key) is None
@@ -107,13 +117,13 @@ def test_a_key_changes_partition_only_after_removal():
 
 
 def test_an_emptied_partition_is_dropped_even_while_a_scan_is_open():
-    """Scans visit only partitions that hold keys, so pool combinations that come
-    and go do not slow later scans."""
-    queue = _PoolPartitionedEvictionQueue()
+    """Scans visit only heaps that hold keys, so pool combinations that come and
+    go do not slow later scans."""
+    queue = _EvictionQueue()
     for index in range(50):
         queue.insert(_key(f"k{index}"), float(index), frozenset({f"p{index}", "swa"}))
         queue.remove(_key(f"k{index}"))
-    assert queue._queues == {} and len(queue) == 0
+    assert queue._heaps == {} and len(queue) == 0
 
     queue.insert(_key("s1"), 0.0, SWA)
     queue.insert(_key("s2"), 1.0, SWA)
@@ -121,8 +131,8 @@ def test_an_emptied_partition_is_dropped_even_while_a_scan_is_open():
         assert next(candidates) == _key("s1")
         queue.remove(_key("s1"))
         queue.remove(_key("s2"))
-        assert SWA not in queue._queues
+        assert SWA not in queue._heaps
         queue.insert(_key("s1"), 2.0, SWA)  # A new partition for the same pools.
         assert list(candidates) == []  # s1 was visited already.
     assert _scan(queue, {"swa"}) == ["s1"]
-    assert len(queue) == 1 and list(queue._queues) == [SWA]
+    assert len(queue) == 1 and list(queue._heaps) == [SWA]

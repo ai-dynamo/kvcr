@@ -848,7 +848,8 @@ def test_eviction_heap_compaction_preserves_active_candidates() -> None:
     queue.insert(first, 0)
     queue.insert(churned, 1)
     queue.insert(excluded, 1)
-    assert all(queue._live[item[2]] is item for item in queue._heap)
+    heap = queue._heaps[frozenset()][1]
+    assert all(heap._live[item[2]] is item for item in heap._heap)
 
     protected = frozenset((excluded,))
     with closing(queue.candidates(protected)) as candidates:
@@ -856,13 +857,13 @@ def test_eviction_heap_compaction_preserves_active_candidates() -> None:
         for _ in range(100):
             queue.remove(churned)
             queue.insert(churned, 1)
-        assert len(queue._heap) <= 2 * len(queue)
+        assert len(heap._heap) <= 2 * len(heap)
         assert next(candidates) == churned
         assert not queue.insert(churned, 2)
         assert list(candidates) == []
 
     assert queue.score(churned) == 2
-    assert len(queue._heap) == 3
+    assert len(heap._heap) == 3
     assert list(queue.candidates(frozenset())) == [first, excluded, churned]
 
 

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import msgspec
 
 from ..config import LocalDramOptions
-from ..runtime.policy_runtime import _PoolPartitionedEvictionQueue
+from ..runtime.policy_runtime import _EvictionQueue
 from ..runtime.progress import _OpId, _TransferRef
 from ..types import (
     BlockKey,
@@ -233,7 +233,7 @@ class _LocalDramPools:
             for (_, left_end), (right_start, _) in zip(ranges, ranges[1:])
         ):
             raise ValueError("local DRAM pools must not overlap")
-        self._evictable = _PoolPartitionedEvictionQueue()
+        self._evictable = _EvictionQueue()
         self._evictable_slots: Counter[str] = Counter()
         self._unscored: set[BlockKey] = set()
         self._capacity_eviction_key: BlockKey | None = None
