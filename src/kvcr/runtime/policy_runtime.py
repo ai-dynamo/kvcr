@@ -233,15 +233,18 @@ def _scan_in_score_order(
                     best, best_item = queue, item
             if best is None:
                 return
-            best.pop()
-            skipped.append((best, best_item))
-            key = best_item[2]
+            item = best.pop()
+            skipped.append((best, item))
+            key = item[2]
             if key not in excluded and key not in seen:
                 seen.add(key)
                 yield key
     finally:
         for queue, item in skipped:
             queue.restore(item)
+
+
+_Partition = tuple[frozenset[str], _EvictionQueue]
 
 
 class _PoolPartitionedEvictionQueue:
@@ -253,10 +256,12 @@ class _PoolPartitionedEvictionQueue:
     """
 
     def __init__(self) -> None:
-        # Only partitions holding at least one key exist, so a scan visits no
-        # empty partitions however many pool combinations have come and gone.
-        self._queues: dict[frozenset[str], _EvictionQueue] = {}
-        self._partition: dict[BlockKey, frozenset[str]] = {}
+        # One (pools, queue) entry per partition, shared by both maps, so a key
+        # costs a reference instead of its own pool set. Only partitions holding
+        # at least one key exist, so a scan visits no empty partitions however
+        # many pool combinations have come and gone.
+        self._queues: dict[frozenset[str], _Partition] = {}
+        self._partition: dict[BlockKey, _Partition] = {}
         # One sequence across partitions keeps (score, sequence) globally
         # unique, so ties break in insertion order as with a single queue.
         self._sequence = itertools.count()
@@ -265,8 +270,8 @@ class _PoolPartitionedEvictionQueue:
         return len(self._partition)
 
     def score(self, key: BlockKey) -> float | None:
-        pools = self._partition.get(key)
-        return None if pools is None else self._queues[pools].score(key)
+        partition = self._partition.get(key)
+        return None if partition is None else partition[1].score(key)
 
     def insert(self, key: BlockKey, score: float, pools: frozenset[str]) -> bool:
         """Refresh a score, returning whether the key newly became evictable.
@@ -277,21 +282,21 @@ class _PoolPartitionedEvictionQueue:
         counts on the old pools, so a move raises.
         """
         previous = self._partition.get(key)
-        if previous is not None and previous != pools:
+        if previous is not None and previous[0] != pools:
             raise RuntimeError(
                 f"evictable key {key!r} cannot move to pools {sorted(pools)}"
             )
-        queue = self._queues.get(pools)
-        if queue is None:
-            queue = self._queues[pools] = _EvictionQueue(self._sequence)
-        self._partition[key] = pools
-        return queue.insert(key, score)
+        partition = self._queues.get(pools)
+        if partition is None:
+            partition = self._queues[pools] = (pools, _EvictionQueue(self._sequence))
+        self._partition[key] = partition
+        return partition[1].insert(key, score)
 
     def remove(self, key: BlockKey) -> bool:
-        pools = self._partition.pop(key, None)
-        if pools is None:
+        partition = self._partition.pop(key, None)
+        if partition is None:
             return False
-        queue = self._queues[pools]
+        pools, queue = partition
         queue.remove(key)
         if not queue:
             # Drop the emptied partition. An open scan restores only entries
@@ -312,7 +317,7 @@ class _PoolPartitionedEvictionQueue:
         return _scan_in_score_order(
             lambda: (
                 queue
-                for held, queue in self._queues.items()
+                for held, queue in self._queues.values()
                 if not pools.isdisjoint(held)
             ),
             excluded,

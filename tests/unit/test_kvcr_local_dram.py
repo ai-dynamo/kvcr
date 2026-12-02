@@ -731,7 +731,7 @@ def test_group_allocation_evicts_enough_whole_keys(monkeypatch) -> None:
     ]
 
 
-@pytest.mark.parametrize("swa_freed", [False, True])
+@pytest.mark.parametrize("swa_freed", [False, True, "then_retaken", "then_claimed"])
 def test_group_allocation_follows_pools_a_callback_changes(
     monkeypatch, swa_freed
 ) -> None:
@@ -739,7 +739,10 @@ def test_group_allocation_follows_pools_a_callback_changes(
 
     grouped needs a full and a swa slot, and only swa is short at first. The
     decision on s1 also takes full's last free slot, so the scan must go on to
-    f1. If that decision also frees a swa slot, s1 no longer helps and stays.
+    f1. If that decision also frees a swa slot, s1 no longer helps and stays,
+    unless the decision on f1 takes that swa slot back: then the scan has passed
+    s1, so the approved s1 is evicted as a fallback. If that decision also
+    claimed s1, s1 is no longer evictable and the deposit fails instead.
     """
     pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(16)]
     source = ctypes.create_string_buffer(16)
@@ -754,13 +757,19 @@ def test_group_allocation_follows_pools_a_callback_changes(
         _poll_until(kvcr, lambda done: operation in dict(done))
     spare_swa = dram._free_slots["swa"].popleft()  # Leave swa with no room.
     decide = kvcr._core._decide_eviction
-    visited = []
+    visited, claims = [], []
 
     def decide_and_shift_room(meta, source, deadline):
-        if not visited:
+        if meta.block_key == s1:
             dram._free_slots["full"].popleft()  # full is now short too.
             if swa_freed:
                 dram._free_slots["swa"].append(spare_swa)
+        elif swa_freed in ("then_retaken", "then_claimed"):
+            dram._free_slots["swa"].remove(spare_swa)  # swa is short again.
+            if swa_freed == "then_claimed":
+                fetch = kvcr.fetch([s1], expected_layout=["swa"])
+                done = _poll_until(kvcr, lambda done: fetch in dict(done))
+                claims.append(dict(done)[fetch][s1].release_handle)
         visited.append(meta.block_key)
         return decide(meta, source, deadline)
 
@@ -768,11 +777,17 @@ def test_group_allocation_follows_pools_a_callback_changes(
     operation = kvcr.deposit({grouped: [full, swa]})
     result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
 
-    assert result[grouped].success
     assert visited == [s1, f1]
     hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
-    assert kvcr.query((f1, s1, grouped)) == [miss, hit if swa_freed else miss, hit]
-    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 2 if swa_freed else 1}
+    if swa_freed == "then_claimed":
+        assert not result[grouped].success
+        assert kvcr.query((f1, s1, grouped)) == [hit, hit, miss]
+        kvcr.release(claims)  # The claim on s1 is still valid.
+        return
+    assert result[grouped].success
+    s1_kept = swa_freed is True
+    assert kvcr.query((f1, s1, grouped)) == [miss, hit if s1_kept else miss, hit]
+    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 2 if s1_kept else 1}
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 

@@ -37,7 +37,10 @@ def test_candidates_merge_matching_partitions_by_score_then_insertion():
         ("g_b", 1.0, GROUP),
         ("s_x", 0.0, SWA),
     ):
-        assert queue.insert(_key(name), score, pools)
+        # A fresh set per call, as _make_evictable builds one for every insert.
+        assert queue.insert(_key(name), score, frozenset(list(pools)))
+    # Keys in one partition share its entry rather than each keeping a set.
+    assert queue._partition[_key("f_a")] is queue._partition[_key("f_b")]
     excluded = frozenset({_key("s_x")})
 
     swa_order = ["s_a", "g_a", "g_b", "s_late"]
