@@ -749,22 +749,19 @@ class _LocalDramPools:
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
         freed: Counter[str] = Counter()
+        deficient: set[str] = set()
 
-        def short() -> set[str]:
-            return {
+        def refresh_deficient() -> None:
+            # In place: the scan below reads this set at every step, so a pool a
+            # policy callback leaves short mid-scan joins the scan.
+            deficient.clear()
+            deficient.update(
                 name
                 for name, count in required.items()
                 if len(self._free_slots[name]) + freed[name] < count
-            }
+            )
 
-        def refresh() -> None:
-            # In place: the scan below reads this set at every step, so a pool a
-            # policy callback leaves short mid-scan joins the scan.
-            now = short()
-            deficient.clear()
-            deficient.update(now)
-
-        deficient = short()
+        refresh_deficient()
         state = self._source_state
         # Only holders of the pools short at each step are visited.
         with closing(self._evictable.candidates(protected, deficient)) as candidates:
@@ -781,9 +778,6 @@ class _LocalDramPools:
                     or residency.claim_count
                 ):
                     raise RuntimeError(f"invalid evictable local DRAM entry {key!r}")
-                # Victims chosen so far may already cover every pool this holds.
-                if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
-                    continue
                 with state.lock:
                     if residency.source_readers:
                         continue
@@ -793,7 +787,7 @@ class _LocalDramPools:
                     CacheTier.LOCAL_G2,
                     deadline,
                 )
-                refresh()
+                refresh_deficient()
                 if not deficient:
                     break
                 if eviction_pending:
@@ -801,10 +795,14 @@ class _LocalDramPools:
                     return None, [], True
                 if decision[0] is PlacementAction.KEEP:
                     continue
+                # The scan offered this block for a short pool, but the policy
+                # callback may have given that pool room since.
+                if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
+                    continue
                 victims.append((key, record, residency, size_bytes))
                 for pool, count in residency.pool_counts:
                     freed[pool] += count
-                refresh()
+                refresh_deficient()
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
@@ -833,24 +831,38 @@ class _LocalDramPools:
             False,
         )
 
-    def _make_evictable(self, key: BlockKey) -> None:
-        record = self._kvcr._block_record_map.get(key)
-        if record is None:
-            raise RuntimeError(f"missing block record for {key!r}")
-        residency = record.local_dram
-        if (
+    @staticmethod
+    def _queueable(residency: _LocalDramResidency | None) -> bool:
+        """Whether a copy may wait in the eviction queue: ready and unclaimed."""
+        return not (
             residency is None
             or residency.state is not _LocalDramState.READY
             or residency.claim_count
             or residency.retire_on_release
             or residency.pending_labels
-        ):
+        )
+
+    def _make_evictable(self, key: BlockKey) -> None:
+        record = self._kvcr._block_record_map.get(key)
+        if record is None:
+            raise RuntimeError(f"missing block record for {key!r}")
+        residency = record.local_dram
+        if not self._queueable(residency):
             return
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
             CacheTier.LOCAL_G2,
             previous_score=self._evictable.score(key),
         )
+        # eviction_score may call back into KVCR and drop, replace or claim this
+        # copy. Queue the score only if it still describes the key's copy.
+        current = self._kvcr._block_record_map.get(key)
+        if (
+            current is None
+            or current.local_dram is not residency
+            or not self._queueable(residency)
+        ):
+            return
         if score is None:
             self._unscored.add(key)
             return

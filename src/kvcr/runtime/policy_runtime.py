@@ -288,18 +288,15 @@ class _PoolPartitionedEvictionQueue:
         if queue is None:
             queue = self._queues[pools] = _EvictionQueue(self._sequence)
         self._partition[key] = queue
-        added = queue.insert(key, score)
-        return previous is None and added
+        return queue.insert(key, score)
 
     def remove(self, key: BlockKey) -> bool:
         queue = self._partition.pop(key, None)
-        return queue is not None and self._remove_from(queue, key)
-
-    @staticmethod
-    def _remove_from(queue: _EvictionQueue, key: BlockKey) -> bool:
-        removed = queue.remove(key)
+        if queue is None:
+            return False
+        queue.remove(key)
         queue.clear_stale_if_empty()
-        return removed
+        return True
 
     def candidates(
         self, excluded: frozenset[BlockKey], pools: AbstractSet[str]
