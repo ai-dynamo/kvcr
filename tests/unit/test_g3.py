@@ -6,6 +6,7 @@ import logging
 import os
 from unittest.mock import Mock, patch
 
+import msgspec
 import pytest
 from _kvcr_test_utils import (
     _OPEN_KVCRS,
@@ -17,6 +18,7 @@ from _kvcr_test_utils import (
     _ConstantHashAdapter,
     _decode_control_message,
     _has_outstanding_operations,
+    _invalidate,
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
@@ -34,6 +36,7 @@ from kvcr import (
 )
 from kvcr.backends.local_disk import _G3, _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramState
+from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch
 from kvcr.config import (
     G3Options,
     KVCRConfig,
@@ -260,6 +263,107 @@ def _hybrid_refs(index, layout=("full", "swa:a", "swa:b")):
         _mem_descriptor(2 * index, layout[1]),
         _mem_descriptor(2 * index + 1, layout[2]),
     ]
+
+
+def test_deferred_waiter_without_capacity_leaves_other_pool_available(tmp_path):
+    page = os.sysconf("SC_PAGE_SIZE")
+    kvcr, primary, local, keys = _multi_pool_g3(tmp_path, deposits=0)
+    core, agent = kvcr._core, kvcr._core._progress._nixl_agent
+    now = [0.0]
+    core._clock = lambda: now[0]
+    victim, waiting, other = keys
+    spare = BlockKey(b"spare")
+    full, swa = _hybrid_refs(0)[:2]
+    for key, refs in ((victim, [full]), (spare, [swa])):
+        deposit = kvcr.deposit({key: refs})
+        assert dict(_poll_until(kvcr, bool))[deposit][key].success
+    held = kvcr.fetch((spare,), expected_layout=["swa:a"])
+    spare_claim = dict(_poll_until(kvcr, bool))[held][spare].release_handle
+    _invalidate(kvcr, (spare,))
+    agent.state = "PROC"  # Hold the spill until the victim is claimed.
+    group = _FetchGroup((waiting,), (123,), ("full", "swa:a"), (2 * page, page))
+    core.framework_control.incoming.append(msgspec.msgpack.encode(_KeysToFetch(
+        action_id="a", message_id="m", move=False, groups=(group,),
+        sender_control_endpoint="tcp://source:1", sender_incarnation="source",
+    )))  # fmt: skip
+    _wait_until(lambda: len(core._local_dram._capacity_waiters) == 1)
+    hold = kvcr.fetch((victim,), expected_layout=["full"])
+    claim = dict(_poll_until(kvcr, bool))[hold][victim].release_handle
+    agent.state = "DONE"
+    _wait_until(lambda: core._block_record_map[victim].g3 is not None)
+    early = BlockKey(b"early")  # The head is not deferred yet: SWA stays usable.
+    deposit = kvcr.deposit({early: [swa]})
+    assert dict(_poll_until(kvcr, bool))[deposit][early].success
+    with core._state_lock:
+        # The freed SWA slot defers the hint, which still lacks the full pool.
+        kvcr.release((spare_claim,))
+        other_op = kvcr.deposit({other: [swa]})
+    assert dict(_poll_until(kvcr, bool))[other_op][other].success
+    now[0] = 2.0  # The hint's source does not exist; let the hint expire.
+    _wait_until(lambda: not core._independent_hint_handler._pending_operations)
+    kvcr.release((claim,))
+
+
+def test_hint_releases_a_spill_victim_before_its_other_groups_finish(tmp_path):
+    page = os.sysconf("SC_PAGE_SIZE")
+    primary = ctypes.create_string_buffer(page)
+    local = ctypes.create_string_buffer(2 * page)
+    agent = _FakeG3Agent()
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        agent=agent,
+        policy=G3FIFOPolicy(),
+        slot_count=2,
+        control=FakeBytesControl(answers=False),
+        framework_regions=[_buffer_region(primary, page)],
+    )
+    core = kvcr._core
+    now = [0.0]
+    core._clock = lambda: now[0]
+    victim, other, waiting, newcomer = map(BlockKey, (b"a", b"b", b"c", b"d"))
+    for key in (victim, other):
+        assert _deposit(kvcr, key, 0).success
+    agent.state = "PROC"  # Hold the victim's spill; the newcomer waits for it.
+    blocked = kvcr.deposit({newcomer: [_mem_descriptor(0)]})
+    _wait_until(lambda: core._local_dram._pools._capacity_eviction_key == victim)
+    groups = (
+        _FetchGroup((victim,), (1,), ("",), (page,)),  # Cached: done at once.
+        _FetchGroup((waiting,), (2,), (":tail",), (page,)),  # Waits for a slot.
+    )
+    core.framework_control.incoming.append(msgspec.msgpack.encode(_KeysToFetch(
+        action_id="a", message_id="m", move=False, groups=groups,
+        sender_control_endpoint="tcp://source:1", sender_incarnation="source",
+    )))  # fmt: skip
+    _wait_until(lambda: len(core._local_dram._capacity_waiters) == 2)
+    agent.state = "DONE"
+    assert dict(_poll_until(kvcr, bool))[blocked][newcomer].success
+    now[0] = 2.0  # No source answers the second group; let the hint expire.
+    _wait_until(lambda: not core._independent_hint_handler._pending_operations)
+    _wait_until(lambda: not core._progress._in_flight_ops)
+
+
+def test_batched_deposits_limit_admission_retries(tmp_path):
+    count, page = 32, os.sysconf("SC_PAGE_SIZE")
+    primary = ctypes.create_string_buffer(page)
+    local = ctypes.create_string_buffer(count * page)
+    policy = G3LRUPolicy()
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        policy=policy,
+        slot_count=count,
+        g3_slot_count=count,
+        framework_regions=[_buffer_region(primary, page)],
+    )
+    with patch.object(policy, "decide_ingest", wraps=policy.decide_ingest) as ingest:
+        for prefix in (b"old", b"new"):
+            ingest.reset_mock()
+            keys = [BlockKey(prefix + bytes([i])) for i in range(count)]
+            deposit = kvcr.deposit({key: [_mem_descriptor(0)] for key in keys})
+            results = dict(_poll_until(kvcr, bool))[deposit]
+            assert all(result.success for result in results.values())
+        assert ingest.call_count <= 8 * count
 
 
 @pytest.mark.parametrize("layout", [("full", "swa:a", "swa:b"), ("full", "swa", "swa")])
@@ -722,13 +826,14 @@ def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
     assert g3 is not None
     first, second = BlockKey(b"first"), BlockKey(b"second")
 
-    install_recovery_records(
-        kvcr._core,
-        {
-            first: _BlockRecord(g3=_G3Residency(("",), (0,)), last_access=3.0),
-            second: _BlockRecord(g3=_G3Residency(("",), (2,)), last_access=1.0),
-        },
-    )
+    recovered = {
+        first: _BlockRecord(g3=_G3Residency(("",), (0,)), last_access=3.0),
+        second: _BlockRecord(g3=_G3Residency(("",), (2,)), last_access=1.0),
+    }
+    for record in recovered.values():
+        record.block_hash = 7
+    install_recovery_records(kvcr._core, recovered)
+    assert kvcr._core.resolve_hashes((7,)) == ({}, {7: "ambiguous_hash"})
     # _free_slots is the allocator's free list: recovery must rebuild it as the
     # complement of the adopted slots, excluding the unused tails in each file.
     assert tuple(g3._free_slots) == (1,)
@@ -768,6 +873,7 @@ def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
         (QueryStatus.MISS, None),
         (QueryStatus.FETCHABLE, CacheTier.G3),
     ]
+    assert kvcr._core.resolve_hashes((7,)) == ({}, {7: "source_not_transferable"})
 
     deliver = kvcr.deliver({second: [_mem_descriptor(3)]})
     assert dict(_poll_until(kvcr, bool))[deliver][second].success
@@ -1059,7 +1165,8 @@ def test_delayed_g3_fill_waves_use_private_transfer_ids(tmp_path) -> None:
 
     now = 0.75
     agent.allow_reads = True
-    _wait_until(lambda: kvcr._core._progress._completed.qsize() == len(fill_ids))
+    # Progress finalizes cache fills; only the caller's public result stays queued.
+    _wait_until(lambda: fetch in dict(kvcr._core._completion_queue))
     now = 1.5
     result = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
     assert all(entry.success for entry in result[fetch].values())
@@ -1133,36 +1240,49 @@ def test_full_g3_does_not_hide_a_synchronously_freed_local_slot(tmp_path) -> Non
     ]
 
 
-def test_g3_spill_waits_until_local_source_claim_is_released(tmp_path) -> None:
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    primary = ctypes.create_string_buffer(page_size * 2)
-    local = ctypes.create_string_buffer(page_size)
-    first, second = BlockKey(b"first"), BlockKey(b"second")
-    kvcr = _new_g3_kvcr(
-        tmp_path, local, framework_regions=[_buffer_region(primary, page_size)]
+@pytest.mark.parametrize("fetch_head", [False, True], ids=["deposit", "fetch"])
+def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_head):
+    kvcr, primary, local, keys = _multi_pool_g3(tmp_path, deposits=0)
+    core = kvcr._core
+    core._clock = lambda: 0.0
+    victim, head_key, other = keys
+    blocker = BlockKey(b"swa-blocker")
+    full, *swa = _hybrid_refs(0)
+    for batch in ({head_key: [full]}, {victim: [full], blocker: swa}):
+        handle = kvcr.deposit(batch)  # The victim spills head_key to G3.
+        assert all(e.success for e in dict(_poll_until(kvcr, bool))[handle].values())
+    with core._state_lock:  # Claim the victim before progress can retire it.
+        head = (
+            kvcr.fetch((head_key,), expected_layout=["full"])
+            if fetch_head
+            else kvcr.deposit({head_key: [full]})
+        )
+        hold = kvcr.fetch((victim,), expected_layout=["full"])
+        claim = dict(kvcr.poll_completed())[hold][victim].release_handle
+    behind = kvcr.deposit({other: swa})
+    same_pool = kvcr.deposit({head_key: [full]})
+    duplicate = kvcr.deposit({other: swa})  # Queued on the far side of same_pool.
+    assert not _poll_until(
+        kvcr, lambda _: core._block_record_map[victim].g3 is not None
     )
-
-    assert _deposit(kvcr, first, 0).success
-    deposit = kvcr.deposit({second: [_mem_descriptor(1)]})
-    fetch = kvcr.fetch((first,))
-    fetch_result = dict(_poll_until(kvcr, lambda done: bool(done)))[fetch][first]
-    assert fetch_result.success and fetch_result.release_handle is not None
-
-    _poll_until(
-        kvcr,
-        lambda _: kvcr._core._block_record_map[first].g3 is not None,
+    assert kvcr.query((victim,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    policy = core._policy
+    wrapped = patch.object(policy, "decide_ingest", wraps=policy.decide_ingest)
+    with core._state_lock, wrapped as ingest:
+        core._local_dram._resume_capacity_waiters()
+    assert ingest.call_count <= 1  # Full pools only need the head retried.
+    _invalidate(kvcr, (blocker,))  # Frees the swa slots; the full pool stays blocked.
+    done = dict(_poll_until(kvcr, lambda done: len(done) == 2))
+    assert done.keys() == {behind, duplicate} and all(
+        res[other].success for res in done.values()
     )
-    assert kvcr.query((first,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
-    assert deposit not in dict(kvcr.poll_completed())
-
-    assert kvcr.release((fetch_result.release_handle,)) == [
-        (fetch_result.release_handle, True)
-    ]
-    deposit_result = dict(_poll_until(kvcr, lambda done: deposit in dict(done)))[
-        deposit
-    ][second]
-    assert deposit_result.success
-    assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    assert kvcr.release((claim,)) == [(claim, True)]
+    done = dict(_poll_until(kvcr, lambda done: len(done) == 2))
+    result = done[head][head_key]
+    assert result.success and done[same_pool][head_key].success
+    if fetch_head:
+        assert kvcr.release([result.release_handle]) == [(result.release_handle, True)]
+    assert kvcr.query((victim,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
 @pytest.mark.parametrize(

@@ -48,7 +48,7 @@ def test_batch_hint_traces(recording, monkeypatch, level, scenario):
             agent.notifs["source"] = [_write_done_notification(handle)]
             assert handle in dict(_poll_until(kvcr, bool))
         assert len(payloads(recording, "hint.used")) == (0 if level == "off" else 2)
-        assert not kvcr._core._remote_fw_dram._request_hints["request"].failed
+        assert not kvcr._core._remote_fw_dram._request_hints["request"].state.failed
         kvcr.submit_hint(_router_hint("tcp://other:2", [3]), "request")
         assert [result.status for result in results] == [HintStatus.ACCEPTED] * 3
         failed = kvcr.deliver({BlockKey(b"k"): [_mem_descriptor()]}, "request")
@@ -57,7 +57,7 @@ def test_batch_hint_traces(recording, monkeypatch, level, scenario):
         assert [m["type"] for m in start_writes].count("start_write") == 2
     stored = kvcr._core._remote_fw_dram._request_hints["request"]
     assert stored.block_hashes == {2 if scenario == "replacement" else 1}
-    assert stored.failed == (scenario == "replacement")
+    assert stored.state.failed == (scenario == "replacement")
     kvcr.discard_hint("request")
     if level == "off":
         assert stored.trace is None

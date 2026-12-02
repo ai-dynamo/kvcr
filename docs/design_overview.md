@@ -120,7 +120,7 @@ Claims are attached to concrete residencies. They prevent KVCR-owned memory from
 
 ### Asynchronous Execution
 
-The event loop owns most KVCR metadata mutations and never performs blocking external calls. A dedicated progress thread owns the NIXL agent, submits and polls transfers, and posts completions back to the event loop. It may also claim ready local DRAM sources under a shared lock. Framework-agent and storage work follow the same asynchronous completion pattern.
+The event loop owns most KVCR metadata. The progress thread owns the NIXL agent and finalizes deposits and cache fills. Completions can arrive out of order, and an unclaimed deposit can be evicted before collection. Inventory, policy, key-adapter, and telemetry callbacks can run under the core lock on the progress thread while the framework's own code runs; they must be thread-safe and nonblocking and must not call `close()`. Operations that complete together can be ranked for eviction in a different order than they completed, because the progress thread finalizes deposits and fills while the caller finalizes deliveries.
 
 The active in-process KVCR owns the NIXL agent used for KVCR-owned memory and framework memory exposed through the KVCR bindings. A future integration may instead coordinate with a framework-owned agent. When resilience is enabled, the backup KVCR has its own agent but uses it only after a fenced takeover.
 
@@ -275,11 +275,11 @@ Each hint in an envelope is parsed and handled independently. `discard_hint` nor
 
 #### Independent hints
 
-`kv.prefetch` copies cached KV blocks; `kv.move` also requests removal of the source copy. Hints are sent to the source with `destination_control_endpoint` and `block_hashes`. They run independently of their carrier request's keys and lifetime, work without a request ID, and can share an envelope with request advice.
+Independent hints run without framework polling or a request ID. Call `submit_hint()` or send a single-frame MessagePack envelope via ZMQ PUSH to the control endpoint. Omit the top-level `type` field. The socket accepts only independent actions and drops envelopes over 16 MiB or beyond the 256 MiB backlog. Results are logged locally. After an uncertain transfer, both peers must poll with `poll_completed()` to reclaim memory once native access has stopped.
 
-During submission, the source resolves hashes into full keys and sends one control message asking the destination to fetch them. The destination reuses cached copies and allocates KVCR-owned DRAM space for missing data, then asks the source to write into those locations through the existing transfer path. Both peers must have KVCR-owned DRAM pools configured and use compatible cache layouts.
+For `kv.prefetch` and `kv.move`, send `destination_control_endpoint` and `block_hashes` to the source. The destination reuses cached blocks and fetches missing ones. Both peers need compatible KVCR-owned DRAM pools. A move requests source removal only for blocks the destination acquired.
 
-The integration maintains the source's hash-to-key map and handles collisions. Missing or ambiguous hashes fail individually while valid hashes proceed.
+KVCR indexes block hashes at DRAM fill, on a named cache hit, and during recovery. Missing or ambiguous hashes fail individually while valid hashes proceed. A unique match must have a complete, readable KVCR DRAM copy.
 
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 

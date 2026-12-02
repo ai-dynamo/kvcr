@@ -157,6 +157,9 @@ class _KVCRProgress:
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
+        # Returns the caller's items and whether it still has work queued.
+        consume_completed: Callable[[list[object]], tuple[list[object], bool]]
+        | None = None,
     ) -> None:
         if batch_size < 0:
             raise ValueError("batch_size must be non-negative")
@@ -164,6 +167,7 @@ class _KVCRProgress:
         self._poll = poll
         self._flush = flush
         self._close = close
+        self._consume_completed = consume_completed
         self._batch_size = batch_size or sys.maxsize
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
@@ -183,7 +187,9 @@ class _KVCRProgress:
         self._nixl_agent_metadata: bytes | None = None
         self._submissions: queue.SimpleQueue[object] = queue.SimpleQueue()
         self._completed: queue.SimpleQueue[object] = queue.SimpleQueue()
+        # Native operations stage failure snapshots and memory notifications here.
         self._completed_backlog: deque[object] = deque()
+        self._caller_backlog: deque[object] = deque()
         self._in_flight_ops: dict[_OpId, _ProgressOp] = {}
         self._ready = threading.Event()
         self._prepare_ready = threading.Event()
@@ -598,13 +604,14 @@ class _KVCRProgress:
         self._submissions.put(item)
         self._signal_wake()
 
+    def on_thread(self) -> bool:
+        return threading.get_ident() == self._thread.ident
+
     def take_completed(self) -> list[object]:
+        # The caller is the only consumer, so a non-empty queue stays non-empty.
         completed: list[object] = []
-        while len(completed) < self._batch_size:
-            try:
-                completed.append(self._completed.get_nowait())
-            except queue.Empty:
-                break
+        while len(completed) < self._batch_size and not self._completed.empty():
+            completed.append(self._completed.get_nowait())
         return completed
 
     def raise_if_failed(self) -> None:
@@ -713,7 +720,9 @@ class _KVCRProgress:
                     self._close_progress_ops()
                 finally:
                     try:
-                        self._completed_backlog.extend(self._flush())
+                        self._caller_backlog.extend(self._completed_backlog)
+                        self._completed_backlog.clear()
+                        self._caller_backlog.extend(self._flush())
                         self._publish_completed(sys.maxsize)
                     finally:
                         try:
@@ -794,15 +803,24 @@ class _KVCRProgress:
                 self._in_flight_ops.pop(op_id)
                 completed_ops.append(op)
         completed = self._flush()
+        if self._completed_backlog:
+            # Native failure snapshots must reach the same consumer as finals.
+            completed[:0] = self._completed_backlog
+            self._completed_backlog.clear()
         completed.extend(completed_ops)
-        self._completed_backlog.extend(completed)
+        if self._consume_completed is not None:
+            backend_work |= bool(completed)
+            # Empty turns also retry work deferred by lock contention.
+            completed, more = self._consume_completed(completed)
+            backend_work |= more or not self._submissions.empty()
+        self._caller_backlog.extend(completed)
         published += self._publish_completed(self._batch_size - published)
         return bool(submissions) or backend_work or bool(completed) or published > 0
 
     def _publish_completed(self, limit: int) -> int:
         count = 0
-        while self._completed_backlog and count < limit:
-            self._completed.put(self._completed_backlog.popleft())
+        while self._caller_backlog and count < limit:
+            self._completed.put(self._caller_backlog.popleft())
             count += 1
         return count
 
