@@ -1,0 +1,164 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: SGLang Image Build
+
+# Builds Dockerfile.ci-sglang for one SGLang integration (HiCache or linker):
+# the pinned SGLang image and integration commit plus Dynamo and the KVCR
+# commit under test, published to ECR and passed on by digest.
+on:
+  workflow_call:
+    inputs:
+      integration:
+        description: SGLang KVCR integration, hicache or linker
+        required: true
+        type: string
+      sglang_image:
+        description: SGLang image reference; empty = the pull-request pin (PR_SGLANG_IMAGE)
+        required: false
+        type: string
+        default: ""
+      sglang_ref:
+        description: SGLang commit with the integration; empty = the lane's pull-request pin
+        required: false
+        type: string
+        default: ""
+      dynamo_version:
+        description: Dynamo wheel version; empty = the pull-request pin (PR_DYNAMO_VERSION)
+        required: false
+        type: string
+        default: ""
+      kvcr_ref:
+        description: KVCR ref to test (optional)
+        required: false
+        type: string
+    outputs:
+      image:
+        description: Published image pinned by digest
+        value: ${{ jobs.build.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: prod-kvcr-builder-v1
+    timeout-minutes: 90
+    env:
+      AWS_DEFAULT_REGION: us-west-2
+      ECR_REGISTRY: 210086341041.dkr.ecr.us-west-2.amazonaws.com
+      ECR_REPOSITORY: ai-dynamo/kvcr
+      BUILDER_NAME: kvcr-sglang-${{ inputs.integration }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # Pull-request pins, like PR_VLLM_IMAGE in vllm-build.yml. The KVCR
+      # integrations are not in a released SGLang yet, so each lane also pins the
+      # commit of its SGLang PR (sgl-project/sglang#45647 HiCache, #45650 linker),
+      # the ones the v0.2.0 SGLang quick start uses. Once an SGLang release carries
+      # them, the image pin alone is enough. PR_DYNAMO_VERSION is the one in
+      # vllm-build.yml; bump them together.
+      PR_SGLANG_IMAGE: lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
+      PR_SGLANG_HICACHE_REF: 24a3a79ed3ed3ee5811f78ba2c4cbd5ceaac27d1
+      PR_SGLANG_LINKER_REF: 002d6d8d1df91a58695a8868ce2c2db590809f75
+      PR_DYNAMO_VERSION: 1.7.0.dev20261110
+    outputs:
+      image: ${{ steps.published.outputs.image }}
+    steps:
+      # The Dockerfile comes from the CI recipe (this workflow's commit), as in
+      # the vLLM build; only the build context comes from the KVCR ref.
+      - name: Check out CI recipe
+        uses: actions/checkout@v4
+
+      - name: Check out KVCR source to test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.kvcr_ref || github.sha }}
+          path: kvcr-source
+
+      - name: Log in to ECR
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "$AWS_DEFAULT_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      # The shared vllm builder flavor serves this CUDA serving image too.
+      - name: Initialize shared BuildKit builder
+        id: builder
+        uses: ai-dynamo/.github/.github/actions/init-dynamo-builder@e8cb76eeca91bbac2ab5c2702bd8bd629b20dd3a
+        with:
+          builder_name: ${{ env.BUILDER_NAME }}
+          flavor: vllm
+          arch: linux/amd64
+          namespace: buildkit
+
+      - name: Resolve build inputs
+        id: source
+        shell: bash
+        env:
+          INTEGRATION: ${{ inputs.integration }}
+          # Empty inputs mean the pins above.
+          BASE_IMAGE: ${{ inputs.sglang_image || env.PR_SGLANG_IMAGE }}
+          SGLANG_REF: ${{ inputs.sglang_ref || (inputs.integration == 'linker' && env.PR_SGLANG_LINKER_REF || env.PR_SGLANG_HICACHE_REF) }}
+          DYNAMO_VERSION: ${{ inputs.dynamo_version || env.PR_DYNAMO_VERSION }}
+        run: |
+          set -euo pipefail
+          case "$INTEGRATION" in
+            hicache|linker) ;;
+            *) echo "::error::integration must be hicache or linker, not '$INTEGRATION'"; exit 1 ;;
+          esac
+          kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
+          # Resolve the base tag to an immutable digest with a registry query; the
+          # builder has no docker daemon, so nothing is pulled locally.
+          base_digest=$(docker buildx imagetools inspect "$BASE_IMAGE" --format '{{json .Manifest}}' | jq -er '.digest')
+          base_name="${BASE_IMAGE%%@*}"
+          if [[ "${base_name##*/}" == *:* ]]; then
+            base_name="${base_name%:*}"
+          fi
+          base_image="${base_name}@${base_digest}"
+          image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}-sglang-${INTEGRATION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\nsglang_ref=%s\ndynamo_version=%s\n' \
+            "$kvcr_sha" "$base_image" "$image_tag" "$SGLANG_REF" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'SGLang %s: base `%s`, SGLang commit `%s`, Dynamo wheel `%s`\n\n' \
+            "$INTEGRATION" "$base_image" "$SGLANG_REF" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and publish SGLang image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          builder: ${{ env.BUILDER_NAME }}
+          context: ./kvcr-source
+          file: Dockerfile.ci-sglang
+          platforms: linux/amd64
+          push: true
+          load: false
+          tags: ${{ steps.source.outputs.image_tag }}
+          build-args: |
+            SGLANG_IMAGE=${{ steps.source.outputs.base_image }}
+            SGLANG_INTEGRATION=${{ inputs.integration }}
+            SGLANG_REF=${{ steps.source.outputs.sglang_ref }}
+            DYNAMO_VERSION=${{ steps.source.outputs.dynamo_version }}
+            KVCR_COMMIT=${{ steps.source.outputs.kvcr_sha }}
+
+      - name: Record published image
+        id: published
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.source.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          : "${IMAGE_DIGEST:?Build did not return a published image digest}"
+          image="${ECR_REGISTRY}/${ECR_REPOSITORY}@${IMAGE_DIGEST}"
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Published tag: `%s`\n\n' "$IMAGE_TAG"
+            printf 'Image for downstream tests: `%s`\n' "$image"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove builder configuration
+        if: always() && (steps.builder.outcome == 'success' || steps.builder.outcome == 'failure')
+        continue-on-error: true
+        shell: bash
+        run: |
+          if docker buildx inspect "$BUILDER_NAME" > /dev/null 2>&1; then
+            docker buildx rm "$BUILDER_NAME"
+          fi
