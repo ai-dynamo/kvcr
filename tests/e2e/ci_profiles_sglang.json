@@ -66,6 +66,16 @@
       "topologies": [
         "agg"
       ]
+    },
+    "linker": {
+      "enabled": true,
+      "blocking": false,
+      "models": [
+        "dense"
+      ],
+      "topologies": [
+        "agg"
+      ]
     }
   },
   "topologies": {

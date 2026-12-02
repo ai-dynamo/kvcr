@@ -165,6 +165,31 @@ def test_parse_log_reads_sglang_native_stats():
     assert snapshots[0].second_precision is False
 
 
+def test_parse_log_reads_sglang_linker_telemetry():
+    # The SGLang linker logs ``name[labels].kind`` counters on a stamped line.
+    # It moves KV layer by layer, so source_write and delivery count pages x
+    # layers and are divided by the layer count; local_fill counts whole pages.
+    # Tier bytes are derived as for the native stats (no remote_deliver bytes).
+    stats = {
+        "kvcr_transfer_blocks[local_fill].counter": 2,
+        "kvcr_transfer_bytes[local_fill].counter": 4096,
+        "kvcr_transfer_blocks[remote_deliver].counter": 3 * 28,
+        "kvcr_transfer_blocks[source_write].counter": 2 * 28,
+    }
+    text = (
+        "2026-09-25T10:00:10.250000Z INFO runtime.log_stats: KVCR telemetry "
+        f"rank=0 interval_s=5.0 stats={json.dumps(stats)}\n"
+    )
+    snapshots, errors = telemetry.parse_log(text, layers=28)
+    assert errors == [] and len(snapshots) == 1
+    window = telemetry.window(snapshots, errors, at(5))
+    assert window.blocks(telemetry.REMOTE_DELIVER) == 3
+    assert window.blocks(telemetry.SOURCE_WRITE) == 2
+    assert window.blocks(telemetry.LOCAL_FILL) == 2
+    assert window.get(telemetry.TIER_READ_BYTES) == 3 * 2048
+    assert window.get(telemetry.TIER_WRITE_BYTES) == 4096
+
+
 def test_window_sums_intervals_and_keeps_latest_gauge():
     blocks = telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.REMOTE_DELIVER)
     gauge = telemetry.metric(telemetry.STATE, "pinned_keys")

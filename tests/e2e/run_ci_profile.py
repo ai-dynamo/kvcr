@@ -81,6 +81,8 @@ def build_sglang_command(
         profile["id"],
         "--engine",
         "sglang",
+        "--sglang-mode",
+        profile["integration"],
         "--mode",
         "nonguard",
         "--topology",

@@ -14,6 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from .client import Client, Response
@@ -30,7 +31,7 @@ from .common import (
     save_json,
     utc_now,
 )
-from .stack import GUARD, GUARD_PROMOTED, RECOVERY_DISABLED, Stack
+from .stack import GUARD, GUARD_PROMOTED, RECOVERY_DISABLED, SGLANG, Stack
 from .telemetry import (
     LOCAL_DELIVER,
     LOCAL_FILL,
@@ -43,6 +44,7 @@ from .telemetry import (
     duration_count,
     latest_gauge,
     read_window,
+    stack_page_size,
 )
 
 PROMOTED = re.compile(
@@ -369,6 +371,23 @@ class Context:
 
     # -- telemetry helpers -------------------------------------------------
 
+    def read_worker(self, log: Path, started: datetime) -> Window:
+        """One worker's telemetry window, with SGLang tier bytes sized stack-wide.
+
+        SGLang reports no tier read bytes; they are derived from the page size,
+        which a target may not have logged yet when it receives pages. Every
+        worker serves the same model, so any worker's local_fill sizes them.
+        """
+        page_size = None
+        if self.stack.settings.engine == SGLANG:
+            page_size = stack_page_size(
+                [worker.log_path for worker in self.stack.workers.values()],
+                self.stack.telemetry_layers,
+            )
+        return read_window(
+            log, started, layers=self.stack.telemetry_layers, page_size=page_size
+        )
+
     def wait_window(
         self,
         worker_index: int,
@@ -385,9 +404,9 @@ class Context:
         started = parse_iso(start)
         deadline = time.monotonic() + self.telemetry_timeout
         log = self.stack.workers[worker_index].log_path
-        result = read_window(log, started)
+        result = self.read_worker(log, started)
         while time.monotonic() < deadline:
-            result = read_window(log, started)
+            result = self.read_worker(log, started)
             if predicate(result):
                 break
             time.sleep(1)
@@ -399,11 +418,11 @@ class Context:
         log = self.stack.workers[worker_index].log_path
         deadline = time.monotonic() + self.telemetry_timeout
         while time.monotonic() < deadline:
-            current = read_window(log, started)
+            current = self.read_worker(log, started)
             if current.samples >= 2:
                 return current
             time.sleep(1)
-        return read_window(log, started)
+        return self.read_worker(log, started)
 
     def peer_transfer_checks(
         self,

@@ -45,6 +45,8 @@ on:
         options:
           - none
           - hicache
+          - linker
+          - both
         default: none
       sglang_image:
         description: SGLang image reference; empty = the pull-request pin (PR_SGLANG_IMAGE in sglang-build.yml)
@@ -88,6 +90,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       hicache: ${{ steps.select.outputs.hicache }}
+      linker: ${{ steps.select.outputs.linker }}
       blocking: ${{ steps.select.outputs.blocking }}
     steps:
       - uses: actions/checkout@v4
@@ -149,6 +152,16 @@ jobs:
       dynamo_version: ${{ inputs.dynamo_version }}
       kvcr_ref: ${{ inputs.kvcr_ref }}
 
+  build-sglang-linker:
+    needs: sglang-lanes
+    if: needs.sglang-lanes.outputs.linker == 'true'
+    uses: ./.github/workflows/sglang-build.yml
+    with:
+      integration: linker
+      sglang_image: ${{ inputs.sglang_image }}
+      dynamo_version: ${{ inputs.dynamo_version }}
+      kvcr_ref: ${{ inputs.kvcr_ref }}
+
   e2e-sglang-hicache:
     needs: [sglang-lanes, build-sglang-hicache]
     if: needs.sglang-lanes.outputs.hicache == 'true'
@@ -156,6 +169,14 @@ jobs:
     with:
       integration: hicache
       image: ${{ needs.build-sglang-hicache.outputs.image }}
+
+  e2e-sglang-linker:
+    needs: [sglang-lanes, build-sglang-linker]
+    if: needs.sglang-lanes.outputs.linker == 'true'
+    uses: ./.github/workflows/sglang-e2e.yml
+    with:
+      integration: linker
+      image: ${{ needs.build-sglang-linker.outputs.image }}
 
   gpu-verdict:
     name: GPU E2E verdict
@@ -166,6 +187,8 @@ jobs:
       - sglang-lanes
       - build-sglang-hicache
       - e2e-sglang-hicache
+      - build-sglang-linker
+      - e2e-sglang-linker
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -174,6 +197,7 @@ jobs:
           VLLM_RESULTS: ${{ needs.build.result }} ${{ needs.e2e.result }} ${{ needs.sglang-lanes.result }}
           BLOCKING: ${{ needs.sglang-lanes.outputs.blocking }}
           HICACHE_RESULTS: ${{ needs.build-sglang-hicache.result }} ${{ needs.e2e-sglang-hicache.result }}
+          LINKER_RESULTS: ${{ needs.build-sglang-linker.result }} ${{ needs.e2e-sglang-linker.result }}
         run: |
           set -euo pipefail
           echo "vLLM and lane selection: $VLLM_RESULTS"
@@ -198,3 +222,4 @@ jobs:
             done
           }
           check_sglang_lane hicache $HICACHE_RESULTS
+          check_sglang_lane linker $LINKER_RESULTS
