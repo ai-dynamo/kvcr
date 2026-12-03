@@ -7,7 +7,6 @@ import itertools
 import logging
 import math
 from collections.abc import Collection, Generator, Iterator
-from collections.abc import Set as AbstractSet
 
 from ..policy import KVCachePolicy
 from ..types import (
@@ -265,12 +264,13 @@ class _EvictionQueue:
         return True
 
     def candidates(
-        self, excluded: frozenset[BlockKey], pools: AbstractSet[str] | None = None
+        self, excluded: frozenset[BlockKey], needed_pools: set[str] | None = None
     ) -> Generator[BlockKey, None, None]:
         """Visit each key once in score order; close to restore live entries.
 
-        Given pools, only keys holding one of them are visited, and pools is
-        re-read at every step, so the caller can change it mid-scan.
+        Given needed_pools, only keys holding one of them are visited. It is
+        re-read at every step, so local DRAM updates it in place as pool
+        shortages change mid-scan; G3 omits it.
         """
         # Reuse the immutable exclusion set to avoid copying it for each allocation.
         seen: set[BlockKey] = set()
@@ -279,7 +279,7 @@ class _EvictionQueue:
             while True:
                 best = best_item = None
                 for held, heap in self._heaps.values():
-                    if pools is not None and pools.isdisjoint(held):
+                    if needed_pools is not None and needed_pools.isdisjoint(held):
                         continue
                     item = heap.peek()
                     if item is not None and (best_item is None or item < best_item):
