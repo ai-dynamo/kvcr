@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Process management for the Phase 1 stack.
+"""Process management for the E2E stack.
 
 Topology (one node, two GPUs, aggregated, TP=1):
 
@@ -123,7 +123,7 @@ class Settings:
     # Extra environment for every worker process (engine experiments).
     worker_env: dict[str, str] = field(default_factory=dict)
     # "agg": two decode workers, worker 0 KVCR source, worker 1 target.
-    # "disagg": 2P+1D on three GPUs: workers 0/1 are prefill workers (KVCR
+    # "disagg": 2P+1D: workers 0/1 are prefill workers (KVCR
     # source/target, the P->D hop uses NixlConnector), worker 2 is the single
     # decode worker. Requests pin the prefill worker; the decode is shared.
     topology: str = "agg"
@@ -141,7 +141,7 @@ class Settings:
     max_model_len: int = 32000
     gpu_memory_utilization: float = 0.8
     # Two-node run: worker index -> node-agent URL on the other node
-    # (tests/e2e/phase1/node_agent.py); that node also hosts the worker's
+    # (tests/e2e/kvcr_e2e/node_agent.py); that node also hosts the worker's
     # kvcr_service sidecar. Needs etcd_endpoints: Dynamo's file discovery
     # watches with inotify, which does not cross nodes.
     remote_workers: dict[int, str] | None = None
