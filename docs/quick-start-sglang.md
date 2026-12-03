@@ -7,11 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. Two of its three SGLang PRs are merged upstream ([#51088](https://github.com/sgl-project/sglang/pull/51088), [#51381](https://github.com/sgl-project/sglang/pull/51381)); this mode builds the head of the remaining one, [#52402](https://github.com/sgl-project/sglang/pull/52402).
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. Its SGLang PRs are merged upstream ([#51088](https://github.com/sgl-project/sglang/pull/51088), [#51381](https://github.com/sgl-project/sglang/pull/51381), [#52402](https://github.com/sgl-project/sglang/pull/52402)); this mode builds SGLang main at the #52402 merge.
 - `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier ([SGLang #45650](https://github.com/sgl-project/sglang/pull/45650)).
 
 > [!IMPORTANT]
-> Both modes are previews built from pinned source revisions, including the open SGLang PRs above. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
+> Both modes are previews built from pinned source revisions, including the SGLang linker PR above. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 

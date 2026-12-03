@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # QS_MODE selects the SGLang integration in docs/quick-start-sglang.md: hicache or
-# linker. They are separate SGLang PR branches, so each mode pins its own SGLang
-# base image, SGLang source and Dynamo revisions.
+# linker. hicache builds SGLang main and linker an SGLang PR branch, so each mode
+# pins its own SGLang base image, SGLang source and Dynamo revisions.
 ARG QS_MODE=hicache
-ARG HICACHE_SGLANG_IMAGE=lmsysorg/sglang:nightly-dev-cu13-20261202-0361759a@sha256:6ef16fe573000097b2f308cd6bc8b53c181f1804a3c3d754da0248dc0a4d07c9
+ARG HICACHE_SGLANG_IMAGE=lmsysorg/sglang:nightly-dev-cu13-20261203-daba845f@sha256:5594d130ef1907231fad5e5c34697a58ca8742854d6cfe7c40a76732d344223f
 ARG LINKER_SGLANG_IMAGE=lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
 
 FROM rust:1.96.1-bookworm@sha256:d99f7b31f49909348dc59b51f3c95d1efded1701ffb222f095aaab7de3c4abd8 AS sglang-dynamo-builder
@@ -68,18 +68,19 @@ case "${QS_MODE}" in
     # Pin the image's packages so the installs below cannot move them.
     python3 -m pip freeze --all | grep -viE '^(sglang|kvcr|ai-dynamo|-e )' | grep -v ' @ ' \
       > /opt/sglang-constraints.txt
-    # sgl-project/sglang#52402 head over the base image's checkout (same dependency pins).
-    ref=2c924b515fbe3666a538f0cc576e268de7737507
+    # SGLang main at the sgl-project/sglang#52402 merge, over the base image's older
+    # checkout of main (same pinned dependencies).
+    ref=79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b
     curl -fsSL "https://codeload.github.com/sgl-project/sglang/tar.gz/${ref}" -o /tmp/sglang.tgz
-    echo "935fb1b88c2d8ed1f303c6066aceee9804e06fafcc560694aebdfccf4b8cc790  /tmp/sglang.tgz" | sha256sum -c -
+    echo "2b43daa7ba7c1c61dc963e0a5dbc7c332771ac0b8ef35574b4f57166dcab7a5d  /tmp/sglang.tgz" | sha256sum -c -
     tar -xzf /tmp/sglang.tgz -C /sgl-workspace/sglang --strip-components=1
     rm /tmp/sglang.tgz
     cd /sgl-workspace/sglang
     for path in \
-        python/sglang/kernels/jit/csrc/fast-hadamard-transform/static_switch.h \
-        python/sglang/kernels/jit/csrc/moe/tvm_ffi_utils.h \
-        python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/compress.cuh \
-        python/sglang/srt/speculative/host_verify_tree.py; do
+        python/sglang/srt/hardware_backend/musa/layers/utils/__init__.py \
+        python/sglang/srt/hardware_backend/musa/layers/utils/cp_utils.py \
+        python/sglang/srt/hardware_backend/npu/extra_ops_loader.py \
+        python/sglang/srt/layers/utils/cp_utils.py; do
       rm "${path}"
     done
     echo "${ref}" > /opt/sglang-ref
@@ -165,7 +166,7 @@ if os.environ['QS_MODE'] == 'hicache':
     from sglang.srt.mem_cache.storage.kvcr.kvcr_store import KVCRStore
 
     assert sglang.__file__.startswith('/sgl-workspace/sglang/python/'), sglang.__file__
-    assert Path('/opt/sglang-ref').read_text().strip() == '2c924b515fbe3666a538f0cc576e268de7737507'
+    assert Path('/opt/sglang-ref').read_text().strip() == '79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b'
     assert callable(KVCRStore.batch_get_v1) and callable(KVCRStore.take_kv_events)
     assert callable(HiCacheStorage.get_kv_hint_source)
     assert HiCacheStorage.publishes_kv_events is False
