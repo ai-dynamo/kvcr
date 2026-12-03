@@ -788,18 +788,22 @@ def test_group_allocation_follows_pools_a_callback_changes(
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
-def test_rescoring_skips_a_copy_the_policy_replaced(monkeypatch) -> None:
-    """eviction_score may call back into KVCR and replace the copy it scores.
+@pytest.mark.parametrize("change", ["replace", "claim"])
+def test_rescoring_skips_a_copy_the_policy_replaced_or_claimed(
+    monkeypatch, change
+) -> None:
+    """eviction_score may call back into KVCR and replace or claim the copy.
 
-    While align_sequence rescores key in full, the policy evicts it with another
-    full deposit and stores it again in swa. The stale full score must not be
-    queued: key stays in the swa partition, so the next swa deposit evicts it.
+    While align_sequence rescores key in full, the policy either evicts it with
+    another full deposit and stores it again in swa, or claims it with a fetch.
+    Either way the stale full score must not be queued.
     """
     pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(8)]
     source = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     agent.state = "DONE"
     kvcr = _two_pool_kvcr(agent, pools, source)
+    dram = kvcr._core._local_dram._pools
     full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
     key, other, later = (BlockKey(name) for name in (b"key", b"other", b"later"))
 
@@ -810,21 +814,32 @@ def test_rescoring_skips_a_copy_the_policy_replaced(monkeypatch) -> None:
 
     assert deposit({key: [full]})
     policy = kvcr._core._policy
-    score, stored = policy.eviction_score, []
+    score, changed = policy.eviction_score, []
 
-    def replace_key_once(meta, source, previous_score=None):
+    def change_key_once(meta, source, previous_score=None):
         monkeypatch.setattr(policy, "eviction_score", score)  # Deposits rescore key.
-        stored.extend((deposit({other: [full]}), deposit({key: [swa]})))
+        if change == "replace":
+            changed.extend((deposit({other: [full]}), deposit({key: [swa]})))
+        else:
+            fetch = kvcr.fetch([key], expected_layout=["full"])
+            done = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
+            changed.append(done[fetch][key].release_handle)
         return score(meta, source, previous_score)
 
-    monkeypatch.setattr(policy, "eviction_score", replace_key_once)
+    monkeypatch.setattr(policy, "eviction_score", change_key_once)
     kvcr.align_sequence([key])
 
-    assert stored == [True, True]  # other took key's full slot; key is in swa.
-    assert deposit({later: [swa]})
     hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
+    if change == "claim":
+        assert not deposit({other: [full]})  # The claimed key holds full's slot.
+        kvcr.release(changed)
+        assert deposit({other: [full]})  # Released, key is evictable again.
+        assert kvcr.query((key, other)) == [miss, hit]
+        assert dict(+dram._evictable_slots) == {"full": 1}
+        return
+    assert changed == [True, True]  # other took key's full slot; key is in swa.
+    assert deposit({later: [swa]})
     assert kvcr.query((key, other, later)) == [miss, hit, hit]
-    dram = kvcr._core._local_dram._pools
     assert dict(+dram._evictable_slots) == {"full": 1, "swa": 1}
 
 
@@ -853,6 +868,57 @@ def test_eviction_heap_compaction_preserves_active_candidates() -> None:
     assert queue.score(churned) == 2
     assert len(heap._heap) == 3
     assert list(queue.candidates(frozenset())) == [first, excluded, churned]
+
+
+def test_eviction_queue_merges_pool_heaps_in_score_order() -> None:
+    """Heaps per pool set merge by score, then insertion order, as one heap did."""
+    queue = _EvictionQueue()
+    full, swa = frozenset({"full"}), frozenset({"swa"})
+    for name, score, pools in (
+        (b"s_late", 2.0, swa),  # Inserted first, but scores highest.
+        (b"f_a", 0.0, full),
+        (b"s_a", 0.0, swa),
+        (b"g_a", 0.0, full | swa),
+        (b"f_b", 1.0, full),
+    ):
+        # A fresh set per call, as _make_evictable builds one for every insert.
+        assert queue.insert(BlockKey(name), score, frozenset(list(pools)))
+    # Keys in one heap share its entry rather than each keeping a pool set.
+    assert queue._partition[b"f_a"] is queue._partition[b"f_b"]
+    assert list(queue.candidates(frozenset(), set())) == []
+    assert list(queue.candidates(frozenset())) == [
+        b"f_a",
+        b"s_a",
+        b"g_a",
+        b"f_b",
+        b"s_late",
+    ]
+
+    pools = {"swa"}
+    with closing(queue.candidates(frozenset(), pools)) as candidates:
+        assert next(candidates) == b"s_a"
+        pools.add("full")  # The full heap joins the scan.
+        assert next(candidates) == b"f_a"
+        pools.discard("full")  # It leaves again, so f_b is not visited.
+        assert list(candidates) == [b"g_a", b"s_late"]
+
+
+def test_eviction_queue_keeps_a_key_in_its_pool_heap_until_removed() -> None:
+    queue = _EvictionQueue()
+    key, full, swa = BlockKey(b"key"), frozenset({"full"}), frozenset({"swa"})
+    assert queue.insert(key, 0.0, swa)
+    assert not queue.insert(key, 1.0, swa)  # A rescore is not newly evictable.
+    with pytest.raises(RuntimeError, match="cannot move"):
+        queue.insert(key, 2.0, full)
+
+    with closing(queue.candidates(frozenset())) as candidates:
+        assert next(candidates) == key
+        assert queue.remove(key) and not queue.remove(key)
+        assert queue._heaps == {}  # The emptied heap is dropped mid-scan.
+        assert queue.insert(key, 2.0, full)  # Removed, it may change pools.
+        assert list(candidates) == []  # key was visited already.
+    assert list(queue.candidates(frozenset(), {"full"})) == [key]
+    assert queue.score(key) == 2.0 and list(queue._heaps) == [full]
 
 
 def test_lru_float_score_uses_small_tail_first_bias() -> None:
