@@ -817,15 +817,15 @@ class _LocalDramPools:
                     deadline,
                 )
                 refresh_deficient()
+                # Approved victims first: if they cover the shortage, the deposit
+                # need not wait for a G3 spill this decision started.
+                if deficient and approved:
+                    take_approved()
                 if not deficient:
                     break
                 if eviction_pending:
                     self._capacity_eviction_key = key
                     return None, [], True
-                if approved:
-                    take_approved()
-                    if not deficient:
-                        break
                 if decision[0] is PlacementAction.KEEP:
                     continue
                 # The scan offered this block for a short pool, but the policy

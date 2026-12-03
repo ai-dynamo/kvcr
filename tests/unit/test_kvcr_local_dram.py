@@ -723,7 +723,9 @@ def test_group_allocation_evicts_enough_whole_keys(monkeypatch) -> None:
     ]
 
 
-@pytest.mark.parametrize("swa_freed", [False, True, "then_retaken", "then_claimed"])
+@pytest.mark.parametrize(
+    "swa_freed", [False, True, "then_retaken", "then_claimed", "then_spilling"]
+)
 def test_group_allocation_follows_pools_a_callback_changes(
     monkeypatch, swa_freed
 ) -> None:
@@ -734,7 +736,9 @@ def test_group_allocation_follows_pools_a_callback_changes(
     f1. If that decision also frees a swa slot, s1 no longer helps and stays,
     unless the decision on f1 takes that swa slot back: then the approved s1 is
     evicted before the newer s2 is considered. If that decision also claimed s1,
-    s1 is no longer evictable, so s2 is evicted instead.
+    s1 is no longer evictable, so s2 is evicted instead. If it instead returns
+    full's slot, retakes swa and reports a G3 spill of f1 pending, the approved
+    s1 covers swa and the deposit succeeds without waiting for the spill.
     """
     pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(24)]
     source = ctypes.create_string_buffer(16)
@@ -749,21 +753,27 @@ def test_group_allocation_follows_pools_a_callback_changes(
         _poll_until(kvcr, lambda done: operation in dict(done))
     spare_swa = dram._free_slots["swa"].popleft()  # Leave swa with no room.
     decide = kvcr._core._decide_eviction
-    visited, claims = [], []
+    visited, claims, taken_full = [], [], []
+    retaken = ("then_retaken", "then_claimed", "then_spilling")
 
     def decide_and_shift_room(meta, source, deadline):
+        spilling = False
         if meta.block_key == s1:
-            dram._free_slots["full"].popleft()  # full is now short too.
+            taken_full.append(dram._free_slots["full"].popleft())  # full is short too.
             if swa_freed:
                 dram._free_slots["swa"].append(spare_swa)
-        elif meta.block_key == f1 and swa_freed in ("then_retaken", "then_claimed"):
+        elif meta.block_key == f1 and swa_freed in retaken:
+            if swa_freed == "then_spilling":
+                dram._free_slots["full"].append(taken_full.pop())  # full has room.
+                spilling = True  # As if f1's G3 spill had started.
             dram._free_slots["swa"].remove(spare_swa)  # swa is short again.
             if swa_freed == "then_claimed":
                 fetch = kvcr.fetch([s1], expected_layout=["swa"])
                 done = _poll_until(kvcr, lambda done: fetch in dict(done))
                 claims.append(dict(done)[fetch][s1].release_handle)
         visited.append(meta.block_key)
-        return decide(meta, source, deadline)
+        decision, pending = decide(meta, source, deadline)
+        return decision, pending or spilling
 
     monkeypatch.setattr(kvcr._core, "_decide_eviction", decide_and_shift_room)
     operation = kvcr.deposit({grouped: [full, swa]})
@@ -777,6 +787,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
         True: {f1},
         "then_retaken": {f1, s1},
         "then_claimed": {f1, s2},
+        "then_spilling": {s1},
     }[swa_freed]
     hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
     assert kvcr.query((f1, s1, s2, grouped)) == [
@@ -784,7 +795,9 @@ def test_group_allocation_follows_pools_a_callback_changes(
     ]
     kvcr.release(claims)  # A claim on s1 is still valid.
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
-    assert dict(+dram._evictable_slots) == {"full": 1, "swa": swa_held}
+    full_held = sum(key not in evicted for key in (f1, grouped))
+    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._capacity_eviction_key is None
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
