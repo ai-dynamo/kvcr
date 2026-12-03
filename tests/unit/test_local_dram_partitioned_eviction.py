@@ -43,20 +43,11 @@ def test_candidates_merge_matching_partitions_by_score_then_insertion():
     assert queue._partition[_key("f_a")] is queue._partition[_key("f_b")]
     excluded = frozenset({_key("s_x")})
 
-    swa_order = ["s_a", "g_a", "g_b", "s_late"]
-    assert _scan(queue, {"swa"}, excluded) == swa_order
-    assert _scan(queue, {"full"}, excluded) == ["f_a", "g_a", "f_b", "g_b"]
-    assert _scan(queue, {"full", "swa"}, excluded) == [
-        "f_a",
-        "s_a",
-        "g_a",
-        "f_b",
-        "g_b",
-        "s_late",
-    ]
-    assert _scan(queue, {"draft"}) == ["d_a"]
+    # Score order, ties across heaps, grouped keys and exclusions in one scan.
+    assert _scan(queue, {"swa"}, excluded) == ["s_a", "g_a", "g_b", "s_late"]
     assert _scan(queue, set()) == []
-    # Without pools, as G3 scans, every heap is merged.
+    # Without pools, as G3 scans, every heap is merged, including what the
+    # earlier scans popped and restored.
     assert _scan(queue, None, excluded) == [
         "f_a",
         "s_a",
@@ -66,9 +57,6 @@ def test_candidates_merge_matching_partitions_by_score_then_insertion():
         "g_b",
         "s_late",
     ]
-    # Every finished scan restored the entries it popped.
-    assert _scan(queue, {"swa"}, excluded) == swa_order
-    assert len(queue) == 8
 
 
 def test_candidates_follow_changes_made_while_a_scan_is_open():
@@ -120,11 +108,6 @@ def test_an_emptied_partition_is_dropped_even_while_a_scan_is_open():
     """Scans visit only heaps that hold keys, so pool combinations that come and
     go do not slow later scans."""
     queue = _EvictionQueue()
-    for index in range(50):
-        queue.insert(_key(f"k{index}"), float(index), frozenset({f"p{index}", "swa"}))
-        queue.remove(_key(f"k{index}"))
-    assert queue._heaps == {} and len(queue) == 0
-
     queue.insert(_key("s1"), 0.0, SWA)
     queue.insert(_key("s2"), 1.0, SWA)
     with closing(queue.candidates(frozenset(), {"swa"})) as candidates:

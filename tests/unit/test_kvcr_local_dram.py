@@ -68,14 +68,7 @@ def test_expired_copy_logs_without_submitting(caplog):
 
 
 def _two_pool_kvcr(
-    agent,
-    pools,
-    source,
-    config=None,
-    capacity_needed_callback=None,
-    *,
-    labeled=False,
-    policy=None,
+    agent, pools, source, config=None, capacity_needed_callback=None, *, labeled=False
 ):
     config = config or KVCRConfig(
         nixl_agent_name="target", pool_layouts=[("full", 8), ("swa", 8)]
@@ -92,7 +85,6 @@ def _two_pool_kvcr(
             ]
         ),
         capacity_needed_callback=capacity_needed_callback,
-        policy=policy,
         framework_regions=[
             RegionDescriptor(
                 addr=ctypes.addressof(source),
@@ -740,19 +732,19 @@ def test_group_allocation_follows_pools_a_callback_changes(
     grouped needs a full and a swa slot, and only swa is short at first. The
     decision on s1 also takes full's last free slot, so the scan must go on to
     f1. If that decision also frees a swa slot, s1 no longer helps and stays,
-    unless the decision on f1 takes that swa slot back: then the scan has passed
-    s1, so the approved s1 is evicted as a fallback. If that decision also
-    claimed s1, s1 is no longer evictable and the deposit fails instead.
+    unless the decision on f1 takes that swa slot back: then the approved s1 is
+    evicted before the newer s2 is considered. If that decision also claimed s1,
+    s1 is no longer evictable, so s2 is evicted instead.
     """
-    pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(16)]
+    pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(24)]
     source = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     agent.state = "DONE"
     kvcr = _two_pool_kvcr(agent, pools, source)
     dram = kvcr._core._local_dram._pools
-    f1, s1, grouped = (BlockKey(name) for name in (b"f1", b"s1", b"grouped"))
+    f1, s1, s2, grouped = (BlockKey(name) for name in (b"f1", b"s1", b"s2", b"grouped"))
     full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
-    for key, layout in ((f1, [full]), (s1, [swa])):
+    for key, layout in ((f1, [full]), (s1, [swa]), (s2, [swa])):
         operation = kvcr.deposit({key: layout})
         _poll_until(kvcr, lambda done: operation in dict(done))
     spare_swa = dram._free_slots["swa"].popleft()  # Leave swa with no room.
@@ -764,7 +756,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
             dram._free_slots["full"].popleft()  # full is now short too.
             if swa_freed:
                 dram._free_slots["swa"].append(spare_swa)
-        elif swa_freed in ("then_retaken", "then_claimed"):
+        elif meta.block_key == f1 and swa_freed in ("then_retaken", "then_claimed"):
             dram._free_slots["swa"].remove(spare_swa)  # swa is short again.
             if swa_freed == "then_claimed":
                 fetch = kvcr.fetch([s1], expected_layout=["swa"])
@@ -777,34 +769,26 @@ def test_group_allocation_follows_pools_a_callback_changes(
     operation = kvcr.deposit({grouped: [full, swa]})
     result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
 
-    assert visited == [s1, f1]
-    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
-    if swa_freed == "then_claimed":
-        assert not result[grouped].success
-        assert kvcr.query((f1, s1, grouped)) == [hit, hit, miss]
-        kvcr.release(claims)  # The claim on s1 is still valid.
-        return
     assert result[grouped].success
-    s1_kept = swa_freed is True
-    assert kvcr.query((f1, s1, grouped)) == [miss, hit if s1_kept else miss, hit]
-    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 2 if s1_kept else 1}
+    claimed = swa_freed == "then_claimed"
+    assert visited == ([s1, f1, s2] if claimed else [s1, f1])
+    evicted = {
+        False: {f1, s1},
+        True: {f1},
+        "then_retaken": {f1, s1},
+        "then_claimed": {f1, s2},
+    }[swa_freed]
+    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
+    assert kvcr.query((f1, s1, s2, grouped)) == [
+        miss if key in evicted else hit for key in (f1, s1, s2, grouped)
+    ]
+    kvcr.release(claims)  # A claim on s1 is still valid.
+    swa_held = sum(key not in evicted for key in (s1, s2, grouped))
+    assert dict(+dram._evictable_slots) == {"full": 1, "swa": swa_held}
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
-class _ScoreCallbackPolicy(LRUPolicy):
-    """LRU that runs a one-shot callback the next time it scores a key."""
-
-    def __init__(self):
-        self.callbacks = {}
-
-    def eviction_score(self, meta, source):
-        callback = self.callbacks.pop(meta.block_key, None)
-        if callback is not None:
-            callback()
-        return super().eviction_score(meta, source)
-
-
-def test_rescoring_skips_a_copy_the_policy_replaced() -> None:
+def test_rescoring_skips_a_copy_the_policy_replaced(monkeypatch) -> None:
     """eviction_score may call back into KVCR and replace the copy it scores.
 
     While align_sequence rescores key in full, the policy evicts it with another
@@ -815,8 +799,7 @@ def test_rescoring_skips_a_copy_the_policy_replaced() -> None:
     source = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     agent.state = "DONE"
-    policy = _ScoreCallbackPolicy()
-    kvcr = _two_pool_kvcr(agent, pools, source, policy=policy)
+    kvcr = _two_pool_kvcr(agent, pools, source)
     full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
     key, other, later = (BlockKey(name) for name in (b"key", b"other", b"later"))
 
@@ -826,10 +809,15 @@ def test_rescoring_skips_a_copy_the_policy_replaced() -> None:
         return all(entry.success for entry in result[operation].values())
 
     assert deposit({key: [full]})
-    stored = []
-    policy.callbacks[key] = lambda: stored.extend(
-        (deposit({other: [full]}), deposit({key: [swa]}))
-    )
+    policy = kvcr._core._policy
+    score, stored = policy.eviction_score, []
+
+    def replace_key_once(meta, source, previous_score=None):
+        monkeypatch.setattr(policy, "eviction_score", score)  # Deposits rescore key.
+        stored.extend((deposit({other: [full]}), deposit({key: [swa]})))
+        return score(meta, source, previous_score)
+
+    monkeypatch.setattr(policy, "eviction_score", replace_key_once)
     kvcr.align_sequence([key])
 
     assert stored == [True, True]  # other took key's full slot; key is in swa.

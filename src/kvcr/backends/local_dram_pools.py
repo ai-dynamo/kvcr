@@ -749,8 +749,8 @@ class _LocalDramPools:
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
         # Victims the policy approved after a callback gave their pools room. The
-        # scan does not offer a key twice, so they are the fallback if a later
-        # callback takes that room back.
+        # scan does not offer a key twice, so if a later callback takes that room
+        # back, they are taken, oldest first, before any newer candidate.
         approved: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
         freed: Counter[str] = Counter()
         deficient: set[str] = set()
@@ -773,14 +773,31 @@ class _LocalDramPools:
                 freed[pool] += count
             refresh_deficient()
 
+        def take_approved() -> None:
+            kept = []
+            for victim in approved:
+                key, record, residency, _ = victim
+                if (
+                    self._kvcr._block_record_map.get(key) is record
+                    and record.local_dram is residency
+                    and self._queueable(residency)
+                    and self._evictable.score(key) is not None
+                    and not deficient.isdisjoint(
+                        pool for pool, _ in residency.pool_counts
+                    )
+                ):
+                    take(victim)
+                else:
+                    kept.append(victim)
+            approved[:] = kept
+
         refresh_deficient()
         state = self._source_state
-        # Only holders of the pools short at each step are visited.
         with closing(self._evictable.candidates(protected, deficient)) as candidates:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
-                    break
+                    return None, [], False
                 record = self._kvcr._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
                 if (
@@ -805,6 +822,9 @@ class _LocalDramPools:
                 if eviction_pending:
                     self._capacity_eviction_key = key
                     return None, [], True
+                take_approved()
+                if not deficient:
+                    break
                 if decision[0] is PlacementAction.KEEP:
                     continue
                 # The scan offered this block for a short pool, but the policy
@@ -813,24 +833,6 @@ class _LocalDramPools:
                     approved.append((key, record, residency, size_bytes))
                     continue
                 take((key, record, residency, size_bytes))
-
-        # No callback runs after the scan, so free slots and the approved victims
-        # stay as they are and deficient only shrinks: one pass is enough.
-        for victim in approved:
-            if not deficient:
-                break
-            key, record, residency, _ = victim
-            # Use it only if it is still the same queued copy and now helps.
-            if (
-                self._kvcr._block_record_map.get(key) is record
-                and record.local_dram is residency
-                and self._queueable(residency)
-                and self._evictable.score(key) is not None
-                and not deficient.isdisjoint(pool for pool, _ in residency.pool_counts)
-            ):
-                take(victim)
-        if deficient:
-            return None, [], False
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
