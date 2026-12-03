@@ -60,7 +60,7 @@ A hint envelope may carry several hints. KVCR parses and dispatches each one ind
 
 - SGLang - supported
   - HiCache storage backend: [#51088](https://github.com/sgl-project/sglang/pull/51088) and [#51381](https://github.com/sgl-project/sglang/pull/51381) (merged), [#52402](https://github.com/sgl-project/sglang/pull/52402) (open)
-  - Direct linker (experimental, TP1 for now): [#54916](https://github.com/sgl-project/sglang/pull/54916)
+  - Direct linker (experimental, TP1 for now): [#45650](https://github.com/sgl-project/sglang/pull/45650)
 
 ## Using KVCR
 

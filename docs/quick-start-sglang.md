@@ -5,22 +5,20 @@ SPDX-License-Identifier: Apache-2.0
 
 # KVCR Quick Start with SGLang
 
-Build and run [Dynamo](https://github.com/ai-dynamo/dynamo), SGLang and KV Cache Runner (KVCR) without editing their serving code. Two SGLang workers each keep KV pages in a KVCR DRAM pool and publish which pages they hold. A Dynamo state agent indexes those KVCR-owned pages, so the Dynamo KV router can tell a worker which peer to fetch a cached prefix from (a source hint). In the check at the end, worker 0 computes a prompt and worker 1 serves the same prompt from worker 0's KVCR DRAM instead of recomputing it.
+Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-This guide covers two SGLang integrations, selected with `QS_MODE`:
-
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. Two of the three SGLang PRs for this path are merged upstream: [#51088](https://github.com/sgl-project/sglang/pull/51088) forwards request KV hints to storage backends and [#51381](https://github.com/sgl-project/sglang/pull/51381) adds the KVCR storage backend. The remaining one, [#52402](https://github.com/sgl-project/sglang/pull/52402), publishes which pages KVCR holds so the router can send hints. This mode builds commit `2c924b5` (the #52402 head as of 2026-12-02) over the dated `lmsysorg/sglang` nightly image whose dependency pins match it, with Dynamo `main` at `a720f81`.
-- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. Upstream review is in [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916). Until #54916 also publishes which pages KVCR holds, this mode builds commit `002d6d8` of the earlier, closed draft [#45650](https://github.com/sgl-project/sglang/pull/45650) from the PR author's fork, with Dynamo `fe81cfd`.
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. Two of its three SGLang PRs are merged upstream ([#51088](https://github.com/sgl-project/sglang/pull/51088), [#51381](https://github.com/sgl-project/sglang/pull/51381)); this mode builds the head of the remaining one, [#52402](https://github.com/sgl-project/sglang/pull/52402).
+- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier ([SGLang #45650](https://github.com/sgl-project/sglang/pull/45650)).
 
 > [!IMPORTANT]
-> Both modes are previews built from pinned source revisions, including open SGLang PRs. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
+> Both modes are previews built from pinned source revisions, including the open SGLang PRs above. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 
 ## Prerequisites
 
-- A Linux x86-64 host with two available NVIDIA Hopper or Blackwell GPUs (tested on H20 and B200). `linker` loads Qwen3-32B BF16 (about 65 GB of weights) on each GPU, so it needs more than 80 GB per GPU.
-- An NVIDIA R580 or newer driver with CUDA 13.0 support (tested with 580.95.05 and 580.126.20; `hicache` also with 615.71.09).
+- A Linux x86-64 host with two available NVIDIA Hopper or Blackwell GPUs (tested on H20 and B200).
+- An NVIDIA R580 driver with CUDA 13.0 support (tested with 580.95.05 and 580.126.20).
 - Docker with [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), Git, and public access to Docker Hub, GitHub, PyPI, `pypi.nvidia.com`, `flashinfer.ai`, crates.io and Hugging Face. These public indexes need no login.
 - Allow 32 GiB host RAM and 150 GiB disk for `hicache`, or 128 GiB and 250 GiB for `linker`.
 
@@ -37,12 +35,12 @@ git clone https://github.com/ai-dynamo/kvcr.git kvcr-sgl-quick-start
 cd kvcr-sgl-quick-start
 git rev-parse HEAD
 export QS_TAG="kvcr-sgl-quick-start:$QS_MODE-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --progress=plain \
+DOCKER_BUILDKIT=1 docker build --platform linux/amd64 \
   --file Dockerfile.quick-start-sglang --build-arg QS_MODE="$QS_MODE" --tag "$QS_TAG" .
 export QS_IMAGE_ID="$(docker image inspect "$QS_TAG" --format '{{.Id}}')"
 ```
 
-The Dockerfile pins the SGLang base image, SGLang source and Dynamo revision for each mode; mismatched SGLang and KVCR revisions silently drop peer hints. KVCR is installed from the local checkout used as the build context (`.`), including any local changes; record the printed commit when reporting problems. The build pulls a base image of about 15 GB and compiles Dynamo's Rust bindings, so expect 20-40 minutes. It ends with an import/version check that fails the build on a mismatch; a good build prints `SGLang hicache import/version checks passed; GPU verification still required` (or `linker`). The `hicache` base is a dated SGLang nightly image; if it can no longer be pulled, use a newer guide revision.
+The Dockerfile pins the SGLang and Dynamo revisions for each mode; mismatched SGLang and KVCR revisions silently drop peer hints. KVCR is installed from the local checkout used as the build context (`.`), including any local changes. Continue only if the final import/version checks pass.
 
 ## 2. Start the container
 
@@ -67,7 +65,7 @@ docker exec "$QS_CID" python3 -c \
 printf 'Container: %s\n' "$QS_CID"
 ```
 
-Pick two GPUs with no running processes and put their indices in `--gpus '"device=A,B"'`; inside the container they are always `0` and `1`. Open separate terminals with `docker exec -it <container-id> bash`, using the printed ID: one for the state agent, one for the router, one per worker, and one for requests. All inherit the same private discovery directory and TCP/ZMQ settings. The public model needs no HF token, so Hugging Face's unauthenticated-request warning is expected. Commands in Steps 3-6 run inside the container.
+Open separate terminals with `docker exec -it <container-id> bash`, using the printed ID: one for the state agent, one for the router, one per worker, and one for requests. All inherit the same private discovery directory and TCP/ZMQ settings. The public model needs no HF token. Commands in Steps 3-6 run inside the container.
 
 ## 3. Start the KV state agent
 
@@ -78,7 +76,7 @@ env -u NATS_SERVER DYN_NAMESPACE=kvcrqs DYN_SYSTEM_PORT=24004 \
   2>&1 | tee /tmp/state-agent.log
 ```
 
-Keep this process running. It is ready when it logs `KV state-agent host started with max_slots=4`. NATS is unset because this example uses file discovery and ZMQ events.
+Keep this process running.
 
 ## 4. Start the Dynamo KV router
 
@@ -90,7 +88,7 @@ env -u NATS_SERVER DYN_SYSTEM_PORT=24003 python3 -m dynamo.frontend \
   2>&1 | tee /tmp/frontend.log
 ```
 
-The KV router supplies source hints; a round-robin router does not demonstrate router-guided peer reuse. The Dockerfile writes the router policy for each mode: `hicache` selects Dynamo's `kvcr` policy, which sends KVCR fetch hints, and `linker` uses the two-tier cost policy of its Dynamo revision. The router is ready when it logs `HTTP server listening`. On multi-socket hosts it also prints a NUMA CPU-affinity warning, which does not affect this functional check.
+The KV router supplies source hints; a round-robin router does not demonstrate router-guided peer reuse.
 
 ## 5. Start two workers
 
@@ -100,7 +98,7 @@ Run this block in **each** worker terminal, setting `RANK=0` in the first and `R
 set -euo pipefail
 export RANK=0                         # Use 1 in the second terminal.
 export PROMETHEUS_MULTIPROC_DIR="/tmp/sgl-metrics-$RANK"
-rm -rf "$PROMETHEUS_MULTIPROC_DIR" && mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
+mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 KVCR_CONFIG="$(python3 - <<'PY'
 import ipaddress, json, os, socket
 rank = int(os.environ['RANK'])
@@ -150,11 +148,11 @@ env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK
   2>&1 | tee "/tmp/worker-$RANK.log"
 ```
 
-`publish_inventory` enables KVCR-owned event publication. Control, NIXL, request-plane, metrics and event ports must be distinct; the HiCache check in Step 6 finds each worker's Dynamo instance ID from its fixed request-plane port (`DYN_TCP_RPC_PORT`). The linker also reads its KVCR settings from `--hicache-storage-backend-extra-config`, with its own key names. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
+`publish_inventory` enables KVCR-owned event publication. Control, NIXL, request-plane, metrics and event ports must be distinct. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
 
 ## 6. Verify peer reuse
 
-Wait until both worker logs contain `Successfully registered LLM with runtime config` and the frontend log has two `Adding worker WorkerWithDpRank` lines (logged at WARN level by design). Allow up to 20 minutes per worker for first-use compilation; on B200 with `hicache` this took about 3 minutes. Both workers may log `Removing stale PyTorch extension lock` while compiling the same extension; that is expected. Then, in the request terminal, require `ready: true`:
+Wait for successful LLM registration in both worker logs and `Adding worker` for both IDs in the frontend log. Allow up to 20 minutes per worker for first-use compilation. Then, in the request terminal, require `ready: true`:
 
 ```bash
 python3 - <<'PY'
@@ -169,7 +167,7 @@ PY
 
 ### HiCache
 
-This check sends a fresh 2048-token prefix to worker 0, then requests the identical prefix on worker 1. Run it once per fresh pair of workers; a rerun meets warm caches and fails the cold-request assertions. The first request can compile additional attention kernels after readiness. A pass prints `worker 0: cached_tokens=0, output_tokens=16` and `worker 1: cached_tokens=1984, output_tokens=16`.
+This check sends a fresh 2048-token prefix to worker 0, then requests the identical prefix on worker 1. Do not probe this prefix before the test. The first request can compile additional attention kernels after readiness.
 
 ```bash
 python3 - <<'PY'
@@ -229,13 +227,7 @@ print('Response checks passed; verify terminal transfer logs below before declar
 PY
 ```
 
-Then confirm where worker 1's cached tokens came from. Worker 1 never computed this prefix, so they must have been restored from worker 0's KVCR DRAM:
-
-- Both workers attached their KVCR inventory to the state agent (`Attached 1 KVCR inventory owners`) and started KVCR on control ports **24100** and **24132** (`KVCR L3 ready`, logged when a worker's first request arrives, not at startup).
-- Worker 1 logged one `HiCache prefetch success` with **1984** tokens completed and loaded; worker 0, the cold prefill, logged none. The destination recomputes the final page for logits.
-- Worker 1's metrics report **1984** completed HiCache prefetched tokens.
-
-This KVCR backend does not log per-transfer block or byte counts. Run the checks in the request terminal:
+Then confirm that worker 1 restored the prefix from worker 0's KVCR DRAM. Both workers attached their KVCR inventory and started KVCR on ports **24100** and **24132**; worker 1 logged one `HiCache prefetch success` of **1984** tokens, worker 0 none, and worker 1's metrics report **1984** completed HiCache prefetched tokens. The destination recomputes the final page for logits. In the request terminal:
 
 ```bash
 python3 - <<'PY'
@@ -349,19 +341,19 @@ On the host, collect the session's evidence, then stop only its container:
 ```bash
 export QS_EVIDENCE="$(mktemp -d /tmp/kvcr-sgl-evidence.XXXXXX)"
 for log in state-agent frontend worker-0 worker-1; do
-  docker cp "$QS_CID:/tmp/$log.log" "$QS_EVIDENCE/" || true
+  docker cp "$QS_CID:/tmp/$log.log" "$QS_EVIDENCE/"
 done
 for rank in 0 1 2; do                 # response-2 exists only in linker mode
   docker cp "$QS_CID:/tmp/response-$rank.sse" "$QS_EVIDENCE/" || true
 done
-docker cp "$QS_CID:/opt/sglang-installed-packages.txt" "$QS_EVIDENCE/" || true
+docker cp "$QS_CID:/opt/sglang-installed-packages.txt" "$QS_EVIDENCE/"
 docker stop --time 90 "$QS_CID"
 docker rm "$QS_CID"
 ```
 
-The model volume (`$QS_NAME-models`) and the image (`$QS_TAG`) remain; remove them with `docker volume rm` and `docker image rm` when you no longer need them. For a failed run, collect whichever evidence exists. To retry in the same container, stop all four processes, remove `/tmp/sgl-metrics-*` and `$DYN_FILE_KV`, and restart from Step 3, or start a fresh container.
+Keep the model volume and any underlying GPU allocation unless you deliberately choose to release them. For a failed run, collect whichever evidence exists.
 
 - **Build/import failure:** use the pinned source and kernel versions together and check the final import/version output.
 - **Startup failure:** check worker logs, GPU architecture, driver, memory and unique ports. Model readiness is not a transfer pass.
 - **Cache miss:** check source deposit, KV events, router discovery and hints. In linker mode, `KVCR remote hints disabled` in a worker log means its layout cannot serve peers.
-- **Transfer failure:** retain `UCX_TLS=tcp,sm,self,cuda_copy`; on hosts with InfiniBand, NIXL's `accelerated IB support was not found` warning is expected for this TCP/shared-memory example; missing CUDA memory support can prevent NIXL startup even for host-staged data. In linker mode, failed loads are not recomputed and can stop the worker; size `dram_size_gb` for the working set.
+- **Transfer failure:** retain `UCX_TLS=tcp,sm,self,cuda_copy`; missing CUDA memory support can prevent NIXL startup even for host-staged data. In linker mode, failed loads are not recomputed and can stop the worker; size `dram_size_gb` for the working set.

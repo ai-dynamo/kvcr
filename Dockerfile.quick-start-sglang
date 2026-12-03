@@ -3,11 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # QS_MODE selects the SGLang integration in docs/quick-start-sglang.md: hicache or
-# linker. Each mode pins its own SGLang base image, SGLang source and Dynamo revision.
-# hicache: sgl-project/sglang#52402 head 2c924b5 on an SGLang nightly image whose
-# dependency pins match it, with Dynamo main a720f81 (reports 1.8.0). linker: commit
-# 002d6d8 of the closed draft sgl-project/sglang#45650, the predecessor of #54916, on
-# SGLang v0.5.21, with Dynamo fe81cfd from ai-dynamo/dynamo#17655 (reports 1.7.0).
+# linker. They are separate SGLang PR branches, so each mode pins its own SGLang
+# base image, SGLang source and Dynamo revisions.
 ARG QS_MODE=hicache
 ARG HICACHE_SGLANG_IMAGE=lmsysorg/sglang:nightly-dev-cu13-20261202-0361759a@sha256:6ef16fe573000097b2f308cd6bc8b53c181f1804a3c3d754da0248dc0a4d07c9
 ARG LINKER_SGLANG_IMAGE=lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
@@ -68,13 +65,10 @@ RUN <<'EOF'
 set -eux
 case "${QS_MODE}" in
   hicache)
-    # The image's own packages, pinned so that installing SGLang, Dynamo and KVCR
-    # cannot move them.
+    # Pin the image's packages so the installs below cannot move them.
     python3 -m pip freeze --all | grep -viE '^(sglang|kvcr|ai-dynamo|-e )' | grep -v ' @ ' \
       > /opt/sglang-constraints.txt
-    # sgl-project/sglang#52402. The base image is an ancestor with identical
-    # dependency pins; extract the PR head over its editable checkout, keeping its
-    # prebuilt extensions, and remove the files the PR head no longer has.
+    # sgl-project/sglang#52402 head over the base image's checkout (same dependency pins).
     ref=2c924b515fbe3666a538f0cc576e268de7737507
     curl -fsSL "https://codeload.github.com/sgl-project/sglang/tar.gz/${ref}" -o /tmp/sglang.tgz
     echo "935fb1b88c2d8ed1f303c6066aceee9804e06fafcc560694aebdfccf4b8cc790  /tmp/sglang.tgz" | sha256sum -c -
@@ -89,9 +83,7 @@ case "${QS_MODE}" in
       rm "${path}"
     done
     echo "${ref}" > /opt/sglang-ref
-    # ai-dynamo pins aisim, which only the planner simulator imports and which pip
-    # cannot resolve against this image. Install the wheels without dependencies,
-    # then add Dynamo's and KVCR's other runtime dependencies under the image pins.
+    # ai-dynamo's aisim pin does not resolve here; add its other runtime deps instead.
     python3 -m pip install --no-cache-dir --no-deps /opt/kvcr-src /tmp/dynamo-wheels/*.whl
     python3 -m pip install --no-cache-dir --constraint /opt/sglang-constraints.txt \
       'aiohttp>=3.14.3,<4.0' 'certifi>=2026.10.23' 'transformers>=4.56.0' \
