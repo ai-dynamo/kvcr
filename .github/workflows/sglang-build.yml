@@ -53,12 +53,14 @@ jobs:
       # integrations are not in a released SGLang yet, so each lane also pins the
       # commit of its SGLang PR (sgl-project/sglang#45647 HiCache, #45650 linker),
       # the ones the v0.2.0 SGLang quick start uses. Once an SGLang release carries
-      # them, the image pin alone is enough. PR_DYNAMO_VERSION is the one in
-      # vllm-build.yml; bump them together.
+      # them, the image pin alone is enough. PR_DYNAMO_VERSION is newer than the
+      # vLLM lane's (vllm-build.yml): the SGLang E2E routes with Dynamo's "kvcr"
+      # worker-selection policy (ai-dynamo/dynamo#17359, Nov 12), which
+      # 1.7.0.dev20261110 lacks. 1.8.0.dev20261123 passed the HiCache cases.
       PR_SGLANG_IMAGE: lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
       PR_SGLANG_HICACHE_REF: 24a3a79ed3ed3ee5811f78ba2c4cbd5ceaac27d1
       PR_SGLANG_LINKER_REF: 002d6d8d1df91a58695a8868ce2c2db590809f75
-      PR_DYNAMO_VERSION: 1.7.0.dev20261110
+      PR_DYNAMO_VERSION: 1.8.0.dev20261123
     outputs:
       image: ${{ steps.published.outputs.image }}
     steps:
