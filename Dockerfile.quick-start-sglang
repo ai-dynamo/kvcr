@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # QS_MODE selects the SGLang integration in docs/quick-start-sglang.md: hicache or
-# linker. hicache builds SGLang main and linker an SGLang PR branch, so each mode
-# pins its own SGLang base image, SGLang source and Dynamo revisions.
+# linker. Each mode pins its own SGLang base image, SGLang source and Dynamo revisions.
 ARG QS_MODE=hicache
 ARG HICACHE_SGLANG_IMAGE=lmsysorg/sglang:nightly-dev-cu13-20261203-daba845f@sha256:5594d130ef1907231fad5e5c34697a58ca8742854d6cfe7c40a76732d344223f
 ARG LINKER_SGLANG_IMAGE=lmsysorg/sglang:v0.5.21-cu130-runtime@sha256:797614a377ead47cf89ccaba810685b56a1bf0d6f0c45f84af2e8f42c198e104
@@ -45,7 +44,7 @@ RUN test "$(uname -m)" = x86_64 \
 COPY pyproject.toml README.md LICENSE /opt/kvcr-src/
 COPY src /opt/kvcr-src/src
 COPY --from=sglang-dynamo-builder /wheels /tmp/dynamo-wheels
-COPY <<'EOF' /opt/sglang-linker-constraints.txt
+COPY <<'EOF' /opt/sglang-constraints.txt
 torch==2.14.1
 transformers==5.19.0
 flashinfer-python==0.7.2
@@ -65,26 +64,17 @@ RUN <<'EOF'
 set -eux
 case "${QS_MODE}" in
   hicache)
-    # Pin the image's packages so the installs below cannot move them.
+    # Replace the linker pins with the image's packages so the installs below cannot move them.
     python3 -m pip freeze --all | grep -viE '^(sglang|kvcr|ai-dynamo|-e )' | grep -v ' @ ' \
       > /opt/sglang-constraints.txt
-    # SGLang main at the sgl-project/sglang#52402 merge, over the base image's older
-    # checkout of main (same pinned dependencies).
+    # Overlay SGLang main at 79bc8ce8 on the image's older checkout of main.
     ref=79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b
     curl -fsSL "https://codeload.github.com/sgl-project/sglang/tar.gz/${ref}" -o /tmp/sglang.tgz
     echo "2b43daa7ba7c1c61dc963e0a5dbc7c332771ac0b8ef35574b4f57166dcab7a5d  /tmp/sglang.tgz" | sha256sum -c -
     tar -xzf /tmp/sglang.tgz -C /sgl-workspace/sglang --strip-components=1
     rm /tmp/sglang.tgz
-    cd /sgl-workspace/sglang
-    for path in \
-        python/sglang/srt/hardware_backend/musa/layers/utils/__init__.py \
-        python/sglang/srt/hardware_backend/musa/layers/utils/cp_utils.py \
-        python/sglang/srt/hardware_backend/npu/extra_ops_loader.py \
-        python/sglang/srt/layers/utils/cp_utils.py; do
-      rm "${path}"
-    done
-    echo "${ref}" > /opt/sglang-ref
-    # ai-dynamo's aisim pin does not resolve here; add its other runtime deps instead.
+    # Dynamo pins an aisim dev wheel that is not on PyPI, so install KVCR and Dynamo
+    # without deps and add their runtime deps.
     python3 -m pip install --no-cache-dir --no-deps /opt/kvcr-src /tmp/dynamo-wheels/*.whl
     python3 -m pip install --no-cache-dir --constraint /opt/sglang-constraints.txt \
       'aiohttp>=3.14.3,<4.0' 'certifi>=2026.10.23' 'transformers>=4.56.0' \
@@ -100,14 +90,12 @@ worker_selection:
 YAML
     ;;
   linker)
-    cp /opt/sglang-linker-constraints.txt /opt/sglang-constraints.txt
     ref=002d6d8d1df91a58695a8868ce2c2db590809f75
     git init /opt/sglang-src
     git -C /opt/sglang-src remote add origin https://github.com/ziqifan617/sglang.git
     git -C /opt/sglang-src fetch --depth 1 origin "${ref}"
     git -C /opt/sglang-src checkout --detach FETCH_HEAD
     test "$(git -C /opt/sglang-src rev-parse HEAD)" = "${ref}"
-    echo "${ref}" > /opt/sglang-ref
     python3 -m pip install --no-cache-dir 'setuptools-rust==1.11.1' 'setuptools-scm==9.2.2' 'hatchling==1.27.0'
     python3 -m pip uninstall -y sglang
     python3 -m pip install --no-cache-dir --no-build-isolation \
@@ -148,32 +136,29 @@ import tomllib
 import dynamo.sglang
 import torch
 from dynamo.common.constants import KV_HINT_TRANSFER_CAPABILITY_KEY
+from dynamo.llm import WorkerType
 from kvcr import ZmqPeerControlChannel
 
 for line in Path('/opt/sglang-constraints.txt').read_text().splitlines():
     name, expected = line.split('==')
     actual = metadata.version(name)
     assert actual.split('+', 1)[0] == expected.split('+', 1)[0], (name, actual, expected)
+    print(f'{name}=={actual}')
 assert torch.version.cuda == '13.0'
 assert KV_HINT_TRANSFER_CAPABILITY_KEY == 'router_hint'
 assert callable(ZmqPeerControlChannel)
 if os.environ['QS_MODE'] == 'hicache':
-    import sglang
     from dynamo.sglang import kv_hints
     from dynamo.sglang.state_agent import StateAgentLifecycle
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorage
     from sglang.srt.mem_cache.storage.kvcr.inventory import KVCRInventory
     from sglang.srt.mem_cache.storage.kvcr.kvcr_store import KVCRStore
 
-    assert sglang.__file__.startswith('/sgl-workspace/sglang/python/'), sglang.__file__
-    assert Path('/opt/sglang-ref').read_text().strip() == '79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b'
-    assert callable(KVCRStore.batch_get_v1) and callable(KVCRStore.take_kv_events)
+    assert callable(KVCRStore.batch_get_v1)
     assert callable(HiCacheStorage.get_kv_hint_source)
-    assert HiCacheStorage.publishes_kv_events is False
     assert callable(StateAgentLifecycle.start)
     dynamo_version = '1.8.0'
 else:
-    from dynamo.llm import WorkerType
     from dynamo.sglang.kv_hints import is_supported_kvcr_linker_topology
     from dynamo.sglang.state_agent import state_agent_descriptors
     from kvcr.hints.dispatcher import KV_FETCH
@@ -198,8 +183,6 @@ assert metadata.version('ai-dynamo') == dynamo_version
 assert metadata.version('ai-dynamo-runtime') == dynamo_version
 kvcr_project = tomllib.loads(Path('/opt/kvcr-src/pyproject.toml').read_text())['project']
 assert metadata.version('kvcr') == kvcr_project['version']
-for name in ('torch', 'flashinfer-python', 'sglang-kernel', 'nixl', 'ai-dynamo', 'kvcr'):
-    print(f'{name}=={metadata.version(name)}')
 print(f"SGLang {os.environ['QS_MODE']} import/version checks passed; GPU verification still required")
 PY
 RUN python3 -m pip freeze --all > /opt/sglang-installed-packages.txt

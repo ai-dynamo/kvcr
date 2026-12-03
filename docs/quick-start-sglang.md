@@ -7,11 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. Its SGLang PRs are merged upstream ([#51088](https://github.com/sgl-project/sglang/pull/51088), [#51381](https://github.com/sgl-project/sglang/pull/51381), [#52402](https://github.com/sgl-project/sglang/pull/52402)); this mode builds SGLang main at the #52402 merge.
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`79bc8ce8`](https://github.com/sgl-project/sglang/commit/79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b).
 - `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier ([SGLang #45650](https://github.com/sgl-project/sglang/pull/45650)).
 
 > [!IMPORTANT]
-> Both modes are previews built from pinned source revisions, including the SGLang linker PR above. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
+> The linker is a preview built from the SGLang PR above. It supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 
@@ -127,8 +127,7 @@ PY
 if [ "$QS_MODE" = hicache ]; then
   MODE_ARGS=(--mem-fraction-static 0.5 --enable-hierarchical-cache --hicache-size 2
     --hicache-mem-layout page_first --hicache-write-policy write_through
-    --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete
-    --disable-decode-cuda-graph --disable-prefill-cuda-graph)
+    --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete)
 else
   MODE_ARGS=(--mem-fraction-static 0.8 --kv-cache-dtype bfloat16
     --enable-unified-cache-external-linker --unified-cache-external-linker-backend kvcr
@@ -148,7 +147,7 @@ env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK
   2>&1 | tee "/tmp/worker-$RANK.log"
 ```
 
-`publish_inventory` enables KVCR-owned event publication. Control, NIXL, request-plane, metrics and event ports must be distinct. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
+`publish_inventory` enables KVCR-owned event publication. Control, NIXL, metrics and event ports must be distinct. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
 
 ## 6. Verify peer reuse
 
@@ -175,7 +174,7 @@ import json, os, re, time, urllib.request, uuid
 from pathlib import Path
 from transformers import AutoTokenizer
 
-instances = {}  # request-plane port -> Dynamo instance ID, from file discovery
+instances = {}  # DYN_TCP_RPC_PORT -> worker ID
 for path in Path(os.environ['DYN_FILE_KV']).rglob('*'):
     if path.is_file() and '/instances/' in path.as_posix():
         record = json.loads(path.read_text())
@@ -223,7 +222,7 @@ for rank, worker in enumerate(workers):
     outputs.append(ids)
     print(f'worker {rank}: cached_tokens={max(hits)}, output_tokens={len(ids)}')
 assert outputs[0] == outputs[1], 'Cold/restored output token IDs differ'
-print('Response checks passed; verify terminal transfer logs below before declaring success.')
+print('Response checks passed; run the checks below before declaring success.')
 PY
 ```
 
