@@ -7,11 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool ([SGLang #45647](https://github.com/sgl-project/sglang/pull/45647)).
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`79bc8ce8`](https://github.com/sgl-project/sglang/commit/79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b).
 - `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier ([SGLang #45650](https://github.com/sgl-project/sglang/pull/45650)).
 
 > [!IMPORTANT]
-> Both modes are previews built from pinned source revisions, including the open SGLang PRs above. The linker supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
+> The linker is a preview built from the SGLang PR above. It supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 
@@ -114,9 +114,6 @@ if os.environ['QS_MODE'] == 'hicache':
         'control_port': 24100 + rank * 32, 'nixl_listen_port': 24200 + rank * 32,
         'local_dram_bytes': 1 << 30,
         'enable_remote_hint': True, 'hicache_storage_pass_prefix_keys': True,
-        'align_storage_prefix': True, 'combine_page_reads': True,
-        'combine_page_writes': True, 'diagnostic_telemetry': True,
-        'verify_transfer_bytes': True,
     })
 else:
     config.update({
@@ -133,16 +130,17 @@ if [ "$QS_MODE" = hicache ]; then
     --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete)
 else
   MODE_ARGS=(--mem-fraction-static 0.8 --kv-cache-dtype bfloat16
-    --enable-unified-cache-external-linker --unified-cache-external-linker-backend kvcr)
+    --enable-unified-cache-external-linker --unified-cache-external-linker-backend kvcr
+    --disable-cuda-graph --disable-piecewise-cuda-graph)
 fi
 env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK))" \
+  DYN_TCP_RPC_PORT="$((24030 + RANK))" \
   python3 -m dynamo.sglang --endpoint dyn://kvcrqs.backend.generate \
   --model-path "$MODEL_PATH" --served-model-name "$MODEL" --tp-size 1 \
   --host 127.0.0.1 --port "$((24010 + RANK))" \
   --dtype bfloat16 --attention-backend trtllm_mha \
   --context-length 8192 --max-total-tokens 8192 --chunked-prefill-size 8192 \
   --max-running-requests 1 --page-size 64 "${MODE_ARGS[@]}" \
-  --disable-cuda-graph --disable-piecewise-cuda-graph \
   --incremental-streaming-output --enable-metrics \
   --hicache-storage-backend-extra-config "$KVCR_CONFIG" \
   --kv-events-config "{\"publisher\":\"zmq\",\"format\":\"dynamo\",\"topic\":\"\",\"endpoint\":\"tcp://*:$((24020 + RANK))\"}" \
@@ -176,16 +174,20 @@ import json, os, re, time, urllib.request, uuid
 from pathlib import Path
 from transformers import AutoTokenizer
 
-workers = []
-for rank in (0, 1):
-    log = Path(f'/tmp/worker-{rank}.log').read_text()
-    log = re.sub(r'\x1b\[[0-9;]*m', '', log)
-    ids = set(re.findall(r'Backend admission gate created[^\n]*worker_id=([0-9a-f]+)', log))
-    assert len(ids) == 1 and 'Successfully registered LLM with runtime config' in log
-    workers.append(int(ids.pop(), 16))
+instances = {}  # DYN_TCP_RPC_PORT -> worker ID
+for path in Path(os.environ['DYN_FILE_KV']).rglob('*'):
+    if path.is_file() and '/instances/' in path.as_posix():
+        record = json.loads(path.read_text())
+        if record.get('endpoint') == 'generate':
+            address = record['transport']['tcp'].split('/', 1)[0]
+            instances[int(address.rsplit(':', 1)[1])] = int(record['instance_id'])
+workers = [instances[24030 + rank] for rank in (0, 1)]
 assert workers[0] != workers[1]
 frontend = Path('/tmp/frontend.log').read_text()
 assert all(f'Adding worker WorkerWithDpRank {{ worker_id: {w}, dp_rank: 0 }}' in frontend for w in workers)
+for rank in (0, 1):
+    log = re.sub(r'\x1b\[[0-9;]*m', '', Path(f'/tmp/worker-{rank}.log').read_text())
+    assert 'Successfully registered LLM with runtime config' in log
 tokenizer = AutoTokenizer.from_pretrained(os.environ['MODEL_PATH'])
 prompt = f'Document {uuid.uuid4().hex}. ' + 'The capital of France is Paris. ' * 600
 tokens = tokenizer.encode(prompt, add_special_tokens=False)[:2048]
@@ -220,25 +222,26 @@ for rank, worker in enumerate(workers):
     outputs.append(ids)
     print(f'worker {rank}: cached_tokens={max(hits)}, output_tokens={len(ids)}')
 assert outputs[0] == outputs[1], 'Cold/restored output token IDs differ'
-print('Response checks passed; verify terminal transfer logs below before declaring success.')
+print('Response checks passed; run the checks below before declaring success.')
 PY
 ```
 
-Also inspect `KVCR L3 native stats` and `KVCR L3 operation` in both worker logs:
-
-- Destination: successful peer `deliver` from worker 0's advertised address on port **24100**, **31 blocks**, **62 spans**, and no failed keys; native `remote_deliver` reports success.
-- Source: terminal peer-send (`source_write`) totals **31 blocks / 227,540,992 bytes**. Do not confuse this with initial local deposition (`local_fill`), which may include 32 prompt pages; the destination recomputes the final page for logits.
-- No failed transfers or dropped observations. Sum each relevant drained reporting interval once; do not subtract two snapshots.
-- Destination metrics: **1984** completed HiCache prefetched tokens.
-
-Allow the five-second native telemetry reporting interval to drain, then read those logs and the destination's isolated metrics in the request terminal:
+Then confirm that worker 1 restored the prefix from worker 0's KVCR DRAM. Both workers attached their KVCR inventory and started KVCR on ports **24100** and **24132**; worker 1 logged one `HiCache prefetch success` of **1984** tokens, worker 0 none, and worker 1's metrics report **1984** completed HiCache prefetched tokens. The destination recomputes the final page for logits. In the request terminal:
 
 ```bash
-sleep 6
-grep -E 'KVCR L3 (native stats|operation)' /tmp/worker-{0,1}.log
 python3 - <<'PY'
+import re
+from pathlib import Path
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.multiprocess import MultiProcessCollector
+
+logs = [re.sub(r'\x1b\[[0-9;]*m', '', Path(f'/tmp/worker-{rank}.log').read_text()) for rank in (0, 1)]
+for rank, log in enumerate(logs):
+    assert 'Attached 1 KVCR inventory owners' in log, rank
+    assert re.search(rf'KVCR L3 ready: endpoint=tcp://\S+:{24100 + 32 * rank} ', log), rank
+assert 'HiCache prefetch success' not in logs[0]
+loads = re.findall(r'HiCache prefetch success \S+ completed=(\d+) matched=\d+ loaded=(\d+)', logs[1])
+assert loads == [('1984', '1984')], loads
 registry = CollectorRegistry()
 MultiProcessCollector(registry, path='/tmp/sgl-metrics-1')
 rows = generate_latest(registry).decode().splitlines()
