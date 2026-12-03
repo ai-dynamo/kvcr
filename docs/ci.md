@@ -69,8 +69,9 @@ For manual harness runs, use the [Docker wrapper](../scripts/docker/run_e2e.sh),
 image, once per lane: the pinned SGLang image
 (`lmsysorg/sglang:v0.5.21-cu130-runtime`), the commit of the lane's SGLang PR,
 the Dynamo wheel and the KVCR commit under test. The pins are `PR_SGLANG_*` in
-`sglang-build.yml`, the commits the v0.2.0 SGLang quick start uses; Dynamo is
-the vLLM lane's `PR_DYNAMO_VERSION`. `sglang-e2e.yml` runs the image, and the
+`sglang-build.yml`, the commits the v0.2.0 SGLang quick start uses. Its
+`PR_DYNAMO_VERSION` is newer than the vLLM lane's, since the SGLang E2E needs
+Dynamo's `kvcr` router policy. `sglang-e2e.yml` runs the image, and the
 pins are recorded in `/opt/kvcr-build-metadata.json`.
 
 The rows in `tests/e2e/ci_profiles_sglang.json` reuse the pinned checkpoints from
