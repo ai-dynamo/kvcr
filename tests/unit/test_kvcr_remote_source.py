@@ -21,6 +21,7 @@ from _kvcr_test_utils import (
     _decode_control_message,
     _decode_notif,
     _has_outstanding_operations,
+    _invalidate,
     _mem_descriptor,
     _new_kvcr,
     _op_entries,
@@ -47,10 +48,12 @@ from kvcr.runtime.progress import _STOP, _TransferRef, _wait_for_wake
 from kvcr.service.recovery_journal import install_recovery_records
 from kvcr.types import (
     BlockKey,
+    CacheTier,
     OpEntryResult,
     OpEntryStatus,
     PinHandle,
     PinRequestId,
+    QueryStatus,
     RegionDescriptor,
 )
 
@@ -406,6 +409,7 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             nixl_agent_name="source",
             pool_layouts=[("", 16)],
             capacity_low_watermark_percent=100,
+            partial_delivery_grace_ms=0,
         ),
         name="source",
         framework_regions=[
@@ -419,6 +423,7 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             (threading.get_ident(), request)
         ),
     )
+    source._core._clock = lambda: 0.0
     key = BlockKey(b"local")
     try:
         agent.state = "DONE"
@@ -538,9 +543,56 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             )
         assert agent.xfers[-1][1] == agent.xfers[-2][1]
         assert pinning.searches == []
+        _invalidate(source, (key,))
+        assert source.query((key,)) == [(QueryStatus.MISS, None)]
     finally:
         agent.state = "DONE"
         source.close()
+
+
+def test_partial_delivery_grace_is_shared_across_overlapping_reads():
+    memory = ctypes.create_string_buffer(32)
+    agent = FakeNixlAgent()
+    pinning = PendingPrimaryPinning()
+    control = FakeBytesControl()
+    source = _new_kvcr(
+        agent,
+        pinning,
+        control,
+        KVCRConfig("source", [("", 16)], partial_delivery_grace_ms=20),
+        local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
+    )
+    key = BlockKey(b"layers")
+    install_recovery_records(
+        source._core, {key: _recovered_record(g2=[("", 0), (":tail", 1)])}
+    )
+    now = 0.0
+    source._core._clock = lambda: now
+    agent.state = "DONE"
+    request = _decode_control_message(_start_write_message(1, key, target_agent="peer"))
+    request["keys"].append(b"missing")
+    request["dst_descriptors"] *= 2
+    control.incoming.append(msgspec.msgpack.encode(request))
+    _poll_until(source, lambda _: bool(pinning.pending))
+
+    # One read finishes while the other waits for a framework pin on a different key.
+    control.incoming.append(_start_write_message(2, key, target_agent="peer"))
+    _poll_until(source, lambda _: len(agent.released_xfers) == 1)
+    now = 0.030
+    _invalidate(source, (key,))
+    assert source.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    agent.state = "PROC"
+    pinning.complete(0, missing_indices=(0,))
+    _poll_until(source, lambda _: len(agent.xfers) == 2)
+    now = 0.060  # The write itself outlasts the configured grace.
+    agent.state = "DONE"
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    now = 0.075
+    _invalidate(source, (key,))
+    assert source.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    now = 0.081
+    _invalidate(source, (key,))
+    assert source.query((key,)) == [(QueryStatus.MISS, None)]
 
 
 @pytest.mark.parametrize(
@@ -1168,7 +1220,7 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     pinning = FakePrimaryPinning()
     control = FakeBytesControl()
     key = BlockKey(b"k0")
-    memory = ctypes.create_string_buffer(16)
+    memory = ctypes.create_string_buffer(32)
     kvcr = _new_kvcr(
         source_agent,
         pinning,
@@ -1184,7 +1236,9 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
         ),
     )
     if local_source:
-        install_recovery_records(kvcr._core, {key: _recovered_record(g2=[("", 0)])})
+        install_recovery_records(
+            kvcr._core, {key: _recovered_record(g2=[("", 0), (":tail", 1)])}
+        )
         residency = kvcr._core._block_record_map[key].local_dram
     kvcr._core._clock = lambda: 0.0  # Failure must come from ERR, not a timeout.
     control.incoming.append(_start_write_message(5, key))
@@ -1229,6 +1283,9 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     assert not any(name == UNSERVED_BLOCKS_METRIC for _, name, _, _ in records)
     assert source_agent.released_xfers == ([] if failure == "initialize" else [1])
     assert not _has_outstanding_operations(kvcr)
+    if local_source:
+        _invalidate(kvcr, (key,))
+        assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
 
 
 def test_kvcr_source_ignores_malformed_control_messages():

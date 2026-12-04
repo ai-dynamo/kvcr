@@ -5,7 +5,7 @@
 import logging
 import queue
 import threading
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Collection, Mapping
 from contextlib import closing
 from enum import Enum, auto
@@ -167,6 +167,10 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             self.layout, requested, indices_by_label=self.indices_by_label
         )
 
+    def is_partial_delivery(self, key_layout: tuple[str, ...], pieces: int) -> bool:
+        # A fetch supplies the whole key layout even when filling only missing pieces.
+        return not key_layout and pieces < len(self.key_layout)
+
     def can_wait_for_pieces(self, requested: list[str]) -> bool:
         return (
             _layout_indices(
@@ -185,10 +189,35 @@ class _SourceState:
         # None keeps allocated, unpublished keys on the caller's preparation path.
         self.index: dict[BlockKey, _LocalDramResidency | None] = {}
         self.active: dict[BlockKey, _LocalDramResidency] = {}
+        # Active partial reads protect MOVE admission. Successful completions
+        # share one idle deadline per key, independent of the number of peers.
+        self.partials_by_op: dict[_OpId, dict[BlockKey, _LocalDramResidency]] = {}
+        self.partial_readers: Counter[BlockKey] = Counter()
+        self.read_grace: OrderedDict[BlockKey, tuple[float, _LocalDramResidency]] = (
+            OrderedDict()
+        )
         self.operations = 0
         self.completions: queue.SimpleQueue[
             tuple[tuple[BlockKey, ...], tuple[_LocalDramResidency, ...], bool]
         ] = queue.SimpleQueue()
+
+    def expire_read_grace(self, now: float) -> None:
+        # Completion order is deadline order. Called with the source lock held.
+        while self.read_grace:
+            deadline, _ = next(iter(self.read_grace.values()))
+            if now < deadline:
+                break
+            self.read_grace.popitem(last=False)
+
+    def add_partial_readers(
+        self, op_id: _OpId, new: dict[BlockKey, _LocalDramResidency]
+    ) -> None:
+        """Record newly claimed keys under the source lock, once per operation."""
+        if op_id in self.partials_by_op:
+            self.partials_by_op[op_id].update(new)
+        else:
+            self.partials_by_op[op_id] = new
+        self.partial_readers.update(new.keys())
 
 
 class _LocalDramPools:
@@ -210,6 +239,7 @@ class _LocalDramPools:
 
         self._kvcr = kvcr
         self._source_state = _SourceState()
+        self._read_grace_seconds = kvcr.config.partial_delivery_grace_ms / 1000
         self._draining_source_completions = False
         self._regions: dict[str, tuple[int, int, int]] = {}
         self._free_slots: dict[str, deque[int]] = {}
@@ -304,6 +334,7 @@ class _LocalDramPools:
         *,
         allow_missing: bool = False,
         unserved: dict[str, list[int]] | None = None,
+        op_id: _OpId | None = None,
     ) -> (
         tuple[tuple[int, _LocalDramResidency, tuple[_TransferRef, ...]], ...]
         | Literal[False]
@@ -359,6 +390,12 @@ class _LocalDramPools:
             for index, residency, _ in result:
                 residency.source_readers += 1
                 state.active[keys[index]] = residency
+            if self._read_grace_seconds and op_id is not None and not key_layout:
+                partials = {
+                    keys[i]: r for i, r, refs in result if len(refs) < len(r.key_layout)
+                }
+                if partials:
+                    state.add_partial_readers(op_id, partials)
             if result:
                 state.operations += 1
             return result
@@ -378,6 +415,53 @@ class _LocalDramPools:
             state.operations -= 1
             state.completions.put((keys, sources, success))
 
+    def finish_partial_reads(
+        self,
+        op_id: _OpId,
+        *,
+        success: bool,
+        omitted: Collection[BlockKey] | None = None,
+    ) -> None:
+        """Refresh only the partials this write actually served, once at completion."""
+        state = self._source_state
+        if op_id not in state.partials_by_op:
+            return
+        with state.lock:
+            if omitted is None:
+                finished = state.partials_by_op.pop(op_id)
+            else:
+                partials = state.partials_by_op[op_id]
+                finished = {
+                    key: partials.pop(key) for key in omitted if key in partials
+                }
+                if not partials:
+                    del state.partials_by_op[op_id]
+            if success:
+                now = self._kvcr._clock()
+                state.expire_read_grace(now)
+                deadline = now + self._read_grace_seconds
+            for key, residency in finished.items():
+                state.partial_readers[key] -= 1
+                if not state.partial_readers[key]:
+                    del state.partial_readers[key]
+                if success:
+                    state.read_grace[key] = (deadline, residency)
+                    state.read_grace.move_to_end(key)
+
+    def retains_partial_read(
+        self, key: BlockKey, residency: _LocalDramResidency | None
+    ) -> bool:
+        """Check under the source lock, together with victim selection or withdrawal."""
+        state = self._source_state
+        if key in state.partial_readers:
+            return True
+        grace = state.read_grace.get(key)
+        return (
+            grace is not None
+            and grace[1] is residency
+            and self._kvcr._clock() < grace[0]
+        )
+
     def _drain_source_completions(self) -> None:
         if self._draining_source_completions:
             return
@@ -386,6 +470,9 @@ class _LocalDramPools:
         completions = state.completions
         freed = False
         try:
+            if state.read_grace:
+                with state.lock:
+                    state.expire_read_grace(self._kvcr._clock())
             while True:
                 try:
                     keys, sources, success = completions.get_nowait()
@@ -424,10 +511,18 @@ class _LocalDramPools:
         }
         state = self._source_state
         with state.lock:
+            if state.read_grace:
+                state.expire_read_grace(self._kvcr._clock())
             for key, residency in state.active.items():
                 if self._evictable.score(key) is not None:
                     for pool, count in residency.pool_counts:
                         slots[pool] -= count
+            for key, (_, residency) in state.read_grace.items():
+                if key not in state.active and self._evictable.score(key) is not None:
+                    record = self._kvcr._block_record_map.get(key)
+                    if record is not None and record.local_dram is residency:
+                        for pool, count in residency.pool_counts:
+                            slots[pool] -= count
         return slots
 
     def observe_residency(
@@ -578,6 +673,7 @@ class _LocalDramPools:
     def retire_sources(self, keys: Collection[BlockKey]) -> None:
         """Retire claimed sources when their final internal claim is released."""
         state = self._source_state
+        retry_waiters = False
         for key in dict.fromkeys(keys):
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
@@ -588,9 +684,17 @@ class _LocalDramPools:
             ):
                 raise RuntimeError(f"local DRAM source cannot retire {key!r}")
             with state.lock:
+                # A peer can start a partial delivery while a G3 spill is running.
+                if self.retains_partial_read(key, residency):
+                    if self._capacity_eviction_key == key:
+                        self.abandon_capacity_eviction(key)
+                        retry_waiters = True
+                    continue
                 residency.retire_on_release = True
                 if self._kvcr.framework_control is not None:
                     state.index[key] = None
+        if retry_waiters:
+            self._resume_capacity_waiters()
 
     def abandon_capacity_eviction(self, key: BlockKey) -> None:
         """Stop blocking local admission on an eviction that will not land.
@@ -808,7 +912,9 @@ class _LocalDramPools:
                 ):
                     raise RuntimeError(f"invalid evictable local DRAM entry {key!r}")
                 with state.lock:
-                    if residency.source_readers:
+                    if residency.source_readers or self.retains_partial_read(
+                        key, residency
+                    ):
                         continue
                 size_bytes = self._size_bytes(residency)
                 decision, eviction_pending = self._kvcr._decide_eviction(
@@ -837,7 +943,10 @@ class _LocalDramPools:
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
-            if any(residency.source_readers for _, _, residency, _ in victims):
+            if any(
+                residency.source_readers or self.retains_partial_read(key, residency)
+                for key, _, residency, _ in victims
+            ):
                 # Accept transient admission failure to avoid another policy scan.
                 return None, [], False
             for key, _, _, _ in victims:
