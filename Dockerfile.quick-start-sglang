@@ -54,7 +54,7 @@ case "${QS_MODE}" in
     repo=sgl-project/sglang ref=79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b
     sha=2b43daa7ba7c1c61dc963e0a5dbc7c332771ac0b8ef35574b4f57166dcab7a5d ;;
   linker)
-    # Head of sgl-project/sglang#54916.
+    # sgl-project/sglang#54916 at b671a0a1.
     repo=linhu-nv/sglang ref=b671a0a1e306e9da44313dccf36a458ccd304ded
     sha=6291e3fd3b0ca790b0ff38d17717d5018531f6b37e2f01e03e5135a7dd91e73c ;;
   *) echo "QS_MODE must be hicache or linker" >&2; exit 1 ;;

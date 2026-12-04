@@ -8,10 +8,10 @@ SPDX-License-Identifier: Apache-2.0
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
 - `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`79bc8ce8`](https://github.com/sgl-project/sglang/commit/79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b).
-- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. This mode builds the head of [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916), commit [`b671a0a1`](https://github.com/linhu-nv/sglang/commit/b671a0a1e306e9da44313dccf36a458ccd304ded).
+- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. This mode builds [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916) at commit [`b671a0a1`](https://github.com/linhu-nv/sglang/commit/b671a0a1e306e9da44313dccf36a458ccd304ded).
 
 > [!IMPORTANT]
-> The linker is built from the unmerged SGLang PR above. This guide runs the dense Qwen3-32B BF16 model on TP1 workers. MLA models also run at TP>1 with `--enable-linker-mla-dedup` (tested with DeepSeek-V4.1 at TP4); Mamba hybrid pools are not validated yet.
+> The linker is built from the unmerged SGLang PR above. This guide runs the dense Qwen3-32B BF16 model on TP1 workers; TP>1 and hybrid pools are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 
@@ -19,7 +19,7 @@ For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation an
 
 - A Linux x86-64 host with two available NVIDIA Hopper or Blackwell GPUs (tested on H20 and B200).
 - An NVIDIA R580 driver with CUDA 13.0 support (tested with 580.95.05 and 580.126.20).
-- Docker with [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), Git, and public access to Docker Hub, GitHub, PyPI, `pypi.nvidia.com`, `flashinfer.ai`, crates.io and Hugging Face. These public indexes need no login.
+- Docker with [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), Git, and public access to Docker Hub, GitHub, PyPI, crates.io and Hugging Face. These public indexes need no login.
 - Allow 32 GiB host RAM and 150 GiB disk for `hicache`, or 128 GiB and 250 GiB for `linker`.
 
 This example uses two independent TP1 workers on one host, `trtllm_mha`, 64-token pages, and the Python radix tree. `hicache` runs Qwen3-0.6B BF16 with 2 GiB of HiCache staging and a separate 1 GiB KVCR DRAM pool per worker. `linker` runs Qwen3-32B BF16 with a 4 GiB KVCR DRAM pool per worker. The same-host transport is UCX TCP/shared memory with CUDA-copy support, not an RDMA performance test.
@@ -132,8 +132,7 @@ if [ "$QS_MODE" = hicache ]; then
 else
   MODE_ARGS=(--mem-fraction-static 0.8 --kv-cache-dtype bfloat16
     --enable-unified-cache-external-linker --unified-cache-external-linker-backend kvcr
-    --unified-cache-external-linker-config "$KVCR_CONFIG"
-    --disable-decode-cuda-graph --disable-prefill-cuda-graph)
+    --unified-cache-external-linker-config "$KVCR_CONFIG")
 fi
 env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK))" \
   DYN_TCP_RPC_PORT="$((24030 + RANK))" \
