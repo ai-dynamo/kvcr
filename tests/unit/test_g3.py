@@ -17,6 +17,7 @@ from _kvcr_test_utils import (
     _ConstantHashAdapter,
     _decode_control_message,
     _has_outstanding_operations,
+    _invalidate,
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
@@ -725,10 +726,15 @@ def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
     install_recovery_records(
         kvcr._core,
         {
-            first: _BlockRecord(g3=_G3Residency(("",), (0,)), last_access=3.0),
-            second: _BlockRecord(g3=_G3Residency(("",), (2,)), last_access=1.0),
+            first: _BlockRecord(
+                g3=_G3Residency(("",), (0,)), last_access=3.0, block_hash=7
+            ),
+            second: _BlockRecord(
+                g3=_G3Residency(("",), (2,)), last_access=1.0, block_hash=7
+            ),
         },
     )
+    assert kvcr._core.resolve_hashes((7,)) == ({}, {7: "ambiguous_hash"})
     # _free_slots is the allocator's free list: recovery must rebuild it as the
     # complement of the adopted slots, excluding the unused tails in each file.
     assert tuple(g3._free_slots) == (1,)
@@ -768,6 +774,7 @@ def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
         (QueryStatus.MISS, None),
         (QueryStatus.FETCHABLE, CacheTier.G3),
     ]
+    assert kvcr._core.resolve_hashes((7,)) == ({}, {7: "source_not_transferable"})
 
     deliver = kvcr.deliver({second: [_mem_descriptor(3)]})
     assert dict(_poll_until(kvcr, bool))[deliver][second].success
@@ -1133,36 +1140,47 @@ def test_full_g3_does_not_hide_a_synchronously_freed_local_slot(tmp_path) -> Non
     ]
 
 
-def test_g3_spill_waits_until_local_source_claim_is_released(tmp_path) -> None:
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    primary = ctypes.create_string_buffer(page_size * 2)
-    local = ctypes.create_string_buffer(page_size)
-    first, second = BlockKey(b"first"), BlockKey(b"second")
-    kvcr = _new_g3_kvcr(
-        tmp_path, local, framework_regions=[_buffer_region(primary, page_size)]
+@pytest.mark.parametrize("fetch_head", [False, True], ids=["deposit", "fetch"])
+def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_head):
+    kvcr, primary, local, keys = _multi_pool_g3(tmp_path, deposits=0)
+    core = kvcr._core
+    core._clock = lambda: 0.0
+    victim, head_key, other = keys
+    blocker = BlockKey(b"swa-blocker")
+    full, *swa = _hybrid_refs(0)
+    for batch in ({head_key: [full]}, {victim: [full], blocker: swa}):
+        handle = kvcr.deposit(batch)  # The victim spills head_key to G3.
+        assert all(e.success for e in dict(_poll_until(kvcr, bool))[handle].values())
+    head = (
+        kvcr.fetch((head_key,), expected_layout=["full"])
+        if fetch_head
+        else kvcr.deposit({head_key: [full]})
     )
-
-    assert _deposit(kvcr, first, 0).success
-    deposit = kvcr.deposit({second: [_mem_descriptor(1)]})
-    fetch = kvcr.fetch((first,))
-    fetch_result = dict(_poll_until(kvcr, lambda done: bool(done)))[fetch][first]
-    assert fetch_result.success and fetch_result.release_handle is not None
-
-    _poll_until(
-        kvcr,
-        lambda _: kvcr._core._block_record_map[first].g3 is not None,
+    hold = kvcr.fetch((victim,), expected_layout=["full"])  # Before polling the spill.
+    claim = dict(kvcr.poll_completed())[hold][victim].release_handle
+    behind = kvcr.deposit({other: swa})
+    same_pool = kvcr.deposit({head_key: [full]})
+    duplicate = kvcr.deposit({other: swa})  # Queued on the far side of same_pool.
+    assert not _poll_until(
+        kvcr, lambda _: core._block_record_map[victim].g3 is not None
     )
-    assert kvcr.query((first,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
-    assert deposit not in dict(kvcr.poll_completed())
-
-    assert kvcr.release((fetch_result.release_handle,)) == [
-        (fetch_result.release_handle, True)
-    ]
-    deposit_result = dict(_poll_until(kvcr, lambda done: deposit in dict(done)))[
-        deposit
-    ][second]
-    assert deposit_result.success
-    assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    assert kvcr.query((victim,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    policy = core._policy
+    with patch.object(policy, "decide_ingest", wraps=policy.decide_ingest) as ingest:
+        core._local_dram._resume_capacity_waiters()
+    assert ingest.call_count <= 1  # Full pools only need the head retried.
+    _invalidate(kvcr, (blocker,))  # Frees the swa slots; the full pool stays blocked.
+    done = dict(_poll_until(kvcr, lambda done: len(done) == 2))
+    assert done.keys() == {behind, duplicate} and all(
+        res[other].success for res in done.values()
+    )
+    assert kvcr.release((claim,)) == [(claim, True)]
+    done = dict(_poll_until(kvcr, lambda done: len(done) == 2))
+    result = done[head][head_key]
+    assert result.success and done[same_pool][head_key].success
+    if fetch_head:
+        assert kvcr.release([result.release_handle]) == [(result.release_handle, True)]
+    assert kvcr.query((victim,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
 @pytest.mark.parametrize(

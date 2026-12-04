@@ -67,9 +67,7 @@ def test_expired_copy_logs_without_submitting(caplog):
     assert "local_copy_expired_before_submit op=7" in caplog.text
 
 
-def _two_pool_kvcr(
-    agent, pools, source, config=None, capacity_needed_callback=None, *, labeled=False
-):
+def _two_pool_kvcr(agent, pools, source, config=None, *, labeled=False, **bindings):
     config = config or KVCRConfig(
         nixl_agent_name="target", pool_layouts=[("full", 8), ("swa", 8)]
     )
@@ -84,7 +82,6 @@ def _two_pool_kvcr(
                 for (name, _), pool in zip(config.pool_layouts, pools, strict=True)
             ]
         ),
-        capacity_needed_callback=capacity_needed_callback,
         framework_regions=[
             RegionDescriptor(
                 addr=ctypes.addressof(source),
@@ -99,6 +96,7 @@ def _two_pool_kvcr(
                 // config.pool_layouts[1][1],
             ),
         ],
+        **bindings,
     )
 
 
@@ -507,6 +505,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
             pool_layouts=[("full", 16), ("swa", 8)],
         ),
         labeled=labeled,
+        key_adapter=SimpleNamespace(encode_to_router=lambda key: 123),
     )
     layout = ["full", "swa:a", "swa:b"] if labeled else ["full", "swa", "swa"]
     descriptors = [
@@ -562,6 +561,8 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         {"full": 0, "swa:a": 1, "swa:b": 2} if labeled else {"full": 0, "swa": None}
     )
     assert not residency.refs
+    groups, failures = kvcr._core.resolve_hashes((123,))
+    assert groups == {(tuple(layout), (16, 8, 8)): {first: 123}} and not failures
     make_ref = Mock(wraps=local_dram._pools._descriptor)
     monkeypatch.setattr(local_dram._pools, "_descriptor", make_ref)
     agent.state = "PROC"
@@ -1827,11 +1828,9 @@ def test_adopt_recovery_slots_rejects_invalid_or_unsettled_rows(
     """Duplicate, out-of-range, or still-filling recovered rows are refused."""
     local = ctypes.create_string_buffer(64)
     kvcr = _new_local_kvcr(FakeNixlAgent(), local, 4)
-    local_dram = kvcr._core._local_dram
-    assert local_dram is not None
 
     with pytest.raises(ValueError, match="invalid local DRAM recovery slots"):
-        local_dram._pools.adopt_recovery_slots(records)
+        install_recovery_records(kvcr._core, records)
 
 
 def test_recovered_history_bounds_records_and_reports_callback_failure(
