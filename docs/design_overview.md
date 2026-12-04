@@ -329,7 +329,9 @@ class PlacementAction:
 PlacementDecision = tuple[PlacementAction, CacheTier | None]
 ```
 
-At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured. Policy calls must complete quickly and never block. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
+At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
+
+KVCR calls policy methods synchronously. They may update the policy's own state and must return promptly without blocking or calling back into the same KVCR instance. Calling `fetch` from `on_remove`, for example, would reenter KVCR while it is still removing blocks.
 
 `meta` is a read-only snapshot of the block's identity, size, access history, ordering `position`, and current managed residency. `failure` describes the attempted placement, its source, the failure reason, and the number of previous failures.
 

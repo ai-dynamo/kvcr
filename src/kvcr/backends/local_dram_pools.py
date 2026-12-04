@@ -435,9 +435,11 @@ class _LocalDramPools:
             if success:
                 deadline = self._kvcr._clock() + self._read_grace_seconds
             for key in finished:
-                state.partial_readers[key] -= 1
-                if not state.partial_readers[key]:
+                readers = state.partial_readers[key]
+                if readers == 1:
                     del state.partial_readers[key]
+                else:
+                    state.partial_readers[key] = readers - 1
                 if success:
                     state.read_grace[key] = deadline
                     state.read_grace.move_to_end(key)
@@ -470,7 +472,7 @@ class _LocalDramPools:
                 residency = self._kvcr._block_record_map[key].local_dram
                 if residency is not None and not residency.source_readers:
                     expired.append((key, residency))
-        # Scoring may call back into KVCR and replace a later copy in this batch.
+        # Recheck the saved residency after any preceding scoring callbacks.
         for key, residency in expired:
             record = self._kvcr._block_record_map.get(key)
             if (
@@ -775,21 +777,16 @@ class _LocalDramPools:
     def _after_last_claim(self, key: BlockKey, residency: _LocalDramResidency) -> bool:
         state = self._source_state
         record = self._kvcr._block_record_map[key]
-        retiring = (
-            residency.state is not _LocalDramState.READY or residency.retire_on_release
-        )
+        if residency.state is _LocalDramState.READY and not residency.retire_on_release:
+            if not record.pending_invalidation and key not in state.read_grace:
+                self._make_evictable(key)
+            return False
         with state.lock:
             if residency.source_readers:
                 return False
-            if retiring:
-                # Withdraw the source before its slots can be reused.
-                state.withdraw(key)
-                record.local_dram = None
-        if not retiring:
-            if not record.pending_invalidation:
-                self._make_evictable(key)
-            # Pending removal owns cleanup; avoid scoring a copy about to drop.
-            return False
+            # Withdraw the source before its slots can be reused.
+            state.withdraw(key)
+            record.local_dram = None
         if residency.state is _LocalDramState.READY:
             self._reclaim_withdrawn(key, record, residency, "retire_on_release")
         else:
@@ -1013,8 +1010,7 @@ class _LocalDramPools:
             CacheTier.LOCAL_G2,
             previous_score=self._evictable.score(key),
         )
-        # eviction_score may call back into KVCR and drop, replace or claim this
-        # copy. Queue the score only if it still describes the key's copy.
+        # The progress thread can acquire a reader while the policy scores this copy.
         current = self._kvcr._block_record_map.get(key)
         if (
             current is None

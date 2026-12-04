@@ -293,9 +293,13 @@ def test_evict_on_fetch_filters_hashes_and_handles_transfer_failure(
 
 
 @pytest.mark.parametrize(
-    "source_pieces,pieces", [(2, (0,)), (1, (0,)), (2, (0, 1)), (2, (1, 0))]
+    "source_pieces,pieces",
+    [(2, (0,)), (1, (0,)), (2, (0, 1)), (2, (1, 0))],
+    ids=["move-between-layers", "partial-source", "whole-key", "reordered"],
 )
-def test_evict_on_fetch_delivery_removes_only_complete_keys(source_pieces, pieces):
+def test_evict_on_fetch_delivery_removes_only_complete_keys(
+    source_pieces, pieces, monkeypatch
+):
     pair = _Pair()
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
@@ -311,6 +315,32 @@ def test_evict_on_fetch_delivery_removes_only_complete_keys(source_pieces, piece
     pair.until(lambda: handle in target.results and pair.idle())
     assert target.results.pop(handle)[_KEY].success
     pair.until(lambda: (source.kvcr.query([_KEY]) == [_MISS]) is (len(pieces) == 2))
+    if len(pieces) == source_pieces:
+        _idle(pair)
+        return
+
+    # Another layer remains. Admit the move now and finish it after grace expires.
+    core = source.kvcr._core
+    core._key_adapter = SimpleNamespace(decode_from_router=lambda _: _KEY)
+    reports = _record_hint_results(monkeypatch, target.kvcr)
+    source.agent.state = "PROC"
+    before = len(source.agent.transfers)
+    _submit(pair, "kv.move")
+    pair.until(lambda: len(source.agent.transfers) > before)
+    core._clock = lambda: 2 * core.config.partial_delivery_grace_ms / 1000
+    source.agent.state = "DONE"
+    pair.until(lambda: reports and pair.idle())
+    assert reports[-1].status is HintStatus.COMPLETED
+    assert target.local.raw == source.primary.raw
+    assert source.kvcr.query([_KEY]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+
+    # The same request must still be able to read the next layer from the source.
+    before = len(source.agent.transfers)
+    tail = target.kvcr.deliver({_KEY: [target.ref(0, ":tail")]}, "req")
+    pair.until(lambda: tail in target.results)
+    assert target.results.pop(tail)[_KEY].success
+    assert len(source.agent.transfers) == before + 1
+    assert target.primary.raw[:16] == b"b" * 16
     _idle(pair)
 
 

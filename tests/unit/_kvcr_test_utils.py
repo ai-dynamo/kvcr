@@ -551,8 +551,7 @@ def _op_entries(
 
 def _start_write_message(
     op_handle: int,
-    key: bytes,
-    *,
+    *keys: bytes,
     target_agent: str | None = None,
     remaining_timeout_ms: float = 1000,
 ) -> bytes:
@@ -562,15 +561,10 @@ def _start_write_message(
         "remaining_timeout_ms": remaining_timeout_ms,
         "target_agent_metadata": b"target-md",
         "target_regions": ({"": RegionDescriptor(addr=128, size=16, count=1024)}, {}),
-        "keys": [key],
+        "keys": keys,
         "dst_descriptors": [
-            [
-                {
-                    "end_point_name": target_agent or "target",
-                    "label": "",
-                    "element_index": 0,
-                }
-            ]
+            [_mem_descriptor(index, end_point_name=target_agent or "target")]
+            for index in range(len(keys))
         ],
     }
     if target_agent is not None:

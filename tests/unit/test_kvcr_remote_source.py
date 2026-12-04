@@ -211,11 +211,7 @@ def test_framework_pinning_disabled(
             ]
         deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
         assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
-    request = msgspec.msgpack.decode(_start_write_message(12, b"local"))
-    request.update(
-        keys=keys,
-        dst_descriptors=[[_TransferRef("target", i)] for i in range(len(keys))],
-    )
+    request = msgspec.msgpack.decode(_start_write_message(12, *keys))
     if source_case == "key_layout":
         request["key_layout"] = ["", ":other"]
     elif source_case == "requested_labels":
@@ -564,10 +560,9 @@ def test_partial_delivery_grace_is_shared_across_overlapping_reads():
     now = 0.0
     source._core._clock = lambda: now
     agent.state = "DONE"
-    request = _decode_control_message(_start_write_message(1, key, target_agent="peer"))
-    request["keys"].append(b"missing")
-    request["dst_descriptors"] *= 2
-    control.incoming.append(msgspec.msgpack.encode(request))
+    control.incoming.append(
+        _start_write_message(1, key, b"missing", target_agent="peer")
+    )
     _poll_until(source, lambda _: bool(pinning.pending))
 
     # One read finishes while the other waits for a framework pin on a different key.
@@ -588,7 +583,6 @@ def test_partial_delivery_grace_is_shared_across_overlapping_reads():
     assert not _invalidate(source, (key,))
     now = 0.081
     source.poll_completed()
-    assert pools._evictable.score(key) is not None
     assert pools.telemetry_state()["local_g2_evictable_slots"] == 2
     assert _invalidate(source, (key,)) == (key,)
 
@@ -1280,7 +1274,6 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     assert not _has_outstanding_operations(kvcr)
     if local_source:
         assert residency.source_readers == 0
-        assert kvcr._core._local_dram._pools.source_operations == 0
         assert _invalidate(kvcr, (key,)) == (key,)
 
 
@@ -1496,14 +1489,8 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         deposit = source.deposit({key: [descriptor]})
         assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
         agent.state = "PROC"
-        payload = msgspec.msgpack.decode(
-            _start_write_message(12, key, target_agent="target")
-        )
-        payload["keys"] = [key, missing, framework_hit] if mixed else [key]
-        payload["dst_descriptors"] = [
-            [_TransferRef("target", index)] for index in range(len(payload["keys"]))
-        ]
-        control.incoming.append(msgspec.msgpack.encode(payload))
+        keys = (key, missing, framework_hit) if mixed else (key,)
+        control.incoming.append(_start_write_message(12, *keys, target_agent="target"))
         _poll_until(source, lambda _: len(agent.xfers) == 2)
         now = 5.0
         assert _poll_until(source, lambda _: bool(errors)) == []
@@ -1738,24 +1725,7 @@ def test_pending_pin_waiters_share_partial_results_and_request_uncovered_keys(
     source = _new_kvcr(agent, pinning, control, name="source")
     second_keys = keys[1:] if second_has_uncovered_key else keys[1:2]
     for op_handle, op_keys in ((1, keys[:2]), (2, second_keys)):
-        control.incoming.append(
-            msgspec.msgpack.encode(
-                {
-                    "type": "start_write",
-                    "op_handle": op_handle,
-                    "remaining_timeout_ms": 1000,
-                    "target_agent_metadata": b"target-md",
-                    "target_regions": (
-                        {"": RegionDescriptor(addr=128, size=16, count=1024)},
-                        {},
-                    ),
-                    "keys": list(op_keys),
-                    "dst_descriptors": [
-                        [_TransferRef("target", index)] for index in range(len(op_keys))
-                    ],
-                }
-            )
-        )
+        control.incoming.append(_start_write_message(op_handle, *op_keys))
 
     expected_searches = [keys[:2]]
     if second_has_uncovered_key:
