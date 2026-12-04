@@ -9,7 +9,7 @@
 #SBATCH --time=04:00:00
 #SBATCH --output=/home/doxu/kvcr-runs/%j.out
 #
-# KVCR test plan Phase 1 (TC-01..TC-04) on one dlcluster node with 2x H100.
+# KVCR test plan Phase 1 (TC-01..TC-06) on one dlcluster node with 2x H100.
 # submit.sh adds --exclusive for the 2-GPU request: shared 8-GPU nodes hand out
 # GPUs with other tenants' memory on them and vLLM's 0.8 utilization check then
 # fails at startup. With --gpus 1 (submit.sh) both workers share one GPU at
@@ -21,7 +21,7 @@
 #   KVCR_BUNDLE   git bundle of the kvcr-phase1-ci branch (in $HOME)
 #   KVCR_REF      commit to check out from the bundle
 #   KVCR_MATRIX   space-separated config names to run (default: dense hybrid)
-#   KVCR_CASES    cases per run (default TC-01..TC-04)
+#   KVCR_CASES    cases per run (default TC-01..TC-06)
 #   KVCR_TIMEOUT  harness timeout per run in seconds (default 3600)
 #   KVCR_IMAGE    optional existing local image to reuse instead of building
 #   KVCR_EXTRA    optional extra run_phase1.sh args for every config, e.g.
@@ -38,7 +38,10 @@ set -euo pipefail
 
 : "${KVCR_BUNDLE:?}" "${KVCR_REF:?}"
 MATRIX=${KVCR_MATRIX:-"dense hybrid"}
-CASES=${KVCR_CASES:-TC-01:TC-02:TC-03:TC-04}
+# TC-05 runs before TC-04 on purpose: TC-04 replaces worker 0 at the same endpoint
+# and the first peer transfer afterwards fails (KVCR stale-peer bug), which would
+# pollute the remote-hit latency sample. Numbering is unchanged.
+CASES=${KVCR_CASES:-TC-01:TC-02:TC-03:TC-05:TC-04:TC-06}
 CASES=${CASES//:/,}   # sbatch --export splits on commas, so submit.sh sends colons
 TIMEOUT=${KVCR_TIMEOUT:-3600}
 RUNS=/home/doxu/kvcr-runs/$SLURM_JOB_ID
@@ -206,9 +209,12 @@ for cfg in $MATRIX; do
                               --harness-arg=--page-bytes --harness-arg=18874368 \
                               --harness-arg=--tc02-shared-sections --harness-arg=140 \
                               --harness-arg=--tc02-sections --harness-arg=200 \
+                              --harness-arg=--perf-max-tokens --harness-arg=32 \
                               ${KVCR_EXTRA:-} ;;
     # Do not add --batch-invariant to the hybrid entry: vLLM nightlies from
-    # edad8b03 (2026-10-28) reject batch_invariant for GDN attention.
+    # edad8b03 (2026-10-28) reject batch_invariant for GDN attention, and
+    # without it the bare engine's 128-token generations diverge from token
+    # ~32 on, so TC-05/06 run with 32-token outputs (--perf-max-tokens 32).
     *) log "unknown config $cfg"; exit 5 ;;
   esac
 done

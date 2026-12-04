@@ -40,7 +40,7 @@ p.add_argument("--name", default=None)
 p.add_argument("--namespace", default="doxu-dynamo")
 p.add_argument("--pvc", default="shared-model-cache")
 p.add_argument("--pull-secret", default="ghcr-luckyq")
-p.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-04")
+p.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-05,TC-04,TC-06")
 p.add_argument("--model", default="Qwen/Qwen3-0.6B")
 p.add_argument("--timeout", type=int, default=3600)
 p.add_argument("--pool-gb", type=int, default=2)
@@ -50,7 +50,7 @@ p.add_argument(
     choices=("vllm", "sglang"),
     default="vllm",
     help="sglang: dynamo.sglang + HiCache KVCR backend image, no kvcr-service "
-    "sidecars, --mode nonguard, TC-01..03 only",
+    "sidecars, --mode nonguard, TC-01..03/TC-05 only",
 )
 p.add_argument("--harness-arg", action="append", default=[])
 p.add_argument("--two-node", action="store_true")
