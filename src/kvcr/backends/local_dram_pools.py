@@ -494,6 +494,7 @@ class _LocalDramPools:
                     break
                 if success:
                     self._kvcr._record_access(keys)
+                grace_protected = []
                 with state.lock:
                     for key, residency in zip(keys, sources):
                         if residency.source_readers <= 0:
@@ -504,7 +505,10 @@ class _LocalDramPools:
                         if not residency.source_readers:
                             state.active.pop(key)
                             if key in state.read_grace:
-                                self._remove_evictable(key, residency)
+                                grace_protected.append((key, residency))
+                # Update the whole batch's eviction accounting before release callbacks.
+                for key, residency in grace_protected:
+                    self._remove_evictable(key, residency)
                 for key, residency in zip(keys, sources):
                     record = self._kvcr._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
