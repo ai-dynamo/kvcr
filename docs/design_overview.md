@@ -285,7 +285,7 @@ The integration maintains the source's hash-to-key map and handles collisions. M
 
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
-`kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and waits for existing readers to drain.
+`kv.invalidate` lets the router request removal of complete blocks from local DRAM. Protected copies stay available, and active reads can finish.
 
 ### Peer control and liveness
 
