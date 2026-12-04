@@ -193,6 +193,9 @@ class _KVCRCore:
             raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
+        grace_ms = self.config.partial_delivery_grace_ms
+        if type(grace_ms) is not int or grace_ms < 0:
+            raise ValueError("partial_delivery_grace_ms must be a non-negative integer")
         startup_timeout_seconds = self.config.startup_timeout_seconds
         if startup_timeout_seconds is not None and (
             type(startup_timeout_seconds) is not int or startup_timeout_seconds <= 0

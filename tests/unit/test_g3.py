@@ -6,6 +6,7 @@ import logging
 import os
 from unittest.mock import Mock, patch
 
+import msgspec
 import pytest
 from _kvcr_test_utils import (
     _OPEN_KVCRS,
@@ -23,6 +24,7 @@ from _kvcr_test_utils import (
     _poll_until,
     _recovered_record,
     _router_hint,
+    _start_write_message,
     _wait_until,
     _write_done_notification,
 )
@@ -1181,6 +1183,52 @@ def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_he
     if fetch_head:
         assert kvcr.release([result.release_handle]) == [(result.release_handle, True)]
     assert kvcr.query((victim,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+
+
+@pytest.mark.parametrize("read_before_retire", [True, False])
+def test_g3_spill_waits_until_local_source_claim_is_released(
+    tmp_path, read_before_retire: bool
+) -> None:
+    agent = _FakeG3Agent()
+    kvcr, _primary, _local, (first, second, _) = _multi_pool_g3(
+        tmp_path, agent=agent, deposits=1
+    )
+    now = 0.0
+    kvcr._core._clock = lambda: now
+    agent.state = "PROC"
+    deposit = kvcr.deposit({second: _hybrid_refs(1)})
+    fetch = kvcr.fetch((first,), expected_layout=["full", "swa:a", "swa:b"])
+    held = dict(_poll_until(kvcr, bool))[fetch][first].release_handle
+    _wait_until(lambda: len(agent.transfers) == 2)
+    spill = agent.transfers[-1]
+    agent.check_xfer_state = lambda handle: agent.state if handle == spill else "DONE"
+    if not read_before_retire:
+        agent.state = "DONE"
+        _poll_until(kvcr, lambda _: kvcr._core._block_record_map[first].g3 is not None)
+        assert deposit not in dict(kvcr.poll_completed())
+
+    read = _decode_control_message(_start_write_message(1, first, target_agent="peer"))
+    read["dst_descriptors"][0][0]["label"] = "swa:a"
+    read["target_regions"] = kvcr._core._memory_regions
+    released = len(agent.released_xfers)
+    kvcr._core.framework_control.incoming.append(msgspec.msgpack.encode(read))
+    _poll_until(
+        kvcr, lambda _: agent.sent_notifs or len(agent.released_xfers) > released
+    )
+    assert (len(agent.transfers) == 3) is read_before_retire
+    assert kvcr.release((held,)) == [(held, True)]
+    agent.state = "DONE"
+    result = dict(_poll_until(kvcr, lambda done: deposit in dict(done)))[deposit][
+        second
+    ]
+    assert result.success is not read_before_retire
+    if read_before_retire:
+        assert kvcr.query((first,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        now += kvcr._core.config.partial_delivery_grace_ms / 1000
+        retry = kvcr.deposit({second: _hybrid_refs(1)})
+        assert dict(_poll_until(kvcr, bool))[retry][second].success
+
+    assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
 @pytest.mark.parametrize(

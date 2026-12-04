@@ -1219,6 +1219,7 @@ class _RemoteFWDram:
                 key_layout,
                 allow_missing=not framework_pinning,
                 unserved=unserved,
+                op_id=source_write.op_id,
             )
         if selected is None:
             return None
@@ -1226,7 +1227,7 @@ class _RemoteFWDram:
             return False
         if source_write.evictions is not None:
             for i, r, _ in selected:
-                if key_layout or len(dst_descriptors[i]) == len(r.key_layout):
+                if not r.is_partial_delivery(key_layout, len(dst_descriptors[i])):
                     source_write.evictions.setdefault(r.key_layout, []).append(
                         ordered_keys[i]
                     )
@@ -1261,6 +1262,7 @@ class _RemoteFWDram:
             progress._in_flight_ops[source_write.op_id] = source_write
         except BaseException:
             if sources:
+                local._pools.finish_partial_reads(source_write.op_id, success=False)
                 local._pools.release_readers(ordered_keys, sources, success=False)
             raise
         done, _ = source_write.progress(progress, None)
