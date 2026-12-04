@@ -27,6 +27,8 @@ on:
       stage_path:
         required: true
         type: string
+      # Callers keep the moving tags by default: the nightly lane in release.yml
+      # relies on that to track upstream; the release lane passes its pins.
       base_image:
         required: false
         type: string
@@ -39,15 +41,15 @@ on:
   workflow_dispatch:
     inputs:
       base_image:
-        description: vLLM image reference (nightly or PR image)
-        required: true
+        description: vLLM image reference; empty = the pull-request pin (PR_VLLM_IMAGE), vllm/vllm-openai:nightly = the moving nightly
+        required: false
         type: string
-        default: vllm/vllm-openai:nightly
+        default: ""
       dynamo_version:
-        description: Dynamo wheel version, or nightly for the newest dev wheel
-        required: true
+        description: Dynamo wheel version; empty = the pull-request pin (PR_DYNAMO_VERSION), nightly = the newest dev wheel
+        required: false
         type: string
-        default: nightly
+        default: ""
       kvcr_ref:
         description: KVCR ref to test (optional; e.g. refs/pull/23/merge)
         required: false
@@ -70,6 +72,11 @@ jobs:
       AWS_DEFAULT_REGION: us-west-2
       ECR_REPOSITORY: ai-dynamo/kvcr
       BUILDER_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}
+      # Pull-request builds (push events carry no inputs) and manual runs that
+      # leave the inputs empty use this pair, so a PR turns red only for its
+      # own change. It is the release pair from release.yml; bump them together.
+      PR_VLLM_IMAGE: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+      PR_DYNAMO_VERSION: 1.7.0.dev20261110
     outputs:
       digest: ${{ steps.published.outputs.digest }}
     steps:
@@ -148,7 +155,10 @@ jobs:
         id: source
         shell: bash
         env:
-          BASE_IMAGE: ${{ inputs.base_image || 'vllm/vllm-openai:nightly' }}
+          # workflow_call keeps the nightly defaults above, so the nightly lane
+          # still tracks upstream and the release lane passes its own pins.
+          BASE_IMAGE: ${{ inputs.base_image || env.PR_VLLM_IMAGE }}
+          DYNAMO_VERSION: ${{ inputs.dynamo_version || env.PR_DYNAMO_VERSION }}
         run: |
           set -euo pipefail
           kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
@@ -162,8 +172,9 @@ jobs:
           fi
           base_image="${base_name}@${base_digest}"
           image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}"
-          printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\n' \
-            "$kvcr_sha" "$base_image" "$image_tag" >> "$GITHUB_OUTPUT"
+          printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\ndynamo_version=%s\n' \
+            "$kvcr_sha" "$base_image" "$image_tag" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'Base image: `%s`\nDynamo wheel: `%s`\n' "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       # Built on the shared BuildKit builder and pushed straight to ECR; nothing
       # is loaded into a local docker daemon (the runner is a thin client without
@@ -182,7 +193,7 @@ jobs:
           build-contexts: ${{ inputs.wheel != '' && format('kvcr-wheel={0}/kvcr-wheel', runner.temp) || '' }}
           build-args: |
             VLLM_IMAGE=${{ steps.source.outputs.base_image }}
-            DYNAMO_VERSION=${{ inputs.dynamo_version || 'nightly' }}
+            DYNAMO_VERSION=${{ steps.source.outputs.dynamo_version }}
             KVCR_COMMIT=${{ steps.source.outputs.kvcr_sha }}
             KVCR_WHEEL_SHA256=${{ inputs.wheel_sha256 }}
 
