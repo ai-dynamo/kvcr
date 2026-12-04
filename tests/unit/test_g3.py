@@ -1185,12 +1185,10 @@ def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_he
     assert kvcr.query((victim,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
-@pytest.mark.parametrize("read_before_retire", [True, False])
-def test_g3_spill_waits_until_local_source_claim_is_released(
-    tmp_path, read_before_retire: bool
-) -> None:
+@pytest.mark.parametrize("retire_first", [False, True])
+def test_partial_peer_read_racing_g3_retirement(tmp_path, retire_first) -> None:
     agent = _FakeG3Agent()
-    kvcr, _primary, _local, (first, second, _) = _multi_pool_g3(
+    kvcr, primary, local, (first, second, _) = _multi_pool_g3(
         tmp_path, agent=agent, deposits=1
     )
     now = 0.0
@@ -1200,29 +1198,26 @@ def test_g3_spill_waits_until_local_source_claim_is_released(
     fetch = kvcr.fetch((first,), expected_layout=["full", "swa:a", "swa:b"])
     held = dict(_poll_until(kvcr, bool))[fetch][first].release_handle
     _wait_until(lambda: len(agent.transfers) == 2)
-    spill = agent.transfers[-1]
-    agent.check_xfer_state = lambda handle: agent.state if handle == spill else "DONE"
-    if not read_before_retire:
+    if retire_first:
         agent.state = "DONE"
-        _poll_until(kvcr, lambda _: kvcr._core._block_record_map[first].g3 is not None)
-        assert deposit not in dict(kvcr.poll_completed())
+        assert not _poll_until(kvcr, lambda _: kvcr._core._g3.is_ready(first))
+    # The framework can still serve the layer after the DRAM copy starts retiring.
+    poll_pins = kvcr._core._poll_pin_results_callback
+    kvcr._core._poll_pin_results_callback = lambda: [
+        (request, ("pin", {first: _hybrid_refs(0)})) for request, _ in poll_pins()
+    ]
 
     read = _decode_control_message(_start_write_message(1, first, target_agent="peer"))
     read["dst_descriptors"][0][0]["label"] = "swa:a"
     read["target_regions"] = kvcr._core._memory_regions
-    released = len(agent.released_xfers)
     kvcr._core.framework_control.incoming.append(msgspec.msgpack.encode(read))
-    _poll_until(
-        kvcr, lambda _: agent.sent_notifs or len(agent.released_xfers) > released
-    )
-    assert (len(agent.transfers) == 3) is read_before_retire
+    _poll_until(kvcr, lambda _: len(agent.transfers) == 3)
+    expected_source = primary if retire_first else local
+    assert agent.xfers[-1][1][0][0] == ctypes.addressof(expected_source["swa"])
     assert kvcr.release((held,)) == [(held, True)]
     agent.state = "DONE"
-    result = dict(_poll_until(kvcr, lambda done: deposit in dict(done)))[deposit][
-        second
-    ]
-    assert result.success is not read_before_retire
-    if read_before_retire:
+    assert dict(_poll_until(kvcr, bool))[deposit][second].success == retire_first
+    if not retire_first:
         assert kvcr.query((first,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
         now += kvcr._core.config.partial_delivery_grace_ms / 1000
         retry = kvcr.deposit({second: _hybrid_refs(1)})

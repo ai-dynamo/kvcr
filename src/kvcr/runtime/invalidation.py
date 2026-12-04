@@ -88,14 +88,14 @@ class _InvalidationHandler:
             # per batch. No slot reclamation or callbacks run under this lock.
             with state.lock:
                 for key, record in candidates.items():
-                    if pools.retains_partial_read(key, record.local_dram):
+                    if pools.retains_partial_read(key):
                         continue
                     self._pending[key] = record, key_layout
-                    core._outstanding_operations += 1
                     self._dirty[key] = None
                     record.pending_invalidation = True
-                    state.index.pop(key, None)
+                    state.withdraw(key)
                     marked.append(key)
+            core._outstanding_operations += len(marked)
         return tuple(marked)
 
     def reopen(self, keys: Collection[BlockKey]) -> None:
