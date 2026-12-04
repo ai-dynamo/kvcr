@@ -9,12 +9,12 @@
 # --gpus 2 (default): exclusive 2xH100 node, one worker per GPU.
 # --gpus 1: one H100 on a shared node (8 cpus, 80G); both workers share the GPU
 #           at --gpu-util (default 0.35). Same-GPU peer transfer still goes
-#           through KVCR DRAM + NIXL, so TC-02..TC-04 keep their meaning.
+#           through KVCR DRAM + NIXL, so TC-02..TC-06 keep their meaning.
 # Requires a clean, committed worktree: the image build refuses dirty source.
 # KVCR_CASES is passed colon-separated because sbatch --export splits on commas.
 set -euo pipefail
 HOST=dlcluster
-MATRIX="dense hybrid"; CASES=TC-01,TC-02,TC-03,TC-04; TIMEOUT=3600; IMAGE=""; EXTRA_ARGS=""; TOPOLOGY=single
+MATRIX="dense hybrid"; CASES=TC-01,TC-02,TC-03,TC-05,TC-04,TC-06; TIMEOUT=3600; IMAGE=""; EXTRA_ARGS=""; TOPOLOGY=single
 GPUS=2; GPU_UTIL=0.35
 EXTRA=()
 while [[ $# -gt 0 ]]; do

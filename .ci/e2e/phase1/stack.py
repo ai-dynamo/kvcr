@@ -110,7 +110,7 @@ class Settings:
     # "vllm": dynamo.vllm with the OffloadingConnector KVCR tier (Guard or
     # non-Guard). "sglang": dynamo.sglang with HiCache and the KVCR storage
     # backend (sgl-project/sglang#45647); KVCR runs inside the worker, so no
-    # Guard, no sidecars, TC-01..03 only.
+    # Guard, no sidecars, TC-01..03 and TC-05 only.
     engine: str = "vllm"
     # KVCR NIXL listen ports of the SGLang workers (vLLM's tier picks its own).
     kvcr_nixl_ports: tuple[int, ...] = (18771, 18772, 18773)
@@ -632,6 +632,9 @@ class Stack:
 
     def identity(self, body: dict[str, Any]) -> str | None:
         return worker_identity(body, self.served_role)[0]
+
+    def served(self, stream: Any) -> str | None:
+        return stream.prefill_worker if self.disagg else stream.worker
 
     def pin(self, index: int) -> dict[str, str | None]:
         """Request kwargs that route a request through worker[index]."""
