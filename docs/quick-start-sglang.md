@@ -8,10 +8,10 @@ SPDX-License-Identifier: Apache-2.0
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
 - `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`79bc8ce8`](https://github.com/sgl-project/sglang/commit/79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b).
-- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier ([SGLang #45650](https://github.com/sgl-project/sglang/pull/45650)).
+- `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. This mode builds the head of [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916), commit [`b671a0a1`](https://github.com/linhu-nv/sglang/commit/b671a0a1e306e9da44313dccf36a458ccd304ded).
 
 > [!IMPORTANT]
-> The linker is a preview built from the SGLang PR above. It supports TP1 workers for now and is tested with the dense Qwen3-32B BF16 model; TP>1, hybrid pools and other models are not validated yet.
+> The linker is built from the unmerged SGLang PR above. This guide runs the dense Qwen3-32B BF16 model on TP1 workers. MLA models also run at TP>1 with `--enable-linker-mla-dedup` (tested with DeepSeek-V4.1 at TP4); Mamba hybrid pools are not validated yet.
 
 For vLLM, use the [vLLM quick start](quick-start-vllm.md). For implementation and API development, use the [developer guide](dev-guide.md).
 
@@ -127,11 +127,13 @@ PY
 if [ "$QS_MODE" = hicache ]; then
   MODE_ARGS=(--mem-fraction-static 0.5 --enable-hierarchical-cache --hicache-size 2
     --hicache-mem-layout page_first --hicache-write-policy write_through
-    --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete)
+    --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete
+    --hicache-storage-backend-extra-config "$KVCR_CONFIG")
 else
   MODE_ARGS=(--mem-fraction-static 0.8 --kv-cache-dtype bfloat16
     --enable-unified-cache-external-linker --unified-cache-external-linker-backend kvcr
-    --disable-cuda-graph --disable-piecewise-cuda-graph)
+    --unified-cache-external-linker-config "$KVCR_CONFIG"
+    --disable-decode-cuda-graph --disable-prefill-cuda-graph)
 fi
 env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK))" \
   DYN_TCP_RPC_PORT="$((24030 + RANK))" \
@@ -142,7 +144,6 @@ env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK
   --context-length 8192 --max-total-tokens 8192 --chunked-prefill-size 8192 \
   --max-running-requests 1 --page-size 64 "${MODE_ARGS[@]}" \
   --incremental-streaming-output --enable-metrics \
-  --hicache-storage-backend-extra-config "$KVCR_CONFIG" \
   --kv-events-config "{\"publisher\":\"zmq\",\"format\":\"dynamo\",\"topic\":\"\",\"endpoint\":\"tcp://*:$((24020 + RANK))\"}" \
   2>&1 | tee "/tmp/worker-$RANK.log"
 ```
@@ -262,13 +263,17 @@ import json, os, random, re, time, urllib.request, uuid
 from pathlib import Path
 from transformers import AutoTokenizer
 
-workers = []
+instances = {}  # DYN_TCP_RPC_PORT -> worker ID
+for path in Path(os.environ['DYN_FILE_KV']).rglob('*'):
+    if path.is_file() and '/instances/' in path.as_posix():
+        record = json.loads(path.read_text())
+        if record.get('endpoint') == 'generate':
+            address = record['transport']['tcp'].split('/', 1)[0]
+            instances[int(address.rsplit(':', 1)[1])] = int(record['instance_id'])
+workers = [instances[24030 + rank] for rank in (0, 1)]
 for rank in (0, 1):
-    log = Path(f'/tmp/worker-{rank}.log').read_text()
-    log = re.sub(r'\x1b\[[0-9;]*m', '', log)
-    ids = set(re.findall(r'Backend admission gate created[^\n]*worker_id=([0-9a-f]+)', log))
-    assert len(ids) == 1 and 'Successfully registered LLM with runtime config' in log
-    workers.append(int(ids.pop(), 16))
+    log = re.sub(r'\x1b\[[0-9;]*m', '', Path(f'/tmp/worker-{rank}.log').read_text())
+    assert 'Successfully registered LLM with runtime config' in log
 assert workers[0] != workers[1]
 frontend = Path('/tmp/frontend.log').read_text()
 assert all(f'Adding worker WorkerWithDpRank {{ worker_id: {w}, dp_rank: 0 }}' in frontend for w in workers)
