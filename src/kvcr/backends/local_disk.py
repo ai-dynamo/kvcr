@@ -184,14 +184,22 @@ class _G3:
     def __init__(self, kvcr: "_KVCRCore", config: G3Options, slot_size: int) -> None:
         page_size = os.sysconf("SC_PAGE_SIZE")
         paths = tuple(Path(path).expanduser().resolve() for path in config.paths)
-        if not paths:
+        object_mode = config.object_capacity_bytes > 0
+        if object_mode and paths:
+            raise ValueError("G3 object mode does not use file paths")
+        if not object_mode and not paths:
             raise ValueError("G3 requires at least one file path")
         if len(paths) != len(set(paths)):
             raise ValueError("G3 file paths must be unique")
         if slot_size <= 0 or slot_size % page_size:
             raise ValueError("G3 slot size must be positive and page aligned")
         slots_per_file = config.capacity_bytes_per_file // slot_size
-        if slots_per_file < 1:
+        object_slots = config.object_capacity_bytes // slot_size
+        if object_mode and object_slots < 1:
+            raise ValueError(
+                "G3 object capacity must contain at least one complete slot"
+            )
+        if not object_mode and slots_per_file < 1:
             raise ValueError("G3 file capacity must contain at least one complete slot")
         if not config.backend:
             raise ValueError("G3 NIXL backend must be non-empty")
@@ -209,7 +217,11 @@ class _G3:
         self._bytes_per_file = slots_per_file * slot_size
         self._owner_fds: list[int] = []
         self._direct_fds: list[int] = []
-        self._free_slots = deque(range(slots_per_file * len(paths)))
+        # Object mode: slot numbers are object keys in the backend, not file offsets.
+        self._object_slots = object_slots if object_mode else 0
+        self._free_slots = deque(
+            range(self._object_slots or slots_per_file * len(paths))
+        )
         self._evictable = _EvictionQueue()
         self._evictable_slots = 0
         self._unscored: set[BlockKey] = set()
@@ -223,11 +235,12 @@ class _G3:
             lambda key, record: None
         )
         self._recovery_preflight: _RecoveryPreflight | None = None
-        try:
-            self._open_files()
-        except Exception:
-            self._close_files()
-            raise
+        if not self._object_slots:
+            try:
+                self._open_files()
+            except Exception:
+                self._close_files()
+                raise
 
     def observe_residency(
         self,
@@ -240,6 +253,8 @@ class _G3:
 
     @property
     def _total_slots(self) -> int:
+        if self._object_slots:
+            return self._object_slots
         return len(self._paths) * self._bytes_per_file // self._slot_size
 
     def adopt_recovery_slots(self, records: Mapping[BlockKey, "_BlockRecord"]) -> None:
@@ -320,11 +335,19 @@ class _G3:
             for key, value in configured.items()
         ):
             raise ValueError(f"incompatible options for NIXL backend {backend}")
-        self._file_registration = agent.register_memory(
-            [(0, self._bytes_per_file, fd, "") for fd in self._direct_fds],
-            "FILE",
-            backends=[backend],
-        )
+        if self._object_slots:
+            # One object per slot; with no name the backend keys it by slot number.
+            self._file_registration = agent.register_memory(
+                [(0, self._slot_size, slot, "") for slot in range(self._object_slots)],
+                "OBJ",
+                backends=[backend],
+            )
+        else:
+            self._file_registration = agent.register_memory(
+                [(0, self._bytes_per_file, fd, "") for fd in self._direct_fds],
+                "FILE",
+                backends=[backend],
+            )
         if self._file_registration is None:
             raise RuntimeError("failed to register G3 files")
 
@@ -814,6 +837,8 @@ class _G3:
             self._make_evictable(key)
 
     def _descriptor(self, slot: int) -> _MemDescriptor:
+        if self._object_slots:
+            return _MemDescriptor("OBJ", 0, self._slot_size, slot)
         file_index = slot % len(self._direct_fds)
         file_slot = slot // len(self._direct_fds)
         return _MemDescriptor(
