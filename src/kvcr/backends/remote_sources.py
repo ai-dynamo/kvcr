@@ -11,7 +11,7 @@ from .. import _nvtx
 from ..runtime.core import logger
 from ..runtime.progress import _Op, _OpId, _TransferRef
 from ..types import BlockKey, MemoryRef, PinHandle, PinRequestId, PinResult, Reason
-from .local_dram_pools import _layout_indices, _LocalDramState
+from .local_dram_pools import _layout_indices, _LocalDramResidency, _LocalDramState
 from .remote_ops import _NvtxState, _SourceWriteOp, _SourceWriteState
 
 if TYPE_CHECKING:
@@ -179,9 +179,7 @@ class _RemoteSources:
             force_failure = True
             if failure_reason is Reason.UNKNOWN:
                 failure_reason = Reason.ROUTE_CHANGED
-        local_sources = kvcr._claim_local_dram_sources(
-            source_pin.op_id, source_pin.keys
-        )
+        local_sources = self._claim_local_sources(source_pin)
         framework_sources = {
             key: record.fw_mem.descriptors
             for key in source_pin.keys
@@ -251,13 +249,18 @@ class _RemoteSources:
                 record.discard_in_flight_op(op_id)
                 kvcr._prune_block_record(key)
                 continue
+            if residency is not None:
+                if residency.is_partial_delivery(source_pin.key_layout, len(indices)):
+                    if kvcr.config.partial_delivery_grace_ms and (
+                        residency.retire_on_release
+                        or kvcr._block_record_map[key].pending_invalidation
+                    ):
+                        # Removal closed admission before this read claimed the source.
+                        unserved.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
+                        continue
+                elif source_pin.evict_on_finish:
+                    evictions.setdefault(layout, []).append(key)
             completed_indices.append(index)
-            if (
-                source_pin.evict_on_finish
-                and residency is not None
-                and (source_pin.key_layout or len(labels) == len(layout))
-            ):
-                evictions.setdefault(layout, []).append(key)
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)
                 if residency is not None
@@ -296,7 +299,12 @@ class _RemoteSources:
                 key for key in source_pin.moving if key in retained_keys
             )
             kvcr._invalidation_handler.reopen(omitted)
-        kvcr._release_local_dram_sources(op_id, local_sources.keys() - retained_keys)
+        omitted_sources = local_sources.keys() - retained_keys
+        if omitted_sources:
+            kvcr._local_dram._pools.finish_partial_reads(
+                op_id, omitted=omitted_sources, success=False
+            )
+        kvcr._release_local_dram_sources(op_id, omitted_sources)
         relevant_pins = {
             record.fw_mem.pin_handle
             for key in retained_keys
@@ -515,9 +523,7 @@ class _RemoteSources:
             self._submit_prepared_source_write(op_id, op)
             return
 
-        local_sources = kvcr._claim_local_dram_sources(
-            op.op_id, op.keys, allow_filling=True
-        )
+        local_sources = self._claim_local_sources(op, allow_filling=True)
         unresolved_keys = tuple(
             key
             for key in op.ordered_keys
@@ -542,11 +548,41 @@ class _RemoteSources:
 
         self._submit_prepared_source_write(op_id, op)
 
+    def _claim_local_sources(
+        self, op: _SourcePinOp, *, allow_filling: bool = False
+    ) -> Mapping[BlockKey, _LocalDramResidency]:
+        kvcr = self._kvcr
+        sources = kvcr._claim_local_dram_sources(
+            op.op_id, op.keys, allow_filling=allow_filling
+        )
+        if not sources or op.key_layout or not kvcr.config.partial_delivery_grace_ms:
+            return sources
+        # Only the owner can change this operation's claims until it submits the
+        # write. Validate new partials before waiting for other keys in the batch.
+        state = kvcr._local_dram._pools._source_state
+        claimed = state.partials_by_op.get(op.op_id, ())
+        partials = {
+            key: residency
+            for key, dst in zip(op.ordered_keys, op.dst_descriptors)
+            if key not in claimed
+            and (residency := sources.get(key)) is not None
+            and residency.is_partial_delivery(op.key_layout, len(dst))
+            and not residency.retire_on_release
+            and not kvcr._block_record_map[key].pending_invalidation
+            and residency.can_wait_for_pieces([ref.label for ref in dst])
+        }
+        if partials:
+            with state.lock:
+                state.add_partial_readers(op.op_id, partials)
+        return sources
+
     def _remove_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
         self._cancel_pending_pin_for_op(op_id, op)
         self._source_pin_ops.pop(op_id, None)
         self._kvcr._invalidation_handler.reopen(op.moving)
         self._kvcr._remove_block_dependencies(op)
+        if self._kvcr._local_dram is not None:
+            self._kvcr._local_dram._pools.finish_partial_reads(op_id, success=False)
         self._kvcr._release_local_dram_sources(op.op_id)
         framework_pins = set(op.framework_pins)
         op.framework_pins.clear()
