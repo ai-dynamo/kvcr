@@ -420,17 +420,17 @@ class _KVCRCore:
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
             if record.local_dram is None and key in self._retained_g3_keys:
-                self._update_block_hash(key)
+                self._update_block_hash_index(key, record)
                 continue
             if (
                 record.block_hash is None
-                and (block_hash := local_dram._source_hash(key, record)) is not None
+                and (block_hash := local_dram._get_router_hash(key, record)) is not None
             ):
                 record.block_hash = block_hash
                 tier = local_dram._pools if record.local_dram is not None else g3
                 tier._residency_observer(key, record)
             if record.block_hash is not None:
-                self._update_block_hash(key)
+                self._update_block_hash_index(key, record)
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
                 slot_size = local_dram._pools._size_bytes(record.local_dram)
@@ -1072,9 +1072,10 @@ class _KVCRCore:
                     hint.failed if hint is not None else None,
                 )
 
-    def _update_block_hash(self, key: BlockKey) -> None:
+    def _update_block_hash_index(
+        self, key: BlockKey, record: _BlockRecord | None
+    ) -> None:
         """Update the owner's hash index after a residency change."""
-        record = self._block_record_map.get(key)
         if record is None or record.block_hash is None:
             return
         block_hash = record.block_hash
@@ -1423,7 +1424,8 @@ class _KVCRCore:
             self._policy.on_ingest(meta, source)
 
     def _on_remove(self, meta: BlockMeta) -> None:
-        self._update_block_hash(meta.block_key)
+        key = meta.block_key
+        self._update_block_hash_index(key, self._block_record_map.get(key))
         if not meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}:
             self._policy.on_remove(meta)
 

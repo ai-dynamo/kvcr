@@ -538,7 +538,7 @@ class _LocalDram:
         source_hash = named.block_hashes[key] if named and named.block_hashes else None
         if (
             source_hash is not None
-            and self._source_hash(key, record, source_hash) != source_hash
+            and self._get_router_hash(key, record, source_hash) != source_hash
         ):
             op.results[key] = _FAILED_RESULT
             return None
@@ -582,7 +582,7 @@ class _LocalDram:
                 # Backfill it defensively on a cache hit.
                 record.block_hash = source_hash
                 self._pools._residency_observer(key, record)
-                self._kvcr._update_block_hash(key)
+                self._kvcr._update_block_hash_index(key, record)
             if (
                 named is not None
                 and named.move_keys is not None
@@ -843,8 +843,8 @@ class _LocalDram:
                     residency.state = _LocalDramState.READY
                     residency.prepare_label_index()
                     if not pending:
-                        record.block_hash = self._source_hash(key, record)
-                        self._kvcr._update_block_hash(key)
+                        record.block_hash = self._get_router_hash(key, record)
+                        self._kvcr._update_block_hash_index(key, record)
                         refs = None
                         if (
                             dst_descriptors
@@ -958,7 +958,7 @@ class _LocalDram:
         self._resume_capacity_waiters()
         return committed
 
-    def _source_hash(
+    def _get_router_hash(
         self, key: BlockKey, record: "_BlockRecord", peer_hash: int | None = None
     ) -> int | bytes | None:
         if record.block_hash is not None:

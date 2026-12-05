@@ -66,9 +66,8 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     release_pin: Callable[[PinHandle], bool] | None = None
     cancel_pin_request: Callable[[PinRequestId], None] | None = None
 
-    # Control, key translation, and inventory reporting.
+    # Control, key translation (required on primaries), and inventory reporting.
     framework_control: FrameworkControl | None = None
-    # Required on primaries. The Guard uses recovered or peer-provided hashes.
     key_adapter: KeyAdapter | None = None
     inventory_sink: InventorySink | None = None
 
