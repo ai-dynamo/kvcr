@@ -61,7 +61,7 @@ from kvcr.types import (
 def test_resolve_hashes_after_deposit_and_invalidation(second):
     policy = FIFOPolicy()
     adapter = Mock(encode_to_router=Mock(side_effect=(123, second)))
-    kvcr, agent, _, _ = _pinless_source(32, key_adapter=adapter, policy=policy)
+    kvcr, agent, _, _ = _dram_source(32, key_adapter=adapter, policy=policy)
     at_remove = []
     policy.on_remove = lambda meta: at_remove.append(kvcr._core.resolve_hashes((123,)))
     agent.state = "DONE"
@@ -182,11 +182,7 @@ def test_framework_pinning_disabled(
             ]
         deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
         assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
-    request = msgspec.msgpack.decode(_start_write_message(12, b"local"))
-    request.update(
-        keys=keys,
-        dst_descriptors=[[_TransferRef("target", i)] for i in range(len(keys))],
-    )
+    request = msgspec.msgpack.decode(_start_write_message(12, *keys))
     if source_case == "key_layout":
         request["key_layout"] = ["", ":other"]
     elif source_case == "requested_labels":
@@ -220,13 +216,14 @@ def test_framework_pinning_disabled(
     )
 
 
-def _pinless_source(size=16, **kwargs):
-    """Pinless source over one local-DRAM buffer; keep the returned buffer alive."""
+def _dram_source(size=16, *, pinning=None, **kwargs):
+    """Source with one local DRAM buffer and optional framework pinning."""
     memory = ctypes.create_string_buffer(size)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     source = _new_kvcr(
         agent,
-        SimpleNamespace(request_pin=None, poll_pin_results=None, release_pin=None),
+        pinning
+        or SimpleNamespace(request_pin=None, poll_pin_results=None, release_pin=None),
         control,
         name="source",
         framework_regions=[_buffer_region(memory, 16)],
@@ -249,7 +246,7 @@ def test_pinless_write_validates_only_claimed_destinations(
     keys, invalid_index, invalid_pool, accepted, validated, kvcr_caplog
 ):
     kvcr_caplog.set_level(logging.DEBUG, logger="kvcr.runtime.core")
-    source, agent, control, _memory = _pinless_source()
+    source, agent, control, _memory = _dram_source()
     agent.state = "DONE"
     deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
     assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
@@ -293,7 +290,7 @@ def test_pinless_write_validates_only_claimed_destinations(
 
 
 def test_pinless_write_refused_when_validation_expires_a_deadline():
-    source, agent, control, _memory = _pinless_source()
+    source, agent, control, _memory = _dram_source()
     agent.state = "DONE"
     deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
     assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
@@ -322,7 +319,7 @@ def test_pinless_write_refused_when_validation_expires_a_deadline():
 
 
 def test_pending_pinless_source_validates_before_native_submission():
-    source, agent, control, _memory = _pinless_source(32)
+    source, agent, control, _memory = _dram_source(32)
     source.deposit(
         {b"pending": [_mem_descriptor(i, end_point_name="source") for i in range(2)]}
     )
@@ -378,6 +375,7 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             nixl_agent_name="source",
             pool_layouts=[("", 16)],
             capacity_low_watermark_percent=100,
+            partial_delivery_grace_ms=0,
         ),
         name="source",
         framework_regions=[
@@ -497,10 +495,14 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
 
         # The caller-queued path reuses the same parts without pinning the framework.
         request["op_handle"] = 13
+        agent.state = "PROC"
         with patch.object(
             source._core._remote_fw_dram, "_try_local_source_write", return_value=False
         ):
             control.incoming.append(msgspec.msgpack.encode(request))
+            _poll_until(source, lambda _: len(agent.transfers) == prior_transfers + 2)
+            assert _invalidate(source, (key,)) == (key,)
+            agent.state = "DONE"
             _poll_until(
                 source,
                 lambda _: (
@@ -513,6 +515,47 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
     finally:
         agent.state = "DONE"
         source.close()
+
+
+def test_partial_delivery_grace_is_shared_across_overlapping_reads():
+    pinning = PendingPrimaryPinning()
+    source, agent, control, _memory = _dram_source(
+        32,
+        pinning=pinning,
+        config=KVCRConfig("source", [("", 16)], partial_delivery_grace_ms=20),
+    )
+    key = BlockKey(b"layers")
+    install_recovery_records(
+        source._core, {key: _recovered_record(g2=[("", 0), (":tail", 1)])}
+    )
+    now = 0.0
+    source._core._clock = lambda: now
+    agent.state = "DONE"
+    control.incoming.append(
+        _start_write_message(1, key, b"missing", target_agent="peer")
+    )
+    _poll_until(source, lambda _: bool(pinning.pending))
+
+    # One read finishes while the other waits for a framework pin on a different key.
+    control.incoming.append(_start_write_message(2, key, target_agent="peer"))
+    _poll_until(source, lambda _: len(agent.released_xfers) == 1)
+    now = 0.030
+    assert not _invalidate(source, (key,))
+    agent.state = "PROC"
+    pinning.complete(0, missing_indices=(0,))
+    _poll_until(source, lambda _: len(agent.xfers) == 2)
+    now = 0.060  # The write itself outlasts the configured grace.
+    agent.state = "DONE"
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    now = 0.075
+    pools = source._core._local_dram._pools
+    assert pools._evictable.score(key) is None
+    assert pools.telemetry_state()["local_g2_evictable_slots"] == 0
+    assert not _invalidate(source, (key,))
+    now = 0.081
+    source.poll_completed()
+    assert pools.telemetry_state()["local_g2_evictable_slots"] == 2
+    assert _invalidate(source, (key,)) == (key,)
 
 
 @pytest.mark.parametrize(
@@ -799,7 +842,7 @@ def test_kvcr_start_write_respects_framework_pin_deadline(
 
 
 def test_start_write_batch_keeps_each_received_deadline(request):
-    source, agent, control, _memory = _pinless_source()
+    source, agent, control, _memory = _dram_source()
     agent.state = "DONE"
     deposit = source.deposit({b"local": [_mem_descriptor(end_point_name="source")]})
     assert _poll_until(source, bool) == [(deposit, _op_entries({b"local": True}))]
@@ -1140,7 +1183,7 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     pinning = FakePrimaryPinning()
     control = FakeBytesControl()
     key = BlockKey(b"k0")
-    memory = ctypes.create_string_buffer(16)
+    memory = ctypes.create_string_buffer(32)
     kvcr = _new_kvcr(
         source_agent,
         pinning,
@@ -1156,7 +1199,9 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
         ),
     )
     if local_source:
-        install_recovery_records(kvcr._core, {key: _recovered_record(g2=[("", 0)])})
+        install_recovery_records(
+            kvcr._core, {key: _recovered_record(g2=[("", 0), (":tail", 1)])}
+        )
         residency = kvcr._core._block_record_map[key].local_dram
     kvcr._core._clock = lambda: 0.0  # Failure must come from ERR, not a timeout.
     control.incoming.append(_start_write_message(5, key))
@@ -1181,9 +1226,6 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     assert completed == []
 
     assert pinning.unpins == ([] if local_source else ["pin"])
-    if local_source:
-        assert residency.source_readers == 0
-        assert kvcr._core._local_dram._pools.source_operations == 0
     assert source_agent.transfers == ([] if failure == "initialize" else [1])
     agent_name, notif = source_agent.sent_notifs[-1]
     assert agent_name == "remote-1"
@@ -1201,6 +1243,9 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     assert not any(name == UNSERVED_BLOCKS_METRIC for _, name, _, _ in records)
     assert source_agent.released_xfers == ([] if failure == "initialize" else [1])
     assert not _has_outstanding_operations(kvcr)
+    if local_source:
+        assert residency.source_readers == 0
+        assert _invalidate(kvcr, (key,)) == (key,)
 
 
 def test_kvcr_source_ignores_malformed_control_messages():
@@ -1415,14 +1460,8 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         deposit = source.deposit({key: [descriptor]})
         assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
         agent.state = "PROC"
-        payload = msgspec.msgpack.decode(
-            _start_write_message(12, key, target_agent="target")
-        )
-        payload["keys"] = [key, missing, framework_hit] if mixed else [key]
-        payload["dst_descriptors"] = [
-            [_TransferRef("target", index)] for index in range(len(payload["keys"]))
-        ]
-        control.incoming.append(msgspec.msgpack.encode(payload))
+        keys = (key, missing, framework_hit) if mixed else (key,)
+        control.incoming.append(_start_write_message(12, *keys, target_agent="target"))
         _poll_until(source, lambda _: len(agent.xfers) == 2)
         now = 5.0
         assert _poll_until(source, lambda _: bool(errors)) == []
@@ -1657,24 +1696,7 @@ def test_pending_pin_waiters_share_partial_results_and_request_uncovered_keys(
     source = _new_kvcr(agent, pinning, control, name="source")
     second_keys = keys[1:] if second_has_uncovered_key else keys[1:2]
     for op_handle, op_keys in ((1, keys[:2]), (2, second_keys)):
-        control.incoming.append(
-            msgspec.msgpack.encode(
-                {
-                    "type": "start_write",
-                    "op_handle": op_handle,
-                    "remaining_timeout_ms": 1000,
-                    "target_agent_metadata": b"target-md",
-                    "target_regions": (
-                        {"": RegionDescriptor(addr=128, size=16, count=1024)},
-                        {},
-                    ),
-                    "keys": list(op_keys),
-                    "dst_descriptors": [
-                        [_TransferRef("target", index)] for index in range(len(op_keys))
-                    ],
-                }
-            )
-        )
+        control.incoming.append(_start_write_message(op_handle, *op_keys))
 
     expected_searches = [keys[:2]]
     if second_has_uncovered_key:

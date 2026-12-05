@@ -216,6 +216,8 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 To serve from framework-owned memory, the KVCR acquires a pin asynchronously through `request_pin` and `poll_pin_results`, reusing covered keys and requesting only the remainder; the framework keeps it valid until `release_pin` accepts release. `release_pin` must be safely retryable: `False` or an exception leaves release pending; `True` means the framework accepts responsibility for completing release, including retaining uncertain allocations until the matching `quiesced` event.
 
+When a peer requests part of a key with `deliver`, the source keeps its KVCR-owned DRAM copy readable for the transfer and a grace period after each successful partial delivery. A router move can copy the key during this interval and leaves the source copy available for the next layer. Once readers finish and the grace period expires, ordinary eviction resumes.
+
 If framework pinning is not needed, for example when framework DRAM is used only for staging, omit the pin callbacks from `KVCRBindings`.
 
 A deployment may choose to use only framework-owned memory. In that case, it uses the pinning mechanism together with `deliver` and does not use `deposit`, `fetch`, or `release`.
@@ -284,7 +286,7 @@ KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when
 
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
-`kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and waits for existing readers to drain.
+`kv.invalidate` lets the router request removal of complete blocks from local DRAM. Protected copies stay available, and active reads can finish.
 
 ### Peer control and liveness
 
@@ -328,7 +330,9 @@ class PlacementAction:
 PlacementDecision = tuple[PlacementAction, CacheTier | None]
 ```
 
-At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured. Policy calls must complete quickly and never block. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
+At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
+
+KVCR calls policy methods synchronously. They may update the policy's own state and must return promptly without blocking or calling back into the same KVCR instance. Calling `fetch` from `on_remove`, for example, would reenter KVCR while it is still removing blocks.
 
 `meta` is a read-only snapshot of the block's identity, size, access history, ordering `position`, and current managed residency. `failure` describes the attempted placement, its source, the failure reason, and the number of previous failures.
 

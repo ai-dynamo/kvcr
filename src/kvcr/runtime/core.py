@@ -193,6 +193,9 @@ class _KVCRCore:
             raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
+        grace_ms = self.config.partial_delivery_grace_ms
+        if type(grace_ms) is not int or grace_ms < 0:
+            raise ValueError("partial_delivery_grace_ms must be a non-negative integer")
         startup_timeout_seconds = self.config.startup_timeout_seconds
         if startup_timeout_seconds is not None and (
             type(startup_timeout_seconds) is not int or startup_timeout_seconds <= 0
@@ -1358,12 +1361,16 @@ class _KVCRCore:
         keys: Collection[BlockKey] | None = None,
     ) -> None:
         sources = self._local_dram_sources_by_op.get(op_id)
-        if not sources:
+        if not sources or (keys is not None and not keys):
             return
         released = set(sources) if keys is None else set(keys) & sources.keys()
         if self._local_dram is None:
             raise RuntimeError("controller source exists without local DRAM")
-        self._local_dram._pools.release_sources(released)
+        pools = self._local_dram._pools
+        # Native completion settles served reads. Dropped or unsubmitted claims
+        # leave no grace deadline when the owner releases them here.
+        pools.finish_partial_reads(op_id, omitted=keys, success=False)
+        pools.release_sources(released)
         for key in released:
             sources.pop(key)
         if not sources:

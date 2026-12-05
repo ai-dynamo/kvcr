@@ -6,6 +6,7 @@ import logging
 import os
 from unittest.mock import Mock, patch
 
+import msgspec
 import pytest
 from _kvcr_test_utils import (
     _OPEN_KVCRS,
@@ -23,6 +24,7 @@ from _kvcr_test_utils import (
     _poll_until,
     _recovered_record,
     _router_hint,
+    _start_write_message,
     _wait_until,
     _write_done_notification,
 )
@@ -1181,6 +1183,47 @@ def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_he
     if fetch_head:
         assert kvcr.release([result.release_handle]) == [(result.release_handle, True)]
     assert kvcr.query((victim,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+
+
+@pytest.mark.parametrize("retire_first", [False, True])
+def test_partial_peer_read_racing_g3_retirement(tmp_path, retire_first) -> None:
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (first, second, _) = _multi_pool_g3(
+        tmp_path, agent=agent, deposits=1
+    )
+    now = 0.0
+    kvcr._core._clock = lambda: now
+    agent.state = "PROC"
+    deposit = kvcr.deposit({second: _hybrid_refs(1)})
+    fetch = kvcr.fetch((first,), expected_layout=["full", "swa:a", "swa:b"])
+    held = dict(_poll_until(kvcr, bool))[fetch][first].release_handle
+    _wait_until(lambda: len(agent.transfers) == 2)
+    if retire_first:
+        agent.state = "DONE"
+        assert not _poll_until(kvcr, lambda _: kvcr._core._g3.is_ready(first))
+    # The framework can still serve the layer after the DRAM copy starts retiring.
+    poll_pins = kvcr._core._poll_pin_results_callback
+    kvcr._core._poll_pin_results_callback = lambda: [
+        (request, ("pin", {first: _hybrid_refs(0)})) for request, _ in poll_pins()
+    ]
+
+    read = _decode_control_message(_start_write_message(1, first, target_agent="peer"))
+    read["dst_descriptors"][0][0]["label"] = "swa:a"
+    read["target_regions"] = kvcr._core._memory_regions
+    kvcr._core.framework_control.incoming.append(msgspec.msgpack.encode(read))
+    _poll_until(kvcr, lambda _: len(agent.transfers) == 3)
+    expected_source = primary if retire_first else local
+    assert agent.xfers[-1][1][0][0] == ctypes.addressof(expected_source["swa"])
+    assert kvcr.release((held,)) == [(held, True)]
+    agent.state = "DONE"
+    assert dict(_poll_until(kvcr, bool))[deposit][second].success == retire_first
+    if not retire_first:
+        assert kvcr.query((first,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        now += kvcr._core.config.partial_delivery_grace_ms / 1000
+        retry = kvcr.deposit({second: _hybrid_refs(1)})
+        assert dict(_poll_until(kvcr, bool))[retry][second].success
+
+    assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
 
 
 @pytest.mark.parametrize(
