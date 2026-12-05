@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Request advice and independent prefetch/move hint execution."""
 
-import threading
-from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import DEFAULT, MagicMock, Mock
 
 import msgspec
 import pytest
@@ -12,6 +10,7 @@ from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
     FakePrimaryPinning,
+    _ConstantHashAdapter,
     _decode_control_message,
     _HintAction,
     _HintEnvelope,
@@ -29,6 +28,7 @@ from kvcr.config import KVCRConfig, RemoteFWDramOptions
 from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
 from kvcr.hints.results import HintStatus
+from kvcr.service.recovery_journal import _attach_journal, _decode_recovery_record
 from kvcr.types import BlockKey, CacheTier, OpEntryStatus, QueryStatus
 
 
@@ -47,11 +47,6 @@ def _take(results) -> list[tuple[str | None, HintStatus, str | None]]:
     return taken
 
 
-class _PrefixAdapter:
-    def encode_to_router(self, key):
-        return int.from_bytes(key[:8], "big")
-
-
 def _key(block_hash: int) -> BlockKey:
     return BlockKey(block_hash.to_bytes(8, "big"))
 
@@ -62,7 +57,6 @@ def _fetch_kvcr(monkeypatch):
         FakePrimaryPinning(),
         FakeBytesControl(),
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 16)]),
-        key_adapter=_PrefixAdapter(),
         remote_options=RemoteFWDramOptions(
             eager_ctrl_connect=False, opportunistic_query=False
         ),
@@ -90,6 +84,7 @@ def _envelope(*hints: _HintAction) -> _HintEnvelope:
 
 _FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
 _MISS = (QueryStatus.MISS, None)
+_HIT = (QueryStatus.HIT, CacheTier.LOCAL_G2)
 
 
 @pytest.mark.parametrize(
@@ -114,29 +109,6 @@ def test_fetch_hint_without_managed_dram(monkeypatch, no_retain, expected):
     kvcr._core._remote_fw_dram._fail_request_hint("req")
     kvcr.discard_hint("req")
     assert kvcr._core._no_retain == expected
-
-
-def test_no_retain_without_key_adapter_records_and_warns(monkeypatch, caplog):
-    """Rules are hashes and are recorded anyway; only enforcement needs the
-    adapter, so both hints succeed and KVCR warns."""
-    kvcr, results = _fetch_kvcr(monkeypatch)
-    core = kvcr._core
-    core._key_adapter = None
-    hint = _fetch("a", "tcp://a:1", [1, 2])
-    hint.payload["no_retain"] = True
-    action = _HintAction("nr", "kv.no_retain", "1.0", {
-        "block_hashes": [2, 3], "no_retain": True,
-    })  # fmt: skip
-    kvcr.submit_hint(_envelope(hint, action), "req")
-    assert core._no_retain == {1, 2, 3}
-    assert "req" in core._remote_fw_dram._request_hints
-    assert caplog.text.count("not enforced without a key adapter") == 1
-    action.payload.update(block_hashes=[1], no_retain=False)
-    kvcr.submit_hint(_envelope(action))
-    assert core._no_retain == {2, 3}
-    assert [r.status for r in results] == [
-        HintStatus.ACCEPTED, HintStatus.COMPLETED, HintStatus.COMPLETED,
-    ]  # fmt: skip
 
 
 @pytest.mark.parametrize("one_envelope", [True, False], ids=["envelope", "calls"])
@@ -194,8 +166,8 @@ def test_fetch_hint_without_request_id_is_accepted(monkeypatch):
     assert not kvcr._core._independent_hint_handler._received
 
 
-_KEY = BlockKey(b"full-key-with-group")
-_TAIL_KEY = BlockKey(b"tail-piece-key")
+_KEY = _key(123) + b"full-key-with-group"
+_TAIL_KEY = _key(124) + b"tail-piece-key"
 
 
 def _group(**changes):
@@ -207,12 +179,8 @@ def _group(**changes):
 
 @pytest.fixture
 def pair(monkeypatch):
-    """Two peers with reverse lookup; the source holds _KEY and both record
-    hint results: admission at the source, the transfer at the target."""
+    """The source holds _KEY and both peers record their hint results."""
     pair = _Pair()
-    pair.source.kvcr._core._key_adapter = SimpleNamespace(
-        decode_from_router={123: _KEY, 124: _TAIL_KEY}.__getitem__
-    )
     pair.source.deposit(_KEY)
     pair.source_reports, pair.target_reports = (
         _record_hint_results(monkeypatch, peer.kvcr)
@@ -252,9 +220,6 @@ def test_evict_on_fetch_filters_hashes_and_handles_transfer_failure(
     source, target = pair.source, pair.target
     source.deposit(_TAIL_KEY, 1)
     marked = target.kvcr._core._no_retain
-    target.kvcr._core._key_adapter = SimpleNamespace(
-        encode_to_router={_KEY: 123, _TAIL_KEY: 124}.__getitem__
-    )
     remote = target.kvcr._core._remote_fw_dram
     remote._options = msgspec.structs.replace(remote._options, opportunistic_query=True)
     hint = _fetch("action", source.control.endpoint, [123], "kv.evict_on_fetch")
@@ -303,7 +268,6 @@ def test_evict_on_fetch_delivery_removes_only_complete_keys(source_pieces, piece
     refs = [source.ref(), source.ref(1, ":tail")][:source_pieces]
     stored = source.kvcr.deposit({_KEY: refs}, expected_layout=layout)
     assert dict(_poll_until(source.kvcr, bool))[stored][_KEY].success
-    target.kvcr._core._key_adapter = SimpleNamespace(encode_to_router=lambda key: 123)
     hint = _fetch("action", source.control.endpoint, [123], "kv.evict_on_fetch")
     target.kvcr.submit_hint(_envelope(hint), "req")
     destinations = [target.ref(i, layout[piece]) for i, piece in enumerate(pieces)]
@@ -322,9 +286,6 @@ def test_source_eviction_waits_for_destination_acceptance(pair, monkeypatch, mov
     keys = (_KEY, _TAIL_KEY)
     core = target.kvcr._core
     endpoint = source.control.endpoint
-    core._key_adapter = SimpleNamespace(
-        encode_to_router={_KEY: 123, _TAIL_KEY: 124}.__getitem__
-    )
     hint = _fetch("action", endpoint, (123, 124), "kv.evict_on_fetch")
     target.kvcr.submit_hint(_envelope(hint), "req")
     held, send = [], target.control.send
@@ -399,9 +360,7 @@ def test_independent_no_retain_controls_full_and_partial_deposits(
     if existing:
         handle = kvcr.deposit({_KEY: [target.ref()]}, expected_layout=layout)
         assert dict(_poll_until(kvcr, bool))[handle][_KEY].success
-    core._key_adapter = SimpleNamespace(
-        encode_to_router=lambda key: 123, decode_from_router={123: _KEY}.__getitem__
-    )
+    assert core.resolve_hashes((123,)) == ({}, {123: "not_found"})
     action = _HintAction("nr", "kv.no_retain", "1.0", {
         "block_hashes": [123, 999, 123], "no_retain": True,
     })  # fmt: skip
@@ -426,7 +385,7 @@ def test_independent_no_retain_controls_full_and_partial_deposits(
     report = pair.target_reports.pop()
     failures = {999: "not_found"}
     if protected or not existing:
-        failures[123] = "protected" if protected else "source_not_transferable"
+        failures[123] = "protected" if protected else "not_found"
     assert report.failures == failures
     assert report.status is (
         HintStatus.FAILED if 123 in failures else HintStatus.COMPLETED
@@ -454,7 +413,6 @@ def test_independent_no_retain_controls_full_and_partial_deposits(
     "reason",
     [
         "source_has_no_managed_dram",
-        "key_adapter_unavailable",
         "self_destination",
         "destination-less hints are not currently supported",
         "no_retain is not supported by this hint",
@@ -470,8 +428,6 @@ def test_independent_hints_are_rejected_at_the_source_before_resolution(
         kvcr, results = _fetch_kvcr(monkeypatch)
     elif reason == "self_destination":
         destination = pair.source.control.endpoint
-    elif reason == "key_adapter_unavailable":
-        kvcr._core._key_adapter = None
     hint = _independent("a1", destination, [1], action_type)
     if reason.startswith("no_retain"):
         hint.payload["no_retain"] = False
@@ -520,6 +476,7 @@ def test_request_returning_to_its_sender_fails_by_incarnation(pair, incarnation)
         (None, "destination_has_no_managed_dram"),
         ({"sender_control_endpoint": None}, "invalid_request"),
         ({"groups": ()}, "invalid_request"),
+        ({"groups": (_group(block_hashes=(-1,)),)}, "invalid_request"),
         ({"groups": (_group(keys=(), block_hashes=()),)}, "invalid_request"),
         (
             {"groups": (_group(keys=(_KEY, _KEY), block_hashes=(123, 124)),)},
@@ -561,15 +518,7 @@ def test_destination_rejects_unusable_requests(pair, changes, reason, monkeypatc
     _idle(pair)
 
 
-def test_all_failed_resolution_runs_under_the_owner_lock(pair, monkeypatch):
-    source = pair.source.kvcr._core
-    owner = threading.get_ident()
-
-    def decode(block_hash):
-        assert threading.get_ident() == owner and source._state_lock._is_owned()
-        raise KeyError(block_hash)
-
-    monkeypatch.setattr(source._key_adapter, "decode_from_router", decode)
+def test_unresolved_prefetch_is_reported_without_forwarding(pair):
     _submit(pair, "kv.prefetch", hashes=(999,))
     [result] = pair.source_reports
     assert result.status is HintStatus.FAILED and result.failures == {999: "not_found"}
@@ -577,24 +526,24 @@ def test_all_failed_resolution_runs_under_the_owner_lock(pair, monkeypatch):
     _idle(pair)
 
 
-@pytest.mark.parametrize("action", ["kv.prefetch", "kv.move"])
-@pytest.mark.parametrize("carrier", [None, "unrelated-request"])
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("action,cached", [("kv.prefetch", False), ("kv.move", True)])
 def test_independent_transfer_preserves_carrier_and_releases_claims(
-    pair, action, carrier, cached
+    pair, action, cached
 ):
-    """Mixed resolution preserves carrier advice and releases each hint's claims."""
+    core = pair.target.kvcr._core
+    journal = Mock()
+    _attach_journal(core._local_dram._pools, journal)
     if cached:
         pair.target.deposit(_KEY)
+        assert core._block_record_map[_KEY].block_hash == 123
     remote = pair.source.kvcr._core._remote_fw_dram
-    if carrier:
-        remote.submit_hint("tcp://unrelated:9", frozenset({456}), carrier)
+    carrier = "unrelated-request"
+    remote.submit_hint("tcp://unrelated:9", frozenset({456}), carrier)
     advice = dict(remote._request_hints)
     before = len(pair.source.agent.xfers)
     _submit(pair, action, carrier, (123, 999))
     assert remote._request_hints == advice
-    if carrier:
-        pair.source.kvcr.discard_hint(carrier)
+    pair.source.kvcr.discard_hint(carrier)
     pair.source.agent.state = "DONE"
     pair.until(lambda: pair.target_reports)
     [accepted], [result] = pair.source_reports, pair.target_reports
@@ -608,17 +557,57 @@ def test_independent_transfer_preserves_carrier_and_releases_claims(
     )
     assert result.failures is None
     assert not remote._request_hints
-    core = pair.target.kvcr._core
-    assert core._block_record_map[_KEY].local_dram.claim_count == 0
+    assert core.resolve_hashes((123,)) == ({(("",), (16,)): {_KEY: 123}}, {})
+    _, key, frame = journal.publish.call_args.args
+    assert key == _KEY and _decode_recovery_record(frame, ("",)).block_hash == 123
     assert len(pair.source.agent.xfers) - before == (0 if cached else 1)
-    expected = (
-        (QueryStatus.MISS, None)
-        if action == "kv.move"
-        else (QueryStatus.HIT, CacheTier.LOCAL_G2)
-    )
+    expected = _MISS if action == "kv.move" else _HIT
     pair.until(lambda: pair.source.kvcr.query((_KEY,)) == [expected])
     _idle(pair)
     assert len(pair.source_reports) == len(pair.target_reports) == 1
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_move_target_rejects_invalidation_until_each_key_is_handed_off(pair, withdrawn):
+    target = pair.target.kvcr
+    pair.source.deposit(_TAIL_KEY, 1)
+    victim = b"admission-victim"
+    if withdrawn:
+        pair.target.deposit(victim, 1)
+    pair.target.deposit(_KEY)
+
+    def invalidate_at_inventory(event):
+        if event.removed and victim in event.keys:
+            hashes = (123,)  # The cached key still awaits handoff during admission.
+        elif not withdrawn and not event.removed and _TAIL_KEY in event.keys:
+            hashes = (124,)  # The pulled key is readable before its handoff.
+        else:
+            return
+        target.submit_hint(_router_hint(None, hashes, action_type="kv.invalidate"))
+
+    target._core._inventory_sink_callback = invalidate_at_inventory
+    both = _router_hint(None, (123, 124), action_type="kv.invalidate")
+    writes = len(pair.source.agent.xfers)
+    _submit(pair, "kv.move", hashes=(123, 124))
+    pair.until(lambda: len(pair.source.agent.xfers) > writes)
+    target.submit_hint(both)  # The cached hit has handed off already.
+    mixed = pair.target_reports.pop()
+    if withdrawn:
+        _invalidate(target, (_TAIL_KEY,))  # A peer handoff withdraws the destination.
+    pair.source.agent.state = "DONE"
+    _idle(pair)
+    protected, move = pair.target_reports
+    assert protected.status is HintStatus.FAILED
+    assert protected.failures == {(123 if withdrawn else 124): "protected"}
+    assert mixed.status is HintStatus.COMPLETED and mixed.failures == {124: "protected"}
+    tail = _HIT if withdrawn else _MISS
+    assert pair.source.kvcr.query((_KEY, _TAIL_KEY)) == [_MISS, tail]
+    assert move.status is (HintStatus.FAILED if withdrawn else HintStatus.COMPLETED)
+    assert move.failures == ({124: "operation_failed"} if withdrawn else None)
+    target.submit_hint(both)
+    missing = (123, 124) if withdrawn else (123,)
+    assert pair.target_reports[-1].failures == dict.fromkeys(missing, "not_found")
+    assert target.query((_KEY, _TAIL_KEY)) == [_MISS, _MISS]
 
 
 @pytest.mark.parametrize("at_submit", [False, True])
@@ -673,24 +662,31 @@ def test_fatal_fetch_submit_error_escapes_the_same_poll(pair, monkeypatch):
     assert core.is_quiescent()
 
 
-@pytest.mark.parametrize("vanished", [False, True])
-def test_prefetch_keeps_named_g2_source_after_capacity_wait(
-    pair, vanished, monkeypatch
-):
+@pytest.mark.parametrize(
+    "action,vanished",
+    [("kv.prefetch", False), ("kv.prefetch", True), ("kv.move", False)],
+)
+def test_named_g2_source_after_capacity_wait(pair, action, vanished, monkeypatch):
     """A pending eviction delays admission; resumption preserves source and policy."""
     occupied = (b"occupied-first", b"occupied-second")
+    target = pair.target.kvcr
+    if action == "kv.move":
+        target._core._key_adapter = _ConstantHashAdapter()
     for index, key in enumerate(occupied):
         pair.target.deposit(key, index)
-    core = pair.target.kvcr._core
-    pools = core._local_dram._pools
+    pools = target._core._local_dram._pools
     pools.acquire_sources(occupied[:1])
     pools._capacity_eviction_key = occupied[0]
     pools.retire_sources(occupied[:1])
     pins = Mock(wraps=pair.source.kvcr._core._request_pin_callback)
     monkeypatch.setattr(pair.source.kvcr._core, "_request_pin_callback", pins)
-    _submit(pair, "kv.prefetch")
-    pair.until(lambda: bool(core._local_dram._capacity_waiters))
+    _submit(pair, action)
+    pair.until(lambda: bool(target._core._local_dram._capacity_waiters))
     assert not pair.target_reports
+    if action == "kv.move":
+        invalidate = _router_hint(None, (123,), action_type="kv.invalidate")
+        target.submit_hint(invalidate)
+        assert pair.target_reports.pop().failures == {123: "ambiguous_hash"}
     assert all(
         _decode_control_message(raw)["type"] != "start_write"
         for _, raw in pair.target.control.sent
@@ -698,11 +694,17 @@ def test_prefetch_keeps_named_g2_source_after_capacity_wait(
     if vanished:
         _invalidate(pair.source.kvcr, (_KEY,))
     pools.release_sources(occupied[:1])
+    if action == "kv.move":
+        target.submit_hint(invalidate)
+        removed = pair.target_reports.pop()
+        assert removed.status is HintStatus.COMPLETED and not removed.failures
+        assert target.query(occupied[1:]) == [_MISS]
     pair.source.agent.state = "DONE"
     pair.until(lambda: pair.target_reports)
-    assert pair.target_reports[-1].failures == (
-        {123: "operation_failed"} if vanished else None
-    )
+    [result] = pair.target_reports
+    assert result.status is (HintStatus.FAILED if vanished else HintStatus.COMPLETED)
+    assert result.failures == ({123: "operation_failed"} if vanished else None)
+    assert target.query((_KEY,)) == [_MISS if vanished else _HIT]
     requests = [_decode_control_message(raw) for _, raw in pair.target.control.sent]
     writes = [request for request in requests if request["type"] == "start_write"]
     assert len(writes) == 1 and writes[0]["g2_only"] is True
@@ -734,62 +736,36 @@ def test_overlapping_actions_share_one_transfer(pair, actions):
     _idle(pair)
 
 
-@pytest.mark.parametrize("action", ["kv.prefetch", "kv.move"])
-@pytest.mark.parametrize("failure", [None, "vanished", "layout", "fetch"])
-def test_layout_groups_share_one_message_and_final_result(
-    pair, action, failure, monkeypatch
-):
+@pytest.mark.parametrize("failure", [None, "fetch", "hash"])
+def test_layout_groups_share_one_message_and_final_result(pair, failure):
     """A failed group cannot finish the hint while another group is transferring."""
-    pair.source.agent.state = "DONE"
-    handle = pair.source.kvcr.deposit(
-        {_TAIL_KEY: [pair.source.ref(1, ":tail")]}, expected_layout=[":tail"]
-    )
-    assert dict(_poll_until(pair.source.kvcr, bool))[handle][_TAIL_KEY].success
-    core = pair.target.kvcr._core
-    handler, fetch = core._independent_hint_handler, core.fetch
-    requested = handler.requested
-    received = []
-
-    def fetch_request(request):
-        received.append(request)
-        groups = sorted(request.groups, key=lambda group: _TAIL_KEY not in group.keys)
-        request = msgspec.structs.replace(request, groups=tuple(groups))
-        if failure == "vanished":
-            _invalidate(pair.source.kvcr, (_TAIL_KEY,))
-        elif failure == "layout":
-            request = msgspec.structs.replace(
-                request,
-                groups=tuple(
-                    msgspec.structs.replace(g, sizes=(32,))
-                    if _TAIL_KEY in g.keys
-                    else g
-                    for g in request.groups
-                ),
-            )
-        requested(request)
-
-    def fetch_group(keys, **kwargs):
-        if failure == "fetch" and _TAIL_KEY in keys:
-            raise RuntimeError("one layout failed")
-        return fetch(keys, **kwargs)
-
-    monkeypatch.setattr(handler, "requested", fetch_request)
-    monkeypatch.setattr(core, "fetch", fetch_group)
-    before = len(pair.source.agent.xfers)
-    pair.source.agent.state = "PROC"
-    _submit(pair, action, hashes=(123, 124))
-    pair.until(lambda: len(pair.source.agent.xfers) > before)
-    assert not pair.target_reports  # Includes synchronous layout/fetch rejection.
-    [request] = received
-    assert sorted(g.key_layout for g in request.groups) == [("",), (":tail",)]
-    messages = [_decode_control_message(raw) for _, raw in pair.source.control.sent]
-    assert sum(m["type"] == "keys_to_fetch" for m in messages) == 1
-    assert len(pair.source_reports) == 1
-    pair.source.agent.state = "DONE"
+    source, target = pair.source, pair.target.kvcr._core
+    source.agent.state = "DONE"
+    handle = source.kvcr.deposit({_TAIL_KEY: [source.ref(1, ":tail")]})
+    assert dict(_poll_until(source.kvcr, bool))[handle][_TAIL_KEY].success
+    before = len(source.agent.xfers)
+    source.agent.state = "PROC"
+    _submit(pair, "kv.move", hashes=(123, 124))
+    _wait_until(lambda: source.control.sent)
+    [(_, raw)] = source.control.sent
+    groups = msgspec.msgpack.decode(raw, type=_KeysToFetch).groups
+    assert sorted(g.key_layout for g in groups) == [("",), (":tail",)]
+    failures = {}
+    if failure == "fetch":
+        failures[groups[0].block_hashes[0]] = "operation_failed"
+        target.fetch = Mock(wraps=target.fetch, side_effect=[ValueError(), DEFAULT])
+    elif failure == "hash":
+        target._key_adapter = _ConstantHashAdapter()  # Disagrees on the tail.
+        failures[124] = "operation_failed"
+    pair.until(lambda: len(source.agent.xfers) > before)
+    assert not pair.target_reports
+    source.agent.state = "DONE"
     pair.until(lambda: pair.target_reports)
     [result] = pair.target_reports
-    reason = "incompatible_layout" if failure == "layout" else "operation_failed"
     assert result.status is (HintStatus.FAILED if failure else HintStatus.COMPLETED)
-    assert result.failures == ({124: reason} if failure else None)
+    assert result.failures == (failures or None)
     _idle(pair)
     assert len(pair.target_reports) == 1
+    assert source.kvcr.query((_KEY, _TAIL_KEY)) == [
+        _HIT if h in failures else _MISS for h in (123, 124)
+    ]

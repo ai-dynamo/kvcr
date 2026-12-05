@@ -18,6 +18,7 @@ import pytest
 from _kvcr_test_utils import (
     FakeNixlAgent,
     FakePrimaryPinning,
+    _PrefixAdapter,
     _use_nixl_agent,
     free_port,
 )
@@ -191,6 +192,7 @@ def test_pools_persist_bytes_and_a_held_pool_refuses_claims(tmp_path: Path) -> N
                         pinning.request_pin,
                         pinning.poll_pin_results,
                         pinning.release_pin,
+                        key_adapter=_PrefixAdapter(),
                         framework_control=control,
                     ),
                     KVCRBackendConfigs(),

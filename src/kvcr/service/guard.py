@@ -145,34 +145,31 @@ class _PoolLease:
 
 def _without_g3(
     records: dict[BlockKey, _BlockRecord],
+    g3_records: dict[BlockKey, _G3Residency],
 ) -> dict[BlockKey, _BlockRecord]:
-    """Strip the half a Guard cannot serve, in place.
+    """Detach G3 residency in place, keeping the keys for hash resolution.
 
     In place because the table can hold a tier's worth of blocks and a second
     copy of it is exactly what take_records avoids.
     """
-    for key in [key for key, record in records.items() if record.local_dram is None]:
-        del records[key]
-    for record in records.values():
-        record.g3 = None
+    for key, record in records.items():
+        if record.g3 is not None:
+            g3_records[key] = record.g3
+            record.g3 = None
     return records
 
 
 def _with_g3(
     records: dict[BlockKey, _BlockRecord],
-    g3_records: Mapping[BlockKey, tuple[_G3Residency, int]],
+    g3_records: Mapping[BlockKey, _G3Residency],
 ) -> dict[BlockKey, _BlockRecord]:
     """Put the kept half back, in place, for the primary that will open G3.
 
     A block the Guard evicted keeps its G3 residency and loses its G2 one, which
     is what a returning primary has to be told.
     """
-    for key, (g3, position) in g3_records.items():
-        record = records.get(key)
-        if record is None:
-            records[key] = _BlockRecord(g3=g3, position=position)
-        else:
-            record.g3 = g3
+    for key, g3 in g3_records.items():
+        records[key].g3 = g3
     return records
 
 
@@ -193,7 +190,7 @@ class _RecoveryState:
         self._journal: RecoveryJournal | None = None
         self.mirror: _RecoveryMirror | None = None
         # Recovered half a Guard cannot serve; kept for the next primary, which can.
-        self._g3_records: dict[BlockKey, tuple[_G3Residency, int]] = {}
+        self._g3_records: dict[BlockKey, _G3Residency] = {}
 
     def prepare(self) -> None:
         """Attach everything that depends only on the pool."""
@@ -269,12 +266,8 @@ class _RecoveryState:
         self, records: dict[BlockKey, _BlockRecord]
     ) -> dict[BlockKey, _BlockRecord]:
         """Keep the unserved G3 half and transfer the G2 half in place."""
-        self._g3_records = {
-            key: (record.g3, record.position)
-            for key, record in records.items()
-            if record.g3 is not None
-        }
-        return _without_g3(records)
+        self._g3_records = {}
+        return _without_g3(records, self._g3_records)
 
     def release_snapshot_region(self) -> None:
         self.attachment.release_snapshot_region()
@@ -1018,7 +1011,7 @@ class _Guard:
         the replacement. A new NIXL agent name keeps peers off the dead one's.
         """
         records = self._recovery.prepare_to_serve(records)
-        recovered_blocks = len(records)
+        recovered_blocks = sum(r.local_dram is not None for r in records.values())
 
         core = self._core
         if core is None:
@@ -1026,6 +1019,7 @@ class _Guard:
         agent_name = core.nixl_agent_name
         # Shared, not copied: a later confirmed death must reach a serving core.
         core._remote_fw_dram._dangling_ops.dead_incarnations = self._dead_incarnations
+        core._retained_g3_keys = self._recovery._g3_records.keys()
         core.adopt_recovery_records(records)
         # A previous handover describes slots this Guard is about to move, and it is
         # already in the mirror. Leaving it would map keys to overwritten bytes.

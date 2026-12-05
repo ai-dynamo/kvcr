@@ -4,10 +4,9 @@
 
 from __future__ import annotations
 
-import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import msgspec
@@ -19,7 +18,7 @@ from .hint_types import (
     _KVNoRetainHint,
     _KVPrefetchHint,
 )
-from .parser import _LOGGED_HINT_ISSUES, reject_hint
+from .parser import reject_hint
 from .results import HintResult, HintStatus
 
 if TYPE_CHECKING:
@@ -27,8 +26,6 @@ if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
-
-logger = logging.getLogger(__name__)
 
 
 class _HintHandler(ABC):
@@ -114,14 +111,6 @@ class _NoRetainHintHandler(_HintHandler):
         """Record standalone or piggybacked advice; a rule is just a hash."""
         if hint.no_retain is None:
             return
-        if (
-            hint.no_retain
-            and core._key_adapter is None
-            and "no_retain:key_adapter_unavailable" not in _LOGGED_HINT_ISSUES
-        ):
-            # Deposits are keyed by BlockKey; matching them needs encode_to_router.
-            _LOGGED_HINT_ISSUES.add("no_retain:key_adapter_unavailable")
-            logger.warning("KVCR no_retain is not enforced without a key adapter")
         if hint.no_retain:
             core._no_retain.update(hint.block_hashes)
         else:
@@ -132,6 +121,16 @@ class _NoRetainHintHandler(_HintHandler):
 class _PendingHint:
     receipt: HintResult
     remaining: int
+    # Move keys for which the owner has queued the source handoff.
+    handed_off: set[BlockKey] | None
+
+
+@dataclass
+class _HintFetch:
+    hint: _PendingHint
+    targets: dict[int, BlockKey]
+    results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
+    handle: OpHandle | None = None
 
 
 class _IndependentHintHandler(_HintHandler):
@@ -141,9 +140,7 @@ class _IndependentHintHandler(_HintHandler):
         self._core = core
         self._received: deque[_KeysToFetch] = deque()
         # Layout fetches share one receipt and completion count per hint.
-        self._pending_operations: dict[
-            OpHandle, tuple[_PendingHint, dict[BlockKey, int]]
-        ] = {}
+        self._pending_operations: dict[OpHandle, _HintFetch] = {}
 
     # Source: the hint's recipient.
 
@@ -165,8 +162,6 @@ class _IndependentHintHandler(_HintHandler):
         core = self._core
         if core._local_dram is None:
             reason = "source_has_no_managed_dram"
-        elif core._key_adapter is None:
-            reason = "key_adapter_unavailable"
         elif isinstance(hint, _KVPrefetchHint) and hint.destination_endpoint == getattr(
             core.framework_control, "endpoint", None
         ):
@@ -180,23 +175,31 @@ class _IndependentHintHandler(_HintHandler):
                 )
             )
             return
-        with core._state_lock:
-            groups, failures = core.resolve_hashes(hint.block_hashes)
-            status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
-            if isinstance(hint, _KVInvalidateHint):
-                # A resolved key without a complete READY copy, including one
-                # still filling, fails resolution as source_not_transferable.
-                by_key = {k: h for g in groups.values() for k, h in g.items()}
-                queued = set(core._invalidation_handler.submit(by_key))
-                for key, block_hash in by_key.items():
-                    if key not in queued:
-                        failures[block_hash] = "protected"
+        groups, failures = core.resolve_hashes(hint.block_hashes)
+        status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
+        if isinstance(hint, _KVInvalidateHint):
+            by_hash = {h: k for group in groups.values() for k, h in group.items()}
+            for fetch in self._pending_operations.values():
+                handed_off = fetch.hint.handed_off
+                if handed_off is None:
+                    continue
+                for h in hint.block_hashes & fetch.targets.keys():
+                    key = fetch.targets[h]
+                    # An indexed hash must identify this particular move target.
+                    if core._block_hash_map.get(h, key) != key:
+                        continue
+                    result = fetch.results.get(key)
+                    if key not in handed_off and (result is None or result.success):
+                        failures[h] = "protected"
+                        by_hash.pop(h, None)
+            with core._state_lock:
+                queued = set(core._invalidation_handler.submit(by_hash.values()))
                 core._drain_invalidation()
-                # Removal is queued, not finished; no later report follows.
-                status = HintStatus.COMPLETED if queued else HintStatus.FAILED
-        # Queue before reporting: a failed submission must raise before any
-        # report. One-way: a send failure is logged, not reported.
-        if groups and isinstance(hint, _KVPrefetchHint):
+            for h, key in by_hash.items():
+                if key not in queued:
+                    failures[h] = "protected"
+            status = HintStatus.COMPLETED if queued else HintStatus.FAILED
+        elif groups:
             core._progress.submit(
                 _KeysToFetch(
                     action_id=hint.action_id,
@@ -235,6 +238,11 @@ class _IndependentHintHandler(_HintHandler):
         while self._received:
             self.requested(self._received.popleft())
 
+    def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
+        # Admission can publish evictions before core.fetch returns.
+        fetch.handle = handle
+        self._pending_operations[handle] = fetch
+
     def requested(self, request: _KeysToFetch) -> None:
         """Fetch the requested blocks through the existing copy/move path."""
         core = self._core
@@ -247,8 +255,8 @@ class _IndependentHintHandler(_HintHandler):
             failures=failures,
         )
         source = request.sender_control_endpoint
-        keys = tuple(key for group in request.groups for key in group.keys)
-        hashes = tuple(h for group in request.groups for h in group.block_hashes)
+        groups = request.groups
+        key_count = sum(len(group.keys) for group in groups)
         if core._local_dram is None:
             reason = "destination_has_no_managed_dram"
         elif not source or not request.sender_incarnation:
@@ -260,18 +268,19 @@ class _IndependentHintHandler(_HintHandler):
             # own copies through a self-addressed invalidation.
             reason = "self_source"
         elif (
-            not request.groups
+            not groups
             or any(
                 not group.keys or len(group.keys) != len(group.block_hashes)
-                for group in request.groups
+                for group in groups
             )
-            or len(set(keys)) != len(keys)
-            or len(set(hashes)) != len(hashes)
+            or len({key for g in groups for key in g.keys}) != key_count
+            or len({h for g in groups for h in g.block_hashes if h >= 0}) != key_count
         ):
             reason = "invalid_request"
         else:
             reason = None
         if reason is not None:
+            hashes = (h for group in groups for h in group.block_hashes)
             core._hints_dispatcher.report(
                 msgspec.structs.replace(
                     receipt,
@@ -282,20 +291,26 @@ class _IndependentHintHandler(_HintHandler):
             )
             return
 
-        pending = _PendingHint(receipt, len(request.groups))
-        for group in request.groups:
-            operation = pending, dict(zip(group.keys, group.block_hashes))
+        pending = _PendingHint(receipt, len(groups), set() if request.move else None)
+        # Move protection starts with each layout group's fetch. An inventory
+        # callback that calls submit_hint() can still invalidate a key in a later group.
+        for group in groups:
+            operation = _HintFetch(pending, dict(zip(group.block_hashes, group.keys)))
             if self._layout_sizes(group.key_layout) != group.sizes:
-                self._complete(*operation, {}, reason="incompatible_layout")
+                self._complete(operation, {}, reason="incompatible_layout")
                 continue
             try:
-                handle = core.fetch(
+                core.fetch(
                     group.keys,
                     expected_layout=list(group.key_layout),
                     source_endpoint=source,
+                    source_hashes=dict(zip(group.keys, group.block_hashes)),
                     move=request.move,
+                    hint_fetch=operation,
                 )
             except Exception as error:
+                if operation.handle is not None:
+                    self._pending_operations.pop(operation.handle, None)
                 # Fatal progress failures retain their ordinary API behavior.
                 core._progress.raise_if_failed()
                 # Fail this group without escaping the owner's poll. Layout
@@ -304,11 +319,7 @@ class _IndependentHintHandler(_HintHandler):
                     core._hints_dispatcher.warn_handler_error(
                         receipt.action_type, "admission"
                     )
-                self._complete(*operation, {})
-            else:
-                # Synchronous hits are queued until polling, so registration
-                # after fetch returns is safe.
-                self._pending_operations[handle] = operation
+                self._complete(operation, {})
 
     def _layout_sizes(self, layout: tuple[str, ...]) -> tuple[int, ...] | None:
         """Return piece sizes for a layout this destination can store."""
@@ -327,13 +338,12 @@ class _IndependentHintHandler(_HintHandler):
             if operation is None:
                 framework.append((handle, entries))
                 continue
-            self._complete(*operation, entries)
+            self._complete(operation, entries)
         return framework
 
     def _complete(
         self,
-        pending: _PendingHint,
-        selected: dict[BlockKey, int],
+        fetch: _HintFetch,
         results: dict[BlockKey, OpEntryResult],
         *,
         reason: str = "operation_failed",
@@ -346,12 +356,17 @@ class _IndependentHintHandler(_HintHandler):
         )
         if handles:
             self._core.release(handles)
+        pending = fetch.hint
         receipt = pending.receipt
         failures = receipt.failures
         assert failures is not None
-        for key, block_hash in selected.items():
+        for block_hash, key in fetch.targets.items():
             result = results.get(key)
-            if result is None or not result.success:
+            if (
+                result is None
+                or not result.success
+                or (pending.handed_off is not None and key not in pending.handed_off)
+            ):
                 failures[block_hash] = reason
         pending.remaining -= 1
         if pending.remaining:
