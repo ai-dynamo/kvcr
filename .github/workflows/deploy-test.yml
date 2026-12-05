@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: AKS Deploy Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: Published KVCR CI image digest (sha256:...)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TEST_NAMESPACE: gh-kvcr-deploy-${{ github.run_id }}
+
+jobs:
+  peer-transfer:
+    if: github.ref == 'refs/heads/main'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 40
+    env:
+      AWS_DEFAULT_REGION: us-west-2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Connect to AKS CI
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aks-ci
+      - name: Deploy peer transfer test
+        id: deploy
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+            { echo "::error::Enter a sha256 image digest from the KVCR Docker Build workflow."; exit 1; }
+          [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]] ||
+            { echo "::error::The AWS_ACCOUNT_ID repository secret is missing or invalid."; exit 1; }
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+          image="${registry}/ai-dynamo/kvcr@${IMAGE_DIGEST}"
+          # A rerun can reuse the same namespace name after a failed cleanup.
+          kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=3m
+          kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
+            jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
+            kubectl create -f -
+          echo "namespace_created=true" >> "$GITHUB_OUTPUT"
+          kubectl -n "$TEST_NAMESPACE" create configmap kvcr-test \
+            --from-file=run_vllm_kvcr.py=tests/e2e/run_vllm_kvcr.py
+
+          # Send AKS only a token from the pull-only role.
+          credentials=$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${AWS_ACCOUNT_ID}:role/kvcr-deploy-ecr-pull" \
+            --role-session-name "$TEST_NAMESPACE" --duration-seconds 900 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+          read -r access_key secret_key session_token <<< "$credentials"
+          AWS_ACCESS_KEY_ID="$access_key" AWS_SECRET_ACCESS_KEY="$secret_key" AWS_SESSION_TOKEN="$session_token" \
+            aws ecr get-login-password |
+            jq -Rs --arg registry "$registry" '{auths: {($registry): {auth: ("AWS:" + rtrimstr("\n") | @base64)}}}' |
+            kubectl -n "$TEST_NAMESPACE" create secret generic kvcr-ecr-pull \
+              --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin
+
+          kubectl set image --local -f tests/e2e/kvcr-aks-job.yaml "peer-transfer=$image" -o yaml |
+            kubectl -n "$TEST_NAMESPACE" create -f -
+      - name: Wait for peer transfer test
+        run: |
+          set -euo pipefail
+          for ((attempt = 0; attempt < 180; attempt++)); do
+            state=$(kubectl -n "$TEST_NAMESPACE" get job kvcr-peer-transfer -o json --request-timeout=15s |
+              jq -r '.status.conditions[]? | select(.status == "True") | .type')
+            if [[ "$state" == *Complete* ]]; then
+              exit 0
+            fi
+            if [[ "$state" == *Failed* ]]; then
+              echo "::error::KVCR peer transfer test failed."
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::KVCR peer transfer test timed out."
+          exit 1
+      - name: Show job logs
+        if: always() && steps.deploy.outputs.namespace_created == 'true'
+        run: |
+          kubectl -n "$TEST_NAMESPACE" logs job/kvcr-peer-transfer --request-timeout=30s ||
+            kubectl -n "$TEST_NAMESPACE" describe pods -l job-name=kvcr-peer-transfer --request-timeout=30s
+
+  cleanup:
+    if: always() && github.ref == 'refs/heads/main'
+    needs: peer-transfer
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Connect to AKS CI
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aks-ci
+      - name: Delete test namespace
+        run: kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=3m

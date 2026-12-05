@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kvcr-peer-transfer
+spec:
+  activeDeadlineSeconds: 1740
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: kvcr-ecr-pull
+      # a100a uses MIG. The peer transfer needs two whole GPUs.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: agentpool
+                    operator: In
+                    values: [a100b, a100c]
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      containers:
+        - name: peer-transfer
+          image: registry.invalid/kvcr
+          command: [python3, -u, /kvcr-test/run_vllm_kvcr.py]
+          env:
+            - name: HF_HOME
+              value: /scratch/huggingface
+            - name: VLLM_CACHE_ROOT
+              value: /scratch/vllm
+            - name: XDG_CACHE_HOME
+              value: /scratch/cache
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+            limits:
+              nvidia.com/gpu: "2"
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          volumeMounts:
+            - name: test
+              mountPath: /kvcr-test
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+            - name: scratch
+              mountPath: /scratch
+      volumes:
+        - name: test
+          configMap:
+            name: kvcr-test
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 18Gi
+        - name: scratch
+          emptyDir: {}
