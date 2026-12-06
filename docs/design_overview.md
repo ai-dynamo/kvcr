@@ -364,3 +364,5 @@ kvcr.get_stats() -> TelemetryStats | None
 - current resource counts, including known blocks, in-flight operations, pins, claims, peer connections, and available capacity.
 
 Telemetry is optional and cheap when disabled. Labels use bounded categories rather than block keys, request IDs, or raw endpoints.
+
+Trace annotations are separate from telemetry. [Profiling](profiling.md) describes capturing them with NVTX or exporting them as OTLP metrics, and [Trace export over OTLP](otlp-trace-export.md) explains how the OTLP exporter aggregates them with little overhead.

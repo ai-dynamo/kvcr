@@ -6,6 +6,8 @@ Context is recorded once; transitions carry only local identity and changes.
 Reusable attributes are owned by the emitting thread, with separate storage for
 reentrant emission. NVTX consumes payload values synchronously at each call.
 Neither profiler presence nor telemetry configuration controls payload work.
+With ``KVCR_TRACER_EXPORTER=otlp`` the same annotations are aggregated in process and
+exported as OTLP metrics instead; see ``metric_pipeline``.
 """
 
 import logging
@@ -50,6 +52,12 @@ def _load_backend():
     return nvtx.get_domain("KVCR"), numpy
 
 
+def _load_otlp_backend():
+    numpy = import_module("numpy")
+    metric_pipeline = import_module(".metric_pipeline", __name__)
+    return metric_pipeline.get_pipeline(), numpy
+
+
 def pin_result_blocks(result):
     """Keep diagnostic traversal of a framework-supplied mapping best effort."""
     try:
@@ -66,13 +74,17 @@ def create_tracer():
     if level not in ("low", "medium"):
         _warn_once("level", "Invalid KVCR_NVTX_LEVEL; expected off, low or medium.")
         return None
+    otlp = os.getenv("KVCR_TRACER_EXPORTER") == "otlp"
     try:
-        domain, numpy = _load_backend()
+        domain, numpy = _load_otlp_backend() if otlp else _load_backend()
         return _PinTracer(domain, numpy, level)
-    except Exception:
+    except Exception as error:
         _warn_once(
             "backend",
-            "KVCR NVTX unavailable; install the profiling extra to enable it.",
+            f"KVCR OTLP metrics unavailable ({error}); install the otlp extra "
+            "and check the OTEL_* settings."
+            if otlp
+            else "KVCR NVTX unavailable; install the profiling extra to enable it.",
         )
         return None
 

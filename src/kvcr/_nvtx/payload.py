@@ -120,6 +120,20 @@ class _PayloadEmitter:
         template[list(self._defaults)] = tuple(self._defaults.values())
         template.flags.writeable = False
         self._context_template = template[()]
+        if getattr(domain, "takes_fields", False):
+            # Decided once, so NVTX emission pays nothing for the OTLP exporter.
+            self._emit = self._emit_fields
+
+    def _emit_fields(
+        self, name, trace_id, fields, *, method, category=None, context=False
+    ):
+        """Pass field values to an exporter that aggregates them; no payload.
+
+        Same signature as ``_emit``. The category is NVTX-only, and context
+        marks are dropped, including their requested and selected counts.
+        """
+        if not context:
+            return method(name, trace_id, fields)
 
     def _emit(self, name, trace_id, fields, *, method, category=None, context=False):
         """Mutate bound storage once; isolate concurrent and nested emissions."""
