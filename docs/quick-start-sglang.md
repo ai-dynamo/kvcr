@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`79bc8ce8`](https://github.com/sgl-project/sglang/commit/79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b).
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`1e86ec66`](https://github.com/sgl-project/sglang/commit/1e86ec664b4b6d18d59ef1eea802e054ddd45f7e).
 - `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. This mode builds [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916) at commit [`b671a0a1`](https://github.com/linhu-nv/sglang/commit/b671a0a1e306e9da44313dccf36a458ccd304ded).
 
 > [!IMPORTANT]
@@ -106,7 +106,7 @@ host = os.environ.get('KVCR_ADVERTISE_HOST') or socket.gethostbyname(socket.geth
 assert not ipaddress.ip_address(host).is_loopback, 'Set KVCR_ADVERTISE_HOST to a reachable container address'
 config = {
     'publish_inventory': True, 'startup_timeout_seconds': 300,
-    'operation_timeout_ms': 20000, 'abandon_timeout_ms': 60000,
+    'operation_timeout_ms': 20000, 'abandon_timeout_ms': 60000, 'enable_telemetry': True,
 }
 if os.environ['QS_MODE'] == 'hicache':
     config.update({
@@ -119,7 +119,6 @@ else:
     config.update({
         'kvcr_service_socket_path': None, 'dram_size_gb': 4, 'advertise_host': host,
         'control_port': 24100 + rank * 32, 'nixl_port': 24200 + rank * 32,
-        'enable_telemetry': True,
     })
 print(json.dumps(config))
 PY
@@ -147,7 +146,7 @@ env -u NATS_SERVER CUDA_VISIBLE_DEVICES="$RANK" DYN_SYSTEM_PORT="$((24001 + RANK
   2>&1 | tee "/tmp/worker-$RANK.log"
 ```
 
-`publish_inventory` enables KVCR-owned event publication. Control, NIXL, metrics and event ports must be distinct. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
+`publish_inventory` enables KVCR-owned event publication, and `enable_telemetry` logs KVCR transfer counters as `KVCR telemetry` lines, at most one every 5 seconds per worker. Control, NIXL, metrics and event ports must be distinct. The ownership descriptor requires a reachable non-loopback control address, even in this same-container example. Both terminals derive the container IP automatically; set the same `KVCR_ADVERTISE_HOST` in both if hostname resolution is unsuitable. KV events bind `*` inside that private network namespace.
 
 ## 6. Verify peer reuse
 
@@ -226,15 +225,17 @@ print('Response checks passed; run the checks below before declaring success.')
 PY
 ```
 
-Then confirm that worker 1 restored the prefix from worker 0's KVCR DRAM. Both workers attached their KVCR inventory and started KVCR on ports **24100** and **24132**; worker 1 logged one `HiCache prefetch success` of **1984** tokens, worker 0 none, and worker 1's metrics report **1984** completed HiCache prefetched tokens. The destination recomputes the final page for logits. In the request terminal:
+Then confirm that worker 1 restored the prefix from worker 0's KVCR DRAM. Both workers attached their KVCR inventory and started KVCR on ports **24100** and **24132**; worker 1 logged one `HiCache prefetch success` of **1984** tokens, worker 0 none, and worker 1's metrics report **1984** completed HiCache prefetched tokens. The destination recomputes the final page for logits. Summed over all `KVCR telemetry` lines, worker 1 received **31** blocks (one per 64-token page) from peers, worker 0 wrote the same **31**, and neither has a `failed` entry. In the request terminal:
 
 ```bash
 python3 - <<'PY'
-import re
+import json, re, time
+from collections import Counter
 from pathlib import Path
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.multiprocess import MultiProcessCollector
 
+time.sleep(10)  # Let each worker log the telemetry interval that holds the transfer.
 logs = [re.sub(r'\x1b\[[0-9;]*m', '', Path(f'/tmp/worker-{rank}.log').read_text()) for rank in (0, 1)]
 for rank, log in enumerate(logs):
     assert 'Attached 1 KVCR inventory owners' in log, rank
@@ -249,6 +250,17 @@ total = sum(float(row.rsplit(None, 1)[1]) for row in rows
             if row.split('{', 1)[0] == 'sglang:prefetched_tokens_total')
 assert total == 1984, total
 print('Completed HiCache prefetched tokens:', total)
+telemetry = []
+for log in logs:
+    totals = Counter()
+    for stats in re.findall(r'KVCR telemetry rank=\d+ interval_s=\S+ stats=(\{.*\})', log):
+        totals.update({k: v for k, v in json.loads(stats).items() if k.endswith(('.counter', '.count'))})
+    assert not [k for k in totals if 'failed' in k], totals
+    telemetry.append(totals)
+delivered = telemetry[1]['kvcr_transfer_blocks[remote_deliver].counter']
+written = telemetry[0]['kvcr_transfer_blocks[source_write].counter']
+assert delivered == written == 1984 // 64, (delivered, written)
+print('KVCR blocks delivered to worker 1 / written by worker 0:', delivered, written)
 PY
 ```
 

@@ -50,9 +50,9 @@ python3 -m pip freeze --all | grep -viE '^(sglang|kvcr|ai-dynamo|-e )' | grep -v
   > /opt/sglang-constraints.txt
 case "${QS_MODE}" in
   hicache)
-    # SGLang main at 79bc8ce8.
-    repo=sgl-project/sglang ref=79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b
-    sha=2b43daa7ba7c1c61dc963e0a5dbc7c332771ac0b8ef35574b4f57166dcab7a5d ;;
+    # SGLang main at 1e86ec66.
+    repo=sgl-project/sglang ref=1e86ec664b4b6d18d59ef1eea802e054ddd45f7e
+    sha=cfc23194bcb13de2ad4efc9e051f201ae2572f18e3c26403ac1b191bb114f805 ;;
   linker)
     # sgl-project/sglang#54916 at b671a0a1.
     repo=linhu-nv/sglang ref=b671a0a1e306e9da44313dccf36a458ccd304ded
@@ -112,10 +112,12 @@ if os.environ['QS_MODE'] == 'hicache':
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorage
     from sglang.srt.mem_cache.storage.kvcr.inventory import KVCRInventory
     from sglang.srt.mem_cache.storage.kvcr.kvcr_store import KVCRStore
+    from sglang.srt.mem_cache.storage.kvcr.telemetry import TelemetryLog
 
     assert callable(KVCRStore.batch_get_v1)
     assert callable(HiCacheStorage.get_kv_hint_source)
     assert callable(StateAgentLifecycle.start)
+    assert callable(TelemetryLog.maybe_log)
 else:
     from dynamo.sglang.kv_hints import is_supported_kvcr_linker_topology
     from dynamo.sglang.state_agent import state_agent_descriptors
