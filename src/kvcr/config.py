@@ -99,6 +99,31 @@ class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
+class G4DocaMemosOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """NVMe KV storage through the NIXL DOCA_MEMOS backend."""
+
+    device_name: str
+    prefix: str
+    num_tasks: int | None = None
+    nguid: str = ""
+    backend: str = "DOCA_MEMOS"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        if type(self.device_name) is not str or not self.device_name:
+            raise ValueError("G4 memos device_name must be non-empty")
+        if type(self.backend) is not str or not self.backend:
+            raise ValueError("G4 memos backend must be non-empty")
+        if self.num_tasks is not None and (
+            type(self.num_tasks) is not int or self.num_tasks < 1
+        ):
+            raise ValueError("G4 memos num_tasks must be a positive integer")
+        if type(self.nguid) is not str:
+            raise ValueError("G4 memos nguid must be a string")
+        _validate_g4_backend_options(self.backend_options)
+
+
 def _validate_g4_backend_options(options: Mapping[str, str]) -> None:
     if not isinstance(options, Mapping) or any(
         type(key) is not str or type(value) is not str for key, value in options.items()
@@ -107,7 +132,10 @@ def _validate_g4_backend_options(options: Mapping[str, str]) -> None:
 
 
 class G4Options(msgspec.Struct, frozen=True, kw_only=True):
-    """Shared G4 storage through NIXL. Set either a file root or an object store."""
+    """Shared G4 storage through NIXL.
+
+    Configure a file root or supply one or both of ``obj`` and ``memos``.
+    """
 
     root: Path | None = None
     backend: str = "POSIX"
@@ -115,18 +143,22 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # O_DIRECT for POSIX file opens. Other file backends reject it.
     use_direct_io: bool = False
     obj: G4ObjectOptions | None = None
+    memos: G4DocaMemosOptions | None = None
 
     def __post_init__(self) -> None:
-        if self.obj is not None:
-            if not isinstance(self.obj, G4ObjectOptions):
-                raise TypeError("G4 obj must be G4ObjectOptions")
+        if self.obj is not None and not isinstance(self.obj, G4ObjectOptions):
+            raise TypeError("G4 obj must be G4ObjectOptions")
+        if self.memos is not None and not isinstance(self.memos, G4DocaMemosOptions):
+            raise TypeError("G4 memos must be G4DocaMemosOptions")
+        if self.obj is not None or self.memos is not None:
             if (
                 self.root is not None
                 or self.backend != "POSIX"
                 or self.backend_options
                 or self.use_direct_io is not False
             ):
-                raise ValueError("G4 object storage cannot use file options")
+                storage = "object" if self.obj is not None else "memos"
+                raise ValueError(f"G4 {storage} storage cannot use file options")
             return
         if not isinstance(self.root, Path):
             raise TypeError("G4 file root must be a path")
