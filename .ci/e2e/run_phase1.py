@@ -154,7 +154,9 @@ class Runner:
             "started_at": utc_now(),
             "status": "running",
             "mode": args.mode,
-            "deployment": "aggregated",
+            "deployment": (
+                "disaggregated" if args.topology == "disagg" else "aggregated"
+            ),
             "model": args.model,
             "prompt_tag": self.tag,
             "max_tokens": args.max_tokens,
@@ -166,7 +168,8 @@ class Runner:
             "worker_args": list(args.worker_arg),
             "disable_hybrid_kv_cache_manager": not args.keep_hybrid_kv_cache_manager,
             "enforce_eager": not args.no_enforce_eager,
-            "topology": (
+            "topology": args.topology,
+            "layout": (
                 "two-node"
                 if args.remote_workers
                 else "sidecar"
@@ -217,6 +220,9 @@ class Runner:
         stack.start_frontend(
             self.settings.reference_http_port, name="reference-frontend"
         )
+        if stack.disagg:
+            # The prefill and the decode engine start together below.
+            stack.fetch_model()
         worker = stack.start_worker(0, kvcr=False, tag="-reference")
         decode_ref = (
             stack.start_worker(2, kvcr=False, tag="-reference")
@@ -310,9 +316,9 @@ class Runner:
                 unstable_detail[name] = divergence
             else:
                 self.references[name] = canonical
-        # Filesystem paths the harness itself chose may contain "kvcr" (an HF
-        # cache under /cache/doxu-kvcr/, the evidence tree); they say nothing
-        # about the engine, so blank them before counting mentions.
+        # Filesystem paths the harness itself chose may contain "kvcr" (the HF
+        # cache, the evidence tree); they say nothing about the engine, so
+        # blank them before counting mentions.
         own_names = [
             str(self.output),
             os.environ.get("HF_HOME", ""),
@@ -400,7 +406,6 @@ class Runner:
             for index, wid in stack.worker_ids.items()
         }
         self.result["compatibility_digest"] = self.settings.compatibility_digest
-        self.result["topology"] = self.settings.topology
         self.save()
         return client
 
