@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Open a NIXL file or object client from user G4 config."""
+"""Open a NIXL storage client from user G4 config."""
 
+import hashlib
 import threading
 import traceback
 import uuid
@@ -9,7 +10,7 @@ from typing import Any
 
 from nixl import nixl_agent, nixl_agent_config
 
-from ..config import G4ObjectOptions, G4Options
+from ..config import G4DocaMemosOptions, G4ObjectOptions, G4Options
 from ..runtime.progress import _KVCRProgress
 
 
@@ -30,15 +31,28 @@ class _G4:
         if self._agent is not None:
             return
         obj = self._config.obj
-        backend = obj.backend if obj is not None else self._config.backend
-        params = _object_params(obj) if obj is not None else _file_params(self._config)
+        memos = self._config.memos
+        backends: list[
+            tuple[G4ObjectOptions | G4DocaMemosOptions | None, dict[str, str]]
+        ] = []
+        if obj is not None:
+            backends.append((obj, _object_params(obj)))
+        if memos is not None:
+            backends.append((memos, _memos_params(memos)))
+        if not backends:
+            backends.append((None, _file_params(self._config)))
         agent = None
         try:
             agent = nixl_agent(self._agent_name, nixl_agent_config(backends=[]))
-            if backend not in agent.get_plugin_list():
-                raise RuntimeError(f"NIXL {backend} plugin is not available")
-            agent.create_backend(backend, params)
-            self._probe_backend(agent, backend)
+            plugins = agent.get_plugin_list()
+            for storage, params in backends:
+                backend = (
+                    storage.backend if storage is not None else self._config.backend
+                )
+                if backend not in plugins:
+                    raise RuntimeError(f"NIXL {backend} plugin is not available")
+                agent.create_backend(backend, params)
+                self._probe_backend(agent, backend, storage)
             self._agent = agent
         except BaseException as error:
             # The caller keeps this exception, and its traceback keeps every frame
@@ -51,12 +65,18 @@ class _G4:
             agent = None
             raise
 
-    def _probe_backend(self, agent: Any, backend: str) -> None:
-        obj = self._config.obj
-        if obj is not None:
+    def _probe_backend(
+        self,
+        agent: Any,
+        backend: str,
+        storage: G4ObjectOptions | G4DocaMemosOptions | None,
+    ) -> None:
+        if storage is not None:
             # A missing key returns None. Access and connection errors raise.
             # Query only because NIXL cannot delete an object after a write.
-            key = f"{obj.prefix}/{self._agent_name}_test_{uuid.uuid4().hex}"
+            key = f"{storage.prefix}/{self._agent_name}_test_{uuid.uuid4().hex}"
+            if isinstance(storage, G4DocaMemosOptions):
+                key = hashlib.sha256(key.encode()).digest()[:16].hex()
             result = agent.query_memory([(0, 0, 0, key)], backend, "OBJ")
             if len(result) != 1:
                 raise RuntimeError(f"invalid G4 {backend} probe response")
@@ -131,4 +151,17 @@ def _object_params(options: G4ObjectOptions) -> dict[str, str]:
         params["session_token"] = options.session_token
     if params.keys() & options.backend_options.keys():
         raise ValueError("G4 object backend options repeat configured fields")
+    return {**params, **options.backend_options}
+
+
+def _memos_params(options: G4DocaMemosOptions) -> dict[str, str]:
+    params = {"device_name": options.device_name}
+    if options.num_tasks is not None:
+        params["num_tasks"] = str(options.num_tasks)
+    if options.nguid:
+        params["nguid"] = options.nguid
+    if params.keys() & options.backend_options.keys():
+        raise ValueError("G4 memos backend options repeat configured fields")
+    if options.backend_options.get("convert_key_to_128bit", "false").lower() == "true":
+        raise ValueError("G4 memos requires convert_key_to_128bit to be false")
     return {**params, **options.backend_options}
