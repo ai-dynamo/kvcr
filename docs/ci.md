@@ -29,7 +29,6 @@ python3 .ci/e2e/run_phase1.py --output-dir artifacts/phase1/run --mode guard \
 `.ci/docker/run_phase1.sh --gpus 0,1 --image <ref>` wraps the same run in a
 container with the shared-memory and GPU settings the harness needs;
 `.ci/k8s/phase1-pod.py` and `.ci/dlcluster/` cover Kubernetes and Slurm.
-See `docs/test-plan-phase1.md` for every flag and the hybrid-model geometry.
 
 ## Evidence
 
