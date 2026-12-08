@@ -67,9 +67,7 @@ def test_expired_copy_logs_without_submitting(caplog):
     assert "local_copy_expired_before_submit op=7" in caplog.text
 
 
-def _two_pool_kvcr(
-    agent, pools, source, config=None, capacity_needed_callback=None, *, labeled=False
-):
+def _two_pool_kvcr(agent, pools, source, config=None, *, labeled=False, **bindings):
     config = config or KVCRConfig(
         nixl_agent_name="target", pool_layouts=[("full", 8), ("swa", 8)]
     )
@@ -84,7 +82,6 @@ def _two_pool_kvcr(
                 for (name, _), pool in zip(config.pool_layouts, pools, strict=True)
             ]
         ),
-        capacity_needed_callback=capacity_needed_callback,
         framework_regions=[
             RegionDescriptor(
                 addr=ctypes.addressof(source),
@@ -99,6 +96,7 @@ def _two_pool_kvcr(
                 // config.pool_layouts[1][1],
             ),
         ],
+        **bindings,
     )
 
 
@@ -507,6 +505,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
             pool_layouts=[("full", 16), ("swa", 8)],
         ),
         labeled=labeled,
+        key_adapter=SimpleNamespace(encode_to_router=lambda key: 123),
     )
     layout = ["full", "swa:a", "swa:b"] if labeled else ["full", "swa", "swa"]
     descriptors = [
@@ -562,6 +561,8 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         {"full": 0, "swa:a": 1, "swa:b": 2} if labeled else {"full": 0, "swa": None}
     )
     assert not residency.refs
+    groups, failures = kvcr._core.resolve_hashes((123,))
+    assert groups == {(tuple(layout), (16, 8, 8)): {first: 123}} and not failures
     make_ref = Mock(wraps=local_dram._pools._descriptor)
     monkeypatch.setattr(local_dram._pools, "_descriptor", make_ref)
     agent.state = "PROC"
@@ -702,8 +703,8 @@ def test_group_allocation_evicts_enough_whole_keys(monkeypatch) -> None:
     result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
 
     assert result[grouped].success
-    # The older full-only rows must be scanned once while making room in swa.
-    assert pops.call_count <= len(full) + 2
+    # Making room in swa visits only swa holders, not the older full-only rows.
+    assert pops.call_count <= 3
     assert kvcr.query(full) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * len(full)
     assert kvcr.query((swa0, swa1, grouped)) == [
         (QueryStatus.MISS, None),
@@ -723,6 +724,139 @@ def test_group_allocation_evicts_enough_whole_keys(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "swa_freed", [False, True, "then_retaken", "then_claimed", "then_spilling"]
+)
+def test_group_allocation_follows_pools_a_callback_changes(
+    monkeypatch, swa_freed
+) -> None:
+    """An eviction decision can change which pools are short mid-scan.
+
+    grouped needs a full and a swa slot, and only swa is short at first. The
+    decision on s1 also takes full's last free slot, so the scan must go on to
+    f1. If that decision also frees a swa slot, s1 no longer helps and stays,
+    unless the decision on f1 takes that swa slot back: then the approved s1 is
+    evicted before the newer s2 is considered. If that decision also claimed s1,
+    s1 is no longer evictable, so s2 is evicted instead. If it instead returns
+    full's slot, retakes swa and reports a G3 spill of f1 pending, the approved
+    s1 covers swa and the deposit succeeds without waiting for the spill.
+    """
+    pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(24)]
+    source = ctypes.create_string_buffer(16)
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    kvcr = _two_pool_kvcr(agent, pools, source)
+    dram = kvcr._core._local_dram._pools
+    f1, s1, s2, grouped = (BlockKey(name) for name in (b"f1", b"s1", b"s2", b"grouped"))
+    full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
+    for key, layout in ((f1, [full]), (s1, [swa]), (s2, [swa])):
+        operation = kvcr.deposit({key: layout})
+        _poll_until(kvcr, lambda done: operation in dict(done))
+    spare_swa = dram._free_slots["swa"].popleft()  # Leave swa with no room.
+    decide = kvcr._core._decide_eviction
+    visited, claims, taken_full = [], [], []
+    retaken = ("then_retaken", "then_claimed", "then_spilling")
+
+    def decide_and_shift_room(meta, source, deadline):
+        spilling = False
+        if meta.block_key == s1:
+            taken_full.append(dram._free_slots["full"].popleft())  # full is short too.
+            if swa_freed:
+                dram._free_slots["swa"].append(spare_swa)
+        elif meta.block_key == f1 and swa_freed in retaken:
+            if swa_freed == "then_spilling":
+                dram._free_slots["full"].append(taken_full.pop())  # full has room.
+                spilling = True  # As if f1's G3 spill had started.
+            dram._free_slots["swa"].remove(spare_swa)  # swa is short again.
+            if swa_freed == "then_claimed":
+                fetch = kvcr.fetch([s1], expected_layout=["swa"])
+                done = _poll_until(kvcr, lambda done: fetch in dict(done))
+                claims.append(dict(done)[fetch][s1].release_handle)
+        visited.append(meta.block_key)
+        decision, pending = decide(meta, source, deadline)
+        return decision, pending or spilling
+
+    monkeypatch.setattr(kvcr._core, "_decide_eviction", decide_and_shift_room)
+    operation = kvcr.deposit({grouped: [full, swa]})
+    result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
+
+    assert result[grouped].success
+    claimed = swa_freed == "then_claimed"
+    assert visited == ([s1, f1, s2] if claimed else [s1, f1])
+    evicted = {
+        False: {f1, s1},
+        True: {f1},
+        "then_retaken": {f1, s1},
+        "then_claimed": {f1, s2},
+        "then_spilling": {s1},
+    }[swa_freed]
+    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
+    assert kvcr.query((f1, s1, s2, grouped)) == [
+        miss if key in evicted else hit for key in (f1, s1, s2, grouped)
+    ]
+    kvcr.release(claims)  # A claim on s1 is still valid.
+    swa_held = sum(key not in evicted for key in (s1, s2, grouped))
+    full_held = sum(key not in evicted for key in (f1, grouped))
+    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._capacity_eviction_key is None
+    assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
+
+
+@pytest.mark.parametrize("change", ["replace", "claim"])
+def test_rescoring_skips_a_copy_the_policy_replaced_or_claimed(
+    monkeypatch, change
+) -> None:
+    """eviction_score may call back into KVCR and replace or claim the copy.
+
+    While align_sequence rescores key in full, the policy either evicts it with
+    another full deposit and stores it again in swa, or claims it with a fetch.
+    Either way the stale full score must not be queued.
+    """
+    pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(8)]
+    source = ctypes.create_string_buffer(16)
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    kvcr = _two_pool_kvcr(agent, pools, source)
+    dram = kvcr._core._local_dram._pools
+    full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
+    key, other, later = (BlockKey(name) for name in (b"key", b"other", b"later"))
+
+    def deposit(blocks) -> bool:
+        operation = kvcr.deposit(blocks)
+        result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))
+        return all(entry.success for entry in result[operation].values())
+
+    assert deposit({key: [full]})
+    policy = kvcr._core._policy
+    score, changed = policy.eviction_score, []
+
+    def change_key_once(meta, source, previous_score=None):
+        monkeypatch.setattr(policy, "eviction_score", score)  # Deposits rescore key.
+        if change == "replace":
+            changed.extend((deposit({other: [full]}), deposit({key: [swa]})))
+        else:
+            fetch = kvcr.fetch([key], expected_layout=["full"])
+            done = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
+            changed.append(done[fetch][key].release_handle)
+        return score(meta, source, previous_score)
+
+    monkeypatch.setattr(policy, "eviction_score", change_key_once)
+    kvcr.align_sequence([key])
+
+    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
+    if change == "claim":
+        assert not deposit({other: [full]})  # The claimed key holds full's slot.
+        kvcr.release(changed)
+        assert deposit({other: [full]})  # Released, key is evictable again.
+        assert kvcr.query((key, other)) == [miss, hit]
+        assert dict(+dram._evictable_slots) == {"full": 1}
+        return
+    assert changed == [True, True]  # other took key's full slot; key is in swa.
+    assert deposit({later: [swa]})
+    assert kvcr.query((key, other, later)) == [miss, hit, hit]
+    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 1}
+
+
 def test_eviction_heap_compaction_preserves_active_candidates() -> None:
     queue = _EvictionQueue()
     first, churned, excluded = (
@@ -731,7 +865,8 @@ def test_eviction_heap_compaction_preserves_active_candidates() -> None:
     queue.insert(first, 0)
     queue.insert(churned, 1)
     queue.insert(excluded, 1)
-    assert all(queue._live[item[2]] is item for item in queue._heap)
+    heap = queue._heaps[frozenset()][1]
+    assert all(heap._live[item[2]] is item for item in heap._heap)
 
     protected = frozenset((excluded,))
     with closing(queue.candidates(protected)) as candidates:
@@ -739,14 +874,65 @@ def test_eviction_heap_compaction_preserves_active_candidates() -> None:
         for _ in range(100):
             queue.remove(churned)
             queue.insert(churned, 1)
-        assert len(queue._heap) <= 2 * len(queue)
+        assert len(heap._heap) <= 2 * len(heap)
         assert next(candidates) == churned
         assert not queue.insert(churned, 2)
         assert list(candidates) == []
 
     assert queue.score(churned) == 2
-    assert len(queue._heap) == 3
+    assert len(heap._heap) == 3
     assert list(queue.candidates(frozenset())) == [first, excluded, churned]
+
+
+def test_eviction_queue_merges_pool_heaps_in_score_order() -> None:
+    """Heaps per pool set merge by score, then insertion order, as one heap did."""
+    queue = _EvictionQueue()
+    full, swa = frozenset({"full"}), frozenset({"swa"})
+    for name, score, pools in (
+        (b"s_late", 2.0, swa),  # Inserted first, but scores highest.
+        (b"f_a", 0.0, full),
+        (b"s_a", 0.0, swa),
+        (b"g_a", 0.0, full | swa),
+        (b"f_b", 1.0, full),
+    ):
+        # A fresh set per call, as _make_evictable builds one for every insert.
+        assert queue.insert(BlockKey(name), score, frozenset(list(pools)))
+    # Keys in one heap share its entry rather than each keeping a pool set.
+    assert queue._partition[b"f_a"] is queue._partition[b"f_b"]
+    assert list(queue.candidates(frozenset(), set())) == []
+    assert list(queue.candidates(frozenset())) == [
+        b"f_a",
+        b"s_a",
+        b"g_a",
+        b"f_b",
+        b"s_late",
+    ]
+
+    pools = {"swa"}
+    with closing(queue.candidates(frozenset(), pools)) as candidates:
+        assert next(candidates) == b"s_a"
+        pools.add("full")  # The full heap joins the scan.
+        assert next(candidates) == b"f_a"
+        pools.discard("full")  # It leaves again, so f_b is not visited.
+        assert list(candidates) == [b"g_a", b"s_late"]
+
+
+def test_eviction_queue_keeps_a_key_in_its_pool_heap_until_removed() -> None:
+    queue = _EvictionQueue()
+    key, full, swa = BlockKey(b"key"), frozenset({"full"}), frozenset({"swa"})
+    assert queue.insert(key, 0.0, swa)
+    assert not queue.insert(key, 1.0, swa)  # A rescore is not newly evictable.
+    with pytest.raises(RuntimeError, match="cannot move"):
+        queue.insert(key, 2.0, full)
+
+    with closing(queue.candidates(frozenset())) as candidates:
+        assert next(candidates) == key
+        assert queue.remove(key) and not queue.remove(key)
+        assert queue._heaps == {}  # The emptied heap is dropped mid-scan.
+        assert queue.insert(key, 2.0, full)  # Removed, it may change pools.
+        assert list(candidates) == []  # key was visited already.
+    assert list(queue.candidates(frozenset(), {"full"})) == [key]
+    assert queue.score(key) == 2.0 and list(queue._heaps) == [full]
 
 
 def test_lru_float_score_uses_small_tail_first_bias() -> None:
@@ -1642,11 +1828,9 @@ def test_adopt_recovery_slots_rejects_invalid_or_unsettled_rows(
     """Duplicate, out-of-range, or still-filling recovered rows are refused."""
     local = ctypes.create_string_buffer(64)
     kvcr = _new_local_kvcr(FakeNixlAgent(), local, 4)
-    local_dram = kvcr._core._local_dram
-    assert local_dram is not None
 
     with pytest.raises(ValueError, match="invalid local DRAM recovery slots"):
-        local_dram._pools.adopt_recovery_slots(records)
+        install_recovery_records(kvcr._core, records)
 
 
 def test_recovered_history_bounds_records_and_reports_callback_failure(

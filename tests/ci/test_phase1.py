@@ -309,6 +309,20 @@ def test_guard_and_nonguard_tier_configs(tmp_path, monkeypatch):
     assert transfer["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "kvcr"
 
 
+def test_frontend_starts_with_the_kvcr_router_policy(tmp_path):
+    settings = stack.Settings(model="m", output=tmp_path, mode=stack.GUARD)
+    command = stack.Stack(settings, tmp_path / "g").frontend_command(8000)
+    assert command[command.index("--router-mode") + 1] == "kv"
+    policy = Path(command[command.index("--router-policy-config") + 1])
+    assert policy.read_text() == "worker_selection:\n  aggregated:\n    type: kvcr\n"
+    disagg = stack.Settings(
+        model="m", output=tmp_path, mode=stack.GUARD, topology="disagg"
+    )
+    command = stack.Stack(disagg, tmp_path / "d").frontend_command(8000)
+    policy = Path(command[command.index("--router-policy-config") + 1])
+    assert policy.read_text() == "worker_selection:\n  prefill:\n    type: kvcr\n"
+
+
 def test_kernel_release_parsing(monkeypatch):
     monkeypatch.setattr(stack.platform, "release", lambda: "5.15.0-1055-aws")
     assert stack.kernel_release() == (5, 15) < stack.MIN_GUARD_KERNEL
