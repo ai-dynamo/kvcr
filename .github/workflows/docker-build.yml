@@ -74,7 +74,8 @@ jobs:
       BUILDER_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}
       # Pull-request builds (push events carry no inputs) and manual runs that
       # leave the inputs empty use this pair, so a PR turns red only for its
-      # own change. It is the release pair from release.yml; bump them together.
+      # own change. It is the release pair from release.yml; bump them together
+      # (tests/unit/test_ci_pins.py compares the copies).
       PR_VLLM_IMAGE: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
       PR_DYNAMO_VERSION: 1.8.0.dev20261203
     outputs:
@@ -174,7 +175,7 @@ jobs:
           image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}"
           printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\ndynamo_version=%s\n' \
             "$kvcr_sha" "$base_image" "$image_tag" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
-          printf 'Base image: `%s`\nDynamo wheel: `%s`\n' "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Base image: `%s`\nDynamo wheel requested: `%s`\n' "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       # Built on the shared BuildKit builder and pushed straight to ECR; nothing
       # is loaded into a local docker daemon (the runner is a thin client without
