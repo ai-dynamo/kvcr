@@ -66,7 +66,7 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     release_pin: Callable[[PinHandle], bool] | None = None
     cancel_pin_request: Callable[[PinRequestId], None] | None = None
 
-    # Control, key translation, and inventory reporting.
+    # Control, key translation (required on primaries), and inventory reporting.
     framework_control: FrameworkControl | None = None
     key_adapter: KeyAdapter | None = None
     inventory_sink: InventorySink | None = None
@@ -91,6 +91,10 @@ class KVCR:
         backend_configs: KVCRBackendConfigs,
         guard_config: KVCRGuardConfig | None = None,
     ) -> None:
+        if not callable(getattr(bindings.key_adapter, "encode_to_router", None)):
+            raise ValueError(
+                "KVCR primary requires a callable key_adapter.encode_to_router()"
+            )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None

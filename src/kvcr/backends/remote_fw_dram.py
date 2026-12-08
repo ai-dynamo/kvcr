@@ -332,6 +332,7 @@ class _RemoteFWDram:
             request_id=request_id if current_hint is not None else None,
             move=evict_on_finish,
             g2_only=named_source is not None,
+            handed_off=named_source.handed_off if named_source is not None else None,
             unserved=unserved,
             key_layout=(
                 kvcr._block_record_map[keys[0]].local_dram.key_layout
@@ -583,6 +584,9 @@ class _RemoteFWDram:
                         kvcr._complete_local_dram_fill(
                             failures.keys(), success=False, failures=failures
                         )
+                if op.move:
+                    index = kvcr._local_dram._pools._source_state.index
+                    accepted_keys = [k for k in accepted_keys if index.get(k)]
             else:
                 accepted_keys = completed_keys
                 kvcr._complete(cast(OpHandle, op.op_id[1]), op.key_results())
@@ -595,6 +599,8 @@ class _RemoteFWDram:
                         source_control_endpoint=op.remote_ctrl_ep,
                     )
                 )
+                if op.handed_off is not None:
+                    op.handed_off.update(accepted_keys)
         finally:
             if trace is not None:
                 trace.tracer.pop(pushed)

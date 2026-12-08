@@ -4,7 +4,7 @@
 
 Topology (one node, two GPUs, aggregated, TP=1):
 
-    frontend (dynamo.frontend --router-mode kv)
+    frontend (dynamo.frontend --router-mode kv, kvcr router policy)
     worker[0]  GPU 0  DP=1  KVCR tier -> kvcr_service[0] (Guard 0)
     worker[1]  GPU 1  DP=1  KVCR tier -> kvcr_service[1] (Guard 0)
 
@@ -51,6 +51,8 @@ MODES = (GUARD, NON_GUARD)
 MIN_GUARD_KERNEL = (6, 5)
 GUARD_PROMOTED = "KVCR_EVENT guard_promoted"
 STATE_AGENT_READY = "KV state-agent host started"
+# Dynamo 1.8 sends KVCR fetch hints only under its kvcr router policy.
+ROUTER_POLICY = "worker_selection:\n  aggregated:\n    type: kvcr\n"
 CACHE_OWNER_DOMAIN = (
     "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303"
 )
@@ -770,16 +772,23 @@ class Stack:
         )
         return child
 
-    def start_frontend(self, port: int, name: str = "frontend") -> Managed:
-        command = [
+    def frontend_command(self, port: int) -> list[str]:
+        policy = self.evidence / "router-policy.yaml"
+        policy.write_text(ROUTER_POLICY)
+        return [
             sys.executable,
             "-m",
             "dynamo.frontend",
             "--router-mode",
             "kv",
+            "--router-policy-config",
+            str(policy),
             "--http-port",
             str(port),
         ]
+
+    def start_frontend(self, port: int, name: str = "frontend") -> Managed:
+        command = self.frontend_command(port)
         env = self.base_env()
         env.update(self.settings.frontend_env)
         self.frontend = self._spawn(name, command, env)
