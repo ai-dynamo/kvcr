@@ -249,7 +249,7 @@ kvcr.discard_hint(request_id) # request is over or its hints should be discarded
 
 ### Inventory and block identity
 
-The router maintains an eventually-consistent global prefix inventory for cache-aware request routing. The router is the routing-key authority and supplies the request's content-derived `BlockKey` values. A `BlockKey` identifies one cacheable KV unit, while a `BlockKeyList` is an ordered exact request path rather than an implicit prefix expansion. The framework normally passes these keys unchanged to the KVCR; an integration with distinct local hashes translates them at its boundary. The key space may be namespaced by model version, quantization, KV layout, tenant, or hash algorithm, and the KVCR treats each full key as opaque.
+The router maintains an eventually-consistent global prefix inventory for cache-aware request routing. The router is the routing-key authority and supplies the hash of a request's content-derived `BlockKey` values. A `BlockKey` identifies one cacheable KV unit, while a `BlockKeyList` is an ordered exact request path rather than an implicit prefix expansion. The framework normally passes these keys unchanged to the KVCR; an integration with distinct local hashes translates them at its boundary. The key space may be namespaced by model version, quantization, KV layout, tenant, or hash algorithm, and the KVCR treats each full key as opaque.
 
 Framework-owned memory is reported through the framework's existing router event path. If needed, `tier_enter`/`tier_exit` reporting or `inventory_snapshot()` can be added to the KVCR API later.
 
@@ -263,7 +263,7 @@ The router may choose not to send a hint based on its internal cost model. The r
 
 #### Request-scoped hints
 
-KVCR-to-KVCR movement is destination-initiated for request-scoped hints. A request-scoped `kv.fetch` gives the destination the source node, KVCR control endpoint, and advertised block hashes. It provides advice for copying and does not request source removal. When the hint has no source control endpoint, the destination uses its local storage information or checks object storage when enabled. The router does not need object-store inventory for locality decisions, but may track object presence to issue source hints.
+KVCR-to-KVCR movement is destination-initiated for request-scoped hints. A request-scoped `kv.fetch` gives the destination the source node, KVCR control endpoint, and advertised hashes. It provides advice for copying and does not request source removal. When the hint has no source control endpoint, the destination uses its local storage information or checks object storage when enabled. The router does not need object-store inventory for locality decisions, but may track object presence to issue source hints.
 
 `submit_hint` may establish the peer connection, but does not start data movement or remote pinning yet. The framework initiates copying through `fetch()` or `deliver()` with the same request ID; the configured key adapter matches its full `BlockKey` values against the hint hashes.
 
@@ -275,11 +275,12 @@ Each hint in an envelope is parsed and handled independently. `discard_hint` nor
 
 #### Independent hints
 
-`kv.prefetch` copies cached KV blocks; `kv.move` also requests removal of the source copy. Hints are sent to the source with `destination_control_endpoint` and `block_hashes`. They run independently of their carrier request's keys and lifetime, work without a request ID, and can share an envelope with request advice.
+`kv.prefetch` copies cached KV blocks; `kv.move` also requests removal of the source copy. Hints are sent to the source with `destination_control_endpoint` and `block_hashes` as advertised by the router. They run independently of their carrier request's keys and lifetime, work without a request ID, and can share an envelope with request advice.
 
 During submission, the source resolves hashes into full keys and sends one control message asking the destination to fetch them. The destination reuses cached copies and allocates KVCR-owned DRAM space for missing data, then asks the source to write into those locations through the existing transfer path. Both peers must have KVCR-owned DRAM pools configured and use compatible cache layouts.
 
-The integration maintains the source's hash-to-key map and handles collisions. Missing or ambiguous hashes fail individually while valid hashes proceed.
+KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when a DRAM fill completes. When resolving `block_hashes` for `kv.prefetch` or `kv.move`, KVCR looks up each hash independently. If no local `BlockKey` matches, KVCR reports `not_found` for that hash. If two or more distinct `BlockKey` values map to the same hash, KVCR reports `ambiguous_hash` and skips that hash.
+
 
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
