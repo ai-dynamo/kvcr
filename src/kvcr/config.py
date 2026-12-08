@@ -152,6 +152,32 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # max_inflight_writes and by a quarter of the pool, so most of a small pool
     # stays resident.
     spill_ahead_blocks: int = 16
+    # Presence checks run on their own agent. One call checks this many keys.
+    max_query_keys: int = 64
+    # Blocks read by one NIXL transfer. A larger load is split into transfers.
+    max_read_batch: int = 64
+    max_inflight_reads: int = 4
+    # Independent read lanes (own NIXL agent and worker thread each). A load job
+    # runs to completion on one lane. Each lane keeps up to max_inflight_reads
+    # transfers in flight.
+    read_workers: int = 1
+    max_cached_keys: int = 4096
+    max_persisted_keys: int = 65536
+    max_pending_queries: int = 16
+    max_pending_query_keys: int = 65536
+    max_pending_fills: int = 16
+    max_pending_read_bytes: int = 64 * 1024**3
+    # Read into framework CPU memory directly instead of staging through G2.
+    direct_delivery: bool = True
+    # Requires files/objects to remain immutable and retained by their owner.
+    trust_own_writes: bool = False
+    poll_interval_seconds: float = 0.001
+    # Consecutive failed checks that open the breaker; 0 disables it. A check
+    # that hangs past the operation timeout opens it at once.
+    breaker_failures: int = 3
+    # First wait before a probe check; each failed probe doubles it up to the max.
+    breaker_min_backoff_seconds: float = 1.0
+    breaker_max_backoff_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         _prefix(self.prefix)
@@ -160,10 +186,46 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
             "max_inflight_writes",
             "write_workers",
             "spill_ahead_blocks",
+            "max_query_keys",
+            "max_read_batch",
+            "max_inflight_reads",
+            "read_workers",
+            "max_cached_keys",
+            "max_persisted_keys",
+            "max_pending_queries",
+            "max_pending_query_keys",
+            "max_pending_fills",
+            "max_pending_read_bytes",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"G4 {name} must be a positive integer")
+        for name in ("direct_delivery", "trust_own_writes"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"G4 {name} must be a boolean")
+        interval = self.poll_interval_seconds
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not 0 < interval < float("inf")
+        ):
+            raise ValueError("G4 poll_interval_seconds must be positive and finite")
+        failures = self.breaker_failures
+        if type(failures) is not int or failures < 0:
+            raise ValueError("G4 breaker_failures must be a non-negative integer")
+        for name in ("breaker_min_backoff_seconds", "breaker_max_backoff_seconds"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value < float("inf")
+            ):
+                raise ValueError(f"G4 {name} must be positive and finite")
+        if self.breaker_min_backoff_seconds > self.breaker_max_backoff_seconds:
+            raise ValueError(
+                "G4 breaker_min_backoff_seconds must not exceed "
+                "breaker_max_backoff_seconds"
+            )
         if self.write_workers > self.max_inflight_writes:
             raise ValueError("G4 write_workers must not exceed max_inflight_writes")
         if self.obj is not None and not isinstance(self.obj, G4ObjectOptions):

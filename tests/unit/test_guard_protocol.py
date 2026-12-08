@@ -697,3 +697,48 @@ def test_g4_write_options_round_trip_and_need_one_pool(tmp_path) -> None:
         _TierConfig(_POOL_LAYOUTS, None, g4=wire)
     with pytest.raises(ValueError, match="write_workers"):
         _G4Config(root=str(tmp_path), write_workers=9, max_inflight_writes=4)
+
+
+def test_g4_read_and_breaker_options_round_trip(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        prefix="tenant-a",
+        max_query_keys=7,
+        max_read_batch=2,
+        max_inflight_reads=1,
+        read_workers=3,
+        max_cached_keys=8,
+        max_persisted_keys=9,
+        max_pending_queries=2,
+        max_pending_query_keys=10,
+        max_pending_fills=3,
+        max_pending_read_bytes=4096,
+        direct_delivery=False,
+        trust_own_writes=True,
+        poll_interval_seconds=0.25,
+        breaker_failures=0,
+        breaker_min_backoff_seconds=0.5,
+        breaker_max_backoff_seconds=4.0,
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    assert restored.root == tmp_path.expanduser().resolve()
+    # Every other option must survive: a field added to G4Options but not to
+    # _G4Config would silently fall back to its default after a handover.
+    for field in options.__struct_fields__:
+        if field != "root":
+            assert getattr(restored, field) == getattr(options, field), field
+
+    with pytest.raises(ValueError, match="max_pending_fills"):
+        _G4Config(root=str(tmp_path), max_pending_fills=0)
+    with pytest.raises(ValueError, match="breaker"):
+        _G4Config(
+            root=str(tmp_path),
+            breaker_min_backoff_seconds=9.0,
+            breaker_max_backoff_seconds=1.0,
+        )

@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import os
+import socket
 import threading
 import time
 import uuid
@@ -18,19 +19,23 @@ from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
     FakePrimaryPinning,
+    FakeTelemetryStats,
     _buffer_region,
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
+    _PrefixAdapter,
 )
 from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
+from kvcr import KVCR, KVCRBindings
 from kvcr.backends import unmanaged_storage
 from kvcr.backends.unmanaged_storage import _G4, _Write
 from kvcr.config import (
     G4DocaMemosOptions,
     G4ObjectOptions,
     G4Options,
+    KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
 )
@@ -43,7 +48,9 @@ from kvcr.types import (
     BlockKey,
     BlockMeta,
     CacheTier,
+    InventoryEvent,
     KVCRStartupError,
+    MemoryRef,
     PlacementAction,
     QueryStatus,
     RegionDescriptor,
@@ -96,7 +103,8 @@ def _install_agent(monkeypatch, *, plugins, deregister_result=None, existing=())
         agent = _Agent(name, config, plugins=plugins)
         agent.deregister_result = deregister_result
         agent.existing.update(str(path) for path in existing)
-        holder["agent"] = agent
+        # The first agent opens the storage. Read and check agents follow it.
+        holder.setdefault("agent", agent)
         return agent
 
     monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
@@ -346,7 +354,12 @@ def test_kvcr_memos_startup_queries_without_writing(monkeypatch, fail) -> None:
         assert kvcr._core._g4._agent is None
 
     key = hashlib.sha256(f"kvcr/target-g4_test_{nonce.hex}".encode()).hexdigest()[:32]
-    query.assert_called_once_with([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
+    if fail:
+        query.assert_called_once_with([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
+    else:
+        # The storage agent, one read lane and the check agent each probe it.
+        assert query.call_args_list[0] == call([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
+        assert query.call_count == 3
     agent = holder["agent"]
     assert agent.created == (
         "DOCA_MEMOS",
@@ -787,7 +800,7 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
             FakePrimaryPinning(),
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
-            g4=G4Options(root=tmp_path, write_workers=2),
+            g4=G4Options(root=tmp_path, write_workers=2, trust_own_writes=True),
             inventory_sink=inventory.append,
         )
     ) as kvcr:
@@ -802,11 +815,20 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
             if event.tier is CacheTier.G4
             for key in event.keys
         } == set(keys)
-        assert len(registrations) == 2
+        assert {name for name, _, _ in registrations} == {
+            "target-g4",
+            "target-g4-write1",
+            "target-g4-read0",
+        }
         assert all(
             descs == [(ctypes.addressof(framework), 32, 0, "")]
             for _, descs, _ in registrations
         )
+        assert kvcr.query(keys) == [(QueryStatus.FETCHABLE, CacheTier.G4)] * 2
+        ctypes.memset(ctypes.addressof(framework), 0, 32)
+        handle = kvcr.deliver({key: [_mem_descriptor(i)] for i, key in enumerate(keys)})
+        assert all(entry.success for entry in _complete(kvcr, handle).values())
+        assert framework.raw == b"A" * 16 + b"B" * 16
     assert all(
         any(reg is released for released in releases) for _, _, reg in registrations
     )
@@ -1026,6 +1048,183 @@ def test_g4_spills_batches_through_native_posix(tmp_path, monkeypatch, workers, 
             ]
 
 
+_POOLS = (("full", 16), ("swa", 8))
+
+
+def _pools_runner(root: Path, buffers: dict, *, events=None, **options):
+    """A real KVCR with a one-slot G2 pool and a framework region per pool.
+
+    Returns the runner, its agent name and the G2 buffers, which must outlive it.
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    name = f"g4-pools-{uuid.uuid4().hex[:8]}"
+    g2 = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
+    runner = KVCR(
+        KVCRConfig(
+            name,
+            list(_POOLS),
+            nixl_listen_port=port,
+            operation_timeout_ms=30000,
+            abandon_timeout_ms=60000,
+            enable_telemetry=True,
+        ),
+        KVCRBindings(
+            inventory_sink=events.append if events is not None else None,
+            key_adapter=_PrefixAdapter(),
+            stats_factory=FakeTelemetryStats,
+        ),
+        KVCRBackendConfigs(
+            framework_regions=[
+                RegionDescriptor(
+                    addr=ctypes.addressof(buffers[label]),
+                    size=size,
+                    count=len(buffers[label]) // size,
+                    label=label,
+                )
+                for label, size in _POOLS
+            ],
+            local_dram=LocalDramOptions(
+                [(label, ctypes.addressof(g2[label]), size) for label, size in _POOLS]
+            ),
+            g4=G4Options(root=root, prefix="kvcr", **options),
+        ),
+    )
+    return runner, name, g2
+
+
+def _wait(runner, handle):
+    result = dict(_poll_until(runner, lambda done: handle in dict(done), timeout=30))[
+        handle
+    ]
+    assert all(item.success for item in result.values())
+    return result
+
+
+def test_g4_pools_of_different_sizes_share_each_agent(tmp_path, monkeypatch):
+    agents = []
+
+    class RecordingAgent(nixl_agent):
+        def __init__(self, name, *args, **kwargs):
+            agents.append(name)
+            super().__init__(name, *args, **kwargs)
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    buffers = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
+    runner, name, _g2 = _pools_runner(tmp_path, buffers)
+    with closing(runner):
+        g4 = runner._core._g4
+        assert [list(lane.readers) for lane in g4._read_lanes] == [[16, 8]]
+        assert list(g4._query_readers) == [16, 8]
+    # Another pool adds readers, not storage connections.
+    assert sorted(agents) == sorted(
+        [f"{name}-g4", f"{name}-g4-read0", f"{name}-g4-check"]
+    )
+
+
+def test_g4_round_trips_a_block_of_every_pool(tmp_path):
+    keys = {label: BlockKey(label.encode()) for label, _ in _POOLS}
+    payloads = {
+        label: hashlib.shake_256(keys[label]).digest(size) for label, size in _POOLS
+    }
+    source_buffers = {
+        label: ctypes.create_string_buffer(payloads[label] + b"\xa5" * size, 2 * size)
+        for label, size in _POOLS
+    }
+    events: list = []
+    source, source_name, _source_g2 = _pools_runner(
+        tmp_path, source_buffers, events=events
+    )
+    try:
+        for label, _size in _POOLS:
+            for index, block in enumerate(
+                (keys[label], BlockKey(b"filler-" + label.encode()))
+            ):
+                ref = MemoryRef(
+                    end_point_name=source_name, label=label, element_index=index
+                )
+                _wait(source, source.deposit({block: [ref]}))
+        # Each pool's one G2 slot spilled its first block, named by its own size.
+        for label, size in _POOLS:
+            assert InventoryEvent((keys[label],), CacheTier.G4, False) in events
+            written = _block_id(keys[label], size).file_path(tmp_path).read_bytes()
+            assert written == payloads[label]
+    finally:
+        source.close()
+
+    outputs = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
+    target, target_name, _target_g2 = _pools_runner(tmp_path, outputs)
+    try:
+        # The target has never seen these keys, so it finds each under its size.
+        wanted = tuple(keys.values())
+        target.query(wanted)
+        _poll_until(
+            target,
+            lambda _: (
+                target.query(wanted) == [(QueryStatus.FETCHABLE, CacheTier.G4)] * 2
+            ),
+            timeout=30,
+        )
+        fetched = {
+            label: _wait(target, target.fetch((keys[label],), expected_layout=[label]))
+            for label, _size in _POOLS
+        }
+        assert target.query(wanted) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
+        _wait(
+            target,
+            target.deliver(
+                {
+                    keys[label]: [
+                        MemoryRef(
+                            end_point_name=target_name, label=label, element_index=0
+                        )
+                    ]
+                    for label, _size in _POOLS
+                }
+            ),
+        )
+        for label, _size in _POOLS:
+            assert outputs[label].raw == payloads[label]
+            target.release((fetched[label][keys[label]].release_handle,))
+    finally:
+        target.close()
+
+
+def test_g4_delivery_stages_each_pool_through_its_own_fetch(tmp_path):
+    keys = {label: BlockKey(label.encode()) for label, _ in _POOLS}
+    payloads = {label: bytes([65 + i]) * size for i, (label, size) in enumerate(_POOLS)}
+    for label, _size in _POOLS:
+        _put_file(tmp_path, keys[label], payloads[label])
+    outputs = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
+    runner, name, g2 = _pools_runner(tmp_path, outputs, direct_delivery=False)
+    with closing(runner):
+        # One call names blocks of both pools. G4 stages them through G2 with a
+        # fetch per pool, and the call completes once both have been copied.
+        _wait(
+            runner,
+            runner.deliver(
+                {
+                    keys[label]: [
+                        MemoryRef(end_point_name=name, label=label, element_index=0)
+                    ]
+                    for label, _size in _POOLS
+                }
+            ),
+        )
+        for label, _size in _POOLS:
+            assert g2[label].raw == payloads[label]
+            assert outputs[label].raw == payloads[label]
+        # The byte counter adds each block's own size, not one pool's size.
+        served = sum(
+            record[2]
+            for record in runner._core._stats.records
+            if record[:2] == ("counter", kvcr_core.TRANSFER_BYTES_METRIC)
+            and record[3] == ("g4_deliver",)
+        )
+        assert served == sum(size for _label, size in _POOLS)
+
+
 def test_g4_spills_blocks_of_pools_with_different_sizes(tmp_path):
     pools = (("a", 16), ("b", 8))
     primary = FakeNixlAgent()
@@ -1106,9 +1305,24 @@ def test_g4_single_pool_writes_from_registered_g2(tmp_path, monkeypatch):
             handle = kvcr.deposit({key: [_mem_descriptor(index)]})
             assert _complete(kvcr, handle)[key].success
         assert sources == [(address, 16, 0)] * 2
-        assert [(name, descs) for name, descs, _ in registrations] == [
+        assert [
+            (name, descs) for name, descs, _ in registrations if "-read" not in name
+        ] == [
             ("target-g4", [(address, 16, 0, "")]),
             ("target-g4-write1", [(address, 16, 0, "")]),
+        ]
+        # Each read lane registers the pool and the framework region once.
+        assert [
+            (name, descs) for name, descs, _ in registrations if "-read" in name
+        ] == [
+            (
+                "target-g4-read0",
+                [(address, 16, 0, "")],
+            ),
+            (
+                "target-g4-read0",
+                [(ctypes.addressof(framework), 48, 0, "")],
+            ),
         ]
         for key, payload in zip(keys[:2], (b"A", b"B"), strict=True):
             assert _block_id(key, 16).file_path(tmp_path).read_bytes() == payload * 16
@@ -1297,6 +1511,415 @@ def test_g4_holds_g2_slot_while_native_write_cannot_release(
         assert any(event.tier is CacheTier.G4 for event in inventory) is success
 
 
+# Reads and presence checks.
+
+_SIZE = 16
+
+
+def _put_file(root: Path, key: BlockKey, payload: bytes, prefix="kvcr") -> Path:
+    path = _block_id(key, len(payload), prefix).file_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return path
+
+
+def _reader_runner(root: Path, destination, *, local=None, **options):
+    pool = None
+    if local is not None:
+        pool = LocalDramOptions([("", ctypes.addressof(local), len(local))])
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    return _new_kvcr(
+        primary,
+        FakePrimaryPinning(),
+        FakeBytesControl(),
+        config=KVCRConfig(nixl_agent_name="target", pool_layouts=[("", _SIZE)]),
+        framework_regions=[_buffer_region(destination, _SIZE)],
+        local_dram=pool,
+        g4=G4Options(root=root, **options),
+    )
+
+
+def _check_until(kvcr, key, expected):
+    _poll_until(kvcr, lambda _: kvcr.query((key,)) == [expected])
+
+
+def test_query_answers_retry_until_the_storage_check_finishes(tmp_path) -> None:
+    present, absent = BlockKey(b"present"), BlockKey(b"absent")
+    _put_file(tmp_path, present, b"p" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        assert kvcr.query((present, absent)) == [
+            (QueryStatus.FETCHING, CacheTier.G4),
+            (QueryStatus.FETCHING, CacheTier.G4),
+        ]
+        _poll_until(
+            kvcr,
+            lambda _: (
+                kvcr.query((present, absent))
+                == [(QueryStatus.FETCHABLE, CacheTier.G4), (QueryStatus.MISS, None)]
+            ),
+        )
+
+
+def test_query_reports_a_short_file_as_a_miss(tmp_path) -> None:
+    key = BlockKey(b"short")
+    _put_file(tmp_path, key, b"s" * 4)
+    # The path names the full block size, so a shorter file is incomplete.
+    path = _block_id(key, _SIZE).file_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"s" * 4)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        kvcr.query((key,))
+        _check_until(kvcr, key, (QueryStatus.MISS, None))
+        assert kvcr._core._g4._available[key][0] is False
+
+
+def test_g4_ignores_keys_it_cannot_name(tmp_path) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        g4 = kvcr._core._g4
+        assert g4.accepts(BlockKey(b"ok"))
+        assert not g4.accepts(BlockKey(b""))
+        assert not g4.accepts(BlockKey(b"k" * 257))
+        assert kvcr.query((BlockKey(b""),)) == [(QueryStatus.MISS, None)]
+
+
+def test_file_delivery_reads_straight_into_framework_memory(tmp_path) -> None:
+    key = BlockKey(b"framework-delivery")
+    _put_file(tmp_path, key, b"direct-payload!!")
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        assert kvcr._core._local_dram is None
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        assert _complete(kvcr, handle)[key].success
+        assert destination.raw == b"direct-payload!!"
+        assert key in kvcr._core._g4._persisted
+        # A missing block fails only that entry.
+        gone = BlockKey(b"gone")
+        handle = kvcr.deliver({gone: [_mem_descriptor(0)]})
+        assert not _complete(kvcr, handle)[gone].success
+    assert kvcr._core._g4.is_quiescent()
+
+
+def test_failed_read_answers_miss_until_the_ttl_ends(tmp_path, monkeypatch) -> None:
+    key = BlockKey(b"vanishing")
+    path = _put_file(tmp_path, key, b"v" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        kvcr.query((key,))
+        _check_until(kvcr, key, (QueryStatus.FETCHABLE, CacheTier.G4))
+        path.unlink()
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        assert not _complete(kvcr, handle)[key].success
+        # Inside the TTL the framework recomputes instead of retrying storage.
+        assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
+        assert key not in kvcr._core._g4._persisted
+
+
+def test_trusted_own_writes_skip_the_presence_check(tmp_path) -> None:
+    key = BlockKey(b"mine")
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, trust_own_writes=True)) as kvcr:
+        g4 = kvcr._core._g4
+        assert kvcr.query((key,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+        _check_until(kvcr, key, (QueryStatus.MISS, None))
+        g4._remember_written(key, _SIZE)
+        g4._available.clear()
+        assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
+        assert not g4._querying
+
+
+def test_spilled_block_is_fetched_by_a_new_process(tmp_path) -> None:
+    key, filler = BlockKey(b"spill"), BlockKey(b"filler")
+    payload = hashlib.shake_256(key).digest(_SIZE)
+    framework = ctypes.create_string_buffer(payload + b"\xa5" * _SIZE, 2 * _SIZE)
+    source_pool = ctypes.create_string_buffer(_SIZE)
+    target_pool = ctypes.create_string_buffer(_SIZE)
+    output = ctypes.create_string_buffer(_SIZE)
+    events = []
+
+    def complete(runner, handle):
+        result = dict(
+            _poll_until(runner, lambda done: handle in dict(done), timeout=30)
+        )[handle]
+        assert all(item.success for item in result.values())
+        return result
+
+    def new_runner(pool, region, count):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        name = f"g4-roundtrip-{uuid.uuid4().hex[:8]}"
+        runner = KVCR(
+            KVCRConfig(
+                name,
+                [("", _SIZE)],
+                nixl_listen_port=port,
+                operation_timeout_ms=30000,
+                abandon_timeout_ms=60000,
+            ),
+            KVCRBindings(inventory_sink=events.append, key_adapter=_PrefixAdapter()),
+            KVCRBackendConfigs(
+                framework_regions=[
+                    RegionDescriptor(
+                        addr=ctypes.addressof(region), size=_SIZE, count=count
+                    )
+                ],
+                local_dram=LocalDramOptions([("", ctypes.addressof(pool), _SIZE)]),
+                g4=G4Options(root=tmp_path, prefix="kvcr"),
+            ),
+        )
+        return runner, name
+
+    source, source_name = new_runner(source_pool, framework, 2)
+    try:
+        for index, block in enumerate((key, filler)):
+            complete(
+                source,
+                source.deposit(
+                    {
+                        block: [
+                            MemoryRef(end_point_name=source_name, element_index=index)
+                        ]
+                    }
+                ),
+            )
+        # The only G2 slot spilled the first block.
+        assert InventoryEvent((key,), CacheTier.G4, False) in events
+    finally:
+        source.close()
+
+    target, target_name = new_runner(target_pool, output, 1)
+    try:
+        target.query((key,))
+        _check_until(target, key, (QueryStatus.FETCHABLE, CacheTier.G4))
+        fetched = complete(target, target.fetch((key,)))
+        assert target.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        complete(
+            target,
+            target.deliver(
+                {key: [MemoryRef(end_point_name=target_name, element_index=0)]}
+            ),
+        )
+        assert output.raw == payload
+        target.release((fetched[key].release_handle,))
+    finally:
+        target.close()
+
+
+def test_managed_delivery_stages_through_g2_when_direct_is_off(tmp_path) -> None:
+    key = BlockKey(b"staged")
+    _put_file(tmp_path, key, b"staged-payload!!")
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, local=pool, direct_delivery=False)
+    ) as kvcr:
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        assert _complete(kvcr, handle)[key].success
+        # The G4 read filled the G2 slot. The copy to the framework buffer is a
+        # primary-agent transfer, which this test fakes.
+        assert pool.raw == b"staged-payload!!"
+
+
+def test_read_capacity_refuses_before_any_io(tmp_path) -> None:
+    key = BlockKey(b"too-big")
+    _put_file(tmp_path, key, b"t" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, max_pending_read_bytes=_SIZE - 1)
+    ) as kvcr:
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        assert not _complete(kvcr, handle)[key].success
+        assert destination.raw == b"\0" * _SIZE
+
+
+def test_read_workers_create_one_agent_per_lane(tmp_path, monkeypatch) -> None:
+    names = []
+
+    class NamedAgent(nixl_agent):
+        def __init__(self, name, *args, **kwargs):
+            names.append(name)
+            super().__init__(name, *args, **kwargs)
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", NamedAgent)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, read_workers=2)):
+        pass
+    assert {
+        "target-g4",
+        "target-g4-read0",
+        "target-g4-read1",
+        "target-g4-check",
+    } <= set(names)
+
+
+def test_close_releases_every_read_registration(tmp_path, monkeypatch) -> None:
+    live = []
+
+    class TrackingAgent(nixl_agent):
+        def register_memory(self, descs, kind, **kwargs):
+            registered = super().register_memory(descs, kind, **kwargs)
+            live.append(registered)
+            return registered
+
+        def deregister_memory(self, registration, **kwargs):
+            result = super().deregister_memory(registration, **kwargs)
+            live[:] = [item for item in live if item is not registration]
+            return result
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", TrackingAgent)
+    key = BlockKey(b"tracked")
+    _put_file(tmp_path, key, b"t" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    kvcr = _reader_runner(tmp_path, destination)
+    handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+    assert _complete(kvcr, handle)[key].success
+    kvcr.close()
+    assert live == []
+    assert kvcr._core._g4.is_quiescent()
+
+
+def test_locators_name_blocks_as_the_writer_does(tmp_path) -> None:
+    key = BlockKey(b"block-hash")
+    block = _block_id(key, 16)
+    assert unmanaged_storage._FileLocator(tmp_path, 16, "kvcr").location(key) == str(
+        block.file_path(tmp_path)
+    )
+    assert unmanaged_storage._ObjectLocator("kvcr", 16).location(key) == (
+        block.object_key()
+    )
+    assert (
+        unmanaged_storage._MemosLocator("kvcr", 16).location(key)
+        == (hashlib.sha256(block.object_key().encode()).hexdigest()[:32])
+    )
+
+
+def test_query_splits_storage_errors_away_from_missing_objects() -> None:
+    # Named as the writer names them, fan-out included.
+    present = {_block_id(BlockKey(bytes([i])), 16).object_key() for i in range(3)}
+
+    class ObjectAgent:
+        name = "fake"
+
+        def __init__(self):
+            self.calls = []
+
+        def query_memory(self, descs, backend, mem_type):
+            self.calls.append(len(descs))
+            if len(descs) > 1:
+                raise nixlBackendError("batch failed")
+            return [{"size": "16"} if descs[0][3] in present else None]
+
+    agent = ObjectAgent()
+    reader = unmanaged_storage._G4Reader(
+        agent,
+        "OBJ",
+        unmanaged_storage._ObjectLocator("kvcr", 16),
+        max_query_keys=4,
+        max_read_batch=4,
+        max_inflight_reads=1,
+        operation_timeout_seconds=5,
+        use_direct_io=False,
+        poll_interval_seconds=0.001,
+    )
+    keys = [BlockKey(bytes([i])) for i in range(4)]
+    found = reader.query(keys)
+    assert [item.status for item in found] == [
+        unmanaged_storage.G4Availability.AVAILABLE
+    ] * 3 + [unmanaged_storage.G4Availability.MISSING]
+    assert agent.calls == [4, 2, 1, 1, 2, 1, 1]
+
+
+def test_breaker_opens_probes_and_recovers() -> None:
+    breaker = unmanaged_storage._CheckBreaker(3, 1.0, 4.0)
+    assert breaker.state(0.0) == "closed"
+    assert breaker.record(False, 0.0) is None
+    assert breaker.record(True, 0.0) is None  # A success resets the count.
+    assert [breaker.record(False, 1.0) for _ in range(3)] == [
+        None,
+        None,
+        "breaker_opened",
+    ]
+    assert breaker.state(1.5) == "open"
+    # An older check finishing badly while open changes nothing.
+    assert breaker.record(False, 1.5) is None
+    assert breaker.state(2.0) == "probe"
+    breaker.begin_probe()
+    assert breaker.state(100.0) == "open"  # One probe at a time.
+    assert breaker.record(False, 2.0, probe=True) == "breaker_reopened"
+    assert breaker.state(3.9) == "open"  # The wait doubled to 2 s.
+    assert breaker.state(4.0) == "probe"
+    breaker.begin_probe()
+    assert breaker.record(True, 4.0, probe=True) == "breaker_closed"
+    assert breaker.state(4.0) == "closed"
+
+
+def test_breaker_with_zero_failures_never_opens() -> None:
+    breaker = unmanaged_storage._CheckBreaker(0, 1.0, 4.0)
+    assert [breaker.record(False, 0.0) for _ in range(10)] == [None] * 10
+    assert breaker.state(0.0) == "closed"
+
+
+def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(
+            tmp_path,
+            destination,
+            breaker_failures=1,
+            breaker_min_backoff_seconds=60,
+            breaker_max_backoff_seconds=60,
+        )
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        # A root that stops being a directory makes every check fail.
+        tmp_path.rmdir()
+        key = BlockKey(b"unreachable")
+        kvcr.query((key,))
+        _poll_until(kvcr, lambda _: g4._breaker.state(time.monotonic()) == "open")
+        assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        assert not _complete(kvcr, handle)[key].success
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("max_query_keys", 0),
+        ("max_read_batch", 0),
+        ("max_inflight_reads", 0),
+        ("read_workers", 0),
+        ("max_cached_keys", 0),
+        ("max_persisted_keys", 0),
+        ("max_pending_queries", 0),
+        ("max_pending_query_keys", 0),
+        ("max_pending_fills", 0),
+        ("max_pending_read_bytes", 0),
+        ("direct_delivery", 1),
+        ("trust_own_writes", "yes"),
+        ("poll_interval_seconds", 0),
+        ("poll_interval_seconds", float("inf")),
+        ("breaker_failures", -1),
+        ("breaker_min_backoff_seconds", 0),
+    ],
+)
+def test_g4_read_options_reject_invalid_values(tmp_path, name, value) -> None:
+    with pytest.raises(ValueError, match=name):
+        G4Options(root=tmp_path, **{name: value})
+
+
+def test_g4_breaker_backoff_must_not_invert(tmp_path) -> None:
+    with pytest.raises(ValueError, match="must not exceed"):
+        G4Options(
+            root=tmp_path,
+            breaker_min_backoff_seconds=5,
+            breaker_max_backoff_seconds=1,
+        )
+
+
 @pytest.mark.parametrize("policy", [G4FIFOPolicy, G4LRUPolicy])
 def test_g4_policy_keeps_g4_and_moves_local_dram(policy) -> None:
     decide = policy().decide_eviction
@@ -1318,19 +1941,6 @@ def test_g4_policy_keeps_g4_and_moves_local_dram(policy) -> None:
     assert CacheTier.G4 in policy.required_tiers
 
 
-def _one_block_kvcr(tmp_path: Path, slot, framework):
-    primary = FakeNixlAgent()
-    primary.state = "DONE"
-    return _new_kvcr(
-        primary,
-        FakePrimaryPinning(),
-        FakeBytesControl(),
-        framework_regions=[_buffer_region(framework, 16)],
-        local_dram=LocalDramOptions([("", ctypes.addressof(slot), len(slot))]),
-        g4=G4Options(root=tmp_path),
-    )
-
-
 @pytest.mark.parametrize(
     "was_mount,now_mount,accepted",
     [(True, True, True), (True, False, False), (False, True, False)],
@@ -1344,7 +1954,7 @@ def test_g4_root_check_accepts_a_remount_but_not_a_dropped_mount(
     )
     framework = ctypes.create_string_buffer(b"A" * 16, 16)
     slot = ctypes.create_string_buffer(16)
-    with closing(_one_block_kvcr(tmp_path, slot, framework)) as kvcr:
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
         g4 = kvcr._core._g4
         assert g4._file_root_was_mount is was_mount
         identity = g4._file_identity
@@ -1366,7 +1976,7 @@ def test_g4_root_check_accepts_a_remount_but_not_a_dropped_mount(
 def test_g4_keeps_the_local_copy_when_no_spill_can_start(tmp_path) -> None:
     framework = ctypes.create_string_buffer(b"A" * 16, 16)
     slot = ctypes.create_string_buffer(16)
-    with closing(_one_block_kvcr(tmp_path, slot, framework)) as kvcr:
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
         key = BlockKey(b"a")
         assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
         core = kvcr._core
@@ -1459,3 +2069,262 @@ def test_full_pool_starts_a_bounded_window_of_spills(
         assert _complete(kvcr, handle)[keys[8]].success
         # The waiter must not stay blocked on slots the landed spills freed.
         assert not pools._capacity_evictions
+
+
+def test_g4_does_not_rewrite_a_block_storage_already_holds(tmp_path) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    slot = ctypes.create_string_buffer(16)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        key = BlockKey(b"a")
+        assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
+        core = kvcr._core
+        g4 = core._g4
+        meta = core._block_meta(key, core._block_record_map[key], 16)
+
+        # A block read back from G4 into G2 is evicted again later. The spill
+        # already happened, so the second eviction must not repeat it.
+        g4._remember_persisted(key, 16)
+        assert g4.resolve_eviction(meta) == (PlacementAction.DROP, None)
+        assert not g4._queued
+        assert key not in g4._pending
+
+
+def _g4_event_count(kvcr, reason: str) -> int:
+    """Sum one flushed G4 event counter.
+
+    poll_main flushes G4's counters before the backends that raise them run, so
+    an event raised this cycle only reaches the sink on the next one.
+    """
+    for _ in range(20):
+        total = sum(
+            record[2]
+            for record in kvcr._core._stats.records
+            if record[:2] == ("counter", "kvcr_g4_events") and record[3] == (reason,)
+        )
+        if total:
+            return total
+        list(kvcr.poll_completed())
+    return 0
+
+
+def _g4_durations(kvcr, scope: str) -> list[tuple[float, str]]:
+    """Flushed G4 duration observations for one scope, newest poll included."""
+    for _ in range(20):
+        found = [
+            (record[2], record[3][1])
+            for record in kvcr._core._stats.records
+            if record[:2] == ("histogram", "kvcr_duration_seconds")
+            and record[3][0] == scope
+        ]
+        if found:
+            return found
+        list(kvcr.poll_completed())
+    return []
+
+
+def test_g4_counts_a_write_that_expired_before_reaching_storage(tmp_path) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    slot = ctypes.create_string_buffer(16)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        source = _MemDescriptor("DRAM", ctypes.addressof(slot), 16, 0)
+        stale = _Write(BlockKey(b"late"), source, time.monotonic() - 1, None)
+        assert g4._write_batch(g4._lanes[0].agent, (stale,)) == set()
+        assert g4._events["write_queue_expired"] == 1
+        assert not _block_id(BlockKey(b"late"), 16).file_path(tmp_path).exists()
+
+
+def test_g4_counts_a_spill_it_refused_to_stage(tmp_path, monkeypatch) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    slot = ctypes.create_string_buffer(16)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(
+            unmanaged_storage,
+            "_make_block_dir",
+            Mock(side_effect=OSError("no room for a directory")),
+        )
+        source = _MemDescriptor("DRAM", ctypes.addressof(slot), 16, 0)
+        item = _Write(BlockKey(b"a"), source, time.monotonic() + 60, None)
+        # Refused here, so no transfer is posted and nothing is published.
+        assert g4._write_batch(g4._lanes[0].agent, (item,)) == set()
+        assert g4._events["write_rejected"] == 1
+        assert g4._events["write_queue_expired"] == 0
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_g4_counts_a_failed_spill_and_reports_write_depth(tmp_path, succeeds) -> None:
+    released = threading.Event()
+
+    def finish(handle):
+        if not released.is_set():
+            return "PROC"
+        if not succeeds:
+            return "ERR"
+        for name, payload in handle:
+            Path(name.partition(":")[2]).write_bytes(payload)
+        return "DONE"
+
+    def create(name, config):
+        return _WriteAgent(
+            name, on_write=lambda handle: None, finish=finish, plugin="POSIX"
+        )
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        with closing(
+            _new_kvcr(
+                primary,
+                FakePrimaryPinning(),
+                FakeBytesControl(),
+                config=KVCRConfig(
+                    nixl_agent_name="target",
+                    pool_layouts=[("", 16)],
+                    enable_telemetry=True,
+                ),
+                framework_regions=[_buffer_region(framework, 16)],
+                local_dram=LocalDramOptions(
+                    [("", ctypes.addressof(local), len(local))]
+                ),
+                g4=G4Options(root=tmp_path),
+            )
+        ) as kvcr:
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+            g4 = kvcr._core._g4
+            handle = kvcr.deposit({second: [_mem_descriptor(1)]})
+
+            # The spill is posted and waiting on the backend.
+            _poll_until(kvcr, lambda _: bool(g4._pending))
+            state = g4.telemetry_state()
+            assert state["g4_pending_stores"] == 1
+            assert state["g4_queued_writes"] + state["g4_inflight_writes"] == 1
+
+            released.set()
+            assert _complete(kvcr, handle)[second].success
+            # A spill that ends without publishing is counted, and either way
+            # the write depth drains back to zero. poll_main flushes the event
+            # into the stats sink, so read the count from there.
+            assert _g4_event_count(kvcr, "write_failed") == (0 if succeeds else 1)
+            assert _block_id(first, 16).file_path(tmp_path).exists() is succeeds
+            state = g4.telemetry_state()
+            assert state["g4_pending_stores"] == 0
+            assert state["g4_queued_writes"] == 0
+            assert state["g4_inflight_writes"] == 0
+
+
+def test_g4_counts_a_deposit_that_expired_waiting_for_a_g2_slot(tmp_path) -> None:
+    held = threading.Event()
+    original = unmanaged_storage._G4._write_batch
+
+    def blocking(self, agent, batch):
+        assert held.wait(5)
+        return original(self, agent, batch)
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage._G4, "_write_batch", blocking)
+        with closing(
+            _new_kvcr(
+                primary,
+                FakePrimaryPinning(),
+                FakeBytesControl(),
+                config=KVCRConfig(
+                    nixl_agent_name="target",
+                    pool_layouts=[("", 16)],
+                    enable_telemetry=True,
+                    operation_timeout_ms=50,
+                ),
+                framework_regions=[_buffer_region(framework, 16)],
+                local_dram=LocalDramOptions(
+                    [("", ctypes.addressof(local), len(local))]
+                ),
+                g4=G4Options(root=tmp_path),
+            )
+        ) as kvcr:
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+
+            # The only slot is pinned by a spill that cannot land, so the
+            # deposit queued behind it runs out its deadline and is dropped.
+            handle = kvcr.deposit({second: [_mem_descriptor(1)]})
+            try:
+                assert not _complete(kvcr, handle)[second].success
+                assert kvcr._core._g4._events["deposit_capacity_expired"] == 1
+                # The next poll flushes it to the telemetry sink.
+                list(kvcr.poll_completed())
+                assert _g4_event_count(kvcr, "deposit_capacity_expired") == 1
+            finally:
+                held.set()
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_g4_times_the_wait_for_a_lane_apart_from_the_write(tmp_path, succeeds) -> None:
+    released = threading.Event()
+
+    def finish(handle):
+        if not released.is_set():
+            return "PROC"
+        if not succeeds:
+            return "ERR"
+        for name, payload in handle:
+            Path(name.partition(":")[2]).write_bytes(payload)
+        return "DONE"
+
+    def create(name, config):
+        return _WriteAgent(
+            name, on_write=lambda handle: None, finish=finish, plugin="POSIX"
+        )
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        with closing(
+            _new_kvcr(
+                primary,
+                FakePrimaryPinning(),
+                FakeBytesControl(),
+                config=KVCRConfig(
+                    nixl_agent_name="target",
+                    pool_layouts=[("", 16)],
+                    enable_telemetry=True,
+                ),
+                framework_regions=[_buffer_region(framework, 16)],
+                local_dram=LocalDramOptions(
+                    [("", ctypes.addressof(local), len(local))]
+                ),
+                g4=G4Options(root=tmp_path),
+            )
+        ) as kvcr:
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+            handle = kvcr.deposit({second: [_mem_descriptor(1)]})
+            released.set()
+            assert _complete(kvcr, handle)[second].success
+
+            # The wait for a free lane is recorded when the spill is dispatched,
+            # so it lands whether or not the write itself succeeds.
+            [(queued, queued_result)] = _g4_durations(kvcr, "g4_spill_queue")
+            assert queued >= 0
+            assert queued_result == "started"
+
+            # The write is timed on its own and carries its outcome.
+            [(elapsed, result)] = _g4_durations(kvcr, "g4_write")
+            assert elapsed >= 0
+            assert result == ("success" if succeeds else "failed")

@@ -20,6 +20,7 @@ from .config import (
 )
 from .runtime.core import (  # noqa: F401 - public re-exports
     DURATION_METRIC,
+    G4_EVENTS_METRIC,
     STATE_METRIC,
     TRANSFER_BLOCKS_METRIC,
     TRANSFER_BYTES_METRIC,
