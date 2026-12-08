@@ -15,9 +15,12 @@ Services for DNS.
             worker 0, harness with --remote-worker 1=http://<run>-b:9800)
 
 Shared inside a pod: /run/kvcr (sockets, service logs) and /dev/shm/kvcr (pool
-files, memory-backed). Tests, evidence and the HF cache live on the RWX PVC.
+files, memory-backed). The RWX PVC is mounted at /cache; --work-dir names the
+directory on it that holds the tests (<work-dir>/tests, a checkout of this
+repository) and receives the evidence (<work-dir>/evidence/<run>).
 
-  .ci/k8s/phase1-pod.py --image ghcr.io/luckyq/kvcr-phase1:<sha> --tests-sha <sha> \
+  .ci/k8s/phase1-pod.py --image <registry>/kvcr-ci:<sha> --tests-sha <sha> \
+      --namespace <namespace> --work-dir /cache/<directory> \
       [--two-node] [--cases ...] [--model Qwen/Qwen3-0.6B] [--harness-arg ...]
       > objects.json
 """
@@ -34,12 +37,19 @@ p.add_argument("--image", required=True)
 p.add_argument(
     "--tests-sha",
     required=True,
-    help="tests tarball already extracted to PVC:/doxu-kvcr/tests",
+    help="commit of the checkout already extracted to <work-dir>/tests",
 )
 p.add_argument("--name", default=None)
-p.add_argument("--namespace", default="doxu-dynamo")
+p.add_argument("--namespace", required=True)
 p.add_argument("--pvc", default="shared-model-cache")
-p.add_argument("--pull-secret", default="ghcr-luckyq")
+p.add_argument(
+    "--work-dir",
+    required=True,
+    help="directory under /cache (the PVC mount) with tests/ and evidence/",
+)
+p.add_argument(
+    "--pull-secret", default=None, help="image pull secret, if one is needed"
+)
 p.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-04")
 p.add_argument("--model", default="Qwen/Qwen3-0.6B")
 p.add_argument("--timeout", type=int, default=3600)
@@ -49,8 +59,8 @@ p.add_argument("--harness-arg", action="append", default=[])
 p.add_argument("--two-node", action="store_true")
 p.add_argument(
     "--hf-home",
-    default="/cache/doxu-kvcr/hf",
-    help="HF_HOME inside the containers (shared hub: /cache)",
+    default=None,
+    help="HF_HOME inside the containers (default: <work-dir>/hf)",
 )
 p.add_argument(
     "--topology",
@@ -81,10 +91,14 @@ p.add_argument(
     action="append",
     default=[],
     metavar="KEY=VALUE",
-    help="environment for every container, e.g. PYTHONPATH=/cache/doxu-kvcr/fix51/src "
+    help="environment for every container, e.g. PYTHONPATH=<work-dir>/kvcr/src "
     "to test a patched KVCR without rebuilding the image; repeatable",
 )
 args = p.parse_args()
+work = args.work_dir.rstrip("/")
+if not work.startswith("/cache/"):
+    p.error(f"--work-dir must be a directory under /cache, got {args.work_dir!r}")
+hf_home = args.hf_home or f"{work}/hf"
 overlay_cmd = ""
 for item in args.overlay:
     src, sep, dst = item.partition(":")
@@ -101,12 +115,11 @@ for item in args.extra_env:
 run_id = args.name or f"kvcr-phase1-{time.strftime('%m%d-%H%M')}"
 ns = args.namespace
 digest = f"{run_id}-{args.tests_sha}"
-tests = "/cache/doxu-kvcr/tests/.ci/e2e"
-evidence = f"/cache/doxu-kvcr/evidence/{run_id}"
+tests = f"{work}/tests/.ci/e2e"
+evidence = f"{work}/evidence/{run_id}"
 stack_dir = f"{evidence}/run/stack"  # Stack.evidence: where a remote sidecar must log
 labels = {
     "app": "kvcr-phase1",
-    "owner": "doxu",
     "run": run_id,
     "tests-sha": args.tests_sha,
 }
@@ -252,7 +265,7 @@ def gpu_main(
         "workingDir": "/tmp",
         "securityContext": {"runAsUser": 0},
         "env": [
-            {"name": "HF_HOME", "value": args.hf_home},
+            {"name": "HF_HOME", "value": hf_home},
             {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
             *extra_env,
         ],
@@ -268,7 +281,11 @@ def gpu_main(
 def pod(name: str, role: str, init: list, main: dict, anti_affinity: bool) -> dict:
     spec = {
         "restartPolicy": "Never",
-        "imagePullSecrets": [{"name": args.pull_secret}],
+        **(
+            {"imagePullSecrets": [{"name": args.pull_secret}]}
+            if args.pull_secret
+            else {}
+        ),
         "terminationGracePeriodSeconds": 30,
         **({"nodeSelector": node_selector} if node_selector else {}),
         "initContainers": init,

@@ -5,14 +5,14 @@
 # Run KVCR test plan v7 Phase 1 (TC-01..TC-04) in the built integration image
 # on exactly two explicitly selected GPUs.
 #
-#   bash .ci/docker/run_phase1.sh --gpus 0,1 [--image <ref>] [--output-dir DIR]
+#   bash .ci/docker/run_phase1.sh --gpus 0,1 --image <ref> [--output-dir DIR]
 #        [--mode guard|nonguard] [--cases TC-01,TC-02] [--timeout SEC]
 #        [--cpus N] [--cpuset-cpus LIST] [--memory SIZE] [--hf-cache DIR]
 #
-# Without --image the wrapper uses artifacts/build/image-identity.json from
-# build_image.sh. Guard mode needs a host kernel of 6.5 or newer; the harness
-# reports BLOCKED otherwise. The container gets 16 GiB /dev/shm because each
-# worker owns a 2 GiB Guard pool plus vLLM's host tier.
+# --image is an image built from Dockerfile.ci. Guard mode needs a host kernel
+# of 6.5 or newer; the harness reports BLOCKED otherwise. The container gets
+# 16 GiB /dev/shm because each worker owns a 2 GiB Guard pool plus vLLM's host
+# tier.
 set -euo pipefail
 
 exec python3 - "$@" <<'PY'
@@ -29,8 +29,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(prog="run_phase1.sh")
 parser.add_argument("--gpus", required=True,
                     help="one or two GPU indices or UUIDs, comma separated (one = both workers share it)")
-parser.add_argument("--image", help="image reference; default from artifacts/build")
-parser.add_argument("--build-output", type=Path, default=Path("artifacts/build"))
+parser.add_argument("--image", required=True, help="image built from Dockerfile.ci")
 parser.add_argument("--output-dir", type=Path)
 parser.add_argument("--mode", choices=("guard", "nonguard"), default="guard")
 parser.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-04")
@@ -61,11 +60,7 @@ if not 60 <= args.timeout <= 7200:
 repo = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True,
                            capture_output=True, text=True).stdout.strip())
 tests = repo / ".ci" / "e2e"
-if args.image:
-    image = args.image
-else:
-    identity = json.loads((args.build_output / "image-identity.json").read_text())
-    image = identity.get("local_image_id") or identity["image_uri"]
+image = args.image
 run_id = uuid.uuid4().hex[:12]
 output = (args.output_dir or Path("artifacts/phase1") / run_id).resolve()
 if output.exists() and any(output.iterdir()):
