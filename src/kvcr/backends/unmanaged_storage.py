@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Open a NIXL file client from user G4 config."""
+"""Open a NIXL file or object client from user G4 config."""
 
 import threading
 import traceback
+import uuid
 from typing import Any
 
 from nixl import nixl_agent, nixl_agent_config
 
-from ..config import G4Options
+from ..config import G4ObjectOptions, G4Options
 from ..runtime.progress import _KVCRProgress
 
 
@@ -21,20 +22,22 @@ class _G4:
         self._agent: Any | None = None
 
     def initialize_progress(self, progress: _KVCRProgress) -> None:
-        # The probe create blocks in NIXL. Running it here puts it on the progress
+        # The storage probe blocks in NIXL. Running it here puts it on the progress
         # thread, inside the caller's startup_timeout_seconds wait.
         self._open_client()
 
     def _open_client(self) -> None:
         if self._agent is not None:
             return
-        backend = self._config.backend
+        obj = self._config.obj
+        backend = obj.backend if obj is not None else self._config.backend
+        params = _object_params(obj) if obj is not None else _file_params(self._config)
         agent = None
         try:
             agent = nixl_agent(self._agent_name, nixl_agent_config(backends=[]))
             if backend not in agent.get_plugin_list():
                 raise RuntimeError(f"NIXL {backend} plugin is not available")
-            agent.create_backend(backend, _file_params(self._config))
+            agent.create_backend(backend, params)
             self._probe_backend(agent, backend)
             self._agent = agent
         except BaseException as error:
@@ -49,12 +52,24 @@ class _G4:
             raise
 
     def _probe_backend(self, agent: Any, backend: str) -> None:
+        obj = self._config.obj
+        if obj is not None:
+            # A missing key returns None. Access and connection errors raise.
+            # Query only because NIXL cannot delete an object after a write.
+            key = f"{obj.prefix}/{self._agent_name}_test_{uuid.uuid4().hex}"
+            result = agent.query_memory([(0, 0, 0, key)], backend, "OBJ")
+            if len(result) != 1:
+                raise RuntimeError(f"invalid G4 {backend} probe response")
+            return
+
         # rw,create: is NIXL path mode for open(O_CREAT), which also opens an
         # existing file. direct adds O_DIRECT. Deregister only closes the fd, so
         # the probe file is removed. NIXL cannot create exclusively, so a NIXL
         # query first refuses a pre-existing path, which is never opened or
         # removed.
-        probe = self._config.root / f"{self._agent_name}_{threading.get_ident()}_test"
+        root = self._config.root
+        assert root is not None
+        probe = root / f"{self._agent_name}_{threading.get_ident()}_test"
         if agent.query_memory([(0, 0, 0, str(probe))], backend, "FILE")[0] is not None:
             raise RuntimeError(
                 f"G4 probe file {probe} already exists; refusing to reuse or "
@@ -100,3 +115,20 @@ def _file_params(options: G4Options) -> dict[str, str]:
     ):
         params["use_aio"] = "true"
     return params
+
+
+def _object_params(options: G4ObjectOptions) -> dict[str, str]:
+    params = {
+        "bucket": options.bucket,
+        "endpoint_override": options.endpoint,
+        "access_key": options.access_key,
+        "secret_key": options.secret_key,
+        "accelerated": "true" if options.accelerated else "false",
+    }
+    if options.region:
+        params["region"] = options.region
+    if options.session_token:
+        params["session_token"] = options.session_token
+    if params.keys() & options.backend_options.keys():
+        raise ValueError("G4 object backend options repeat configured fields")
+    return {**params, **options.backend_options}
