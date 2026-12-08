@@ -57,6 +57,12 @@ CACHE_OWNER_DOMAIN = (
     "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303"
 )
 RECOVERY_DISABLED = "KVCR pool recovery disabled"
+# The call an engine makes for its model at startup, run on its own.
+MODEL_FETCH = (
+    "import asyncio, sys; "
+    "from dynamo.common.model_fetch import fetch_model; "
+    "asyncio.run(fetch_model(sys.argv[1]))"
+)
 
 
 def kernel_release() -> tuple[int, int]:
@@ -637,19 +643,12 @@ class Stack:
             return nixl
         kvcr_cfg = self.transfer_config(index)
         extra: dict[str, Any] = {"connectors": [kvcr_cfg, nixl]}
-        # Dynamo (ea23e51) reads the KVCR tier list, the state-agent settings
-        # and the self-describing-events flag from the TOP-LEVEL
-        # kv_connector_extra_config to advertise router-hint capability and
-        # attach the KV state agent; nested inside MultiConnector they are
-        # invisible, so no hints reach a prefill worker. Mirror them at the top
-        # level (vLLM's MultiConnector ignores keys other than "connectors").
-        for key in (
-            "secondary_tiers",
-            "dynamo_state_agent",
-            "self_describing_kv_events",
-        ):
-            if key in kvcr_cfg["kv_connector_extra_config"]:
-                extra[key] = kvcr_cfg["kv_connector_extra_config"][key]
+        # Dynamo reads dynamo_state_agent only from the top-level extra config;
+        # nested in MultiConnector the state agent never attaches to a prefill
+        # worker. vLLM's MultiConnector ignores keys other than "connectors".
+        state_agent = kvcr_cfg["kv_connector_extra_config"].get("dynamo_state_agent")
+        if state_agent is not None:
+            extra["dynamo_state_agent"] = state_agent
         return {
             "kv_connector": "MultiConnector",
             "kv_role": "kv_both",
@@ -855,6 +854,29 @@ class Stack:
             except OSError:
                 time.sleep(0.5)
         raise ValidationError(f"kvcr_service {index} socket did not become ready")
+
+    def fetch_model(self) -> None:
+        """Fill the model cache before two engines start at the same time.
+
+        Two engines that fetch one model into an empty cache fail on its blob
+        lock: hf-hub gives up after about 5 s.
+        """
+        log = self.evidence / "model-fetch.log"
+        command = [sys.executable, "-c", MODEL_FETCH, self.settings.model]
+        try:
+            with log.open("w") as output:
+                status = subprocess.run(
+                    command,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    timeout=self.settings.readiness_timeout,
+                ).returncode
+        except subprocess.TimeoutExpired as error:
+            raise ValidationError(f"model fetch timed out; see {log.name}") from error
+        if status != 0:
+            raise ValidationError(
+                f"model fetch exited with status {status}; see {log.name}"
+            )
 
     def start_worker(self, index: int, *, kvcr: bool = True, tag: str = "") -> Managed:
         env = self.base_env()

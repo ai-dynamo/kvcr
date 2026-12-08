@@ -125,8 +125,9 @@ jobs:
     # --gpu-memory-utilization 0.35, the decode worker has GPU 1. Functional
     # verdicts only (Guard takeover, hinted delivery). kvcr-service sidecars run as
     # background processes of this step, as the harness requires for disagg.
-    # Runs after phase1: both jobs share the runner host's Hugging Face cache,
-    # and two engines fetching the same model at once fail on its blob lock.
+    # Runs after phase1. Every GPU job starts with an empty Hugging Face cache,
+    # and two engines fetching the same model at once fail on its blob lock, so
+    # the harness fetches the model once before its two reference engines.
     needs: [peer-transfer, phase1]
     runs-on: prod-kvcr-tester-amd-gpu-2-v1
     environment: gpu-e2e
