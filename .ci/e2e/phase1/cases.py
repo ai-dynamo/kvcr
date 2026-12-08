@@ -48,6 +48,12 @@ from .telemetry import (
 PROMOTED = re.compile(
     r"KVCR_EVENT guard_promoted guard=(\d+) pool=(\S+) recovered_blocks=(\d+)"
 )
+# The source side of a peer transfer, as the KVCR service logs it at DEBUG
+# level. A promoted Guard has no worker log, so this line is its byte count.
+SOURCE_SENT = re.compile(
+    r"KVCR_EVENT source_transfer_completed .*?\bblocks=(\d+) bytes=(\d+) "
+    r"result=(\w+)"
+)
 
 
 @dataclass(frozen=True)
@@ -299,6 +305,26 @@ class Context:
             detail,
         )
         return cached // block
+
+    def check_whole_prefix(
+        self, result: CaseResult, response: Response, blocks: int, what: str
+    ) -> None:
+        """The hit on a prompt that is already stored covers all of it.
+
+        Without this lower bound a delivery of one block passes: the transfer
+        checks compare with the reported hit, not with what was stored. A
+        hybrid model reuses a prefix only up to an SSM checkpoint, which this
+        harness does not model, so the check applies to 64-token blocks.
+        """
+        if self.hit_block_tokens != BLOCK_SIZE:
+            return
+        prompt = len(extract_sample(response.body or {}).prompt_token_ids)
+        whole = expected_hit_blocks(prompt, prompt, self.hit_block_tokens)
+        result.check(
+            f"{response.stage}: hit covers the whole {what} prefix",
+            blocks == whole,
+            f"hit blocks={blocks}, {what} prefix blocks={whole}",
+        )
 
     def delivery_covers(
         self, delivered: int | float, hit_blocks: int, *, hits: int = 1
@@ -612,6 +638,13 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
         f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}, "
         f"host load bytes={window.get('vllm:kv_offload_load_bytes')}",
     )
+    read_bytes = window.get(TIER_READ_BYTES)
+    result.check(
+        "tc01-dram-w0: local_deliver bytes == kvcr tier read bytes",
+        window.bytes(LOCAL_DELIVER) == read_bytes and read_bytes > 0,
+        f"local_deliver bytes={window.bytes(LOCAL_DELIVER)}, "
+        f"kvcr tier read bytes={read_bytes}",
+    )
     result.check(
         "tc01-dram-w0: no positive KVCR failed/partial metrics",
         not window.peer_failures,
@@ -665,6 +698,9 @@ def tc02(ctx: Context) -> CaseResult:
     ctx.local_commit_checks(result, 0, seed.started_at, "tc02 store->commit on w0")
     time.sleep(ctx.index_wait)
 
+    # Complete blocks of the seeded prompt that worker 1 holds after the partial
+    # step; None when that is not known (hybrid model, or the eviction step ran).
+    held: int | None = None
     # partial hit: worker 1 is cold; only the shared P1 blocks can be delivered.
     partial = ctx.request("tc02-partial-w1", p.tc02_partial, 1)
     result.evidence += [partial.request_file, partial.response_file]
@@ -712,6 +748,15 @@ def tc02(ctx: Context) -> CaseResult:
             }
         else:
             blocks = ctx.check_hit(result, partial, max_blocks=bound)
+            if ctx.hit_block_tokens == BLOCK_SIZE:
+                # Worker 0 stored every block of the shared prefix.
+                result.check(
+                    "tc02-partial-w1: hit covers the whole shared prefix",
+                    blocks == bound,
+                    f"hit blocks={blocks}, shared prefix blocks={bound}",
+                )
+                if not ctx.tc02_evict_target:
+                    held = bound
             result.check(
                 "tc02-partial-w1: hit covers fewer blocks than the seeded prompt",
                 blocks < seeded_blocks,
@@ -817,14 +862,20 @@ def tc02(ctx: Context) -> CaseResult:
     if ctx.require_ok(result, present, 1):
         ctx.compare(result, present, "tc02_full")
         blocks = ctx.check_hit(result, present)
+        ctx.check_whole_prefix(result, present, blocks, "seeded")
+        # Worker 1 kept the shared-prefix blocks of the partial step, so the
+        # rest of this hit can only come from worker 0's pool.
+        remaining = 1 if held is None else max(1, blocks - held)
         window = ctx.wait_window(
-            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) > 0
+            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
         )
+        delivered = window.blocks(REMOTE_DELIVER)
         result.check(
             "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
-            window.blocks(REMOTE_DELIVER) > 0 and window.successes(REMOTE_DELIVER) >= 1,
-            f"remote_deliver blocks={window.blocks(REMOTE_DELIVER)}, "
-            f"hit blocks={blocks}",
+            (delivered > 0 if held is None else delivered == blocks - held)
+            and window.successes(REMOTE_DELIVER) >= 1,
+            f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
+            f"blocks already on worker 1={held}",
         )
         result.check(
             "tc02-present-w1: no positive KVCR failed/partial metrics",
@@ -903,6 +954,7 @@ def tc03(ctx: Context) -> CaseResult:
     if ctx.require_ok(result, hinted, 1):
         ctx.compare(result, hinted, "tc03")
         blocks = ctx.check_hit(result, hinted)
+        ctx.check_whole_prefix(result, hinted, blocks, "seeded")
     if ctx.require_ok(result, isolated, 1):
         ctx.compare(result, isolated, "tc03_isolated")
         ctx.check_cold(result, isolated)
@@ -946,11 +998,11 @@ def tc04(ctx: Context) -> CaseResult:
             result, 0, second_seed.started_at, "tc04 protected commit (second prompt)"
         )
         committed_blocks += second.blocks(LOCAL_FILL)
+    # Only the KVCR service logs this warning; a worker log never has it.
     result.check(
         "tc04: warm recovery still enabled before failure",
-        RECOVERY_DISABLED not in service.log_text()
-        and RECOVERY_DISABLED not in ctx.stack.workers[0].log_text(),
-        "no 'KVCR pool recovery disabled' in service or worker log",
+        RECOVERY_DISABLED not in service.log_text(),
+        "no 'KVCR pool recovery disabled' in the service log",
     )
     time.sleep(ctx.index_wait)
 
@@ -989,6 +1041,7 @@ def tc04(ctx: Context) -> CaseResult:
         ),
         start=1,
     ):
+        sent_before = len(SOURCE_SENT.findall(service.log_text()))
         served = ctx.request(stage, getattr(p, key), 1)
         result.evidence += [served.request_file, served.response_file]
         result.measurements[f"guard_served_request_{attempt}_latency_seconds"] = round(
@@ -998,6 +1051,7 @@ def tc04(ctx: Context) -> CaseResult:
             continue
         ctx.compare(result, served, key)
         blocks = ctx.check_hit(result, served)
+        ctx.check_whole_prefix(result, served, blocks, "preserved")
         window = ctx.wait_window(
             1,
             served.started_at,
@@ -1013,6 +1067,16 @@ def tc04(ctx: Context) -> CaseResult:
         )
         ctx.bytes_match_pages(
             result, stage, window.get(TIER_READ_BYTES), window.blocks(REMOTE_DELIVER)
+        )
+        sent = SOURCE_SENT.findall(service.log_text())[sent_before:]
+        guard_bytes = sum(
+            int(size) for _, size, outcome in sent if outcome == "success"
+        )
+        result.check(
+            f"{stage}: Guard source bytes == worker 1 tier read bytes",
+            guard_bytes == window.get(TIER_READ_BYTES) and guard_bytes > 0,
+            f"guard source_transfer_completed (blocks, bytes, result)={sent}, "
+            f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}",
         )
         result.check(
             f"{stage}: no positive KVCR failed/partial metrics while Guard served",
@@ -1034,22 +1098,15 @@ def tc04(ctx: Context) -> CaseResult:
     result.measurements["replacement_ready_seconds"] = round(
         time.monotonic() - reattached, 3
     )
-    replacement = ctx.stack.workers[0]
     result.check(
         "tc04: replacement attached without a second promotion (single owner)",
         service.alive()
         and service.log_text().count(GUARD_PROMOTED) == promotions_before + 1
-        and RECOVERY_DISABLED not in replacement.log_text(),
+        and RECOVERY_DISABLED not in service.log_text(),
         f"guard_promoted events={service.log_text().count(GUARD_PROMOTED)}",
     )
-    fresh = ctx.request("tc04-fresh-w0-replacement", p.tc04_fresh, 0)
-    result.evidence += [fresh.request_file, fresh.response_file]
-    if ctx.require_ok(result, fresh, 0):
-        ctx.compare(result, fresh, "tc04_fresh")
-        ctx.check_cold(result, fresh)
-        ctx.local_commit_checks(
-            result, 0, fresh.started_at, "tc04 replacement commits new data"
-        )
+    # Read the preserved prefix back before anything new is stored: a commit
+    # into a full pool evicts the oldest blocks, which are the preserved ones.
     again = ctx.request("tc04-preserved-w0-replacement", p.tc04, 0)
     result.evidence += [again.request_file, again.response_file]
     if ctx.require_ok(result, again, 0):
@@ -1060,6 +1117,7 @@ def tc04(ctx: Context) -> CaseResult:
         # a fresh process with empty GPU and host tiers, so nothing else can
         # answer this hit.
         hit_blocks = ctx.check_hit(result, again)
+        ctx.check_whole_prefix(result, again, hit_blocks, "preserved")
         window = ctx.wait_window(
             0,
             again.started_at,
@@ -1070,9 +1128,15 @@ def tc04(ctx: Context) -> CaseResult:
             "tc04-preserved-w0-replacement: preserved blocks read back from the "
             "reclaimed pool (local_deliver == hit blocks)",
             delivered == hit_blocks and hit_blocks > 0,
-            f"local_deliver blocks={delivered}, hit blocks={hit_blocks}, "
+            f"local_deliver blocks={delivered}, hit blocks={hit_blocks}",
+        )
+        read_bytes = window.get(TIER_READ_BYTES)
+        result.check(
+            "tc04-preserved-w0-replacement: local_deliver bytes == kvcr tier read "
+            "bytes",
+            window.bytes(LOCAL_DELIVER) == read_bytes and read_bytes > 0,
             f"local_deliver bytes={window.bytes(LOCAL_DELIVER)}, "
-            f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}",
+            f"kvcr tier read bytes={read_bytes}",
         )
         result.check(
             "tc04-preserved-w0-replacement: no positive KVCR failed/partial metrics",
@@ -1083,6 +1147,14 @@ def tc04(ctx: Context) -> CaseResult:
             again
         )
         result.measurements["replacement_preserved_prefix_window"] = window.totals
+    fresh = ctx.request("tc04-fresh-w0-replacement", p.tc04_fresh, 0)
+    result.evidence += [fresh.request_file, fresh.response_file]
+    if ctx.require_ok(result, fresh, 0):
+        ctx.compare(result, fresh, "tc04_fresh")
+        ctx.check_cold(result, fresh)
+        ctx.local_commit_checks(
+            result, 0, fresh.started_at, "tc04 replacement commits new data"
+        )
     result.finish()
     return result
 

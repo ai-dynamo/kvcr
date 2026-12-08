@@ -138,6 +138,27 @@ def test_window_flags_positive_failed_and_partial_kvcr_metrics():
     snapshots, errors = telemetry.parse_log(text)
     window = telemetry.window(snapshots, errors, at(0))
     assert [entry["metric"] for entry in window.peer_failures] == [partial]
+    snapshots, errors = telemetry.parse_log(sample({failed: 2, partial: 0}))
+    window = telemetry.window(snapshots, errors, at(0))
+    assert [entry["metric"] for entry in window.peer_failures] == [failed]
+
+
+def test_window_flags_failed_kvcr_store_jobs_but_not_failed_loads():
+    # A store that finds no room in the pool moves only vLLM's tiering counter.
+    # The load-side counter also moves on an expected partial delivery, so it
+    # is not a failure by itself.
+    stores = "vllm:kv_offload_tiering_cascade_job_failures:('1:kvcr',)"
+    loads = "vllm:kv_offload_tiering_promotion_job_failures:('1:kvcr',)"
+    other_tier = "vllm:kv_offload_tiering_cascade_job_failures:('0:cpu',)"
+    assert telemetry.STORE_FAILURES == stores
+    snapshots, errors = telemetry.parse_log(
+        sample({stores: 2, loads: 1, other_tier: 3})
+    )
+    window = telemetry.window(snapshots, errors, at(0))
+    assert errors == []
+    assert [(e["metric"], e["value"]) for e in window.peer_failures] == [(stores, 2)]
+    snapshots, errors = telemetry.parse_log(sample({stores: 0, loads: 1}))
+    assert telemetry.window(snapshots, errors, at(0)).peer_failures == []
 
 
 def test_parse_log_reports_incomplete_lines():
