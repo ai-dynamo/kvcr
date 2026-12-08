@@ -75,8 +75,8 @@ jobs:
       # Pull-request builds (push events carry no inputs) and manual runs that
       # leave the inputs empty use this pair, so a PR turns red only for its
       # own change. It is the release pair from release.yml; bump them together.
-      PR_VLLM_IMAGE: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
-      PR_DYNAMO_VERSION: 1.7.0.dev20261110
+      PR_VLLM_IMAGE: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
+      PR_DYNAMO_VERSION: 1.8.0.dev20261203
     outputs:
       digest: ${{ steps.published.outputs.digest }}
     steps:
