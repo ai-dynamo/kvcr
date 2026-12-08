@@ -219,6 +219,7 @@ class _TargetPullOp(_RemoteOp):
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
+    handed_off: set[BlockKey] | None = field(default=None, repr=False, compare=False)
     success: bool = False
     completed_keys: set[BlockKey] = field(default_factory=set)
     probe_sent: bool = False

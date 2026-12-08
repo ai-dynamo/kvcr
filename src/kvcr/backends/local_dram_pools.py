@@ -264,9 +264,8 @@ class _LocalDramPools:
             return state.operations
 
     def _mark_source_pending(self, key: BlockKey) -> None:
-        if self._kvcr.framework_control is not None:
-            with self._source_state.lock:
-                self._source_state.index[key] = None
+        with self._source_state.lock:
+            self._source_state.index[key] = None
 
     def _publish_source(
         self,
@@ -274,14 +273,14 @@ class _LocalDramPools:
         residency: _LocalDramResidency,
         refs: tuple[_TransferRef, ...] | None = None,
     ) -> None:
-        # Finishing an existing fill must not reopen a source being drained.
         if (
-            self._kvcr.framework_control is None
-            or residency.pending_labels
+            residency.pending_labels
+            or residency.state is not _LocalDramState.READY
+            or residency.retire_on_release
             or self._kvcr._block_record_map[key].pending_invalidation
         ):
             return
-        if refs is None:
+        if refs is None and self._kvcr.framework_control is not None:
             refs = (
                 self.source_refs(residency, range(len(residency.slots)))
                 if residency.refs
@@ -289,12 +288,9 @@ class _LocalDramPools:
             )
         state = self._source_state
         with state.lock:
-            if (
-                residency.state is _LocalDramState.READY
-                and not residency.retire_on_release
-            ):
+            if refs is not None:
                 residency.refs = refs
-                state.index[key] = residency
+            state.index[key] = residency
 
     def acquire_readers(
         self,
@@ -589,7 +585,7 @@ class _LocalDramPools:
                 raise RuntimeError(f"local DRAM source cannot retire {key!r}")
             with state.lock:
                 residency.retire_on_release = True
-                if self._kvcr.framework_control is not None:
+                if key in state.index:
                     state.index[key] = None
 
     def abandon_capacity_eviction(self, key: BlockKey) -> None:
@@ -748,18 +744,52 @@ class _LocalDramPools:
             return None, [], True
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
+        # Victims the policy approved after a callback gave their pools room. The
+        # scan does not offer a key twice, so if a later callback takes that room
+        # back, they are taken, oldest first, before any newer candidate.
+        approved: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
         freed: Counter[str] = Counter()
+        deficient: set[str] = set()
 
-        def short() -> set[str]:
-            return {
+        def refresh_deficient() -> None:
+            # In place: the scan below reads this set at every step, so a pool a
+            # policy callback leaves short mid-scan joins the scan.
+            deficient.clear()
+            deficient.update(
                 name
                 for name, count in required.items()
                 if len(self._free_slots[name]) + freed[name] < count
-            }
+            )
 
-        deficient = short()
+        def take(
+            victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
+        ) -> None:
+            victims.append(victim)
+            for pool, count in victim[2].pool_counts:
+                freed[pool] += count
+            refresh_deficient()
+
+        def take_approved() -> None:
+            kept = []
+            for victim in approved:
+                key, record, residency, _ = victim
+                if (
+                    self._kvcr._block_record_map.get(key) is record
+                    and record.local_dram is residency
+                    and self._queueable(residency)
+                    and self._evictable.score(key) is not None
+                    and not deficient.isdisjoint(
+                        pool for pool, _ in residency.pool_counts
+                    )
+                ):
+                    take(victim)
+                else:
+                    kept.append(victim)
+            approved[:] = kept
+
+        refresh_deficient()
         state = self._source_state
-        with closing(self._evictable.candidates(protected)) as candidates:
+        with closing(self._evictable.candidates(protected, deficient)) as candidates:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
@@ -773,8 +803,6 @@ class _LocalDramPools:
                     or residency.claim_count
                 ):
                     raise RuntimeError(f"invalid evictable local DRAM entry {key!r}")
-                if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
-                    continue
                 with state.lock:
                     if residency.source_readers:
                         continue
@@ -784,7 +812,11 @@ class _LocalDramPools:
                     CacheTier.LOCAL_G2,
                     deadline,
                 )
-                deficient = short()
+                refresh_deficient()
+                # Approved victims first: if they cover the shortage, the deposit
+                # need not wait for a G3 spill this decision started.
+                if deficient and approved:
+                    take_approved()
                 if not deficient:
                     break
                 if eviction_pending:
@@ -792,10 +824,12 @@ class _LocalDramPools:
                     return None, [], True
                 if decision[0] is PlacementAction.KEEP:
                     continue
-                victims.append((key, record, residency, size_bytes))
-                for pool, count in residency.pool_counts:
-                    freed[pool] += count
-                deficient = short()
+                # The scan offered this block for a short pool, but the policy
+                # callback may have given that pool room since.
+                if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
+                    approved.append((key, record, residency, size_bytes))
+                    continue
+                take((key, record, residency, size_bytes))
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
@@ -824,29 +858,44 @@ class _LocalDramPools:
             False,
         )
 
-    def _make_evictable(self, key: BlockKey) -> None:
-        record = self._kvcr._block_record_map.get(key)
-        if record is None:
-            raise RuntimeError(f"missing block record for {key!r}")
-        residency = record.local_dram
-        if (
+    @staticmethod
+    def _queueable(residency: _LocalDramResidency | None) -> bool:
+        """Whether a copy may wait in the eviction queue: ready and unclaimed."""
+        return not (
             residency is None
             or residency.state is not _LocalDramState.READY
             or residency.claim_count
             or residency.retire_on_release
             or residency.pending_labels
-        ):
+        )
+
+    def _make_evictable(self, key: BlockKey) -> None:
+        record = self._kvcr._block_record_map.get(key)
+        if record is None:
+            raise RuntimeError(f"missing block record for {key!r}")
+        residency = record.local_dram
+        if not self._queueable(residency):
             return
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
             CacheTier.LOCAL_G2,
             previous_score=self._evictable.score(key),
         )
+        # eviction_score may call back into KVCR and drop, replace or claim this
+        # copy. Queue the score only if it still describes the key's copy.
+        current = self._kvcr._block_record_map.get(key)
+        if (
+            current is None
+            or current.local_dram is not residency
+            or not self._queueable(residency)
+        ):
+            return
         if score is None:
             self._unscored.add(key)
             return
         self._unscored.discard(key)
-        if self._evictable.insert(key, score):
+        pools = frozenset(pool for pool, _ in residency.pool_counts)
+        if self._evictable.insert(key, score, pools):
             evictable_slots = self._evictable_slots
             for pool, count in residency.pool_counts:
                 evictable_slots[pool] += count
