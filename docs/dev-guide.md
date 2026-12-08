@@ -222,6 +222,30 @@ The local S3 tests require the NIXL `OBJ` plugin and the optional test packages 
 pytest tests/unit/test_g4.py -k boto_s3
 ```
 
+### Configure G4 DOCA_MEMOS storage
+
+G4 DOCA_MEMOS storage uses an NVMe key-value device. During startup, the G4 agent opens the NIXL backend and queries a unique 16-byte key without writing to the device. A missing key passes the probe. A missing plugin or a device error reported by NIXL fails startup.
+
+```python
+from kvcr.config import G4DocaMemosOptions, G4Options, KVCRBackendConfigs
+
+backend_configs = KVCRBackendConfigs(
+    g4=G4Options(
+        memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr"),
+    ),
+)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `device_name` | NVMe key-value device path. |
+| `prefix` | Storage namespace used to derive the probe key. |
+| `num_tasks`, `nguid` | Optional NIXL parameters. `num_tasks` must be a positive integer. |
+| `backend` | NIXL plugin name. `DOCA_MEMOS` is the default. |
+| `backend_options` | Extra string options. Leave `convert_key_to_128bit` unset or set it to `false` because KVCR derives the 16-byte key. |
+
+You can set both `obj` and `memos` in the same `G4Options`. The G4 agent opens and probes both backends during startup.
+
 ### Development loop
 
 Run a focused test while iterating, then the complete standalone validation before finishing. If an adapter or router contract changed, run the optional integration validation separately.

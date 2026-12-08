@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import ctypes
+import hashlib
 import os
 import threading
 import uuid
 import weakref
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from _kvcr_test_utils import (
@@ -21,7 +22,7 @@ from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
 from kvcr.backends import unmanaged_storage
 from kvcr.backends.unmanaged_storage import _G4
-from kvcr.config import G4ObjectOptions, G4Options, LocalDramOptions
+from kvcr.config import G4DocaMemosOptions, G4ObjectOptions, G4Options, LocalDramOptions
 from kvcr.runtime import core as kvcr_core
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.types import KVCRStartupError
@@ -289,6 +290,144 @@ def test_g4_object_startup_rejects_conflicting_options(tmp_path, monkeypatch) ->
     holder = _install_agent(monkeypatch, plugins=["OBJ"])
     with pytest.raises(ValueError, match="repeat configured fields"):
         _G4(G4Options(obj=obj), "worker-g4").initialize_progress(Mock())
+    assert "agent" not in holder
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_kvcr_memos_startup_queries_without_writing(monkeypatch, fail) -> None:
+    holder = _install_agent(monkeypatch, plugins=["DOCA_MEMOS"])
+    query = Mock(
+        return_value=[None],
+        side_effect=nixlBackendError("device query failed") if fail else None,
+    )
+    monkeypatch.setattr(_Agent, "query_memory", query)
+    nonce = uuid.uuid4()
+    monkeypatch.setattr(unmanaged_storage, "uuid", Mock(uuid4=lambda: nonce))
+    memos = G4DocaMemosOptions(
+        device_name="/dev/nvme0n1",
+        prefix="kvcr",
+        num_tasks=64,
+        nguid="device-guid",
+        backend_options={"convert_key_to_128bit": "false"},
+    )
+    args = (FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
+    options = G4Options(memos=memos)
+    if fail:
+        with pytest.raises(KVCRStartupError, match="device query failed"):
+            _new_kvcr(*args, g4=options)
+    else:
+        kvcr = _new_kvcr(*args, g4=options)
+        try:
+            assert kvcr._core._g4._agent is holder["agent"]
+        finally:
+            kvcr.close()
+        assert kvcr._core._g4._agent is None
+
+    key = hashlib.sha256(f"kvcr/target-g4_test_{nonce.hex}".encode()).hexdigest()[:32]
+    query.assert_called_once_with([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
+    agent = holder["agent"]
+    assert agent.created == (
+        "DOCA_MEMOS",
+        {
+            "device_name": memos.device_name,
+            "num_tasks": "64",
+            "nguid": memos.nguid,
+            "convert_key_to_128bit": "false",
+        },
+    )
+    assert agent.registrations == []
+
+
+def test_g4_memos_rejects_conflicting_storage(tmp_path) -> None:
+    memos = G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr")
+    with pytest.raises(ValueError, match="cannot use file options"):
+        G4Options(root=tmp_path, memos=memos)
+
+
+@pytest.mark.parametrize("response", [[None], [{}], [{"size": "16"}]])
+def test_g4_memos_probe_accepts_missing_or_existing_key(monkeypatch, response):
+    holder = _install_agent(monkeypatch, plugins=["DOCA_MEMOS"])
+    query = Mock(return_value=response)
+    monkeypatch.setattr(_Agent, "query_memory", query)
+    options = G4Options(
+        memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr")
+    )
+    client = _G4(options, "memos-probe")
+    client.initialize_progress(Mock())
+    try:
+        descriptors, backend, memory_type = query.call_args_list[0].args
+        assert (backend, memory_type) == ("DOCA_MEMOS", "OBJ")
+        [(offset, length, device, key)] = descriptors
+        assert (offset, length, device) == (0, 0, 0)
+        assert len(bytes.fromhex(key)) == 16
+        assert holder["agent"].registrations == []
+    finally:
+        client.close_progress()
+
+
+@pytest.mark.parametrize("response", [[], [None, None]])
+def test_g4_memos_probe_rejects_invalid_response(monkeypatch, response):
+    holder = _install_agent(monkeypatch, plugins=["DOCA_MEMOS"])
+    monkeypatch.setattr(_Agent, "query_memory", Mock(return_value=response))
+    client = _G4(
+        G4Options(memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr")),
+        "memos-probe",
+    )
+    with pytest.raises(RuntimeError, match="invalid G4 DOCA_MEMOS probe response"):
+        client.initialize_progress(Mock())
+    assert client._agent is None
+    assert holder["agent"].registrations == []
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_g4_probes_both_object_and_memos_storage(monkeypatch, fail) -> None:
+    holder = _install_agent(monkeypatch, plugins=["OBJ", "DOCA_MEMOS"])
+    query = Mock(
+        side_effect=[
+            [None],
+            nixlBackendError("device query failed") if fail else [None],
+        ]
+    )
+    monkeypatch.setattr(_Agent, "query_memory", query)
+    nonce = uuid.uuid4()
+    monkeypatch.setattr(unmanaged_storage, "uuid", Mock(uuid4=lambda: nonce))
+    memos = G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="memos")
+    client = _G4(G4Options(obj=_s3_options(), memos=memos), "worker-g4")
+    if fail:
+        with pytest.raises(nixlBackendError, match="device query failed"):
+            client.initialize_progress(Mock())
+        assert client._agent is None
+    else:
+        client.initialize_progress(Mock())
+        assert client._agent is holder["agent"]
+        client.close_progress()
+        assert client._agent is None
+
+    suffix = f"worker-g4_test_{nonce.hex}"
+    memos_key = hashlib.sha256(f"memos/{suffix}".encode()).hexdigest()[:32]
+    assert query.call_args_list == [
+        call([(0, 0, 0, f"kvcr/{suffix}")], "OBJ", "OBJ"),
+        call([(0, 0, 0, memos_key)], "DOCA_MEMOS", "OBJ"),
+    ]
+    assert holder["agent"].backends.keys() == {"OBJ", "DOCA_MEMOS"}
+
+
+@pytest.mark.parametrize(
+    ("backend_options", "message"),
+    [
+        ({"convert_key_to_128bit": "TRUE"}, "convert_key_to_128bit to be false"),
+        ({"device_name": "/dev/nvme1n1"}, "repeat configured fields"),
+    ],
+)
+def test_g4_memos_rejects_invalid_backend_options(
+    monkeypatch, backend_options, message
+) -> None:
+    holder = _install_agent(monkeypatch, plugins=["DOCA_MEMOS"])
+    memos = G4DocaMemosOptions(
+        device_name="/dev/nvme0n1", prefix="kvcr", backend_options=backend_options
+    )
+    with pytest.raises(ValueError, match=message):
+        _G4(G4Options(memos=memos), "worker-g4").initialize_progress(Mock())
     assert "agent" not in holder
 
 

@@ -22,6 +22,7 @@ import msgspec
 from ..backends.local_disk import _normalize_g3_backend_options
 from ..config import (
     G3Options,
+    G4DocaMemosOptions,
     G4ObjectOptions,
     G4Options,
     LocalDramOptions,
@@ -79,6 +80,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     use_direct_io: bool = False
     # Object credentials reach a replacement Guard over the service socket.
     obj: G4ObjectOptions | None = None
+    memos: G4DocaMemosOptions | None = None
 
     def __post_init__(self) -> None:
         if self.root is not None and not os.path.isabs(self.root):
@@ -98,6 +100,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             backend_options=dict(options.backend_options),
             use_direct_io=options.use_direct_io,
             obj=options.obj,
+            memos=options.memos,
         )
 
     def options(self) -> G4Options:
@@ -107,6 +110,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             backend_options=self.backend_options,
             use_direct_io=self.use_direct_io,
             obj=self.obj,
+            memos=self.memos,
         )
 
 
