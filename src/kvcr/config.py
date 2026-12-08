@@ -144,8 +144,28 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     use_direct_io: bool = False
     obj: G4ObjectOptions | None = None
     memos: G4DocaMemosOptions | None = None
+    prefix: str = "kvcr"
+    max_write_batch: int = 64
+    max_inflight_writes: int = 16
+    write_workers: int = 1
+    # Keep several spills moving when a full G2 pool needs capacity. Bounded by
+    # max_inflight_writes and by a quarter of the pool, so most of a small pool
+    # stays resident.
+    spill_ahead_blocks: int = 16
 
     def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        for name in (
+            "max_write_batch",
+            "max_inflight_writes",
+            "write_workers",
+            "spill_ahead_blocks",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"G4 {name} must be a positive integer")
+        if self.write_workers > self.max_inflight_writes:
+            raise ValueError("G4 write_workers must not exceed max_inflight_writes")
         if self.obj is not None and not isinstance(self.obj, G4ObjectOptions):
             raise TypeError("G4 obj must be G4ObjectOptions")
         if self.memos is not None and not isinstance(self.memos, G4DocaMemosOptions):

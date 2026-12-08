@@ -165,7 +165,7 @@ For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to compl
 
 ### Configure G4 file storage
 
-G4 file storage is a shared directory used by its own NIXL client. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread creates an agent named `{nixl_agent_name}-g4` and opens that file backend alone. It registers `<root>/{nixl_agent_name}-g4_test` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. That creates the file, then closes the registration and deletes the file. A missing or unwritable root fails that create. The caller's wait for this startup is bounded by `startup_timeout_seconds`.
+G4 file storage is a shared directory used by dedicated NIXL agents. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread probes the file backend for each agent. It registers a temporary file under `root` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. The probe closes the registration and deletes the file. A missing or unwritable root fails startup. The caller's wait for startup is bounded by `startup_timeout_seconds`.
 
 ```python
 from pathlib import Path
@@ -173,18 +173,36 @@ from pathlib import Path
 from kvcr.config import G4Options, KVCRBackendConfigs
 
 backend_configs = KVCRBackendConfigs(
-    g4=G4Options(root=Path("/mnt/kvcr-g4")),
+    g4=G4Options(root=Path("/mnt/kvcr-g4"), prefix="model_v1", write_workers=4),
 )
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `root` | Mounted directory. KVCR writes blocks as `<root>/<path>`. Startup creates and deletes `<root>/{nixl_agent_name}-g4_test` there. |
+| `root` | Mounted directory. KVCR publishes blocks as `<root>/<prefix>/<version>/<size>/2b2b/<digest fan-out>/<digest tail>`. |
+| `prefix` | File storage namespace. It defaults to `kvcr`. Reuse it only across workers with compatible model revisions, partitions, dtypes, and pool layouts. |
 | `backend` | NIXL file backend. `POSIX` is the default. A missing plugin fails startup with `RuntimeError`. |
 | `backend_options` | String options passed to that backend. For `POSIX`, KVCR sets `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
-| `use_direct_io` | POSIX only. Default false. When true, the startup probe opens with `O_DIRECT`. A non-POSIX backend rejects true. |
+| `use_direct_io` | POSIX only. Default false. When true, the startup probe and writes use `O_DIRECT`. |
 
-`root` must be a `Path`, `backend` must be a non-empty string, and `backend_options` must map strings to strings. The file client does not use the worker's DRAM agent. If its backend is already open with different options, startup raises `ValueError`.
+`root` must be a `Path`, `backend` must be a non-empty string, and `backend_options` must map strings to strings. The filesystem must support hard links within the storage tree. Once NIXL completes a write, KVCR links the staged file to its final name and removes the staging name. If a compatible file already exists, the first published file stays in place.
+
+### Configure G4 eviction writes
+
+With local DRAM and G4 configured, the default LRU policy spills evicted G2 entries to G4. If G3 is also configured, the default LRU policy spills to G3. A custom policy can select `MOVE_TO` with `CacheTier.G4` for G2 evictions. Keep polling `poll_completed()` to dispatch write batches and reclaim G2 space after publication. A failed write follows the eviction policy's DROP recovery after native I/O has stopped. Each entry stores one contiguous G2 block. The storage namespace identifies the compatible layout and the stored name includes the total byte size.
+
+| Field | Meaning |
+| --- | --- |
+| `write_workers` | Number of write lanes. Each lane has one worker thread and its own NIXL agent. Defaults to 1. |
+| `max_write_batch` | Maximum entries dispatched together per worker. Defaults to 64. |
+| `max_inflight_writes` | Total queued and active G2 entries, or active direct-write entries, across workers. Defaults to 16 and must be at least `write_workers`. |
+| `spill_ahead_blocks` | How many spills one admission may start ahead of the waiter queued behind them. Defaults to 16. |
+
+Pools may differ in block size, as with hybrid attention (full, sliding-window and draft pools). Each G4 block is one whole pool block, and its name includes that block's size, so a block of one pool never reads back as another's. KVCR creates `write_workers` agents. The first is named `{nixl_agent_name}-g4`. Additional agents use the suffixes `-g4-write1`, `-g4-write2`, and so on. Each agent registers the G2 pool at startup and transfers blocks directly from it. Without local G2, each agent registers the framework DRAM regions instead. A `deposit()` writes a single contiguous framework block per key directly to G4, and completes only after the write succeeds or fails. The framework must keep the source memory valid and unchanged until completion. Continue calling `poll_completed()` to dispatch and finish writes. Explicit multipart layouts are not supported for direct writes. When both object and DOCA_MEMOS targets are configured, a deposit succeeds only after both writes succeed.
+
+When a full pool needs room, one admission starts several spills rather than waiting for each in turn, so the write lanes stay busy. The window is the smallest of `spill_ahead_blocks`, `max_inflight_writes`, and a quarter of the pool, so most of a small pool stays resident. Later admissions wait until those spills land. G3 still reserves one victim per admission.
+
+Each lane runs one batch at a time. KVCR divides `max_inflight_writes` across the lanes as evenly as possible and caps each lane's batch size at `max_write_batch`. With four workers and the default budget of 16 entries, each lane can dispatch up to four entries at once. A file batch uses one NIXL transfer. Object and DOCA_MEMOS batches post one transfer per entry before polling for completions.
 
 ### Configure G4 object storage
 
@@ -214,7 +232,7 @@ backend_configs = KVCRBackendConfigs(
 | `backend_options` | Extra NIXL string parameters. |
 | `accelerated` | Set this to `True` for S3 over RDMA and pass the engine options required by the installed NIXL build and storage endpoint. |
 
-Give the S3 identity permission to check objects and list the bucket so a missing probe key can return 404. Create the bucket first because some S3 endpoints return the same 404 for a missing bucket.
+Give the S3 identity permission to write objects, check objects, and list the bucket so a missing probe key can return 404. Create the bucket first because some S3 endpoints return the same 404 for a missing bucket. KVCR issues one complete PUT per entry under the same name the file backend uses, `<prefix>/<version>/<size>/<layout>/<digest fan-out>/<digest tail>`, so one set of blocks reads the same from a bucket or from a file root. A retry can replace the whole object, and a failed PUT leaves an existing object intact.
 
 The local S3 tests require the NIXL `OBJ` plugin and the optional test packages `moto[s3]`, `flask`, and `flask-cors`.
 
@@ -239,12 +257,14 @@ backend_configs = KVCRBackendConfigs(
 | Field | Meaning |
 | --- | --- |
 | `device_name` | NVMe key-value device path. |
-| `prefix` | Storage namespace used to derive the probe key. |
+| `prefix` | Storage namespace used to derive probe and block keys. |
 | `num_tasks`, `nguid` | Optional NIXL parameters. `num_tasks` must be a positive integer. |
 | `backend` | NIXL plugin name. `DOCA_MEMOS` is the default. |
 | `backend_options` | Extra string options. Leave `convert_key_to_128bit` unset or set it to `false` because KVCR derives the 16-byte key. |
 
-You can set both `obj` and `memos` in the same `G4Options`. The G4 agent opens and probes both backends during startup.
+KVCR derives every device key from the block's `SharedBlockId`. It builds the name the object backend would use, `<prefix>/<version>/<size>/<layout>/<digest fan-out>/<digest tail>`, and passes the first 16 bytes of its SHA-256 as 32 hex characters, which is why `convert_key_to_128bit` stays off. A block therefore has one identity on all three backends, although the device key itself carries none of the namespace and cannot be read back as a name.
+
+DOCA_MEMOS requires huge-page-backed source memory. Writes use the G2 pool's backing memory, or the framework DRAM regions when G2 is absent. You can set both `obj` and `memos` in the same `G4Options`. Each backend publishes complete entries independently. KVCR reports a successful G4 spill after both copies complete.
 
 ### Development loop
 

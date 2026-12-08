@@ -676,7 +676,7 @@ def test_named_g2_source_after_capacity_wait(pair, action, vanished, monkeypatch
         pair.target.deposit(key, index)
     pools = target._core._local_dram._pools
     pools.acquire_sources(occupied[:1])
-    pools._capacity_eviction_key = occupied[0]
+    pools._capacity_evictions.add(occupied[0])
     pools.retire_sources(occupied[:1])
     pins = Mock(wraps=pair.source.kvcr._core._request_pin_callback)
     monkeypatch.setattr(pair.source.kvcr._core, "_request_pin_callback", pins)
