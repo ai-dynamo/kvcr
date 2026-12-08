@@ -33,7 +33,7 @@ from ..config import (
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
-from ..policy import G3LRUPolicy, LRUPolicy
+from ..policy import G3LRUPolicy, G4LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
@@ -45,6 +45,7 @@ from ..types import (
     OpHandle,
     OpResult,
     PinHandle,
+    PlacementAction,
     PlacementDecision,
     QueryStatus,
     Reason,
@@ -281,20 +282,27 @@ class _KVCRCore:
         g4_config = backend_configs.g4
         policy = bindings.policy
         if policy is None:
-            policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
+            if g3_config is not None:
+                policy = G3LRUPolicy()
+            elif g4_config is not None and local_dram_config is not None:
+                policy = G4LRUPolicy()
+            else:
+                policy = LRUPolicy()
         configured_tiers = set()
+        eviction_moves = []
         if local_dram_config is not None:
             configured_tiers.add(CacheTier.LOCAL_G2)
         if g3_config is not None:
             configured_tiers.add(CacheTier.G3)
+            eviction_moves.append((CacheTier.LOCAL_G2, CacheTier.G3))
+        if g4_config is not None:
+            configured_tiers.add(CacheTier.G4)
+            eviction_moves.append((CacheTier.LOCAL_G2, CacheTier.G4))
         missing_tiers = policy.required_tiers - configured_tiers
         if missing_tiers:
             names = ", ".join(sorted(tier.value for tier in missing_tiers))
             raise ValueError(f"{type(policy).__name__} requires configured {names}")
-        self._policy = _PolicyInvoker(
-            policy,
-            (((CacheTier.LOCAL_G2, CacheTier.G3),) if g3_config is not None else ()),
-        )
+        self._policy = _PolicyInvoker(policy, eviction_moves)
 
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
@@ -389,7 +397,7 @@ class _KVCRCore:
             else None
         )
         self._g4 = (
-            _G4(g4_config, f"{self.nixl_agent_name}-g4")
+            _G4(g4_config, f"{self.nixl_agent_name}-g4", self)
             if g4_config is not None
             else None
         )
@@ -477,7 +485,9 @@ class _KVCRCore:
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        return self._progress.is_quiescent()
+        return self._progress.is_quiescent() and (
+            self._g4 is None or self._g4.is_quiescent()
+        )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
         """Seed a core that has not started with recovered residencies.
@@ -580,6 +590,14 @@ class _KVCRCore:
             )
             groups[layout, sizes] = keys
         return groups, failures
+
+    def _has_complete_local(self, key: BlockKey) -> bool:
+        record = self._block_record_map.get(key)
+        return (
+            record is not None
+            and not record.pending_invalidation
+            and self._is_complete_local_residency(record.local_dram)
+        )
 
     @staticmethod
     def _is_complete_local_residency(residency: _LocalDramResidency | None) -> bool:
@@ -844,7 +862,7 @@ class _KVCRCore:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
-        if local_dram is None:
+        if local_dram is None and self._g4 is None:
             keys = (
                 self._batch_rows(blocks)
                 if isinstance(blocks, MemoryRefBatch)
@@ -855,6 +873,12 @@ class _KVCRCore:
             return op_handle
 
         normalized = self._normalize_blocks(blocks)
+        if local_dram is None:
+            g4 = self._g4
+            assert g4 is not None
+            with self._state_lock:
+                g4.deposit_direct(op_handle, normalized, declaration)
+            return op_handle
         if declaration is not None:
             indices = {}
             for index, label in enumerate(declaration):
@@ -1103,6 +1127,8 @@ class _KVCRCore:
         self._pending_progress_items = []
         with self._state_lock:
             if not self._closed:
+                if self._g4 is not None:
+                    self._g4.poll_main()
                 if self._g3 is not None:
                     progress_items = self._g3.poll_main(progress_items)
                 if self._local_dram is not None:
@@ -1220,6 +1246,16 @@ class _KVCRCore:
         except BaseException as error:  # noqa: BLE001 - re-raised below
             progress_error = error
 
+        if (
+            self._g4 is not None
+            and self._progress.is_quiescent()
+            and not self._g4.is_quiescent()
+        ):
+            try:
+                self._g4.close_progress()
+            except Exception as error:
+                progress_error = progress_error or error
+
         # Shutdown can observe native completion after the last public poll.
         # Deliver those lifecycle notifications before returning any memory.
         self._notify_transfer_errors([])
@@ -1281,6 +1317,8 @@ class _KVCRCore:
         run(self._invalidation_handler.close)
         if self._g3 is not None:
             run(self._g3.close_main)
+        if self._g4 is not None:
+            run(self._g4.close_main)
         if self._local_dram is not None:
             run(self._local_dram._pools.close)
         run(self._remote_fw_dram.close_main)
@@ -1703,6 +1741,9 @@ class _KVCRCore:
     ) -> tuple[PlacementDecision, bool]:
         """Return the resolved decision and whether capacity is pending."""
         decision = self._policy.decide_eviction(meta, source)
+        if self._g4 is not None and decision == (PlacementAction.MOVE_TO, CacheTier.G4):
+            resolved = self._g4.resolve_eviction(meta)
+            return resolved, resolved == decision
         if self._g3 is not None:
             return self._g3.resolve_eviction(meta, source, decision, deadline)
         return decision, False

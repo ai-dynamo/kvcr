@@ -81,6 +81,11 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     # Object credentials reach a replacement Guard over the service socket.
     obj: G4ObjectOptions | None = None
     memos: G4DocaMemosOptions | None = None
+    prefix: str = "kvcr"
+    max_write_batch: int = 64
+    max_inflight_writes: int = 16
+    write_workers: int = 1
+    spill_ahead_blocks: int = 16
 
     def __post_init__(self) -> None:
         if self.root is not None and not os.path.isabs(self.root):
@@ -101,6 +106,11 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             use_direct_io=options.use_direct_io,
             obj=options.obj,
             memos=options.memos,
+            prefix=options.prefix,
+            max_write_batch=options.max_write_batch,
+            max_inflight_writes=options.max_inflight_writes,
+            write_workers=options.write_workers,
+            spill_ahead_blocks=options.spill_ahead_blocks,
         )
 
     def options(self) -> G4Options:
@@ -111,6 +121,11 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             use_direct_io=self.use_direct_io,
             obj=self.obj,
             memos=self.memos,
+            prefix=self.prefix,
+            max_write_batch=self.max_write_batch,
+            max_inflight_writes=self.max_inflight_writes,
+            write_workers=self.write_workers,
+            spill_ahead_blocks=self.spill_ahead_blocks,
         )
 
 
@@ -134,6 +149,8 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
+        if self.g4 is not None and len(self.pool_layouts) != 1:
+            raise ValueError("G4 requires one pool matching its contiguous block size")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
