@@ -186,6 +186,42 @@ backend_configs = KVCRBackendConfigs(
 
 `root` must be a `Path`, `backend` must be a non-empty string, and `backend_options` must map strings to strings. The file client does not use the worker's DRAM agent. If its backend is already open with different options, startup raises `ValueError`.
 
+### Configure G4 object storage
+
+During startup, the G4 agent queries a unique key under `prefix`. NIXL can report that the key is missing and still pass the probe. Access and connection errors reported by NIXL fail startup. The probe leaves the bucket untouched and checks metadata access.
+
+```python
+from kvcr.config import G4ObjectOptions, G4Options, KVCRBackendConfigs
+
+backend_configs = KVCRBackendConfigs(
+    g4=G4Options(
+        obj=G4ObjectOptions(
+            bucket="kvcr-blocks",
+            endpoint="https://s3.example.com",
+            access_key=access_key,
+            secret_key=secret_key,
+            prefix="kvcr",
+            region="us-east-1",
+        ),
+    ),
+)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `endpoint` | S3 endpoint. The NIXL `OBJ` plugin receives it as `endpoint_override`. |
+| `session_token` | Use this field for temporary credentials. |
+| `backend_options` | Extra NIXL string parameters. |
+| `accelerated` | Set this to `True` for S3 over RDMA and pass the engine options required by the installed NIXL build and storage endpoint. |
+
+Give the S3 identity permission to check objects and list the bucket so a missing probe key can return 404. Create the bucket first because some S3 endpoints return the same 404 for a missing bucket.
+
+The local S3 tests require the NIXL `OBJ` plugin and the optional test packages `moto[s3]`, `flask`, and `flask-cors`.
+
+```bash
+pytest tests/unit/test_g4.py -k boto_s3
+```
+
 ### Development loop
 
 Run a focused test while iterating, then the complete standalone validation before finishing. If an adapter or router contract changed, run the optional integration validation separately.

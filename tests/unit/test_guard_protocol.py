@@ -13,7 +13,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, G4Options, LocalDramOptions
+from kvcr.config import G3Options, G4ObjectOptions, G4Options, LocalDramOptions
 from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
@@ -597,3 +597,29 @@ def test_tier_config_without_g4_stays_backward_compatible() -> None:
     assert tier.g4 is None
     decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
     assert decoded == tier
+
+
+def test_g4_object_config_round_trips_with_its_credentials(tmp_path) -> None:
+    options = G4Options(
+        obj=G4ObjectOptions(
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+            prefix="tenant-a",
+            region="us-east-1",
+            accelerated=True,
+            backend_options={"num_threads": "4"},
+        )
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    # A replacement Guard needs the credentials to reach the same bucket.
+    assert restored.obj == options.obj
+    assert restored.root is None

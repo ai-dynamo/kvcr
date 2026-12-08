@@ -4,7 +4,9 @@
 import ctypes
 import os
 import threading
+import uuid
 import weakref
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,11 +17,11 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     _new_kvcr,
 )
-from nixl import nixl_agent, nixlBackendError
+from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
 from kvcr.backends import unmanaged_storage
 from kvcr.backends.unmanaged_storage import _G4
-from kvcr.config import G4Options, LocalDramOptions
+from kvcr.config import G4ObjectOptions, G4Options, LocalDramOptions
 from kvcr.runtime import core as kvcr_core
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.types import KVCRStartupError
@@ -218,6 +220,151 @@ def test_g4_requires_the_nixl_plugin(tmp_path: Path, monkeypatch) -> None:
         _G4(G4Options(root=tmp_path), "worker-g4").initialize_progress(
             Mock(nixl_agent=_posix_agent())
         )
+
+
+def _s3_options(
+    endpoint="http://localhost:9000", *, bucket="kvcr-blocks", **kwargs
+) -> G4ObjectOptions:
+    return G4ObjectOptions(
+        bucket=bucket,
+        endpoint=endpoint,
+        access_key="test-access",
+        secret_key="test-secret",
+        prefix="kvcr",
+        region="us-east-1",
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("result", [[None], [{"size": "1"}], []])
+def test_g4_object_startup_queries_without_writing(monkeypatch, result) -> None:
+    holder = _install_agent(monkeypatch, plugins=["OBJ"])
+    query = Mock(return_value=result)
+    monkeypatch.setattr(_Agent, "query_memory", query)
+    obj = _s3_options(
+        accelerated=True, session_token="test-token", backend_options={"type": "dell"}
+    )
+    options = G4Options(obj=obj)
+    assert all(
+        credential not in repr(options)
+        for credential in (obj.access_key, obj.secret_key, obj.session_token)
+    )
+    client = _G4(options, "worker-g4")
+    if not result:
+        with pytest.raises(RuntimeError, match="invalid G4 OBJ probe response"):
+            client.initialize_progress(Mock())
+        assert client._agent is None
+    else:
+        client.initialize_progress(Mock())
+        assert client._agent is holder["agent"]
+    agent = holder["agent"]
+    assert agent.created == (
+        "OBJ",
+        {
+            "bucket": obj.bucket,
+            "endpoint_override": obj.endpoint,
+            "access_key": obj.access_key,
+            "secret_key": obj.secret_key,
+            "session_token": obj.session_token,
+            "region": obj.region,
+            "accelerated": "true",
+            "type": "dell",
+        },
+    )
+    descs, backend, memory_type = query.call_args.args
+    assert query.call_count == 1
+    assert (backend, memory_type) == ("OBJ", "OBJ")
+    [(address, length, device, key)] = descs
+    assert (address, length, device) == (0, 0, 0)
+    assert key.startswith("kvcr/worker-g4_test_")
+    assert agent.registrations == []
+    client.close_progress()
+    assert client._agent is None
+
+
+def test_g4_object_startup_rejects_conflicting_options(tmp_path, monkeypatch) -> None:
+    obj = _s3_options(backend_options={"endpoint_override": "http://other"})
+    with pytest.raises(ValueError, match="cannot use file options"):
+        G4Options(root=tmp_path, obj=obj)
+    holder = _install_agent(monkeypatch, plugins=["OBJ"])
+    with pytest.raises(ValueError, match="repeat configured fields"):
+        _G4(G4Options(obj=obj), "worker-g4").initialize_progress(Mock())
+    assert "agent" not in holder
+
+
+@pytest.fixture
+def boto_s3(denied):
+    boto3 = pytest.importorskip("boto3")
+    moto_server = pytest.importorskip("moto.server")
+    from botocore.config import Config
+    from werkzeug.serving import make_server
+
+    probe = nixl_agent(f"obj-check-{uuid.uuid4().hex}", nixl_agent_config(backends=[]))
+    # NIXL lists discovered plugins before verifying that they can be loaded.
+    if not probe.get_plugin_mem_types("OBJ"):
+        pytest.skip("NIXL OBJ plugin could not be loaded")
+    # Moto must serve HTTP because NIXL uses the native AWS SDK.
+    app = moto_server.DomainDispatcherApplication(moto_server.create_backend_app)
+    queries = []
+
+    def s3_app(environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            queries.append(environ["PATH_INFO"])
+            if denied:
+                start_response("403 Forbidden", [("Content-Length", "0")])
+                return [b""]
+        return app(environ, start_response)
+
+    server = make_server("127.0.0.1", 0, s3_app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        obj = _s3_options(
+            f"http://127.0.0.1:{server.server_port}",
+            bucket=f"kvcr-blocks-{uuid.uuid4().hex}",
+            backend_options={"num_threads": "1"},
+        )
+        with closing(
+            boto3.client(
+                "s3",
+                endpoint_url=obj.endpoint,
+                aws_access_key_id=obj.access_key,
+                aws_secret_access_key=obj.secret_key,
+                region_name=obj.region,
+                config=Config(s3={"addressing_style": "path"}),
+            )
+        ) as s3:
+            s3.create_bucket(Bucket=obj.bucket)
+            yield obj, s3, queries
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_kvcr_object_startup_with_boto_s3(boto_s3, denied) -> None:
+    obj, s3, queries = boto_s3
+    key = f"{obj.prefix}/existing"
+    payload = b"keep this payload"
+    s3.put_object(Bucket=obj.bucket, Key=key, Body=payload)
+    args = (FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
+    options = G4Options(obj=obj)
+    if denied:
+        with pytest.raises(KVCRStartupError, match="NIXL_ERR_BACKEND"):
+            _new_kvcr(*args, g4=options)
+    else:
+        kvcr = _new_kvcr(*args, g4=options)
+        try:
+            assert kvcr._core._g4._agent is not None
+        finally:
+            kvcr.close()
+        assert kvcr._core._g4._agent is None
+    [probe] = queries
+    assert probe.startswith(f"/{obj.bucket}/{obj.prefix}/target-g4_test_")
+    contents = s3.list_objects_v2(Bucket=obj.bucket)["Contents"]
+    assert [entry["Key"] for entry in contents] == [key]
+    assert s3.get_object(Bucket=obj.bucket, Key=key)["Body"].read() == payload
 
 
 def test_kvcr_opens_g4_with_framework_dram_only(tmp_path: Path) -> None:

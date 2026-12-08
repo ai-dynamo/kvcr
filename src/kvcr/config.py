@@ -9,6 +9,7 @@ from typing import Protocol
 
 import msgspec
 
+from .identity import _prefix
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -63,28 +64,75 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
+class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """S3-compatible G4 storage through a NIXL object backend."""
+
+    bucket: str
+    endpoint: str
+    access_key: str
+    secret_key: str
+    prefix: str
+    region: str = ""
+    session_token: str = ""
+    accelerated: bool = False
+    backend: str = "OBJ"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        for name in ("bucket", "endpoint", "access_key", "secret_key", "backend"):
+            value = getattr(self, name)
+            if type(value) is not str or not value:
+                raise ValueError(f"G4 object {name} must be non-empty")
+        if "/" in self.bucket or any(char.isspace() for char in self.bucket):
+            raise ValueError("G4 object bucket must be a single path segment")
+        if type(self.region) is not str or type(self.session_token) is not str:
+            raise TypeError("G4 object region and session_token must be strings")
+        if type(self.accelerated) is not bool:
+            raise TypeError("accelerated must be a bool")
+        _validate_g4_backend_options(self.backend_options)
+
+    def __repr__(self) -> str:
+        return (
+            f"G4ObjectOptions(bucket={self.bucket!r}, endpoint={self.endpoint!r}, "
+            f"prefix={self.prefix!r})"
+        )
+
+
+def _validate_g4_backend_options(options: Mapping[str, str]) -> None:
+    if not isinstance(options, Mapping) or any(
+        type(key) is not str or type(value) is not str for key, value in options.items()
+    ):
+        raise TypeError("G4 backend options must map strings to strings")
+
+
 class G4Options(msgspec.Struct, frozen=True, kw_only=True):
-    """Shared filesystem G4 through a NIXL file backend.
+    """Shared G4 storage through NIXL. Set either a file root or an object store."""
 
-    ``root`` is the mounted directory. POSIX is the verified backend.
-    """
-
-    root: Path
+    root: Path | None = None
     backend: str = "POSIX"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
     # O_DIRECT for POSIX file opens. Other file backends reject it.
     use_direct_io: bool = False
+    obj: G4ObjectOptions | None = None
 
     def __post_init__(self) -> None:
+        if self.obj is not None:
+            if not isinstance(self.obj, G4ObjectOptions):
+                raise TypeError("G4 obj must be G4ObjectOptions")
+            if (
+                self.root is not None
+                or self.backend != "POSIX"
+                or self.backend_options
+                or self.use_direct_io is not False
+            ):
+                raise ValueError("G4 object storage cannot use file options")
+            return
         if not isinstance(self.root, Path):
             raise TypeError("G4 file root must be a path")
         if type(self.backend) is not str or not self.backend:
             raise ValueError("G4 file backend must be non-empty")
-        if not isinstance(self.backend_options, Mapping) or any(
-            type(key) is not str or type(value) is not str
-            for key, value in self.backend_options.items()
-        ):
-            raise TypeError("G4 backend options must map strings to strings")
+        _validate_g4_backend_options(self.backend_options)
         if type(self.use_direct_io) is not bool:
             raise ValueError("use_direct_io must be a boolean")
         if self.use_direct_io and self.backend != "POSIX":

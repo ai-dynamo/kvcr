@@ -20,7 +20,13 @@ from typing import Annotated, Literal
 import msgspec
 
 from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, G4Options, LocalDramOptions, _validate_pool_layouts
+from ..config import (
+    G3Options,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+    _validate_pool_layouts,
+)
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -67,13 +73,15 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     start long after this claim was accepted, so the root is resolved here.
     """
 
-    root: str
+    root: str | None = None
     backend: Annotated[str, msgspec.Meta(min_length=1)] = "POSIX"
     backend_options: dict[str, str] = msgspec.field(default_factory=dict)
     use_direct_io: bool = False
+    # Object credentials reach a replacement Guard over the service socket.
+    obj: G4ObjectOptions | None = None
 
     def __post_init__(self) -> None:
-        if not os.path.isabs(self.root):
+        if self.root is not None and not os.path.isabs(self.root):
             raise ValueError("G4 file root must be absolute")
         # Reuse the public validation rather than repeating it on the wire.
         self.options()
@@ -81,18 +89,24 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     @classmethod
     def from_options(cls, options: G4Options) -> "_G4Config":
         return cls(
-            root=str(options.root.expanduser().resolve()),
+            root=(
+                str(options.root.expanduser().resolve())
+                if options.root is not None
+                else None
+            ),
             backend=options.backend,
             backend_options=dict(options.backend_options),
             use_direct_io=options.use_direct_io,
+            obj=options.obj,
         )
 
     def options(self) -> G4Options:
         return G4Options(
-            root=Path(self.root),
+            root=Path(self.root) if self.root is not None else None,
             backend=self.backend,
             backend_options=self.backend_options,
             use_direct_io=self.use_direct_io,
+            obj=self.obj,
         )
 
 
