@@ -43,6 +43,9 @@ TRANSFER_BLOCKS = "kvcr_transfer_blocks"
 TRANSFER_BYTES = "kvcr_transfer_bytes"
 TIER_READ_BYTES = metric("kv_offload_tiering_read_bytes", "1:kvcr")
 TIER_WRITE_BYTES = metric("kv_offload_tiering_write_bytes", "1:kvcr")
+# vLLM counts a failed store job on the KVCR tier here (a deposit into the pool
+# or a source pin for a peer); no vllm:kvcr_ metric reports it.
+STORE_FAILURES = metric("kv_offload_tiering_cascade_job_failures", "1:kvcr")
 STATE = "kvcr_state"
 
 SOURCE_WRITE = "source_write"
@@ -245,11 +248,10 @@ def window(
                 totals[name] = value  # gauge: keep the latest sample
             else:
                 totals[name] = totals.get(name, 0) + value
-            if (
-                value > 0
-                and name.startswith("vllm:kvcr_")
-                and ("'failed'" in name or "'partial'" in name)
-            ):
+            kvcr_failure = name.startswith("vllm:kvcr_") and (
+                "'failed'" in name or "'partial'" in name
+            )
+            if value > 0 and (kvcr_failure or name == STORE_FAILURES):
                 failures.append({"metric": name, "value": value, "line": snapshot.line})
     if errors:
         totals["_parse_errors"] = len(errors)
