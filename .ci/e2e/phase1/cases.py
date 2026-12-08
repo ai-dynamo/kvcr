@@ -583,6 +583,13 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
         f"kvcr tier read bytes={window.get(TIER_READ_BYTES)}, "
         f"host load bytes={window.get('vllm:kv_offload_load_bytes')}",
     )
+    read_bytes = window.get(TIER_READ_BYTES)
+    result.check(
+        "tc01-dram-w0: local_deliver bytes == kvcr tier read bytes",
+        window.bytes(LOCAL_DELIVER) == read_bytes and read_bytes > 0,
+        f"local_deliver bytes={window.bytes(LOCAL_DELIVER)}, "
+        f"kvcr tier read bytes={read_bytes}",
+    )
     result.check(
         "tc01-dram-w0: no positive KVCR failed/partial metrics",
         not window.peer_failures,
