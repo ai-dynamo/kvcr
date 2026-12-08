@@ -47,6 +47,9 @@ class Framework:
         self.pending = {}
         self.requests, self.releases, self.cancelled = 0, [], []
 
+    def encode_to_router(self, key: BlockKey) -> int:
+        return int(key.removeprefix(b"block-"))
+
     def request_pin(self, keys):
         request = PinRequestId(self.requests)
         self.requests += 1
@@ -123,6 +126,7 @@ def run(blocks, delay_ms, scenario):
                     framework.release_pin,
                     cancel_pin_request=framework.cancel_pin_request,
                     framework_control=control,
+                    key_adapter=framework,
                 ),
                 KVCRBackendConfigs(
                     framework_regions=[
