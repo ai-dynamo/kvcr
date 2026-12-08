@@ -13,7 +13,13 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, G4ObjectOptions, G4Options, LocalDramOptions
+from kvcr.config import (
+    G3Options,
+    G4DocaMemosOptions,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+)
 from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
@@ -623,3 +629,39 @@ def test_g4_object_config_round_trips_with_its_credentials(tmp_path) -> None:
     # A replacement Guard needs the credentials to reach the same bucket.
     assert restored.obj == options.obj
     assert restored.root is None
+
+
+def test_g4_memos_config_round_trips_to_a_replacement_guard() -> None:
+    options = G4Options(
+        memos=G4DocaMemosOptions(
+            device_name="/dev/nvme0n1",
+            prefix="tenant-a",
+            num_tasks=8,
+            nguid="abcd",
+        )
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    assert decoded.g4.options().memos == options.memos
+
+
+def test_g4_config_carries_both_object_and_memos_targets() -> None:
+    options = G4Options(
+        obj=G4ObjectOptions(
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+            prefix="tenant-a",
+        ),
+        memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="tenant-a"),
+    )
+    restored = _G4Config.from_options(options).options()
+    # A deposit mirrored to both targets must stay mirrored after a handover.
+    assert restored.obj == options.obj
+    assert restored.memos == options.memos
