@@ -45,6 +45,8 @@ from kvcr.service.protocol import (
 
 _GUARD_INDEX = 3
 _POOL_LAYOUTS = [("pool0", 1024), ("pool1", 3072)]
+# G4 spills one contiguous block per key, so its claims carry a single pool.
+_G4_POOL_LAYOUTS = [("", 4096)]
 _POOL_SIZES = (mmap.PAGESIZE, 2 * mmap.PAGESIZE)
 _GENERATION = "a" * 32
 _DEVICE = 2049
@@ -579,7 +581,7 @@ def test_g4_config_round_trips_to_a_replacement_guard(tmp_path) -> None:
         use_direct_io=False,
     )
     wire = _G4Config.from_options(options)
-    tier = _TierConfig(_POOL_LAYOUTS, None, g4=wire)
+    tier = _TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)
     decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
 
     assert decoded.g4 == wire
@@ -620,7 +622,7 @@ def test_g4_object_config_round_trips_with_its_credentials(tmp_path) -> None:
     )
     wire = _G4Config.from_options(options)
     decoded = msgspec.msgpack.decode(
-        msgspec.msgpack.encode(_TierConfig(_POOL_LAYOUTS, None, g4=wire)),
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
         type=_TierConfig,
     )
 
@@ -642,7 +644,7 @@ def test_g4_memos_config_round_trips_to_a_replacement_guard() -> None:
     )
     wire = _G4Config.from_options(options)
     decoded = msgspec.msgpack.decode(
-        msgspec.msgpack.encode(_TierConfig(_POOL_LAYOUTS, None, g4=wire)),
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
         type=_TierConfig,
     )
 
@@ -665,3 +667,33 @@ def test_g4_config_carries_both_object_and_memos_targets() -> None:
     # A deposit mirrored to both targets must stay mirrored after a handover.
     assert restored.obj == options.obj
     assert restored.memos == options.memos
+
+
+def test_g4_write_options_round_trip_and_need_one_pool(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        prefix="tenant-a",
+        max_write_batch=8,
+        max_inflight_writes=4,
+        write_workers=2,
+        spill_ahead_blocks=3,
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    for field in ("prefix", "max_write_batch", "max_inflight_writes"):
+        assert getattr(restored, field) == getattr(options, field), field
+    assert restored.write_workers == 2
+    assert restored.spill_ahead_blocks == 3
+
+    # A spill writes one contiguous block per key, so a claim that splits the
+    # block across pools could not be served after a handover either.
+    with pytest.raises(ValueError, match="one pool"):
+        _TierConfig(_POOL_LAYOUTS, None, g4=wire)
+    with pytest.raises(ValueError, match="write_workers"):
+        _G4Config(root=str(tmp_path), write_workers=9, max_inflight_writes=4)
