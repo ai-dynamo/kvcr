@@ -8,7 +8,7 @@ import logging
 import os
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from itertools import islice
 from math import ceil, gcd
@@ -66,6 +66,7 @@ from .progress import (
 if TYPE_CHECKING:
     from ..api import KVCRBindings
     from ..backends.remote_sources import _FwMemResidency
+    from ..hints.hint_handler import _HintFetch
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class _BlockRecord(msgspec.Struct, gc=False):
     position: int = -1
     # Close G2 to new reads; retain the record until existing users drain.
     pending_invalidation: bool = False
+    block_hash: int | bytes | None = None
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
@@ -253,6 +255,8 @@ class _KVCRCore:
         # Serialize caller metadata transactions with progress-side source claims.
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
+        self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
+        self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
@@ -415,6 +419,18 @@ class _KVCRCore:
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
+            if record.local_dram is None and key in self._retained_g3_keys:
+                self._update_block_hash_index(key, record)
+                continue
+            if (
+                record.block_hash is None
+                and (block_hash := local_dram._get_router_hash(key, record)) is not None
+            ):
+                record.block_hash = block_hash
+                tier = local_dram._pools if record.local_dram is not None else g3
+                tier._residency_observer(key, record)
+            if record.block_hash is not None:
+                self._update_block_hash_index(key, record)
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
                 slot_size = local_dram._pools._size_bytes(record.local_dram)
@@ -450,54 +466,33 @@ class _KVCRCore:
         dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
         dict[int, str],
     ]:
-        """Resolve advisory identities under the owner lock; the later transfer
-        claims source memory. Returns the transferable blocks grouped by
-        (layout, piece sizes) as key -> hash, and the reason each other hash failed."""
-        adapter = self._key_adapter
-        if adapter is None:
-            return {}, dict.fromkeys(hashes, "key_adapter_unavailable")
+        """Find readable DRAM on the owner thread. The transfer claims it later."""
+        source_index = self._local_dram._pools._source_state.index
         groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
         failures: dict[int, str] = {}
-        sizes_by_layout: dict[tuple[str, ...], tuple[int, ...]] = {}
-        lookup_failed = False
+        ready = defaultdict(dict)
         for block_hash in hashes:
-            try:
-                key = adapter.decode_from_router(block_hash)
-            except KeyError:
+            key = self._block_hash_map.get(block_hash)
+            if key is None:
                 failures[block_hash] = "not_found"
                 continue
-            except ValueError:
-                failures[block_hash] = "ambiguous_hash"
+            if isinstance(key, set):
+                matches, reason = key, "ambiguous_hash"
+            elif (local := source_index.get(key)) is not None:
+                ready[local.key_layout][key] = block_hash
                 continue
-            except Exception:
-                # An adapter error fails this hash, not the whole request.
-                if not lookup_failed:
-                    lookup_failed = True
-                    logger.warning("Hash metadata lookup failed", exc_info=True)
-                failures[block_hash] = "resolution_failed"
-                continue
-            record = self._block_record_map.get(key)
-            local = record.local_dram if record is not None else None
-            layout = local.key_layout if local is not None else None
-            if (
-                local is None
-                or record.pending_invalidation
-                or local.state is not _LocalDramState.READY
-                or local.pending_labels
-                or not layout
-            ):
-                failures[block_hash] = "source_not_transferable"
-                continue
-            sizes = sizes_by_layout.get(layout)
-            if sizes is None:
-                sizes = sizes_by_layout[layout] = tuple(
-                    self._block_sizes[label.partition(":")[0]] for label in layout
-                )
-            resolved = groups.setdefault((layout, sizes), {})
-            if key in resolved and resolved[key] != block_hash:
-                failures[block_hash] = "resolution_failed"
             else:
-                resolved[key] = block_hash
+                matches, reason = (key,), "source_not_transferable"
+            if self._retained_g3_keys and all(
+                self._block_record_map[k].local_dram is None for k in matches
+            ):
+                reason = "not_found"
+            failures[block_hash] = reason
+        for layout, keys in ready.items():
+            sizes = tuple(
+                self._block_sizes[label.partition(":")[0]] for label in layout
+            )
+            groups[layout, sizes] = keys
         return groups, failures
 
     def _has_complete_local(self, key: BlockKey) -> bool:
@@ -788,7 +783,9 @@ class _KVCRCore:
         hints: object | None = None,
         *,
         source_endpoint: str | None = None,
+        source_hashes: Mapping[BlockKey, int] | None = None,
         move: bool = False,
+        hint_fetch: "_HintFetch | None" = None,
     ) -> OpHandle:
         if move:
             if not isinstance(source_endpoint, str) or not source_endpoint:
@@ -818,6 +815,8 @@ class _KVCRCore:
                     source_endpoint,
                     declaration,
                     set(ordered_keys) if move else None,
+                    block_hashes=source_hashes,
+                    handed_off=hint_fetch.hint.handed_off if hint_fetch else None,
                 )
                 if source_endpoint is not None
                 else None
@@ -845,6 +844,8 @@ class _KVCRCore:
                     sources[key] = CacheTier.REMOTE_G2
             evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
+            if hint_fetch is not None:
+                self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
             destinations = local_dram.fetch(
                 op_handle,
                 ordered_keys,
@@ -856,6 +857,7 @@ class _KVCRCore:
                 evict_on_finish=evict,
                 key_layout=declaration,
                 named_source=named_source,
+                results=hint_fetch.results if hint_fetch else None,
             )
             for source in (CacheTier.G3, CacheTier.REMOTE_G2):
                 self._start_local_fill(
@@ -1070,6 +1072,36 @@ class _KVCRCore:
                     hint.failed if hint is not None else None,
                 )
 
+    def _update_block_hash_index(
+        self, key: BlockKey, record: _BlockRecord | None
+    ) -> None:
+        """Update the owner's hash index after a residency change."""
+        if record is None or record.block_hash is None:
+            return
+        block_hash = record.block_hash
+        local = record.local_dram
+        resident = record.g3 is not None or bool(
+            local and local.state is _LocalDramState.READY and not local.pending_labels
+        )
+        entry = self._block_hash_map.get(block_hash)
+        if resident or key in self._retained_g3_keys:
+            if entry is None:
+                self._block_hash_map[block_hash] = key
+            elif isinstance(entry, set):
+                entry.add(key)
+            elif entry != key:
+                self._block_hash_map[block_hash] = {entry, key}
+            return
+
+        record.block_hash = None
+        self._prune_block_record(key)
+        if isinstance(entry, set):
+            entry.discard(key)
+            if len(entry) == 1:
+                self._block_hash_map[block_hash] = next(iter(entry))
+        elif entry == key:
+            del self._block_hash_map[block_hash]
+
     def _publish_inventory(
         self,
         keys: Collection[BlockKey],
@@ -1079,13 +1111,13 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
-        event = InventoryEvent(tuple(keys), tier, removed)
         callback = self._inventory_sink_callback
         kind = "removed" if removed else "stored"
         if callback is None:
             if self._key_history_enabled:
-                self._log_key_history("inventory_no_callback", event.keys, tier, kind)
+                self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
+        event = InventoryEvent(tuple(keys), tier, removed)
         try:
             callback(event)
         except Exception:
@@ -1392,6 +1424,8 @@ class _KVCRCore:
             self._policy.on_ingest(meta, source)
 
     def _on_remove(self, meta: BlockMeta) -> None:
+        key = meta.block_key
+        self._update_block_hash_index(key, self._block_record_map.get(key))
         if not meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}:
             self._policy.on_remove(meta)
 
@@ -1430,11 +1464,13 @@ class _KVCRCore:
             self._invalidation_handler.notify(key)
         if (
             record is not None
+            and record.block_hash is None  # The index still needs it on removal.
             and record.fw_mem is None
             and record.local_dram is None
             and record.g3 is None
             and not record.in_flight_ops
             and not record.pending_invalidation
+            and key not in self._retained_g3_keys
         ):
             self._block_record_map.pop(key)
 

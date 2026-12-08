@@ -578,6 +578,11 @@ def _start_write_message(
     return msgspec.msgpack.encode(payload)
 
 
+class _PrefixAdapter:
+    def encode_to_router(self, key: BlockKey) -> int:
+        return int.from_bytes(key[:8], "big")
+
+
 def _new_kvcr(
     agent: FakeNixlAgent,
     pinning: FakePrimaryPinning,
@@ -613,7 +618,7 @@ def _new_kvcr(
                 release_pin=pinning.release_pin,
                 cancel_pin_request=getattr(pinning, "cancel_pin_request", None),
                 framework_control=control,
-                key_adapter=key_adapter,
+                key_adapter=_PrefixAdapter() if key_adapter is None else key_adapter,
                 inventory_sink=inventory_sink,
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
@@ -665,6 +670,7 @@ def _new_local_kvcr(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
                 inventory_sink=inventory_sink,
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,

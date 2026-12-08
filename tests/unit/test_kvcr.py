@@ -23,6 +23,7 @@ from _kvcr_test_utils import (
     _new_kvcr,
     _new_local_kvcr,
     _poll_until,
+    _PrefixAdapter,
 )
 
 from kvcr import KVCR, KVCRBindings
@@ -68,7 +69,9 @@ def test_framework_pinning_requires_callbacks(provided):
     with pytest.raises(ValueError, match="pinning requires"):
         KVCR(
             KVCRConfig("source", [("", 16)]),
-            KVCRBindings(**dict.fromkeys(provided, Mock())),
+            KVCRBindings(
+                key_adapter=_PrefixAdapter(), **dict.fromkeys(provided, Mock())
+            ),
             KVCRBackendConfigs(),
         )
 
@@ -78,7 +81,7 @@ def test_invalid_startup_budget_is_rejected(budget):
     with pytest.raises(ValueError, match="startup_timeout_seconds"):
         KVCR(
             KVCRConfig("startup-test", [("", 16)], startup_timeout_seconds=budget),
-            KVCRBindings(Mock(), Mock(), Mock()),
+            KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(),
         )
 
@@ -173,6 +176,18 @@ _UNSERVED_POOL = SimpleNamespace(
         journal_bytes=8192,
     ),
 )
+
+
+@pytest.mark.parametrize("guard_config", [None, _GUARD_CONFIG])
+@pytest.mark.parametrize("adapter", [None, SimpleNamespace(encode_to_router=1)])
+def test_primary_requires_callable_router_encoder(guard_config, adapter):
+    with pytest.raises(ValueError, match="key_adapter.*encode_to_router"):
+        KVCR(
+            KVCRConfig("primary", [("", 16)]),
+            KVCRBindings(key_adapter=adapter),
+            KVCRBackendConfigs(),
+            guard_config,
+        )
 
 
 @pytest.mark.parametrize(
@@ -283,7 +298,7 @@ def test_a_guarded_startup_that_fails_gives_back_everything_it_took(
                 pool_layouts=[("", block_size)],
                 nixl_listen_port=1,
             ),
-            KVCRBindings(Mock(), Mock(), Mock(), framework_control=control),
+            KVCRBindings(key_adapter=_PrefixAdapter(), framework_control=control),
             backend_configs,
             _GUARD_CONFIG,
         )
@@ -368,6 +383,7 @@ def test_startup_timeout_retains_nonquiescent_resources(
                     Mock(),
                     Mock(),
                     Mock(),
+                    key_adapter=_PrefixAdapter(),
                     framework_control=None if guard_config is None else guarded_control,
                 ),
                 KVCRBackendConfigs(
@@ -453,7 +469,7 @@ def test_service_journal_is_attached_before_primary_start(
     )
     controller = KVCR(
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
-        KVCRBindings(Mock(), Mock(), Mock(), framework_control=primary_control),
+        KVCRBindings(key_adapter=_PrefixAdapter(), framework_control=primary_control),
         backend_configs,
         KVCRGuardConfig(
             kvcr_service_socket_path="/tmp/kvcr.sock",
@@ -496,7 +512,7 @@ def test_service_dram_rejects_explicit_local_dram_before_claim(monkeypatch) -> N
     with pytest.raises(ValueError, match="local_dram"):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 1024)]),
-            KVCRBindings(Mock(), Mock(), Mock()),
+            KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(local_dram=LocalDramOptions([("", 1234, 8192)])),
             _GUARD_CONFIG,
         )
@@ -516,13 +532,13 @@ def test_kvcr_rejects_no_dram_backends() -> None:
     with pytest.raises(ValueError, match="at least one DRAM backend"):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 16)]),
-            KVCRBindings(Mock(), Mock(), Mock()),
+            KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(),
         )
 
 
 def test_kvcr_rejects_ambiguous_pool_names() -> None:
-    bindings = KVCRBindings(Mock(), Mock(), Mock())
+    bindings = KVCRBindings(key_adapter=_PrefixAdapter())
     for pool_layouts, message in (
         ([("", 8), ("swa", 8)], "empty"),
         ([("swa", 8), ("swa", 8)], "unique"),
@@ -710,6 +726,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             pinning.request_pin,
             pinning.poll_pin_results,
             pinning.release_pin,
+            key_adapter=_PrefixAdapter(),
             framework_control=FakeBytesControl() if remote_enabled else None,
         ),
         KVCRBackendConfigs(

@@ -3,9 +3,10 @@
 """Internal machinery for invoking policies and ordering eviction candidates."""
 
 import heapq
+import itertools
 import logging
 import math
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Iterator
 
 from ..policy import KVCachePolicy
 from ..types import (
@@ -151,11 +152,13 @@ class _PolicyInvoker:
             logger.warning("KVCR on_align_sequence failed", exc_info=True)
 
 
-class _EvictionQueue:
-    def __init__(self) -> None:
+class _EvictionHeap:
+    """One heap of evictable blocks: lowest score first, then insertion order."""
+
+    def __init__(self, sequence: Iterator[int]) -> None:
         self._heap: list[tuple[float, int, BlockKey]] = []
         self._live: dict[BlockKey, tuple[float, int, BlockKey]] = {}
-        self._next_sequence = 0
+        self._sequence = sequence
 
     def __len__(self) -> int:
         return len(self._live)
@@ -169,15 +172,14 @@ class _EvictionQueue:
         previous = self._live.get(key)
         if previous is not None and previous[0] == score:
             return False
-        entry = (score, self._next_sequence, key)
-        self._next_sequence += 1
+        entry = (score, next(self._sequence), key)
         self._live[key] = entry
         heapq.heappush(self._heap, entry)
         if len(self._heap) > 2 * len(self._live):
             # Accumulated stale entries amortize this O(n) pass. Reusing tuples
             # limits overhead, but this insert still pays the synchronous cost.
             # If profiling shows significant pauses, use incremental compaction.
-            # Compact queued entries only; candidates() restores those it holds.
+            # Compact queued entries only; a scan restores those it holds.
             self._heap = [
                 item for item in self._heap if self._live.get(item[2]) is item
             ]
@@ -187,24 +189,109 @@ class _EvictionQueue:
     def remove(self, key: BlockKey) -> bool:
         return self._live.pop(key, None) is not None
 
+    def peek(self) -> tuple[float, int, BlockKey] | None:
+        """The lowest-scored live entry, dropping the stale entries above it."""
+        heap, live = self._heap, self._live
+        while heap and live.get(heap[0][2]) is not heap[0]:
+            heapq.heappop(heap)
+        return heap[0] if heap else None
+
+    def pop(self) -> tuple[float, int, BlockKey]:
+        """Pop the entry peek() returned; a scan restores it when it closes."""
+        return heapq.heappop(self._heap)
+
+    def restore(self, item: tuple[float, int, BlockKey]) -> None:
+        """Requeue a popped entry if it is still its key's live entry."""
+        if self._live.get(item[2]) is item:
+            heapq.heappush(self._heap, item)
+
+
+_Partition = tuple[frozenset[str], _EvictionHeap]
+
+
+class _EvictionQueue:
+    """Evictable blocks, in one heap per set of pools they occupy.
+
+    G3 passes no pools, so its blocks share one heap.
+    """
+
+    def __init__(self) -> None:
+        # Both maps share each partition's (pools, heap) entry. A partition
+        # exists only while it holds a key.
+        self._heaps: dict[frozenset[str], _Partition] = {}
+        self._partition: dict[BlockKey, _Partition] = {}
+        # One sequence across heaps breaks equal scores in insertion order.
+        self._sequence = itertools.count()
+
+    def __len__(self) -> int:
+        return len(self._partition)
+
+    def score(self, key: BlockKey) -> float | None:
+        partition = self._partition.get(key)
+        return None if partition is None else partition[1].score(key)
+
+    def insert(
+        self, key: BlockKey, score: float, pools: frozenset[str] = frozenset()
+    ) -> bool:
+        """Refresh a score, returning whether the key newly became evictable.
+
+        The caller counts a key's pools once, when it becomes evictable, so a
+        key cannot move to other pools until it is removed.
+        """
+        previous = self._partition.get(key)
+        if previous is not None:
+            if previous[0] != pools:
+                raise RuntimeError(
+                    f"evictable key {key!r} cannot move to pools {sorted(pools)}"
+                )
+            return previous[1].insert(key, score)
+        partition = self._heaps.get(pools)
+        if partition is None:
+            partition = self._heaps[pools] = (pools, _EvictionHeap(self._sequence))
+        self._partition[key] = partition
+        return partition[1].insert(key, score)
+
+    def remove(self, key: BlockKey) -> bool:
+        partition = self._partition.pop(key, None)
+        if partition is None:
+            return False
+        pools, heap = partition
+        heap.remove(key)
+        if not heap:
+            # Drop the emptied heap. An open scan restores only entries still
+            # live in the heap it popped them from, so it loses nothing.
+            del self._heaps[pools]
+        return True
+
     def candidates(
-        self, excluded: frozenset[BlockKey]
+        self, excluded: frozenset[BlockKey], needed_pools: set[str] | None = None
     ) -> Generator[BlockKey, None, None]:
-        """Visit each key once in score order; close to restore live entries."""
+        """Visit each key once in score order; close to restore live entries.
+
+        Given needed_pools, only keys holding one of them are visited. It is
+        re-read at every step, so local DRAM updates it in place as pool
+        shortages change mid-scan; G3 omits it.
+        """
         # Reuse the immutable exclusion set to avoid copying it for each allocation.
         seen: set[BlockKey] = set()
-        skipped: list[tuple[float, int, BlockKey]] = []
+        skipped: list[tuple[_EvictionHeap, tuple[float, int, BlockKey]]] = []
         try:
-            while self._heap:
-                item = heapq.heappop(self._heap)
+            while True:
+                best = best_item = None
+                for held, heap in self._heaps.values():
+                    if needed_pools is not None and needed_pools.isdisjoint(held):
+                        continue
+                    item = heap.peek()
+                    if item is not None and (best_item is None or item < best_item):
+                        best, best_item = heap, item
+                if best is None:
+                    return
+                item = best.pop()
+                skipped.append((best, item))
                 key = item[2]
-                if self._live.get(key) is not item:
-                    continue
-                skipped.append(item)
                 if key not in excluded and key not in seen:
                     seen.add(key)
                     yield key
         finally:
-            for item in skipped:
-                if self._live.get(item[2]) is item:
-                    heapq.heappush(self._heap, item)
+            for heap, item in skipped:
+                heap.restore(item)
