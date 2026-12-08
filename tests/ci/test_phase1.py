@@ -315,6 +315,12 @@ def test_frontend_starts_with_the_kvcr_router_policy(tmp_path):
     assert command[command.index("--router-mode") + 1] == "kv"
     policy = Path(command[command.index("--router-policy-config") + 1])
     assert policy.read_text() == "worker_selection:\n  aggregated:\n    type: kvcr\n"
+    disagg = stack.Settings(
+        model="m", output=tmp_path, mode=stack.GUARD, topology="disagg"
+    )
+    command = stack.Stack(disagg, tmp_path / "d").frontend_command(8000)
+    policy = Path(command[command.index("--router-policy-config") + 1])
+    assert policy.read_text() == "worker_selection:\n  prefill:\n    type: kvcr\n"
 
 
 def test_kernel_release_parsing(monkeypatch):

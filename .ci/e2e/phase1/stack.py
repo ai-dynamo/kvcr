@@ -52,7 +52,7 @@ MIN_GUARD_KERNEL = (6, 5)
 GUARD_PROMOTED = "KVCR_EVENT guard_promoted"
 STATE_AGENT_READY = "KV state-agent host started"
 # Dynamo 1.8 sends KVCR fetch hints only under its kvcr router policy.
-ROUTER_POLICY = "worker_selection:\n  aggregated:\n    type: kvcr\n"
+ROUTER_POLICY = "worker_selection:\n  {role}:\n    type: kvcr\n"
 CACHE_OWNER_DOMAIN = (
     "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303"
 )
@@ -774,7 +774,9 @@ class Stack:
 
     def frontend_command(self, port: int) -> list[str]:
         policy = self.evidence / "router-policy.yaml"
-        policy.write_text(ROUTER_POLICY)
+        # In 2P+1D the KVCR tiers, and so the fetch hints, sit on the prefill workers.
+        role = "prefill" if self.disagg else "aggregated"
+        policy.write_text(ROUTER_POLICY.format(role=role))
         return [
             sys.executable,
             "-m",
