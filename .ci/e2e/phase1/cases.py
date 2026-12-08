@@ -276,6 +276,26 @@ class Context:
         )
         return cached // block
 
+    def check_whole_prefix(
+        self, result: CaseResult, response: Response, blocks: int, what: str
+    ) -> None:
+        """The hit on a prompt that is already stored covers all of it.
+
+        Without this lower bound a delivery of one block passes: the transfer
+        checks compare with the reported hit, not with what was stored. A
+        hybrid model reuses a prefix only up to an SSM checkpoint, which this
+        harness does not model, so the check applies to 64-token blocks.
+        """
+        if self.hit_block_tokens != BLOCK_SIZE:
+            return
+        prompt = len(extract_sample(response.body or {}).prompt_token_ids)
+        whole = expected_hit_blocks(prompt, prompt, self.hit_block_tokens)
+        result.check(
+            f"{response.stage}: hit covers the whole {what} prefix",
+            blocks == whole,
+            f"hit blocks={blocks}, {what} prefix blocks={whole}",
+        )
+
     def delivery_covers(
         self, delivered: int | float, hit_blocks: int, *, hits: int = 1
     ) -> bool:
@@ -643,6 +663,9 @@ def tc02(ctx: Context) -> CaseResult:
     ctx.local_commit_checks(result, 0, seed.started_at, "tc02 store->commit on w0")
     time.sleep(ctx.index_wait)
 
+    # Complete blocks of the seeded prompt that worker 1 holds after the partial
+    # step; None when that is not known (hybrid model, or the eviction step ran).
+    held: int | None = None
     # partial hit: worker 1 is cold; only the shared P1 blocks can be delivered.
     partial = ctx.request("tc02-partial-w1", p.tc02_partial, 1)
     result.evidence += [partial.request_file, partial.response_file]
@@ -690,6 +713,15 @@ def tc02(ctx: Context) -> CaseResult:
             }
         else:
             blocks = ctx.check_hit(result, partial, max_blocks=bound)
+            if ctx.hit_block_tokens == BLOCK_SIZE:
+                # Worker 0 stored every block of the shared prefix.
+                result.check(
+                    "tc02-partial-w1: hit covers the whole shared prefix",
+                    blocks == bound,
+                    f"hit blocks={blocks}, shared prefix blocks={bound}",
+                )
+                if not ctx.tc02_evict_target:
+                    held = bound
             result.check(
                 "tc02-partial-w1: hit covers fewer blocks than the seeded prompt",
                 blocks < seeded_blocks,
@@ -795,14 +827,20 @@ def tc02(ctx: Context) -> CaseResult:
     if ctx.require_ok(result, present, 1):
         ctx.compare(result, present, "tc02_full")
         blocks = ctx.check_hit(result, present)
+        ctx.check_whole_prefix(result, present, blocks, "seeded")
+        # Worker 1 kept the shared-prefix blocks of the partial step, so the
+        # rest of this hit can only come from worker 0's pool.
+        remaining = 1 if held is None else max(1, blocks - held)
         window = ctx.wait_window(
-            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) > 0
+            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
         )
+        delivered = window.blocks(REMOTE_DELIVER)
         result.check(
             "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
-            window.blocks(REMOTE_DELIVER) > 0 and window.successes(REMOTE_DELIVER) >= 1,
-            f"remote_deliver blocks={window.blocks(REMOTE_DELIVER)}, "
-            f"hit blocks={blocks}",
+            (delivered > 0 if held is None else delivered == blocks - held)
+            and window.successes(REMOTE_DELIVER) >= 1,
+            f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
+            f"blocks already on worker 1={held}",
         )
         result.check(
             "tc02-present-w1: no positive KVCR failed/partial metrics",
@@ -881,6 +919,7 @@ def tc03(ctx: Context) -> CaseResult:
     if ctx.require_ok(result, hinted, 1):
         ctx.compare(result, hinted, "tc03")
         blocks = ctx.check_hit(result, hinted)
+        ctx.check_whole_prefix(result, hinted, blocks, "seeded")
     if ctx.require_ok(result, isolated, 1):
         ctx.compare(result, isolated, "tc03_isolated")
         ctx.check_cold(result, isolated)

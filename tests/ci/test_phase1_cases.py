@@ -67,6 +67,25 @@ def deliver(count):
     }
 
 
+def source(count, result="success"):
+    """What the source worker logs after it writes `count` blocks for a peer."""
+    return {
+        blocks(telemetry.SOURCE_WRITE): count,
+        transfer_bytes(telemetry.SOURCE_WRITE): count * PAGE,
+        telemetry.duration_count(telemetry.TRANSFER): 1,
+        telemetry.duration_count(telemetry.SOURCE_WRITE, result): 1,
+    }
+
+
+def target(count, result="success"):
+    """What the target worker logs after it receives `count` blocks from a peer."""
+    return {
+        blocks(telemetry.REMOTE_DELIVER): count,
+        telemetry.duration_count(telemetry.REMOTE_DELIVER, result): 1,
+        telemetry.TIER_READ_BYTES: count * PAGE,
+    }
+
+
 @dataclass
 class Step:
     """One scripted answer: the hit it reports and what each worker logs."""
@@ -327,6 +346,298 @@ def test_tc01_stops_when_the_request_reaches_the_wrong_worker(tmp_path, monkeypa
     assert ctx.client.stages == ["tc01-cold-w0"]
 
 
+# -- TC-02 -------------------------------------------------------------------
+
+SHARED = 11 * BLOCK + 17  # tokens the partial prompt shares with the seeded one
+HELD = SHARED // BLOCK
+PARTIAL_IDS = PROMPT_IDS[:SHARED] + tuple(
+    range(50_000, 50_000 + PROMPT_TOKENS - SHARED)
+)
+ALLOCATED = telemetry.metric(telemetry.STATE, "local_g2_allocated_slots")
+PINNED = telemetry.metric(telemetry.STATE, "pinned_keys")
+LOAD_FAILURES = "vllm:kv_offload_tiering_promotion_job_failures:('1:kvcr',)"
+
+
+def partial_step(count, prompt_ids=PARTIAL_IDS):
+    return Step(
+        count * BLOCK,
+        {0: source(count, "partial"), 1: target(count, "partial")},
+        prompt_ids,
+    )
+
+
+def tc02_script(**changes):
+    script = {
+        "tc02-seed-full-w0": Step(0, {0: fill(BLOCKS)}),
+        "tc02-partial-w1": partial_step(HELD),
+        "tc02-partial-again-w1": Step(BLOCKS * BLOCK, prompt_ids=PARTIAL_IDS),
+        "tc02-partial-w0": Step(HELD * BLOCK, prompt_ids=PARTIAL_IDS),
+        "tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(BLOCKS - HELD)}),
+        "tc02-absent-w1": Step(
+            0,
+            {0: {ALLOCATED: 44, PINNED: 0}, 1: {blocks(telemetry.REMOTE_DELIVER): 0}},
+        ),
+    }
+    script.update(changes)
+    return script
+
+
+def run_tc02(tmp_path, monkeypatch, script, partial_ids=PARTIAL_IDS):
+    ctx = context(
+        tmp_path,
+        monkeypatch,
+        script,
+        references={"tc02_partial": reference(partial_ids)},
+    )
+    return cases.tc02(ctx), ctx
+
+
+def test_tc02_passes_when_worker_1_reads_the_whole_prefix_from_worker_0(
+    tmp_path, monkeypatch
+):
+    result, ctx = run_tc02(tmp_path, monkeypatch, tc02_script())
+    assert result.status == common.PASS, failed_checks(result)
+    assert ctx.client.stages == list(tc02_script())
+    assert result.measurements["tc02_partial_shared_prefix_tokens"] == SHARED
+
+
+def test_tc02_accepts_the_signals_of_an_expected_partial_delivery(
+    tmp_path, monkeypatch
+):
+    # A partial delivery leaves a failed load job on the target and a failed
+    # pin wait on the source; neither is a defect in the partial step.
+    pin_wait = telemetry.duration_count("framework_pin_wait", "failed")
+    step = Step(
+        HELD * BLOCK,
+        {
+            0: {**source(HELD, "partial"), pin_wait: 1},
+            1: {**target(HELD, "partial"), LOAD_FAILURES: 1},
+        },
+        PARTIAL_IDS,
+    )
+    result, _ = run_tc02(
+        tmp_path, monkeypatch, tc02_script(**{"tc02-partial-w1": step})
+    )
+    assert result.status == common.PASS, failed_checks(result)
+
+
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        # Only 2 of the 11 shared blocks arrived; the telemetry agrees with the hit.
+        (
+            {"tc02-partial-w1": partial_step(2)},
+            ["tc02-partial-w1: hit covers the whole shared prefix"],
+        ),
+        # A hit past the shared prefix would be data of another prompt.
+        (
+            {"tc02-partial-w1": partial_step(HELD + 1)},
+            [
+                "tc02-partial-w1: cache hit is positive and block-aligned",
+                "tc02-partial-w1: hit covers the whole shared prefix",
+            ],
+        ),
+        # A failed store on the source is not one of the expected partial signals.
+        (
+            {
+                "tc02-partial-w1": Step(
+                    HELD * BLOCK,
+                    {
+                        0: {**source(HELD, "partial"), STORE_FAILURES: 1},
+                        1: target(HELD, "partial"),
+                    },
+                    PARTIAL_IDS,
+                )
+            },
+            ["tc02 partial deliver: no unexpected KVCR failed/partial metrics"],
+        ),
+        # Worker 1 holds 11 blocks; 1 delivered block cannot explain a 22-block hit.
+        (
+            {"tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(1)})},
+            ["tc02-present-w1: remaining blocks delivered from worker 0 via KVCR"],
+        ),
+        (
+            {
+                "tc02-present-w1": Step(
+                    (BLOCKS - 1) * BLOCK, {1: target(BLOCKS - 1 - HELD)}
+                )
+            },
+            ["tc02-present-w1: hit covers the whole seeded prefix"],
+        ),
+        (
+            {
+                "tc02-absent-w1": Step(
+                    0,
+                    {
+                        0: {ALLOCATED: 44, PINNED: 0},
+                        1: {blocks(telemetry.REMOTE_DELIVER): 3},
+                    },
+                )
+            },
+            ["tc02-absent-w1: no remote delivery for a miss"],
+        ),
+        (
+            {"tc02-absent-w1": Step(0, {0: {ALLOCATED: 44, PINNED: 2}})},
+            ["tc02 release: source framework pins released after delivery"],
+        ),
+        (
+            {"tc02-absent-w1": Step(0, {0: {ALLOCATED: 0, PINNED: 0}})},
+            ["tc02 release: source pool still holds committed blocks after delivery"],
+        ),
+    ],
+)
+def test_tc02_fails_on_the_check_that_names_the_defect(
+    tmp_path, monkeypatch, change, failed
+):
+    result, _ = run_tc02(tmp_path, monkeypatch, tc02_script(**change))
+    assert result.status == common.FAIL
+    assert failed_checks(result) == failed
+
+
+def test_tc02_fails_when_the_partial_prompt_shares_the_whole_seeded_prompt(
+    tmp_path, monkeypatch
+):
+    # Broken prompt geometry: nothing is left that only worker 0 holds.
+    whole = BLOCKS * BLOCK + 12
+    ids = PROMPT_IDS[:whole] + tuple(range(50_000, 50_000 + PROMPT_TOKENS - whole))
+    script = tc02_script(
+        **{
+            "tc02-partial-w1": partial_step(BLOCKS, ids),
+            "tc02-partial-again-w1": Step(BLOCKS * BLOCK, prompt_ids=ids),
+            "tc02-partial-w0": Step(BLOCKS * BLOCK, prompt_ids=ids),
+            "tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(0)}),
+        }
+    )
+    result, _ = run_tc02(tmp_path, monkeypatch, script, ids)
+    assert failed_checks(result) == [
+        "tc02-partial-w1: hit covers fewer blocks than the seeded prompt"
+    ]
+
+
+def test_a_hit_of_zero_blocks_is_never_covered_by_a_delivery(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, {})
+    assert not ctx.delivery_covers(0, 0)
+    assert ctx.delivery_covers(BLOCKS, BLOCKS)
+    assert not ctx.delivery_covers(BLOCKS + 1, BLOCKS)
+
+
+# -- TC-03 -------------------------------------------------------------------
+
+
+TRANSFER_03 = "tc03 transfer: "
+
+
+def tc03_script(**changes):
+    script = {
+        "tc03-seed-w0": Step(0, {0: fill(BLOCKS)}),
+        "tc03-hinted-w1": Step(BLOCKS * BLOCK, {0: source(BLOCKS), 1: target(BLOCKS)}),
+        "tc03-isolated-w1": Step(0),
+    }
+    script.update(changes)
+    return script
+
+
+def hinted(cached_blocks, worker_0, worker_1):
+    return {"tc03-hinted-w1": Step(cached_blocks * BLOCK, {0: worker_0, 1: worker_1})}
+
+
+def test_tc03_passes_when_the_hinted_request_gets_the_whole_prefix(
+    tmp_path, monkeypatch
+):
+    ctx = context(tmp_path, monkeypatch, tc03_script())
+    result = cases.tc03(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    assert sorted(ctx.client.stages) == sorted(tc03_script())
+
+
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        # A delivery of 3 of 22 blocks, with telemetry that matches the hit.
+        (
+            hinted(3, source(3), target(3)),
+            ["tc03-hinted-w1: hit covers the whole seeded prefix"],
+        ),
+        (
+            {"tc03-hinted-w1": Step(0)},
+            [
+                "tc03-hinted-w1: cache hit is positive and block-aligned",
+                "tc03-hinted-w1: hit covers the whole seeded prefix",
+            ],
+        ),
+        (
+            hinted(BLOCKS, source(BLOCKS + 1), target(BLOCKS + 1)),
+            [TRANSFER_03 + "target remote_deliver pages cover the cached blocks"],
+        ),
+        (
+            hinted(
+                BLOCKS,
+                {**source(BLOCKS), blocks(telemetry.SOURCE_WRITE): BLOCKS + 1},
+                target(BLOCKS),
+            ),
+            [
+                TRANSFER_03
+                + "source source_write blocks == target remote_deliver blocks"
+            ],
+        ),
+        (
+            hinted(
+                BLOCKS,
+                {
+                    **source(BLOCKS),
+                    transfer_bytes(telemetry.SOURCE_WRITE): (BLOCKS - 1) * PAGE,
+                },
+                target(BLOCKS),
+            ),
+            [TRANSFER_03 + "source bytes == target tier read bytes"],
+        ),
+        # Where the whole prefix is expected, a partial delivery is a failure.
+        (
+            hinted(BLOCKS, source(BLOCKS), target(BLOCKS, "partial")),
+            [
+                TRANSFER_03 + "transfer/source_write/remote_deliver successes recorded",
+                TRANSFER_03 + "no unexpected KVCR failed/partial metrics",
+            ],
+        ),
+        (
+            hinted(
+                BLOCKS,
+                {
+                    **source(BLOCKS),
+                    telemetry.duration_count(telemetry.SOURCE_WRITE, "partial"): 1,
+                },
+                target(BLOCKS),
+            ),
+            [TRANSFER_03 + "no unexpected KVCR failed/partial metrics"],
+        ),
+        # Hints are request-scoped: the fresh request must not get a hit.
+        (
+            {"tc03-isolated-w1": Step(BLOCK)},
+            ["tc03-isolated-w1: cold request has 0 cached tokens"],
+        ),
+        (
+            {
+                "tc03-seed-w0": Step(
+                    0, {0: fill(BLOCKS), 1: {blocks(telemetry.REMOTE_DELIVER): 5}}
+                )
+            },
+            ["tc03: target worker 1 is cold for this prefix"],
+        ),
+        (
+            {"tc03-seed-w0": Step(0, {0: {**fill(BLOCKS), STORE_FAILURES: 1}})},
+            ["tc03 source commits prefix: no positive KVCR failed/partial metrics"],
+        ),
+    ],
+)
+def test_tc03_fails_on_the_check_that_names_the_defect(
+    tmp_path, monkeypatch, change, failed
+):
+    ctx = context(tmp_path, monkeypatch, tc03_script(**change))
+    result = cases.tc03(ctx)
+    assert result.status == common.FAIL
+    assert failed_checks(result) == failed
+
+
 # -- runner verdict ----------------------------------------------------------
 
 
@@ -419,11 +730,11 @@ class ReferenceWorker:
 
 
 def reference_runner(
-    tmp_path, monkeypatch, *, command, log="engine ready\n", flip=False
+    tmp_path, monkeypatch, *, command, log="engine ready\n", flip=False, case="TC-01"
 ):
     """A runner whose reference engine is a fake launched with `command`."""
     run = runner.Runner(
-        runner.arguments(["--output-dir", str(tmp_path / "out"), "--cases", "TC-01"])
+        runner.arguments(["--output-dir", str(tmp_path / "out"), "--cases", case])
     )
     stack = run.stack
     worker = ReferenceWorker(log)
@@ -473,6 +784,21 @@ def test_reference_phase_keeps_stable_tokens_of_a_kvcr_free_engine(
     run.reference_phase()
     assert run.references == {"tc01": common.TokenSample((1, 2), (7, 8, 9), "length")}
     assert run.result["reference"]["kvcr_disabled_in_launch"] is True
+
+
+@pytest.mark.parametrize(
+    "case, prompts",
+    [
+        ("TC-02", {"tc02_full", "tc02_partial", "tc02_absent"}),
+        ("TC-03", {"tc03", "tc03_isolated"}),
+    ],
+)
+def test_reference_phase_generates_every_prompt_of_the_selected_case(
+    tmp_path, monkeypatch, case, prompts
+):
+    run = reference_runner(tmp_path, monkeypatch, command=BARE, case=case)
+    run.reference_phase()
+    assert set(run.references) == prompts
 
 
 @pytest.mark.parametrize(
