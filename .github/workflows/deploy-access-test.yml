@@ -34,10 +34,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Reruns keep the same run ID and may inherit their test namespace.
+          kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
+          echo 'namespace_cleanup_required=true' >> "$GITHUB_OUTPUT"
           kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
             jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
             kubectl create -f - --request-timeout=30s
-          echo 'namespace_created=true' >> "$GITHUB_OUTPUT"
 
           uid=$(kubectl -n "$TEST_NAMESPACE" create configmap kvcr-deploy-access-test \
             --from-literal="run_id=$GITHUB_RUN_ID" --request-timeout=30s -o json |
@@ -68,5 +70,5 @@ jobs:
           expect_forbidden 'Secret read' \
             kubectl -n "$TEST_NAMESPACE" get secret kvcr-deploy-access-test -o name --request-timeout=30s
       - name: Delete the access test namespace
-        if: always() && steps.deploy.outputs.namespace_created == 'true'
+        if: always() && steps.deploy.outputs.namespace_cleanup_required == 'true'
         run: kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
