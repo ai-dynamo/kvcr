@@ -33,6 +33,7 @@ Standard GitHub PR workflow:
 5. Open the PR. CI must pass.
 
 For PR titles and descriptions, see the [PR writing guide](.agents/skills/pr-writing/SKILL.md).
+For code reviews and merge readiness, see the [PR review guide](.agents/skills/pr-review/SKILL.md).
 
 For security disclosures, do **not** open a public issue or pull request - see
 [SECURITY.md](SECURITY.md).
