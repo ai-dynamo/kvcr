@@ -29,13 +29,29 @@ jobs:
         uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
         with:
           cluster: ${{ matrix.cluster }}
+      - name: Remove any previous test namespace
+        shell: bash
+        run: &delete_test_namespace |
+          set -euo pipefail
+          kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --wait=false --request-timeout=15s
+
+          # Confirm deletion with named GETs through Teleport.
+          deadline=$((SECONDS + 120))
+          while (( SECONDS < deadline )); do
+            namespace=$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o name --request-timeout=10s)
+            if [[ -z "$namespace" ]]; then
+              printf 'Confirmed namespace %s is absent\n' "$TEST_NAMESPACE"
+              exit 0
+            fi
+            sleep 2
+          done
+          printf '::error::Namespace %s still exists after waiting two minutes\n' "$TEST_NAMESPACE"
+          exit 1
       - name: Deploy an access marker
         id: deploy
         shell: bash
         run: |
           set -euo pipefail
-          # Reruns keep the same run ID and may inherit their test namespace.
-          kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
           echo 'namespace_cleanup_required=true' >> "$GITHUB_OUTPUT"
           kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
             jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
@@ -71,4 +87,5 @@ jobs:
             kubectl -n "$TEST_NAMESPACE" get secret kvcr-deploy-access-test -o name --request-timeout=30s
       - name: Delete the access test namespace
         if: always() && steps.deploy.outputs.namespace_cleanup_required == 'true'
-        run: kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
+        shell: bash
+        run: *delete_test_namespace
