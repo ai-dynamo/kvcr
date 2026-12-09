@@ -552,7 +552,16 @@ def test_partial_delivery_grace_is_shared_across_overlapping_reads():
     assert pools._evictable.score(key) is None
     assert pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert not _invalidate(source, (key,))
+
+    # A read at 75 ms renews the existing deadline from 80 to 95 ms.
+    control.incoming.append(_start_write_message(3, key, target_agent="peer"))
+    _poll_until(
+        source,
+        lambda _: len(agent.transfers) == 3 and not _has_outstanding_operations(source),
+    )
     now = 0.081
+    assert not _invalidate(source, (key,))
+    now = 0.096
     source.poll_completed()
     assert pools.telemetry_state()["local_g2_evictable_slots"] == 2
     assert _invalidate(source, (key,)) == (key,)
