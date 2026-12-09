@@ -32,6 +32,9 @@ Standard GitHub PR workflow:
 4. Sign off your commits (see [Signing Your Work](#signing-your-work) below).
 5. Open the PR. CI must pass.
 
+Group each change with the tests that establish its behavior. Split changes a reviewer
+could reasonably accept or revert independently, and fold superseded experiments into the final commits.
+
 For PR titles and descriptions, see the [PR writing guide](.agents/skills/pr-writing/SKILL.md).
 For code reviews and merge readiness, see the [PR review guide](.agents/skills/pr-review/SKILL.md).
 
