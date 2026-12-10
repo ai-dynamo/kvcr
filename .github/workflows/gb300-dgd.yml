@@ -10,7 +10,25 @@ on:
         description: YAML file in this repository with the DynamoGraphDeployments to run and the resources they need
         required: true
         type: string
-        default: tests/e2e/dgd/vllm-agg-gb300.yaml
+        default: tests/e2e/dgd/agg-memory-service.yaml
+      dynamo_vllm_image:
+        description: KVCR-capable Dynamo vLLM runtime image with an arm64 build (DYNAMO_VLLM_IMAGE)
+        required: true
+        type: string
+      dynamo_ucx_net_devices:
+        description: GPU-local UCX device, such as mlx5_0:1 (DYNAMO_UCX_NET_DEVICES)
+        required: true
+        type: string
+      dynamo_rdma_resource:
+        description: RDMA resource each worker container requests (DYNAMO_RDMA_RESOURCE)
+        required: true
+        type: string
+        default: rdma/shared_ib
+      dynamo_kvcr_compatibility_digest:
+        description: KVCR layout version shared by the engines and the memory service (DYNAMO_KVCR_COMPATIBILITY_DIGEST)
+        required: true
+        type: string
+        default: qwen3-0.6b-example-v1
       ready_timeout_minutes:
         description: Minutes to wait for every DynamoGraphDeployment to become ready (1 to 40)
         required: true
@@ -39,6 +57,10 @@ jobs:
     env:
       MANIFEST: ${{ inputs.manifest }}
       READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
+      DYNAMO_VLLM_IMAGE: ${{ inputs.dynamo_vllm_image }}
+      DYNAMO_UCX_NET_DEVICES: ${{ inputs.dynamo_ucx_net_devices }}
+      DYNAMO_RDMA_RESOURCE: ${{ inputs.dynamo_rdma_resource }}
+      DYNAMO_KVCR_COMPATIBILITY_DIGEST: ${{ inputs.dynamo_kvcr_compatibility_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,15 +76,27 @@ jobs:
             echo "::error::Enter a ready timeout from 1 to 40 minutes."
             exit 1
           fi
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
-        with:
-          version: "0.12.6"
-          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
-          enable-cache: false
-      - name: Build the KVCR wheel
+          # The values land unquoted in YAML.
+          check() {
+            [[ "${!1}" =~ $2 ]] || { echo "::error::$1 has an unsupported value: '${!1}'."; exit 1; }
+          }
+          check DYNAMO_VLLM_IMAGE '^[A-Za-z0-9._/:@-]+$'
+          check DYNAMO_UCX_NET_DEVICES '^[A-Za-z0-9._:,-]+$'
+          check DYNAMO_RDMA_RESOURCE '^[A-Za-z0-9._/-]+$'
+          check DYNAMO_KVCR_COMPATIBILITY_DIGEST '^[A-Za-z0-9._:/-]+$'
+      - name: Render the manifest
         run: |
-          uv build --wheel --python 3.12 --managed-python --no-config --out-dir dist \
-            --build-constraint .github/build-constraints.txt --require-hashes
+          set -euo pipefail
+          # The placeholders Dynamo's examples/backends/vllm/deploy/kvcr/deploy.sh fills in.
+          rendered=$(< "$MANIFEST")
+          for name in DYNAMO_VLLM_IMAGE DYNAMO_UCX_NET_DEVICES DYNAMO_RDMA_RESOURCE DYNAMO_KVCR_COMPATIBILITY_DIGEST; do
+            rendered=${rendered//"\${$name}"/"${!name}"}
+          done
+          if [[ "$rendered" == *"\${DYNAMO_"* ]]; then
+            echo "::error::$MANIFEST has a \${DYNAMO_...} placeholder this workflow does not fill in."
+            exit 1
+          fi
+          printf '%s\n' "$rendered" > rendered.yaml
       - name: Connect to dynamo-aws-gb300
         uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
         with:
@@ -83,12 +117,7 @@ jobs:
           kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
             jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
             kubectl create -f - --request-timeout=30s
-
-          # Manifests mount the KVCR of this commit from this ConfigMap.
-          wheels=(dist/kvcr-*.whl)
-          kubectl -n "$TEST_NAMESPACE" create configmap kvcr-wheel \
-            --from-file="kvcr.whl=${wheels[0]}" --request-timeout=30s
-          kubectl -n "$TEST_NAMESPACE" create -f "$MANIFEST" -o name --request-timeout=60s | tee created.txt
+          kubectl -n "$TEST_NAMESPACE" create -f rendered.yaml -o name --request-timeout=60s | tee created.txt
           if ! grep -q '^dynamographdeployment\.' created.txt; then
             echo "::error::$MANIFEST has no DynamoGraphDeployment."
             exit 1

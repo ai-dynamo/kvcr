@@ -63,11 +63,12 @@ artifact.
 The GB300 DGD workflow runs a DynamoGraphDeployment (DGD) on the
 `dynamo-aws-gb300` cluster. Maintainers start it from the Actions tab on
 `main`, the only branch with access to the cluster, and choose a manifest in
-the repository, such as `tests/e2e/dgd/vllm-agg-gb300.yaml`. Each run builds a
-KVCR wheel from the commit, deploys the manifest into a namespace of its own,
-waits until every DGD is ready, prints the pod logs, and deletes the
-namespace. GB300 nodes are arm64, so manifests use multi-arch images and take
-KVCR from the `kvcr-wheel` ConfigMap rather than from the amd64-only CI image.
+the repository, such as `tests/e2e/dgd/agg-memory-service.yaml`, a copy of
+Dynamo's KVCR example. Each run fills in the manifest's `${DYNAMO_*}`
+placeholders from the run's inputs, as Dynamo's `deploy.sh` does, deploys it
+into a namespace of its own, waits until every DGD is ready, prints the pod
+logs, and deletes the namespace. GB300 nodes are arm64, so the image needs an
+arm64 build.
 
 ## Signing Your Work
 
