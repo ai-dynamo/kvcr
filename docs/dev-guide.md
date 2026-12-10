@@ -434,6 +434,19 @@ The secondary tier can optionally own local G2 capacity through `secondary_g2_sl
 
 G3 defaults to NIXL `GDS_MT`. Set `g3.backend="POSIX"` for G3 to G2 (host DRAM) reads; direct GPU delivery requires `GDS_MT`.
 
+G3 can also keep its slots in an object store instead of local files. Set `g3.object_capacity_bytes` and leave `g3.paths` empty: each slot is then one `OBJ` descriptor keyed by its slot number, written through an object-store NIXL backend such as `VALKEY`. Give each KVCR instance its own key namespace through `g3.backend_options`:
+
+```json
+"g3": {
+  "paths": [],
+  "object_capacity_bytes": 60000000000,
+  "backend": "VALKEY",
+  "backend_options": {"host": "valkey.example", "port": "6379", "key_prefix": "kvcr/worker-0/"}
+}
+```
+
+Object mode is a private remote tier. One KVCR instance owns its keys, so other workers cannot find or reuse its blocks. KVCR does not delete its objects from the backend, and it does not detect a slot the backend evicted by its own policy; size the backend so it never has to evict.
+
 The worker configuration enables its side of the contract. Dynamo must still run a KV-aware router that consumes KV events, selects a source and destination, and places the resulting plan in the request metadata. A plain round-robin router does not create KVCR source hints.
 
 Use this progression so failures are localized:

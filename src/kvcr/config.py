@@ -54,12 +54,19 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     """Bounded file-backed cache storage owned by this KVCR process.
 
     Per-file capacity is rounded down to complete slots and must fit at least one.
+
+    Setting ``object_capacity_bytes`` selects object mode instead: the tier keeps its
+    slots as fixed-size objects in an object-store NIXL backend (for example
+    ``VALKEY``), one object per slot keyed by the slot number, and uses no files.
+    ``paths`` must then be empty. Give each KVCR instance its own key namespace
+    through ``backend_options`` (``key_prefix`` for ``VALKEY``).
     """
 
-    paths: tuple[Path, ...]
-    capacity_bytes_per_file: int
+    paths: tuple[Path, ...] = ()
+    capacity_bytes_per_file: int = 0
     backend: str = "GDS_MT"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+    object_capacity_bytes: int = 0
 
 
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):

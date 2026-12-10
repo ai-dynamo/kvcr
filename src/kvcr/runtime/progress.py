@@ -53,7 +53,7 @@ _RegionMaps = tuple[dict[str, RegionDescriptor], dict[str, RegionDescriptor]]
 
 
 class _MemDescriptor(msgspec.Struct, frozen=True):
-    """Raw memory addresses or file offsets for FILE transfers."""
+    """Raw memory addresses, file offsets for FILE or object ids for OBJ transfers."""
 
     mem_type: str
     addr: int
@@ -308,7 +308,7 @@ class _KVCRProgress:
             agent = self.nixl_agent
             if any(
                 isinstance(descriptors[0], _MemDescriptor)
-                and descriptors[0].mem_type == "FILE"
+                and descriptors[0].mem_type in ("FILE", "OBJ")
                 for descriptors in (local_descriptors, remote_descriptors)
             ):
                 handle = agent.initialize_xfer(
