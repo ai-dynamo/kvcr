@@ -79,6 +79,10 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     # Resilience failures and transfer lifecycle events; defaults to logging.
     on_resilience_event: Callable[[Exception], None] | None = None
 
+    query_framework: Callable[[Collection[BlockKey]], Collection[BlockKey]] | None = (
+        None
+    )
+
 
 class KVCR:
     """Framework-facing KV Cache Runner. Call its methods from a single thread."""
@@ -157,6 +161,15 @@ class KVCR:
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best currently known status and tier for each key."""
         return self._core.query(keys, request_id)
+
+    def query_exact(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        source: str | None = None,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        """Batched advisory metadata; never allocate buffers or transfer data."""
+        return self._core.query_exact(keys, request_id, source)
 
     def align_sequence(
         self, ordered_keys: list[BlockKey], use_current_time: bool = False

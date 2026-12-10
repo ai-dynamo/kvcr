@@ -227,6 +227,7 @@ class _KVCRCore:
         self._cancel_pin_request_callback = bindings.cancel_pin_request
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
+        self._query_framework_callback = bindings.query_framework
         self._inventory_sink_callback = bindings.inventory_sink
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
@@ -325,6 +326,11 @@ class _KVCRCore:
         if not any(self._capacity_low_watermarks.values()):
             self._capacity_needed_callback = None
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
+        self._placement = None
+        if config.coordinated_placement:
+            from .placement import CoordinatedPlacement
+
+            self._placement = CoordinatedPlacement(self)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
         self._g3 = (
@@ -443,6 +449,12 @@ class _KVCRCore:
         local_dram._pools.rank_recovered(records)
         if g3 is not None:
             g3.rank_recovered(records)
+        if self._placement is not None:
+            self._placement.inventory(
+                tuple(k for k in records if self._has_complete_local(k)),
+                CacheTier.LOCAL_G2,
+                False,
+            )
         if self._key_history_enabled:
             ready = (k for k, r in records.items() if r.local_dram is not None)
             self._log_key_history("recovered_ready", ready, CacheTier.LOCAL_G2)
@@ -457,6 +469,8 @@ class _KVCRCore:
         self._hints_dispatcher.submit(hints, request_id)
 
     def discard_hint(self, request_id: str) -> None:
+        if self._placement is not None:
+            self._placement.discard(request_id)
         self._remote_delivery_keys.pop(request_id, None)
         self._remote_fw_dram.discard_hint(request_id)
 
@@ -506,6 +520,44 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
+    def query_exact(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        source: str | None = None,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        ordered = tuple(keys)
+        remote = (
+            self._placement.query_exact(ordered, request_id)
+            if self._placement is not None and source is None
+            else self._remote_fw_dram.query_exact(ordered, request_id, source)
+        )
+        result = []
+        for key, status in zip(ordered, remote, strict=True):
+            record = self._block_record_map.get(key)
+            if record is not None and record.pending_invalidation:
+                result.append((QueryStatus.MISS, None))
+            elif self._has_complete_local(key):
+                result.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
+            elif (
+                record is not None
+                and record.local_dram is not None
+                and record.local_dram.state is _LocalDramState.FILLING
+            ):
+                result.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+            elif self._g3 is not None and self._g3.is_ready(key):
+                result.append((QueryStatus.FETCHABLE, CacheTier.G3))
+            else:
+                result.append(
+                    (
+                        status,
+                        CacheTier.REMOTE_G2
+                        if status is QueryStatus.FETCHABLE
+                        else None,
+                    )
+                )
+        return result
+
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
     def query(
@@ -527,6 +579,11 @@ class _KVCRCore:
                 statuses.append((QueryStatus.MISS, None))
                 continue
             residency = record.local_dram if record is not None else None
+            if self._placement is not None and not self._has_complete_local(key):
+                status = self._placement.query(key, request_id)
+                if status in (QueryStatus.FETCHABLE, QueryStatus.FETCHING):
+                    statuses.append((status, CacheTier.REMOTE_G2))
+                    continue
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
@@ -695,7 +752,12 @@ class _KVCRCore:
                         op_handle,
                         dict.fromkeys(g3_blocks, _FAILED_RESULT),
                     )
-                if remote_blocks:
+                if remote_blocks and not (
+                    self._placement is not None
+                    and self._placement.deliver(
+                        op_handle, remote_blocks, request_id, deadline
+                    )
+                ):
                     self._remote_fw_dram.deliver(
                         op_handle, remote_blocks, request_id, deadline=deadline
                     )
@@ -743,6 +805,19 @@ class _KVCRCore:
                     raise ValueError(
                         "deposit pieces must belong to the local key layout"
                     )
+        if self._placement is not None:
+            self._placement.deposit(op_handle, blocks, no_evict, hints, declaration)
+        else:
+            self._deposit_local(
+                op_handle,
+                blocks,
+                no_evict=no_evict,
+                hints=hints,
+                declaration=declaration,
+            )
+        return op_handle
+
+    def _deposit_local(self, op_handle, blocks, *, no_evict, hints, declaration):
         with self._state_lock:
             if self._local_dram is None:
                 self._complete(
@@ -773,7 +848,6 @@ class _KVCRCore:
                     hints=hints,
                     key_layout=declaration,
                 )
-        return op_handle
 
     def fetch(
         self,
@@ -897,6 +971,9 @@ class _KVCRCore:
                 self._remote_fw_dram.poll_main(progress_items)
                 self._drain_invalidation()
         self._independent_hint_handler.poll()
+        if self._placement is not None:
+            with self._state_lock:
+                self._placement.poll()
         completed = self._completion_queue
         self._completion_queue = []
         if self._independent_hint_handler._pending_operations:
@@ -952,6 +1029,16 @@ class _KVCRCore:
                 resources.update(self._local_dram._pools.telemetry_state())
             if self._g3 is not None:
                 resources.update(self._g3.telemetry_state())
+            if self._placement is not None:
+                resources.update(
+                    {
+                        f"placement_{name}": value
+                        for name, value in self._placement._metrics.items()
+                    }
+                )
+                resources["placement_pending_admissions"] = len(
+                    self._placement._pending
+                )
         for resource, value in resources.items():
             stats.set_gauge(STATE_METRIC, value, (resource,))
         self._stats = self._stats_factory() if self._stats_factory else None
@@ -1031,6 +1118,8 @@ class _KVCRCore:
         if self._local_dram is not None:
             run(self._local_dram._pools.close)
         run(self._remote_fw_dram.close_main)
+        if self._placement is not None:
+            run(self._placement.close)
         for op_id in tuple(self._local_dram_sources_by_op):
             run(functools.partial(self._release_local_dram_sources, op_id))
         if first_error is not None:
@@ -1111,6 +1200,8 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
+        if self._placement is not None:
+            self._placement.inventory(keys, tier, removed)
         callback = self._inventory_sink_callback
         kind = "removed" if removed else "stored"
         if callback is None:
@@ -1479,6 +1570,8 @@ class _KVCRCore:
         op_handle: OpHandle,
         entries: Mapping[BlockKey, OpEntryResult],
     ) -> None:
+        if self._placement is not None and self._placement.complete(op_handle, entries):
+            return
         joined = self._joined_completions.get(op_handle)
         if joined is not None:
             expected, completed = joined

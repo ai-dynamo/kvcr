@@ -14,6 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
+import uuid
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -41,6 +42,7 @@ from ..types import (
     CacheTier,
     OpEntryResult,
     OpHandle,
+    QueryStatus,
     Reason,
 )
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
@@ -48,6 +50,8 @@ from .remote_ops import (
     _CONTROL_DECODER,
     _ControlMessage,
     _decode_notif,
+    _ExactQuery,
+    _ExactReply,
     _failed_result,
     _Invalidate,
     _KeysToFetch,
@@ -139,6 +143,14 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
+        self._exact_next_id = uuid.uuid4().int & ((1 << 62) - 1)
+        self._exact_queries: dict[
+            tuple[str, str | None, tuple[BlockKey, ...], bool],
+            tuple[int, float, _ExactReply | None],
+        ] = {}
+        self._exact_pending: dict[
+            int, tuple[str, str | None, tuple[BlockKey, ...], bool]
+        ] = {}
         self._connected_remote_count = 0
         self._sources = _RemoteSources(self, kvcr)
 
@@ -217,6 +229,100 @@ class _RemoteFWDram:
         if src is not None and self._options.eager_ctrl_connect:
             kvcr._progress.submit(_TargetMetadataRequest(src))
 
+    def query_exact(
+        self,
+        keys: tuple[BlockKey, ...],
+        request_id: str | None,
+        source: str | None = None,
+        *,
+        persistent_only: bool = False,
+        expected_incarnation: str | None = None,
+    ) -> list[QueryStatus]:
+        hint = self._request_hints.get(request_id)
+        source = source or (
+            hint.source if hint is not None and not hint.failed else None
+        )
+        if source is None or not keys:
+            return [QueryStatus.MISS] * len(keys)
+        identity = (source, request_id, keys, persistent_only)
+        now = self._kvcr._clock()
+        cached = self._exact_queries.get(identity)
+        if cached is not None:
+            query_id, sent_at, reply = cached
+            if reply is not None:
+                if (
+                    expected_incarnation is not None
+                    and expected_incarnation != reply.source_incarnation
+                ):
+                    return [QueryStatus.MISS] * len(keys)
+                current_epoch = self._dangling_ops.sources.get(source)
+                if (
+                    current_epoch is not None
+                    and current_epoch != reply.source_incarnation
+                ):
+                    return [QueryStatus.MISS] * len(keys)
+                return [
+                    QueryStatus.FETCHABLE if hit else QueryStatus.MISS
+                    for hit in reply.present
+                ]
+            if now - sent_at < self._kvcr.config.operation_timeout_ms / 1000:
+                return [QueryStatus.FETCHING] * len(keys)
+            self._exact_pending.pop(query_id, None)
+            return [QueryStatus.MISS] * len(keys)
+        self._exact_next_id += 1
+        query_id = self._exact_next_id
+        self._exact_queries[identity] = (query_id, now, None)
+        self._exact_pending[query_id] = identity
+        self._kvcr._progress.submit(
+            _ExactQuery(
+                query_id=query_id,
+                keys=keys,
+                source_control_endpoint=source,
+                persistent_only=persistent_only,
+            )
+        )
+        return [QueryStatus.FETCHING] * len(keys)
+
+    def _answer_exact(self, item: _ExactQuery) -> None:
+        callback = self._kvcr._query_framework_callback
+        local = {key for key in item.keys if self._kvcr._has_complete_local(key)}
+        missing = tuple(key for key in item.keys if key not in local)
+        framework = set()
+        if missing and callback is not None and not item.persistent_only:
+            try:
+                framework = set(callback(missing))
+            except Exception:
+                logger.warning("KVCR exact framework metadata failed", exc_info=True)
+        present = tuple(key in local or key in framework for key in item.keys)
+        self._kvcr._progress.submit(
+            _ExactReply(
+                query_id=item.query_id,
+                keys=item.keys,
+                present=present,
+                source_incarnation=self._dangling_ops.incarnation,
+                source_control_endpoint=item.sender_control_endpoint,
+            )
+        )
+
+    def _receive_exact(self, item: _ExactReply) -> None:
+        identity = self._exact_pending.get(item.query_id)
+        if identity is None or item.sender_control_endpoint != identity[0]:
+            return
+        if (
+            item.keys != identity[2]
+            or len(item.present) != len(item.keys)
+            or not item.source_incarnation
+            or (
+                item.sender_incarnation is not None
+                and item.sender_incarnation != item.source_incarnation
+            )
+        ):
+            return
+        self._exact_pending.pop(item.query_id, None)
+        query_id, sent_at, _ = self._exact_queries[identity]
+        self._exact_queries[identity] = (query_id, sent_at, item)
+        self._kvcr._record_duration("exact_metadata", sent_at, "complete")
+
     def query(self, key: BlockKey, request_id: str) -> bool:
         """Return whether ``key`` matches the request's remote hint."""
         request_hint = self._request_hints.get(request_id)
@@ -254,6 +360,7 @@ class _RemoteFWDram:
         local_fill: bool,
         evict_on_finish: bool,
         named_source: "_NamedSource | None" = None,
+        explicit_source: str | None = None,
     ) -> str | None:
         """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
@@ -262,7 +369,9 @@ class _RemoteFWDram:
         current_hint = None
         # Keys left out of the request, kept so a failed pull still reports why.
         unserved: dict[BlockKey, str] = {}
-        if named_source is not None:
+        if explicit_source is not None:
+            source, keys = explicit_source, tuple(blocks)
+        elif named_source is not None:
             source, keys = named_source.source, tuple(blocks)
         else:
             current_hint = self._request_hints.get(request_id)
@@ -492,6 +601,10 @@ class _RemoteFWDram:
                     )
             elif isinstance(item, _ProgressUpdate):
                 self._apply_progress_update(item)
+            elif isinstance(item, _ExactQuery):
+                self._answer_exact(item)
+            elif isinstance(item, _ExactReply):
+                self._receive_exact(item)
             elif isinstance(item, _Invalidate):
                 # The destination holds these keys; drop eligible local copies.
                 self._kvcr._invalidation_handler.submit(
@@ -506,6 +619,10 @@ class _RemoteFWDram:
             self._sources.poll()
 
     def discard_hint(self, request_id: str) -> None:
+        for identity in tuple(self._exact_queries):
+            if identity[1] == request_id:
+                query_id, _, _ = self._exact_queries.pop(identity)
+                self._exact_pending.pop(query_id, None)
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
@@ -639,7 +756,10 @@ class _RemoteFWDram:
                 ):
                     continue
                 self._send_control(progress, item.endpoint, _TargetMetadata())
-            elif isinstance(item, (_Invalidate, _KeysToFetch, _WriteAccepted)):
+            elif isinstance(
+                item,
+                (_Invalidate, _KeysToFetch, _WriteAccepted, _ExactQuery, _ExactReply),
+            ):
                 # One-way: no reply is awaited and no public result depends on it.
                 if not self._send_control(progress, item.source_control_endpoint, item):
                     logger.warning(
@@ -733,7 +853,9 @@ class _RemoteFWDram:
                 self._source_answered(payload.sender_control_endpoint)
             if isinstance(payload, _StartWrite):
                 self._handle_start_write(progress, payload, received_at)
-            elif isinstance(payload, (_Invalidate, _KeysToFetch)):
+            elif isinstance(
+                payload, (_Invalidate, _KeysToFetch, _ExactQuery, _ExactReply)
+            ):
                 # Owner-thread work: the main poll applies or starts it.
                 self._progress_outbound.append(payload)
             elif isinstance(payload, _WriteAccepted):

@@ -75,6 +75,19 @@ class _Invalidate(_PeerMessage, tag="invalidate"):
     key_layout: tuple[str, ...]
 
 
+class _ExactQuery(_PeerMessage, tag="exact_query"):
+    query_id: int
+    keys: tuple[BlockKey, ...]
+    persistent_only: bool = False
+
+
+class _ExactReply(_PeerMessage, tag="exact_reply"):
+    query_id: int
+    keys: tuple[BlockKey, ...]
+    present: tuple[bool, ...]
+    source_incarnation: str
+
+
 class _TargetMetadata(_PeerMessage, tag="target_metadata"):
     pass
 
@@ -107,6 +120,8 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
 
 _ControlMessage = (
     _StartWrite
+    | _ExactQuery
+    | _ExactReply
     | _Invalidate
     | _KeysToFetch
     | _TargetMetadata
