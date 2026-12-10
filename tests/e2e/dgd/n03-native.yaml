@@ -1,14 +1,4 @@
-# N-03 Native | AWS GB300 | CI Scope attachment
-# CI renders this bundle from the shared case and mode definitions before apply.
-# Use scripts/k8s/nightly/render.py with the filled case inputs and one runtime lock.
-# CI_DYNAMO_ARM64_IMAGE is a digest-pinned image. CI_DYNAMO_RUNTIME_VERSION
-# is the matching operator version. Both modes use the same runtime lock.
-# CI_KVCR_WHEEL_* comes from the verified wheel and its immutable ConfigMap.
-# AWS supplies CI_HOST_A / CI_HOST_B, CI_MODEL_PVC, and CI_MODEL_SNAPSHOT_ROOT
-# under /models. The snapshot revision below is pinned. CI sets the namespace at apply.
-# Verify AWS admission, stock runtime compatibility, startup, and GPU/RoCE allocation.
-# Confirm 159 GiB primary + 33.5 GiB G2 fit, then prove GDN-state restore.
-# The separate CI runner runs AgentX/AIPerf after readiness and saves evidence.
+# N-03 Native | AWS GB300
 apiVersion: v1
 kind: ConfigMap
 metadata:

@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: kvcr-nightly-n03-guard-aiperf-
+  labels:
+    app.kubernetes.io/name: kvcr-nightly-aiperf
+    app.kubernetes.io/component: n03-guard
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 5400
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                nvidia.com/dynamo-component-type: frontend
+                nvidia.com/dynamo-graph-deployment-name: kvcr-nightly-n03
+            topologyKey: kubernetes.io/hostname
+      containers:
+      - name: aiperf
+        image: nvcr.io/nvidia/ai-dynamo/aiperf@sha256:49712f3f604585eeee8e4fc49aa7993b10c4e20afcf4c39bb8017f59f8dacdb9
+        command: ["/bin/bash", "/runner/run.sh"]
+        env:
+        - name: JOB_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+        - name: FRONTEND_URL
+          value: http://kvcr-nightly-n03-frontend:8000
+        - name: MODEL_ID
+          value: nvidia/Qwen3.5-397B-A17B-NVFP4
+        - name: MODEL_DIR
+          valueFrom:
+            configMapKeyRef:
+              name: kvcr-nightly-n03-inputs
+              key: MODEL_DIR
+        - name: CONCURRENCY
+          value: "32"
+        - name: TRACE_CAP
+          value: "256000"
+        - name: WORKER_METRICS_URLS
+          value: "${CI_WORKER_METRICS_URLS}"
+        - name: AIPERF_DATASET_WEKA_PARALLEL_WORKERS
+          value: "4"
+        resources:
+          requests:
+            cpu: "2"
+            memory: 24Gi
+          limits:
+            cpu: "8"
+            memory: 48Gi
+        volumeMounts:
+        - name: runner
+          mountPath: /runner
+          readOnly: true
+        - name: models
+          mountPath: /models
+          readOnly: true
+        - name: scratch
+          mountPath: /scratch
+        - name: artifacts
+          mountPath: /artifacts
+      volumes:
+      - name: runner
+        configMap:
+          name: kvcr-nightly-aiperf-runner
+      - name: models
+        persistentVolumeClaim:
+          claimName: ${CI_MODEL_PVC}
+          readOnly: true
+      - name: scratch
+        emptyDir: {}
+      - name: artifacts
+        persistentVolumeClaim:
+          claimName: ${CI_AIPERF_ARTIFACT_PVC}
