@@ -60,15 +60,17 @@ Check the "Verify cross-rank KVCR reuse" step for results.
 Full logs and responses are available in the `kvcr-vllm-e2e-<attempt>`
 artifact.
 
-The GB300 DGD workflow runs a DynamoGraphDeployment (DGD) on the
-`dynamo-aws-gb300` cluster. Maintainers start it from the Actions tab on
-`main`, the only branch with access to the cluster, and choose a manifest in
-the repository, such as `tests/e2e/dgd/agg-memory-service.yaml`, a copy of
-Dynamo's KVCR example. Each run fills in the manifest's `${DYNAMO_*}`
-placeholders from the run's inputs, as Dynamo's `deploy.sh` does, deploys it
-into a namespace of its own, waits until every DGD is ready, prints the pod
-logs, and deletes the namespace. GB300 nodes are arm64, so the image needs an
-arm64 build.
+The GB300 DGD workflow runs Dynamo's KVCR Guard deployment test on the
+`dynamo-aws-gb300` cluster, the way Dynamo's CI runs its deployment tests.
+Maintainers start it from the Actions tab on `main`, the only branch with
+access to the cluster. It checks out a pinned Dynamo commit, puts
+`tests/e2e/dgd/agg-memory-service.yaml`, this repository's copy of Dynamo's
+KVCR example DynamoGraphDeployment (DGD), in place of Dynamo's, and builds a
+KVCR wheel that Dynamo's `deploy.sh` mounts into the pods. Dynamo's
+`dynamo-deploy-test` action then runs `tests/deploy/test_kvcr_guard.py` in a
+namespace of its own and uploads the test results and pod logs as artifacts.
+A final job deletes the namespace. GB300 nodes are arm64, so the image needs
+an arm64 build of the pinned Dynamo version.
 
 ## Signing Your Work
 

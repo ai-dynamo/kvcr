@@ -6,34 +6,24 @@ name: GB300 DGD
 on:
   workflow_dispatch:
     inputs:
-      manifest:
-        description: YAML file in this repository with the DynamoGraphDeployments to run and the resources they need
+      image:
+        description: Dynamo vLLM runtime image with an arm64 build, from the Dynamo version this workflow pins
         required: true
         type: string
-        default: tests/e2e/dgd/agg-memory-service.yaml
-      dynamo_vllm_image:
-        description: KVCR-capable Dynamo vLLM runtime image with an arm64 build (DYNAMO_VLLM_IMAGE)
+      ucx_net_devices:
+        description: GPU-local UCX device, such as mlx5_0:1, or all (DYNAMO_UCX_NET_DEVICES)
         required: true
         type: string
-      dynamo_ucx_net_devices:
-        description: GPU-local UCX device, such as mlx5_0:1 (DYNAMO_UCX_NET_DEVICES)
-        required: true
-        type: string
-      dynamo_rdma_resource:
+      rdma_resource:
         description: RDMA resource each worker container requests (DYNAMO_RDMA_RESOURCE)
         required: true
         type: string
         default: rdma/shared_ib
-      dynamo_kvcr_compatibility_digest:
+      kvcr_compatibility_digest:
         description: KVCR layout version shared by the engines and the memory service (DYNAMO_KVCR_COMPATIBILITY_DIGEST)
         required: true
         type: string
         default: qwen3-0.6b-example-v1
-      ready_timeout_minutes:
-        description: Minutes to wait for every DynamoGraphDeployment to become ready (1 to 40)
-        required: true
-        type: number
-        default: 30
 
 permissions:
   contents: read
@@ -47,7 +37,7 @@ env:
   TEST_NAMESPACE: gh-kvcr-deploy-${{ github.run_id }}
 
 jobs:
-  deploy:
+  deploy-test:
     if: github.repository == 'ai-dynamo/kvcr' && github.ref == 'refs/heads/main'
     runs-on:
       group: ai-dynamo-cpu
@@ -55,118 +45,95 @@ jobs:
     # The cluster credentials expire after an hour.
     timeout-minutes: 55
     env:
-      MANIFEST: ${{ inputs.manifest }}
-      READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
-      DYNAMO_VLLM_IMAGE: ${{ inputs.dynamo_vllm_image }}
-      DYNAMO_UCX_NET_DEVICES: ${{ inputs.dynamo_ucx_net_devices }}
-      DYNAMO_RDMA_RESOURCE: ${{ inputs.dynamo_rdma_resource }}
-      DYNAMO_KVCR_COMPATIBILITY_DIGEST: ${{ inputs.dynamo_kvcr_compatibility_digest }}
+      DYNAMO_UCX_NET_DEVICES: ${{ inputs.ucx_net_devices }}
+      DYNAMO_RDMA_RESOURCE: ${{ inputs.rdma_resource }}
+      DYNAMO_KVCR_COMPATIBILITY_DIGEST: ${{ inputs.kvcr_compatibility_digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Dynamo's deploy-test action runs from the root of a Dynamo checkout.
+      - name: Check out Dynamo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ai-dynamo/dynamo
+          ref: 585c56388272369def8594a6ab0a4c9d1913182c
           persist-credentials: false
-      - name: Check the inputs
+      - name: Check out KVCR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kvcr
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "0.12.6"
+          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
+      - name: Build the KVCR wheel
+        working-directory: kvcr
         run: |
           set -euo pipefail
-          if [[ "$MANIFEST" == /* || "$MANIFEST" == *..* || ! "$MANIFEST" =~ \.ya?ml$ || ! -f "$MANIFEST" ]]; then
-            echo "::error::Enter the path of a YAML file in this repository, not '$MANIFEST'."
+          uv build --wheel --python 3.12 --managed-python --no-config --out-dir "$RUNNER_TEMP/kvcr-dist" \
+            --build-constraint .github/build-constraints.txt --require-hashes
+          wheels=("$RUNNER_TEMP"/kvcr-dist/*.whl)
+          if (( ${#wheels[@]} != 1 )) || [[ ! -f "${wheels[0]}" ]]; then
+            echo "::error::Expected one KVCR wheel, found: ${wheels[*]}"
             exit 1
           fi
-          if [[ ! "$READY_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || (( READY_TIMEOUT_MINUTES < 1 || READY_TIMEOUT_MINUTES > 40 )); then
-            echo "::error::Enter a ready timeout from 1 to 40 minutes."
-            exit 1
-          fi
-          # The values land unquoted in YAML.
-          check() {
-            [[ "${!1}" =~ $2 ]] || { echo "::error::$1 has an unsupported value: '${!1}'."; exit 1; }
-          }
-          check DYNAMO_VLLM_IMAGE '^[A-Za-z0-9._/:@-]+$'
-          check DYNAMO_UCX_NET_DEVICES '^[A-Za-z0-9._:,-]+$'
-          check DYNAMO_RDMA_RESOURCE '^[A-Za-z0-9._/-]+$'
-          check DYNAMO_KVCR_COMPATIBILITY_DIGEST '^[A-Za-z0-9._:/-]+$'
-      - name: Render the manifest
-        run: |
-          set -euo pipefail
-          # The placeholders Dynamo's examples/backends/vllm/deploy/kvcr/deploy.sh fills in.
-          rendered=$(< "$MANIFEST")
-          for name in DYNAMO_VLLM_IMAGE DYNAMO_UCX_NET_DEVICES DYNAMO_RDMA_RESOURCE DYNAMO_KVCR_COMPATIBILITY_DIGEST; do
-            rendered=${rendered//"\${$name}"/"${!name}"}
-          done
-          if [[ "$rendered" == *"\${DYNAMO_"* ]]; then
-            echo "::error::$MANIFEST has a \${DYNAMO_...} placeholder this workflow does not fill in."
-            exit 1
-          fi
-          printf '%s\n' "$rendered" > rendered.yaml
+          # Dynamo's deploy.sh mounts this wheel into the pods ahead of the image's KVCR.
+          echo "KVCR_WHEEL=${wheels[0]}" >> "$GITHUB_ENV"
+      - name: Use KVCR's copy of the example
+        run: cp kvcr/tests/e2e/dgd/agg-memory-service.yaml examples/backends/vllm/deploy/kvcr/agg-memory-service.yaml
+      - name: Install envsubst
+        # Dynamo's deploy.sh renders the example with GNU envsubst.
+        run: command -v envsubst >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q gettext-base; }
       - name: Connect to dynamo-aws-gb300
         uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
         with:
           cluster: dynamo-aws-gb300
-      - name: Deploy the manifest
-        id: deploy
+      - name: Create the test namespace
+        id: namespace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           set -euo pipefail
           # A rerun keeps the run ID, so the namespace of an earlier attempt may remain.
-          if [[ -n "$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o name --request-timeout=30s)" ]]; then
-            kubectl delete namespace "$TEST_NAMESPACE" --wait=false --request-timeout=30s
-            for (( attempt = 0; attempt < 60; attempt++ )); do
-              [[ -n "$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o name --request-timeout=30s)" ]] || break
-              sleep 5
-            done
-          fi
-          echo 'namespace_cleanup_required=true' >> "$GITHUB_OUTPUT"
+          for (( attempt = 0; attempt < 60; attempt++ )); do
+            [[ -n "$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o name --request-timeout=30s)" ]] || break
+            kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --wait=false --request-timeout=30s
+            sleep 5
+          done
           kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
             jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
             kubectl create -f - --request-timeout=30s
-          kubectl -n "$TEST_NAMESPACE" create -f rendered.yaml -o name --request-timeout=60s | tee created.txt
-          if ! grep -q '^dynamographdeployment\.' created.txt; then
-            echo "::error::$MANIFEST has no DynamoGraphDeployment."
-            exit 1
-          fi
-      - name: Wait for the DynamoGraphDeployments to become ready
-        run: |
-          set -euo pipefail
-          deadline=$(( SECONDS + READY_TIMEOUT_MINUTES * 60 ))
-          last=
-          while true; do
-            dgds=$(kubectl -n "$TEST_NAMESPACE" get dynamographdeployments -o json --request-timeout=30s) ||
-              dgds='{"items": []}'
-            if jq -e '.items != [] and all(.items[]; .status.state == "successful"
-                and any(.status.conditions[]?; .type == "Ready" and .status == "True"))' <<< "$dgds" > /dev/null; then
-              echo "Every DynamoGraphDeployment is ready."
-              exit 0
-            fi
-            report=$(
-              jq -r '.items[] | "\(.metadata.name): state \(.status.state // "unknown"), Ready \(
-                first(.status.conditions[]? | select(.type == "Ready") | "\(.status) \(.reason // "")") // "unknown")"' <<< "$dgds"
-              kubectl -n "$TEST_NAMESPACE" get pods --request-timeout=30s \
-                -o custom-columns='POD:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount' 2>&1 || true
-            )
-            if [[ "$report" != "$last" ]]; then
-              printf '%s\n%s\n' "$(date -u +%H:%M:%S)" "$report"
-              last=$report
-            fi
-            if (( SECONDS >= deadline )); then
-              echo "::error::The DynamoGraphDeployments were not ready after $READY_TIMEOUT_MINUTES minutes."
-              exit 1
-            fi
-            sleep 15
-          done
-      - name: Show the deployment status and logs
-        if: always() && steps.deploy.outputs.namespace_cleanup_required == 'true'
-        run: |
-          set -uo pipefail
-          kubectl -n "$TEST_NAMESPACE" get dynamographdeployments -o json --request-timeout=30s |
-            jq '.items[] | {name: .metadata.name, status}'
-          kubectl -n "$TEST_NAMESPACE" get pods -o wide --request-timeout=30s
-          kubectl -n "$TEST_NAMESPACE" get events --sort-by=.metadata.creationTimestamp --request-timeout=30s | tail -n 50
-          for pod in $(kubectl -n "$TEST_NAMESPACE" get pods -o name --request-timeout=30s); do
-            echo "::group::${pod#pod/}"
-            kubectl -n "$TEST_NAMESPACE" logs "$pod" --all-containers --prefix --tail=300 --request-timeout=30s
-            echo "::endgroup::"
-          done
-          exit 0
+          # The example's workers load this secret. Qwen/Qwen3-0.6B downloads without a token.
+          kubectl -n "$TEST_NAMESPACE" create secret generic hf-token-secret \
+            --from-literal=HF_TOKEN="$HF_TOKEN" --request-timeout=30s
+          kubeconfig_base64=$(base64 -w0 < "$KUBECONFIG")
+          echo "::add-mask::$kubeconfig_base64"
+          echo "kubeconfig_base64=$kubeconfig_base64" >> "$GITHUB_OUTPUT"
+      - name: Run Dynamo's KVCR Guard test
+        uses: ./.github/actions/dynamo-deploy-test
+        with:
+          kubeconfig_base64: ${{ steps.namespace.outputs.kubeconfig_base64 }}
+          namespace: ${{ env.TEST_NAMESPACE }}
+          image: ${{ inputs.image }}
+          platform_arch: arm64
+          test_name: kvcr_guard
+          test_file: tests/deploy/test_kvcr_guard.py
+          extra_pytest_args: -m framework_with_kvcr --skip-service-restart
+          # The cleanup job deletes the namespace, and the deployment with it.
+          cleanup_deployment: 'false'
+
+  cleanup:
+    needs: deploy-test
+    if: always() && needs.deploy-test.result != 'skipped'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 10
+    steps:
+      - name: Connect to dynamo-aws-gb300
+        uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
+        with:
+          cluster: dynamo-aws-gb300
       - name: Delete the test namespace
-        if: always() && steps.deploy.outputs.namespace_cleanup_required == 'true'
         # kubectl delete --wait times out on this cluster: its watch never receives the
         # initial-events bookmark. The nscleanup TTL removes a namespace that lingers.
         run: kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --wait=false --request-timeout=30s
