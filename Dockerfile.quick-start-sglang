@@ -50,9 +50,9 @@ python3 -m pip freeze --all | grep -viE '^(sglang|kvcr|ai-dynamo|-e )' | grep -v
   > /opt/sglang-constraints.txt
 case "${QS_MODE}" in
   hicache)
-    # SGLang main at 1e86ec66.
-    repo=sgl-project/sglang ref=1e86ec664b4b6d18d59ef1eea802e054ddd45f7e
-    sha=cfc23194bcb13de2ad4efc9e051f201ae2572f18e3c26403ac1b191bb114f805 ;;
+    # SGLang main at 7b45c744.
+    repo=sgl-project/sglang ref=7b45c744300d009291840da94a548e95303474b0
+    sha=21d1af379994d8b20b831ee464716a331986c5a45ab2be480001b5ee5288ddf5 ;;
   linker)
     # sgl-project/sglang#54916 at b671a0a1.
     repo=linhu-nv/sglang ref=b671a0a1e306e9da44313dccf36a458ccd304ded

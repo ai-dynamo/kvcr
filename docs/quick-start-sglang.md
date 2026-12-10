@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Build and run Dynamo, SGLang and KVCR without editing their serving code. A Dynamo state agent indexes KVCR-owned blocks so the router can generate source hints for peer delivery. This guide covers two SGLang integrations, selected with `QS_MODE`:
 
-- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`1e86ec66`](https://github.com/sgl-project/sglang/commit/1e86ec664b4b6d18d59ef1eea802e054ddd45f7e).
+- `hicache`: SGLang stages KV through HiCache host memory; KVCR stores it in a separate DRAM pool. This is merged into SGLang main; this mode builds commit [`7b45c744`](https://github.com/sgl-project/sglang/commit/7b45c744300d009291840da94a548e95303474b0).
 - `linker` (experimental): SGLang's external cache linker hands GPU KV pages to KVCR, which keeps them in DRAM and delivers them layer by layer into another worker's device pools. There is no HiCache host tier. This mode builds [SGLang #54916](https://github.com/sgl-project/sglang/pull/54916) at commit [`b671a0a1`](https://github.com/linhu-nv/sglang/commit/b671a0a1e306e9da44313dccf36a458ccd304ded).
 
 > [!IMPORTANT]
