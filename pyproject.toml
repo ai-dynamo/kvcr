@@ -33,6 +33,11 @@ kvcr-service = "kvcr.service.server:main"
 
 [project.optional-dependencies]
 profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
+otlp = [
+  "opentelemetry-sdk>=1.26,<2",
+  "opentelemetry-exporter-otlp-proto-grpc>=1.26,<2",
+  "numpy>=1.26,<3",
+]
 
 [dependency-groups]
 dev = [
