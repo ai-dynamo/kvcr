@@ -145,6 +145,7 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     capacity_low_watermark_percent: float = 0
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
+    partial_delivery_grace_ms: int = 10
 
 
 class KVCRGuardConfig(msgspec.Struct, frozen=True):

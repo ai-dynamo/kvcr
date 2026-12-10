@@ -25,6 +25,7 @@ from _kvcr_test_utils import (
     _poll_until,
     _RecordingFIFOPolicy,
     _recovered_record,
+    _start_write_message,
     _wait_until,
 )
 
@@ -802,59 +803,35 @@ def test_group_allocation_follows_pools_a_callback_changes(
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
-@pytest.mark.parametrize("change", ["replace", "claim"])
-def test_rescoring_skips_a_copy_the_policy_replaced_or_claimed(
-    monkeypatch, change
-) -> None:
-    """eviction_score may call back into KVCR and replace or claim the copy.
-
-    While align_sequence rescores key in full, the policy either evicts it with
-    another full deposit and stores it again in swa, or claims it with a fetch.
-    Either way the stale full score must not be queued.
-    """
-    pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(8)]
+def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
+    """A reader acquired during scoring keeps the block off the queue until release."""
     source = ctypes.create_string_buffer(16)
-    agent = FakeNixlAgent()
+    memory = ctypes.create_string_buffer(16)
+    agent, control = FakeNixlAgent(), FakeBytesControl()
     agent.state = "DONE"
-    kvcr = _two_pool_kvcr(agent, pools, source)
-    dram = kvcr._core._local_dram._pools
-    full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
-    key, other, later = (BlockKey(name) for name in (b"key", b"other", b"later"))
+    kvcr = _new_kvcr(
+        agent,
+        FakePrimaryPinning(),
+        control,
+        framework_regions=[_buffer_region(source, 16)],
+        local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
+    )
+    key = BlockKey(b"resident")
+    queue = kvcr._core._local_dram._pools._evictable
+    with monkeypatch.context() as patch:
 
-    def deposit(blocks) -> bool:
-        operation = kvcr.deposit(blocks)
-        result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))
-        return all(entry.success for entry in result[operation].values())
+        def score_during_read(meta, source, previous_score=None):
+            patch.setattr(agent, "state", "PROC")
+            control.incoming.append(_start_write_message(1, key, target_agent="peer"))
+            _wait_until(lambda: len(agent.transfers) == 2)
+            return 1.0
 
-    assert deposit({key: [full]})
-    policy = kvcr._core._policy
-    score, changed = policy.eviction_score, []
+        patch.setattr(kvcr._core._policy, "eviction_score", score_during_read)
+        deposit = kvcr.deposit({key: [_mem_descriptor()]})
+        assert _poll_until(kvcr, bool) == [(deposit, _op_entries({key: True}))]
+        assert queue.score(key) is None
 
-    def change_key_once(meta, source, previous_score=None):
-        monkeypatch.setattr(policy, "eviction_score", score)  # Deposits rescore key.
-        if change == "replace":
-            changed.extend((deposit({other: [full]}), deposit({key: [swa]})))
-        else:
-            fetch = kvcr.fetch([key], expected_layout=["full"])
-            done = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
-            changed.append(done[fetch][key].release_handle)
-        return score(meta, source, previous_score)
-
-    monkeypatch.setattr(policy, "eviction_score", change_key_once)
-    kvcr.align_sequence([key])
-
-    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
-    if change == "claim":
-        assert not deposit({other: [full]})  # The claimed key holds full's slot.
-        kvcr.release(changed)
-        assert deposit({other: [full]})  # Released, key is evictable again.
-        assert kvcr.query((key, other)) == [miss, hit]
-        assert dict(+dram._evictable_slots) == {"full": 1}
-        return
-    assert changed == [True, True]  # other took key's full slot; key is in swa.
-    assert deposit({later: [swa]})
-    assert kvcr.query((key, other, later)) == [miss, hit, hit]
-    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 1}
+    _poll_until(kvcr, lambda _: queue.score(key) is not None)
 
 
 def test_eviction_heap_compaction_preserves_active_candidates() -> None:

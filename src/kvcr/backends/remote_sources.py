@@ -11,7 +11,7 @@ from .. import _nvtx
 from ..runtime.core import logger
 from ..runtime.progress import _Op, _OpId, _TransferRef
 from ..types import BlockKey, MemoryRef, PinHandle, PinRequestId, PinResult, Reason
-from .local_dram_pools import _layout_indices, _LocalDramState
+from .local_dram_pools import _layout_indices, _LocalDramResidency, _LocalDramState
 from .remote_ops import _NvtxState, _SourceWriteOp, _SourceWriteState
 
 if TYPE_CHECKING:
@@ -51,14 +51,6 @@ class _SourcePinOp(_Op):
     # Keys whose framework pin request errored, as opposed to found nothing.
     pin_failed_keys: set[BlockKey] = field(default_factory=set)
     nvtx_state: _NvtxState | None = None
-
-
-@dataclass
-class _PendingFrameworkSources:
-    """Source descriptors waiting for framework pin results."""
-
-    pending_pins: tuple[PinRequestId, ...]
-    framework_pins: set[PinHandle]
 
 
 @dataclass
@@ -179,17 +171,7 @@ class _RemoteSources:
             force_failure = True
             if failure_reason is Reason.UNKNOWN:
                 failure_reason = Reason.ROUTE_CHANGED
-        local_sources = kvcr._claim_local_dram_sources(
-            source_pin.op_id, source_pin.keys
-        )
-        framework_sources = {
-            key: record.fw_mem.descriptors
-            for key in source_pin.keys
-            if not source_pin.g2_only
-            and key not in local_sources
-            and (record := kvcr._block_record_map.get(key)) is not None
-            and record.fw_mem is not None
-        }
+        local_sources = kvcr._local_dram_sources_by_op.get(op_id, {})
         completed_indices = []
         selected_sources = []
         evictions: dict[tuple[str, ...], list[BlockKey]] = {}
@@ -210,16 +192,18 @@ class _RemoteSources:
             if source_pin.g2_only and (residency is None or residency.pending_labels):
                 unserved.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
                 continue
-            source = framework_sources.get(key)
             destination = source_pin.dst_descriptors[index]
-            if residency is None and source is None:
-                reason = (
-                    Reason.PIN_FAILED.value
-                    if key in source_pin.pin_failed_keys
-                    else Reason.NOT_RESIDENT.value
-                )
-                unserved.setdefault(reason, []).append(index)
-                continue
+            if residency is None:
+                record = kvcr._block_record_map.get(key)
+                if record is None or record.fw_mem is None:
+                    reason = (
+                        Reason.PIN_FAILED
+                        if key in source_pin.pin_failed_keys
+                        else Reason.NOT_RESIDENT
+                    )
+                    unserved.setdefault(reason.value, []).append(index)
+                    continue
+                source = record.fw_mem.descriptors
             labels = [descriptor.label for descriptor in destination]
             layout = (
                 residency.key_layout
@@ -251,13 +235,18 @@ class _RemoteSources:
                 record.discard_in_flight_op(op_id)
                 kvcr._prune_block_record(key)
                 continue
+            if residency is not None:
+                if residency.is_partial_delivery(source_pin.key_layout, len(indices)):
+                    if (
+                        kvcr.config.partial_delivery_grace_ms
+                        and kvcr._block_record_map[key].pending_invalidation
+                    ):
+                        # Removal closed admission before this read claimed the source.
+                        unserved.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
+                        continue
+                elif source_pin.evict_on_finish:
+                    evictions.setdefault(layout, []).append(key)
             completed_indices.append(index)
-            if (
-                source_pin.evict_on_finish
-                and residency is not None
-                and (source_pin.key_layout or len(labels) == len(layout))
-            ):
-                evictions.setdefault(layout, []).append(key)
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)
                 if residency is not None
@@ -297,17 +286,14 @@ class _RemoteSources:
             )
             kvcr._invalidation_handler.reopen(omitted)
         kvcr._release_local_dram_sources(op_id, local_sources.keys() - retained_keys)
-        relevant_pins = {
+        # Hold every framework pin the write reads through, including borrowed pins.
+        framework_pins = {
             record.fw_mem.pin_handle
             for key in retained_keys
             if key not in local_sources
             and (record := kvcr._block_record_map.get(key)) is not None
             and record.fw_mem is not None
         }
-        # Every pin the write reads through, not just the ones this operation acquired:
-        # fw_mem is per block, so holding another operation's pin is what stops its
-        # release from unpinning it mid-read.
-        framework_pins = set(relevant_pins)
         unused_pins = source_pin.framework_pins - framework_pins
         if waiting:
             source_pin.framework_pins = framework_pins
@@ -511,36 +497,56 @@ class _RemoteSources:
             )
             return
 
-        if op.g2_only:
-            self._submit_prepared_source_write(op_id, op)
-            return
-
-        local_sources = kvcr._claim_local_dram_sources(
-            op.op_id, op.keys, allow_filling=True
-        )
-        unresolved_keys = tuple(
-            key
-            for key in op.ordered_keys
-            if key in op.keys and key not in local_sources
-        )
-        if unresolved_keys and not op.framework_acquire_attempted:
-            if any(
-                not kvcr._framework_pin_keys[pin].isdisjoint(unresolved_keys)
-                for pin in self._releasing_framework_pins
-            ):
+        local_sources = self._claim_local_sources(op, allow_filling=not op.g2_only)
+        if (
+            self._backend._framework_pinning
+            and not op.g2_only
+            and not op.framework_acquire_attempted
+        ):
+            unresolved = tuple(
+                key
+                for key in op.ordered_keys
+                if key in op.keys and key not in local_sources
+            )
+            if unresolved and self._wait_for_framework_pins(op, unresolved):
                 return
-            op.framework_acquire_attempted = True
-            framework_sources = self._acquire_framework_sources(unresolved_keys, op=op)
-            if isinstance(framework_sources, _PendingFrameworkSources):
-                op.framework_pins.update(framework_sources.framework_pins)
-                for request in framework_sources.pending_pins:
-                    self._register_pending_pin(request, op.op_id)
-                return
-            if framework_sources is not None:
-                _, framework_pins = framework_sources
-                op.framework_pins.update(framework_pins)
-
         self._submit_prepared_source_write(op_id, op)
+
+    def _claim_local_sources(
+        self, op: _SourcePinOp, *, allow_filling: bool = False
+    ) -> Mapping[BlockKey, _LocalDramResidency]:
+        kvcr = self._kvcr
+        sources = kvcr._claim_local_dram_sources(
+            op.op_id, op.keys, allow_filling=allow_filling
+        )
+        if not sources or op.key_layout or not kvcr.config.partial_delivery_grace_ms:
+            return sources
+        # Only the owner can change this operation's claims until it submits the
+        # write. Validate new partials before waiting for other keys in the batch.
+        state = kvcr._local_dram._pools._source_state
+        claimed = state.partials_by_op.get(op.op_id, ())
+        partials = {}
+        retiring = []
+        for key, dst in zip(op.ordered_keys, op.dst_descriptors):
+            residency = sources.get(key)
+            if (
+                key in claimed
+                or residency is None
+                or not residency.is_partial_delivery(op.key_layout, len(dst))
+                or kvcr._block_record_map[key].pending_invalidation
+            ):
+                continue
+            if residency.retire_on_release:
+                retiring.append(key)
+            elif residency.can_wait_for_pieces([ref.label for ref in dst]):
+                partials[key] = None
+        if partials:
+            with state.lock:
+                state.add_partial_readers(op.op_id, partials)
+        if retiring:
+            # Remove these claims from sources so the framework can supply the layer.
+            kvcr._release_local_dram_sources(op.op_id, retiring)
+        return sources
 
     def _remove_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
         self._cancel_pending_pin_for_op(op_id, op)
@@ -687,7 +693,7 @@ class _RemoteSources:
         self,
         keys: Collection[BlockKey],
         *,
-        op: _SourcePinOp | None = None,
+        op: _SourcePinOp,
     ) -> PinRequestId | None:
         kvcr = self._kvcr
         if not keys:
@@ -700,8 +706,8 @@ class _RemoteSources:
             try:
                 trace = self._backend._nvtx.begin(
                     len(keys),
-                    source_op_id=op.op_id[1] if op is not None else 0,
-                    op_handle=op.op_handle if op is not None else 0,
+                    source_op_id=op.op_id[1],
+                    op_handle=op.op_handle,
                 )
             except Exception:
                 pass
@@ -786,19 +792,17 @@ class _RemoteSources:
         self._discard_pin_result(pin_result, keys)
         return None, False
 
-    def _acquire_framework_sources(
-        self,
-        keys: tuple[BlockKey, ...],
-        *,
-        op: _SourcePinOp | None = None,
-    ) -> (
-        tuple[dict[BlockKey, list[_TransferRef]], set[PinHandle]]
-        | _PendingFrameworkSources
-        | None
-    ):
-        if not self._backend._framework_pinning:
-            return None
+    def _wait_for_framework_pins(
+        self, op: _SourcePinOp, keys: tuple[BlockKey, ...]
+    ) -> bool:
+        """Retain available pins and return whether this operation must wait."""
         kvcr = self._kvcr
+        if any(
+            not kvcr._framework_pin_keys[pin].isdisjoint(keys)
+            for pin in self._releasing_framework_pins
+        ):
+            return True
+        op.framework_acquire_attempted = True
         started_at = kvcr._timer()
         keys_to_pin: list[BlockKey] = []
         for key in keys:
@@ -806,41 +810,33 @@ class _RemoteSources:
             residency = record.fw_mem if record is not None else None
             if residency is None:
                 keys_to_pin.append(key)
+            else:
+                op.framework_pins.add(residency.pin_handle)
 
         if not keys_to_pin:
             kvcr._record_duration("source_acquire", started_at, "reused")
-        else:
-            held_framework_pins = {
-                residency.pin_handle
-                for key in keys
-                if (record := kvcr._block_record_map.get(key)) is not None
-                and (residency := record.fw_mem) is not None
-            }
-            pending_pins, covered_keys = self._find_pending_pins(keys_to_pin)
-            uncovered_keys = [key for key in keys_to_pin if key not in covered_keys]
-            pin_request = self._pin_framework_keys(uncovered_keys, op=op)
-            if pin_request is not None:
-                pending_pins.append(pin_request)
-            elif op is not None:
-                op.pin_failed_keys.update(uncovered_keys)
-            if pending_pins:
-                return _PendingFrameworkSources(
-                    pending_pins=tuple(pending_pins),
-                    framework_pins=held_framework_pins,
-                )
+            return False
 
-        descriptors: dict[BlockKey, list[_TransferRef]] = {}
-        framework_pins: set[PinHandle] = set()
-        for key in keys:
-            record = kvcr._block_record_map.get(key)
-            residency = record.fw_mem if record is not None else None
-            if residency is None:
-                continue
-            descriptors[key] = residency.descriptors
-            framework_pins.add(residency.pin_handle)
-        if not descriptors:
-            return None
-        return descriptors, framework_pins
+        pending_pins, covered_keys = self._find_pending_pins(keys_to_pin)
+        uncovered_keys = [key for key in keys_to_pin if key not in covered_keys]
+        pin_request = self._pin_framework_keys(uncovered_keys, op=op)
+        if pin_request is not None:
+            pending_pins.append(pin_request)
+        else:
+            op.pin_failed_keys.update(uncovered_keys)
+        if pending_pins:
+            for request in pending_pins:
+                self._register_pending_pin(request, op.op_id)
+            return True
+        # A failed request_pin callback can still have made other sources available.
+        op.framework_pins.update(
+            record.fw_mem.pin_handle
+            for key in keys
+            if (record := kvcr._block_record_map.get(key)) is not None
+            and record.fw_mem is not None
+        )
+        self._claim_local_sources(op)
+        return False
 
     def _release_framework_pins(self, framework_pins: Collection[PinHandle]) -> None:
         kvcr = self._kvcr

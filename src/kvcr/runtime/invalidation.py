@@ -53,16 +53,17 @@ class _InvalidationHandler:
     ) -> tuple[BlockKey, ...]:
         """Queue removal of G2 copies held in key_layout; return the keys marked.
 
-        Keys protected by no_evict or held in another complete layout are left
-        alone. Keys without a G2 copy are skipped too unless an admitted deposit
-        or fetch may still create one: framework and G3 copies are never touched.
+        Retain G2 copies protected by no_evict, partial reads, or a different
+        complete layout. A pending deposit or fetch can still create a G2 copy.
+        Framework and G3 copies are outside the scope of invalidation.
         """
         core = self._core
         local_dram = core._local_dram
         if local_dram is None:
             return ()
-        state = local_dram._pools._source_state
-        marked: list[tuple[BlockKey, "_BlockRecord"]] = []
+        pools = local_dram._pools
+        state = pools._source_state
+        candidates: dict[BlockKey, "_BlockRecord"] = {}
         for key in keys:
             record = core._block_record_map.get(key)
             if record is None or key in self._pending:
@@ -80,18 +81,22 @@ class _InvalidationHandler:
                 key_layout is not None and local.key_layout != key_layout
             ):
                 continue
-            self._pending[key] = record, key_layout
-            core._outstanding_operations += 1
-            self._dirty[key] = None
-            marked.append((key, record))
-        if marked:
+            candidates[key] = record
+        marked = []
+        if candidates:
             # Close admission atomically with progress acquiring readers, once
             # per batch. No slot reclamation or callbacks run under this lock.
             with state.lock:
-                for key, record in marked:
+                for key, record in candidates.items():
+                    if pools.retains_partial_read(key):
+                        continue
+                    self._pending[key] = record, key_layout
+                    self._dirty[key] = None
                     record.pending_invalidation = True
-                    state.index.pop(key, None)
-        return tuple(key for key, _ in marked)
+                    state.withdraw(key)
+                    marked.append(key)
+            core._outstanding_operations += len(marked)
+        return tuple(marked)
 
     def reopen(self, keys: Collection[BlockKey]) -> None:
         """Cancel a failed move's own pending keys; their copies stay readable."""
