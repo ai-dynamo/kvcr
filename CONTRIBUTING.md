@@ -60,6 +60,15 @@ Check the "Verify cross-rank KVCR reuse" step for results.
 Full logs and responses are available in the `kvcr-vllm-e2e-<attempt>`
 artifact.
 
+The GB300 DGD workflow runs a DynamoGraphDeployment (DGD) on the
+`dynamo-aws-gb300` cluster. Maintainers start it from the Actions tab on
+`main`, the only branch with access to the cluster, and choose a manifest in
+the repository, such as `tests/e2e/dgd/vllm-agg-gb300.yaml`. Each run builds a
+KVCR wheel from the commit, deploys the manifest into a namespace of its own,
+waits until every DGD is ready, prints the pod logs, and deletes the
+namespace. GB300 nodes are arm64, so manifests use multi-arch images and take
+KVCR from the `kvcr-wheel` ConfigMap rather than from the amd64-only CI image.
+
 ## Signing Your Work
 
 We require that all contributors "sign-off" on their commits. This certifies that the contribution is your original work, or you have rights to submit it under the same license, or a compatible license.
