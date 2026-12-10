@@ -1,0 +1,805 @@
+# N-01 Native | AWS GB300
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${CI_KVCR_WHEEL_CONFIGMAP}
+immutable: true
+data:
+  run.sh: |
+    #!/bin/sh
+    set -eu
+    expected=$1
+    shift
+    wheel=/opt/kvcr-wheel/kvcr.whl
+    printf '%s  %s\n' "$expected" "$wheel" | sha256sum --check --status
+    export PYTHONPATH="$wheel${PYTHONPATH:+:$PYTHONPATH}"
+    exec "$@"
+binaryData:
+  kvcr.whl: ${CI_KVCR_WHEEL_BASE64}
+---
+apiVersion: v1
+data:
+  GUARD_COMPATIBILITY_DIGEST: ${CI_GUARD_COMPATIBILITY_DIGEST}
+  HOST_A: ${CI_HOST_A}
+  HOST_B: ${CI_HOST_B}
+  MODEL_DIR: ${CI_MODEL_SNAPSHOT_ROOT}/models--Qwen--Qwen3-32B/snapshots/9216db5781bf21249d130ec9da846c4624c16137
+  MODEL_PVC: ${CI_MODEL_PVC}
+  RUNTIME_IMAGE: ${CI_DYNAMO_ARM64_IMAGE}
+  RUNTIME_VERSION: ${CI_DYNAMO_RUNTIME_VERSION}
+kind: ConfigMap
+metadata:
+  name: kvcr-n01-inputs
+---
+apiVersion: v1
+data:
+  launch.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    configure_roce() {
+      local hca netdev port
+      local -a devices=()
+      for hca in /sys/class/infiniband/*; do
+        for netdev in "$hca"/device/net/*; do
+          [[ -e $netdev && -e /sys/class/net/${netdev##*/} ]] || continue
+          for port in "$hca"/ports/*; do
+            if [[ -r $port/link_layer && -r $port/state ]] &&
+              grep -qx Ethernet "$port/link_layer" && grep -Eq '^[0-9]+:[[:space:]]+ACTIVE$' "$port/state"; then
+              devices+=("${hca##*/}:${port##*/}")
+            fi
+          done
+          break
+        done
+      done
+      if (( ${#devices[@]} != 1 )); then
+        printf 'Expected one active Ethernet RDMA port visible in this pod; found %s\n' "${devices[*]:-none}" >&2
+        return 1
+      fi
+      export UCX_NET_DEVICES="${devices[0]}"
+      printf 'UCX_NET_DEVICES=%s UCX_TLS=%s\n' "$UCX_NET_DEVICES" "$UCX_TLS"
+    }
+
+    case "$1" in
+      state)
+        if [[ -n ${DYN_NAMESPACE_WORKER_SUFFIX:-} ]]; then
+          export DYN_NAMESPACE="$DYN_NAMESPACE-$DYN_NAMESPACE_WORKER_SUFFIX"
+        fi
+        exec python3 -m dynamo.kv_state_agent --max-slots 3
+        ;;
+      guard)
+        configure_roce
+        : "${GUARD_COMPATIBILITY_DIGEST:?Set the qualified Guard compatibility digest}"
+        [[ $GUARD_COMPATIBILITY_DIGEST != replace-* ]]
+        exec python3 -m kvcr.service.server --socket-path /run/kvcr/memory.sock \
+          --pool-dir /dev/shm/kvcr --guard-count 1 --pool-sizes-gb 32 \
+          --compatibility-digest "$GUARD_COMPATIBILITY_DIGEST" --startup-timeout-seconds 120 \
+          --health-host 0.0.0.0 --health-port 9092
+        ;;
+      p0) role=prefill; slot=0 ;;
+      p1) role=prefill; slot=1 ;;
+      p2) role=prefill; slot=2 ;;
+      d0) role=decode ;;
+      *) echo "Unknown N-01 role: $1" >&2; exit 2 ;;
+    esac
+
+    configure_roce
+    export VLLM_HOST_IP="$POD_IP" VLLM_NIXL_SIDE_CHANNEL_HOST="$POD_IP"
+    export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+    test -r "$MODEL_DIR/config.json"
+    yarn='{"max_position_embeddings":131072,"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":32768,"rope_theta":1000000}}'
+    worker=(python3 -m dynamo.vllm --model "$MODEL_DIR" --tokenizer "$MODEL_DIR"
+      --served-model-name Qwen/Qwen3-32B --disaggregation-mode "$role"
+      --hf-overrides "$yarn" --block-size 64 --tensor-parallel-size 1 --max-model-len 131072
+      --dtype bfloat16 --kv-cache-dtype auto --max-num-seqs 1024 --max-num-batched-tokens 16384
+      --scheduling-policy fcfs --stream-interval 1 --gpu-memory-utilization 0.90)
+
+    if [[ $role == decode ]]; then
+      exec "${worker[@]}" --no-enable-prefix-caching \
+        --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+    fi
+
+    transfer=$(python3 - "$slot" <<'PY'
+    import json
+    import os
+    import socket
+    import sys
+    import time
+
+    ip = os.environ["POD_IP"]
+    slot = int(sys.argv[1])
+    mode = os.environ["KVCR_MODE"]
+    if mode == "native":
+        allocation = {"secondary_g2_slots": 2048}
+    elif mode == "guard":
+        path = "/run/kvcr/memory.sock"
+        digest = os.environ["GUARD_COMPATIBILITY_DIGEST"]
+        if not digest or digest.startswith("replace-"):
+            raise SystemExit("Set the qualified Guard compatibility digest")
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(1)
+                    connection.connect(path)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"Guard socket did not become ready: {error}") from error
+                time.sleep(1)
+        allocation = {"kvcr_service_socket_path": path, "compatibility_digest": digest}
+    else:
+        raise SystemExit(f"Unknown KVCR mode: {mode}")
+
+    owner = f"01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/{slot:032x}"
+    registration = {"raw_advertise_host": ip, "cache_owner_ids": {"0": owner}}
+    tier = {
+        "type": "kvcr",
+        **allocation,
+        "router_capabilities": ["router_hint"],
+        "control_host": "0.0.0.0",
+        "control_advertise_host": ip,
+        "control_ports": [23280],
+        "enable_telemetry": True,
+        "operation_timeout_ms": 5000,
+        "abandon_timeout_ms": 10000,
+        "policy": "lru",
+    }
+    offload = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 32 * 2**30,
+            "self_describing_kv_events": True,
+            "dynamo_state_agent": registration,
+            "offload_prompt_only": True,
+            "secondary_tiers": [tier],
+        },
+    }
+    print(json.dumps({
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "connectors": [offload, {"kv_connector": "NixlConnector", "kv_role": "kv_producer"}],
+            "dynamo_state_agent": registration,
+        },
+    }))
+    PY
+    )
+    exec "${worker[@]}" --enable-prefix-caching --kv-transfer-config "$transfer" \
+      --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:23080","enable_kv_cache_events":true}'
+  router.yaml: |
+    worker_selection:
+      prefill:
+        type: kvcr
+        parameters:
+          shared_cache_multiplier: 0.5
+kind: ConfigMap
+metadata:
+  name: kvcr-n01-launch
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  annotations:
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-kube-discovery-mode: container
+    kvcr.nvidia.com/wheel-version: ${CI_KVCR_WHEEL_VERSION}
+    kvcr.nvidia.com/wheel-sha256: ${CI_KVCR_WHEEL_SHA256}
+  name: kvcr-nightly-n01
+spec:
+  backendFramework: vllm
+  components:
+  - name: frontend
+    podTemplate:
+      spec:
+        containers:
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - python3
+          - -m
+          - dynamo.frontend
+          - --http-port
+          - '8000'
+          - --model-path
+          - $(MODEL_DIR)
+          - --router-mode
+          - kv
+          - --router-kv-events
+          - --router-policy-config
+          - /opt/n01/router.yaml
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: DYN_ROUTER_CONDITIONAL_DISAGG
+            value: 'false'
+          envFrom:
+          - configMapRef:
+              name: kvcr-n01-inputs
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: main
+          ports:
+          - containerPort: 8000
+            name: http
+          resources:
+            limits:
+              memory: 8Gi
+            requests:
+              cpu: '4'
+              memory: 8Gi
+          volumeMounts:
+          - mountPath: /models
+            name: model-cache
+            readOnly: true
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - configMap:
+            name: kvcr-n01-launch
+          name: launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    type: frontend
+  - name: p0
+    podTemplate:
+      metadata:
+        labels:
+          kvcr.nvidia.com/n01-host-group: a
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n01-host-group: b
+                  nvidia.com/dynamo-graph-deployment-name: kvcr-nightly-n01
+              topologyKey: kubernetes.io/hostname
+        containers:
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/n01/launch.sh
+          - p0
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          envFrom:
+          - configMapRef:
+              name: kvcr-n01-inputs
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: main
+          ports:
+          - containerPort: 9090
+            name: system
+          - containerPort: 23080
+            name: kv-events
+          - containerPort: 23280
+            name: kvcr-control
+          - containerPort: 5600
+            name: nixl
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            claims:
+            - name: roce
+            limits:
+              memory: 96Gi
+              nvidia.com/gpu: '1'
+            requests:
+              cpu: '8'
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          startupProbe:
+            failureThreshold: 180
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+          - mountPath: /models
+            name: model-cache
+            readOnly: true
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/n01/launch.sh
+          - state
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: CONTAINER_NAME
+            value: kv-state-agent
+          - name: DYN_COMPONENT
+            value: kv_state_agent
+          - name: DYN_DISCOVERY_BACKEND
+            value: kubernetes
+          - name: DYN_KUBE_DISCOVERY_MODE
+            value: container
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: 'false'
+          - name: DYN_SYSTEM_PORT
+            value: '9091'
+          - name: DYN_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-namespace']
+          - name: DYN_NAMESPACE_WORKER_SUFFIX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-worker-hash']
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: kv-state-agent
+          ports:
+          - containerPort: 9091
+            name: state-live
+          readinessProbe:
+            httpGet:
+              path: /live
+              port: state-live
+            periodSeconds: 5
+          resources:
+            limits:
+              memory: 2Gi
+            requests:
+              cpu: '1'
+              memory: 1Gi
+          volumeMounts:
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          kubernetes.io/hostname: ${CI_HOST_A}
+          nvidia.com/gpu.product: NVIDIA-GB300
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-n01-roce
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - configMap:
+            name: kvcr-n01-launch
+          name: launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    sharedMemorySize: 48Gi
+    type: prefill
+  - name: p1
+    podTemplate:
+      metadata:
+        labels:
+          kvcr.nvidia.com/n01-host-group: a
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n01-host-group: b
+                  nvidia.com/dynamo-graph-deployment-name: kvcr-nightly-n01
+              topologyKey: kubernetes.io/hostname
+        containers:
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/n01/launch.sh
+          - p1
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          envFrom:
+          - configMapRef:
+              name: kvcr-n01-inputs
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: main
+          ports:
+          - containerPort: 9090
+            name: system
+          - containerPort: 23080
+            name: kv-events
+          - containerPort: 23280
+            name: kvcr-control
+          - containerPort: 5600
+            name: nixl
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            claims:
+            - name: roce
+            limits:
+              memory: 96Gi
+              nvidia.com/gpu: '1'
+            requests:
+              cpu: '8'
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          startupProbe:
+            failureThreshold: 180
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+          - mountPath: /models
+            name: model-cache
+            readOnly: true
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          kubernetes.io/hostname: ${CI_HOST_A}
+          nvidia.com/gpu.product: NVIDIA-GB300
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-n01-roce
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - configMap:
+            name: kvcr-n01-launch
+          name: launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    sharedMemorySize: 48Gi
+    type: prefill
+  - name: p2
+    podTemplate:
+      metadata:
+        labels:
+          kvcr.nvidia.com/n01-host-group: b
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n01-host-group: a
+                  nvidia.com/dynamo-graph-deployment-name: kvcr-nightly-n01
+              topologyKey: kubernetes.io/hostname
+        containers:
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/n01/launch.sh
+          - p2
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          envFrom:
+          - configMapRef:
+              name: kvcr-n01-inputs
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: main
+          ports:
+          - containerPort: 9090
+            name: system
+          - containerPort: 23080
+            name: kv-events
+          - containerPort: 23280
+            name: kvcr-control
+          - containerPort: 5600
+            name: nixl
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            claims:
+            - name: roce
+            limits:
+              memory: 96Gi
+              nvidia.com/gpu: '1'
+            requests:
+              cpu: '8'
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          startupProbe:
+            failureThreshold: 180
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+          - mountPath: /models
+            name: model-cache
+            readOnly: true
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          kubernetes.io/hostname: ${CI_HOST_B}
+          nvidia.com/gpu.product: NVIDIA-GB300
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-n01-roce
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - configMap:
+            name: kvcr-n01-launch
+          name: launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    sharedMemorySize: 48Gi
+    type: prefill
+  - name: d0
+    podTemplate:
+      metadata:
+        labels:
+          kvcr.nvidia.com/n01-host-group: b
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n01-host-group: a
+                  nvidia.com/dynamo-graph-deployment-name: kvcr-nightly-n01
+              topologyKey: kubernetes.io/hostname
+        containers:
+        - args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/n01/launch.sh
+          - d0
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          envFrom:
+          - configMapRef:
+              name: kvcr-n01-inputs
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          name: main
+          ports:
+          - containerPort: 9090
+            name: system
+          - containerPort: 5600
+            name: nixl
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            claims:
+            - name: roce
+            limits:
+              memory: 32Gi
+              nvidia.com/gpu: '1'
+            requests:
+              cpu: '8'
+              memory: 16Gi
+              nvidia.com/gpu: '1'
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          startupProbe:
+            failureThreshold: 180
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+          - mountPath: /models
+            name: model-cache
+            readOnly: true
+          - mountPath: /opt/n01
+            name: launch
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          kubernetes.io/hostname: ${CI_HOST_B}
+          nvidia.com/gpu.product: NVIDIA-GB300
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-n01-roce
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - configMap:
+            name: kvcr-n01-launch
+          name: launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    sharedMemorySize: 8Gi
+    type: decode
+  env:
+  - name: DYN_EVENT_PLANE
+    value: zmq
+  - name: DYN_REQUEST_PLANE
+    value: tcp
+  - name: HF_HUB_OFFLINE
+    value: '1'
+  - name: TRANSFORMERS_OFFLINE
+    value: '1'
+  - name: KVCR_MODE
+    value: native
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: kvcr-n01-roce
+spec:
+  spec:
+    devices:
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 1
+          deviceClassName: roce.networking.k8s.aws
+        name: roce

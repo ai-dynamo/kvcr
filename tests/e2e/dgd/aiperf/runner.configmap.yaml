@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Apply once in the test namespace before creating any AIPerf Job.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvcr-nightly-aiperf-runner
+data:
+  run.sh: |
+    set -euo pipefail
+    export HF_HOME=/scratch/hf HF_HUB_DISABLE_XET=1 AIPERF_DATASET_MMAP_CACHE_ENABLED=false
+    export RESULTS_DIR="/artifacts/$JOB_NAME"
+    mkdir -- "$RESULTS_DIR"
+    finish() {
+      local result=$?
+      printf '%s\n' "$result" > "$RESULTS_DIR/client-exit-code.txt"
+      printf 'AIPERF_EXIT=%s\nARTIFACTS_DIR=%s\n' "$result" "$RESULTS_DIR"
+    }
+    trap finish EXIT
+
+    read -r -a worker_metrics <<< "$WORKER_METRICS_URLS"
+    if [[ ${#worker_metrics[@]} -ne 4 ]]; then
+      echo "Expected one metrics URL for each of the four workers" >&2
+      exit 2
+    fi
+    metrics_urls=("$FRONTEND_URL/metrics" "${worker_metrics[@]}")
+    python=/opt/aiperf/venv/bin/python
+    "$python" - "${metrics_urls[@]}" <<'PY'
+    import json
+    import os
+    from pathlib import Path
+    import sys
+    from time import monotonic, sleep
+    from urllib.error import URLError
+    from urllib.request import urlopen
+
+    if not (Path(os.environ["MODEL_DIR"]) / "tokenizer.json").is_file():
+        raise SystemExit("Missing tokenizer in pinned model snapshot")
+    if len(set(sys.argv[2:])) != 4:
+        raise SystemExit("Expected four distinct worker metrics URLs")
+
+    target = os.environ["MODEL_ID"]
+    endpoint = os.environ["FRONTEND_URL"] + "/v1/models"
+    deadline = monotonic() + 3600
+    print(f"Waiting for {target} at {endpoint}", flush=True)
+    while True:
+        try:
+            with urlopen(endpoint, timeout=10) as response:
+                if any(model["id"] == target for model in json.load(response)["data"]):
+                    break
+            reason = "model is not listed"
+        except (URLError, TimeoutError) as error:
+            reason = str(error)
+        if monotonic() >= deadline:
+            raise SystemExit(f"Model readiness timed out at {endpoint}: {reason}")
+        sleep(5)
+
+    for url in sys.argv[1:]:
+        with urlopen(url, timeout=10) as response:
+            if not response.read(1):
+                raise SystemExit(f"Empty metrics response from {url}")
+    print("Verified frontend model, tokenizer and metrics endpoints", flush=True)
+    PY
+
+    "$python" - <<'PY'
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from datasets import load_dataset
+    from huggingface_hub import hf_hub_download
+
+    repo = "semianalysisai/cc-traces-weka-062126-256k"
+    revision = "8fecd2fc56694469f758f0afbbb6335ad3043740"
+    trace = Path(hf_hub_download(repo, "traces.jsonl", repo_type="dataset", revision=revision))
+    with trace.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if digest != "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef":
+        raise SystemExit("The Weka trace failed checksum verification")
+    dataset = load_dataset(repo, split="train", revision=revision, trust_remote_code=False)
+    if len(dataset) != 393:
+        raise SystemExit(f"Unexpected dataset row count: {len(dataset)}")
+    (Path(os.environ["RESULTS_DIR"]) / "dataset_fingerprint.txt").write_text(dataset._fingerprint)
+    print(f"Pinned June Weka cache prepared: {revision} {digest}", flush=True)
+    PY
+
+    export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+    "$python" - <<'PY'
+    import os
+    from pathlib import Path
+
+    from datasets import load_dataset
+
+    dataset = load_dataset("semianalysisai/cc-traces-weka-062126-256k", split="train", trust_remote_code=False)
+    expected = (Path(os.environ["RESULTS_DIR"]) / "dataset_fingerprint.txt").read_text()
+    if dataset._fingerprint != expected:
+        raise SystemExit("The offline alias resolved to a different dataset")
+    print("Verified the offline AgentX dataset fingerprint", flush=True)
+    PY
+
+    /opt/aiperf/venv/bin/aiperf profile --scenario agentx \
+      --url "$FRONTEND_URL" --model "$MODEL_ID" --tokenizer "$MODEL_DIR" \
+      --public-dataset semianalysis_cc_traces_weka_062126_256k \
+      --concurrency "$CONCURRENCY" --max-context-length "$TRACE_CAP" \
+      --random-seed 42 --benchmark-duration 1800 --benchmark-grace-period 30 \
+      --warmup-requests-per-lane 10 --agentic-warmup-grace-period 900 \
+      --request-timeout-seconds 300 --server-metrics "${metrics_urls[@]}" \
+      --export-level records --slice-duration 60 --server-metrics-formats json jsonl \
+      --output-artifact-dir "$RESULTS_DIR/client"
