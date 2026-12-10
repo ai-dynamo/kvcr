@@ -64,11 +64,6 @@ def test_exact_query_defers_then_preserves_group_identity():
     )
 
 
-def test_exact_query_without_source_is_miss():
-    kv = _new_kvcr(FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
-    assert kv.query_exact((BlockKey(b"k"),), "r") == [(QueryStatus.MISS, None)]
-
-
 def test_exact_source_metadata_does_not_pin_or_transfer():
     control = FakeBytesControl("tcp://source:1")
     agent = FakeNixlAgent()

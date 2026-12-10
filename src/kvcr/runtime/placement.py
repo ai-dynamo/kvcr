@@ -1,6 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Optional coordinated persistent admission and advisory owner selection."""
+"""Choose where to store a KV block and which worker to read it from.
+
+The external directory is an address book: it says which workers claim to have
+a key. It does not hold KV bytes or guarantee that a worker still has them.
+Actual storage checks and native transfers remain responsible for that.
+
+There are two paths:
+
+* Store: ask who should keep the key. Skip a duplicate copy only after checking
+  that another worker really has a complete persistent copy. Otherwise perform
+  the normal local store. Advertise ownership only after storage becomes ready.
+* Read: ask the directory and candidate workers about the exact keys. Remember
+  confirmed candidates for the request, then use the existing native transfer
+  path to obtain their bytes.
+
+An address can become stale between lookup and delivery. If a worker definitively
+reports UNAVAILABLE, remember that failure for this request and key. Later
+lookups must not revive its cached FETCHABLE answer, and a new delivery must try
+an untried worker rather than starting over at the failed one. When selected
+confirmed-ready workers are exhausted, return a request-local MISS so the caller
+can recompute. Pending workers and replacements at the same address can be
+forgone until the next request.
+
+DirectoryClient performs HTTP work in one background thread. CoordinatedPlacement
+is driven by the normal KVCR caller and its polling loop. It never treats failed,
+timed-out, aborted or uncertain writes as proof of a missing key, and it never
+uses that shortcut to redirect an in-flight writer into the same buffer.
+"""
 
 import json
 import queue
@@ -15,7 +42,14 @@ from ..types import CacheTier, OpEntryResult, OpEntryStatus, QueryStatus
 
 
 class DirectoryClient:
-    """One FIFO I/O owner; scheduler callers only enqueue or inspect futures."""
+    """Send directory requests in order without blocking the KVCR caller.
+
+    Callers enqueue a request and receive a Future to check later. This thread
+    registers the worker, renews its lease, and sends the queued HTTP requests.
+    The generation identifies this worker process, so an old process cannot
+    renew ownership after a replacement takes over the same address. After a
+    directory restart, known-ready keys are announced again.
+    """
 
     def __init__(self, endpoint, namespace, owner, generation):
         self.endpoint = endpoint.rstrip("/") + "/v1/batch"
@@ -111,6 +145,8 @@ class DirectoryClient:
 
 @dataclass
 class _Deposit:
+    """A store awaiting the directory's decision; the caller keeps input valid."""
+
     blocks: dict
     no_evict: bool
     hints: object
@@ -123,11 +159,19 @@ class _Deposit:
 
 
 class CoordinatedPlacement:
-    """Target one persistent replica; retain normal transient framework copies.
+    """Avoid unnecessary stored copies and remember usable remote candidates.
 
-    Reservations never count as data. Existing copies are checked with exact
-    persistent-only metadata before duplicate admission is suppressed. Failure
-    preserves the pinned input until a real local deposit completes.
+    The aim is one confirmed persistent copy; framework-local copies keep their
+    normal lifetime.
+
+    A directory reservation means permission to try a store, not stored data.
+    Only a persistent-only check can justify skipping another local copy. If
+    that cannot be confirmed, the input remains valid until a local store ends.
+
+    Read advice belongs to a request. Failed endpoints are excluded for that
+    request and key; other keys and requests remain usable. Discarding advice
+    clears it, while a scope token keeps late completions from changing a new
+    request that happens to reuse the same request ID.
     """
 
     def __init__(self, core):
@@ -150,23 +194,24 @@ class CoordinatedPlacement:
             endpoint,
             self.generation,
         )
-        self._pending = {}
-        self._tokens = {}
-        self._lookups = {}
-        self._selected = {}
-        self._fanout = {}
+        self._pending = {}  # Stores waiting for directory or owner checks.
+        self._tokens = {}  # Reservations to commit when local bytes become ready.
+        self._lookups = {}  # Directory replies cached by request and key batch.
+        self._selected = {}  # Confirmed candidate endpoints for each request/key.
+        self._fanout = {}  # Native child transfers and their original request.
         self._next_child = -1
-        self._statuses = {}
-        self._key_lookup = {}
-        self._exhausted_keys = {}
-        self._unavailable_owners = {}
-        self._request_scopes = {}
+        self._statuses = {}  # Last lookup answers; remembered misses take priority.
+        self._key_lookup = {}  # Find the batch lookup that contains a given key.
+        self._exhausted_keys = {}  # Keys whose selected candidates all missed.
+        self._unavailable_owners = {}  # Endpoints that definitively missed a key.
+        self._request_scopes = {}  # Unique tokens, replaced after request discard.
         self._metrics = {}
 
     def _count(self, name, value=1):
         self._metrics[name] = self._metrics.get(name, 0) + value
 
     def deposit(self, handle, blocks, no_evict, hints, layout):
+        """Request a storage decision; do not copy or report success yet."""
         future = self._client.submit(
             "reserve", keys=[key.hex() for key in blocks], ttl_s=30, owner_ttl_s=30
         )
@@ -181,6 +226,7 @@ class CoordinatedPlacement:
         self._count("admission_keys", len(blocks))
 
     def poll(self):
+        """Advance pending stores, falling back locally when checks fail or expire."""
         for handle, item in list(self._pending.items()):
             if item.response is None:
                 if not item.future.done():
@@ -278,6 +324,7 @@ class CoordinatedPlacement:
             self._core._complete(handle, {})
 
     def inventory(self, keys, tier, removed):
+        """Tell the directory only what native storage has made ready or removed."""
         if tier is not CacheTier.LOCAL_G2:
             return
         if removed:
@@ -303,6 +350,7 @@ class CoordinatedPlacement:
         return tuple(source for source in sources if source not in missed)
 
     def query_exact(self, keys, request_id):
+        """Check supplied keys at candidate workers without pinning or copying."""
         self._scope(request_id)
         exhausted = self._exhausted_keys.get(request_id, ())
         if any(key in exhausted for key in keys):
@@ -373,6 +421,7 @@ class CoordinatedPlacement:
         return result
 
     def query(self, key, request_id):
+        """Reuse lookup advice, but never let an old positive hide a known miss."""
         self._scope(request_id)
         if key in self._exhausted_keys.get(request_id, ()):
             return QueryStatus.MISS
@@ -396,6 +445,7 @@ class CoordinatedPlacement:
         return QueryStatus.MISS
 
     def discard(self, request_id):
+        """Forget this request's advice and invalidate its old completion tokens."""
         self._exhausted_keys.pop(request_id, None)
         self._request_scopes.pop(request_id, None)
         for identity in tuple(self._unavailable_owners):
@@ -413,6 +463,7 @@ class CoordinatedPlacement:
         self._client.close()
 
     def deliver(self, handle, blocks, request_id, deadline):
+        """Group keys by eligible workers and start their native transfers."""
         self._scope(request_id)
         selected = {
             key: self._eligible_sources(
@@ -484,9 +535,12 @@ class CoordinatedPlacement:
         hints = getattr(self._core._remote_fw_dram, "_request_hints", {})
         hint = hints.get(request)
         if hint is not None:
+            # Core.query() can also consult the router hint. Clear its positive
+            # advice for this key so that fallback cannot resurrect FETCHABLE.
             hints[request] = replace(hint, missing_keys=hint.missing_keys.union((key,)))
 
     def complete(self, handle, entries):
+        """Settle a child transfer and retry only keys definitively unavailable."""
         item = self._fanout.pop(handle, None)
         if item is None:
             return False
@@ -504,6 +558,9 @@ class CoordinatedPlacement:
                 if eligible and self._core._clock() < deadline:
                     retry[eligible][key] = blocks[key]
                     continue
+                # If time ran out with an untried candidate, retain progress:
+                # the next delivery will skip the endpoint that already missed.
+                # Also preserve candidates confirmed since this transfer began.
                 if not eligible and not self._eligible_sources(
                     key, request, self._selected.get((request, key), ())
                 ):

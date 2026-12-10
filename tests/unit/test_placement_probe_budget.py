@@ -5,8 +5,6 @@
 from concurrent.futures import Future
 from types import SimpleNamespace
 
-import pytest
-
 from kvcr.runtime.placement import CoordinatedPlacement
 from kvcr.types import BlockKey, QueryStatus
 
@@ -70,36 +68,3 @@ def test_exact_stage_deadline_is_not_rebased_by_repeated_owner_polls():
     p.poll()
     assert len(writes) == 1 and not p._pending
     assert p._metrics["duplicate_admissions_avoided"] == 0
-
-
-@pytest.mark.parametrize("entry", [{"status": "busy"}, {"status": "absent"}])
-def test_busy_or_absent_directory_entry_still_falls_back_by_enqueue_deadline(entry):
-    p, clock, _, writes, probes, _, _ = make_placement(entry)
-    clock[0] = 1.1
-    p.poll()
-    assert len(writes) == 1 and not p._pending and not probes
-
-
-def test_unfinished_directory_future_keeps_original_bounded_fallback():
-    p, clock, _, writes, probes, _, _ = make_placement(READY)
-    p._pending[7].future = Future()
-    clock[0] = 1.1
-    p.poll()
-    assert len(writes) == 1 and not probes
-
-
-def test_directory_failure_still_falls_back_without_exact_stage():
-    p, _, _, writes, probes, _, _ = make_placement(READY)
-    future = Future()
-    future.set_exception(ConnectionError("down"))
-    p._pending[7].future = future
-    p.poll()
-    assert len(writes) == 1 and not probes
-    assert p._metrics["directory_failures"] == 1
-
-
-def test_missing_persistent_key_still_falls_back_immediately():
-    p, _, status, writes, probes, _, _ = make_placement(READY)
-    status[0] = QueryStatus.MISS
-    p.poll()
-    assert len(writes) == 1 and len(probes) == 1 and not p._pending

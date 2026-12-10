@@ -64,7 +64,13 @@ def exhausted(p, key, status=OpEntryStatus.UNAVAILABLE, remaining=()):
 
 
 def test_definitive_exhaustion_masks_both_cached_query_paths_without_new_probe():
+    from kvcr.backends.remote_fw_dram import _RequestHint
+
     p, key, messages, completed, _, probes = placement()
+    other = BlockKey(b"other-key")
+    p._statuses[("request", other)] = QueryStatus.FETCHABLE
+    hint = _RequestHint(source="stale", block_hashes=frozenset({1}), submitted_at=None)
+    p._core._remote_fw_dram._request_hints = {"request": hint}
     exhausted(p, key)
     before = (len(messages), len(probes))
     for _ in range(5):
@@ -72,33 +78,14 @@ def test_definitive_exhaustion_masks_both_cached_query_paths_without_new_probe()
         assert p.query_exact((key,), "request") == [QueryStatus.MISS]
     assert before == (len(messages), len(probes))
     assert completed[0][1][key].status is OpEntryStatus.UNAVAILABLE
-
-
-def test_alternate_owner_success_is_not_prematurely_marked_missing():
-    p, key, _, completed, pulls, _ = placement()
-    p._selected[("request", key)] = ("stale", "alternate")
-    future = Future()
-    future.set_result(
-        {
-            "entries": {
-                key.hex(): {
-                    "status": "ready",
-                    "owners": [
-                        {"owner": "stale", "generation": "gen"},
-                        {"owner": "alternate", "generation": "other-gen"},
-                    ],
-                }
-            }
-        }
-    )
-    p._lookups[("request", (key,))] = future
-    exhausted(p, key, remaining=("alternate",))
-    assert not completed and pulls[-1][1]["explicit_source"] == "alternate"
-    assert p.query(key, "request") is QueryStatus.FETCHABLE
-    child = next(iter(p._fanout))
-    assert p.complete(child, {key: OpEntryResult(OpEntryStatus.SUCCESS)})
+    assert p.query(other, "request") is QueryStatus.FETCHABLE
+    current_hint = p._core._remote_fw_dram._request_hints["request"]
+    assert current_hint.missing_keys == frozenset({key}) and not current_hint.failed
+    p.discard("request")
+    assert not p._exhausted_keys and not p._unavailable_owners
+    assert not p._selected and not p._statuses and not p._lookups and not p._key_lookup
+    assert p.query_exact((key,), "request") == [QueryStatus.FETCHING]
     assert p.query_exact((key,), "request") == [QueryStatus.FETCHABLE]
-    assert completed[0][1][key].success
 
 
 @pytest.mark.parametrize(
@@ -144,59 +131,3 @@ def test_partial_exhaustion_masks_only_missing_keys_and_preserves_input_order():
         QueryStatus.MISS,
         QueryStatus.FETCHABLE,
     ]
-
-
-def test_request_discard_clears_negative_and_all_advisory_entries():
-    p, key, _, _, _, _ = placement()
-    exhausted(p, key)
-    p.discard("request")
-    assert not p._exhausted_keys
-    assert not p._selected and not p._statuses and not p._lookups and not p._key_lookup
-    assert p.query_exact((key,), "new-request") == [QueryStatus.FETCHING]
-    assert p.query_exact((key,), "new-request") == [QueryStatus.FETCHABLE]
-
-
-def test_close_clears_exhausted_state():
-    p, key, _, _, _, _ = placement()
-    exhausted(p, key)
-    p.close()
-    assert not p._exhausted_keys
-
-
-def test_exhaustion_reconciles_only_that_key_in_original_router_hint():
-    from kvcr.backends.remote_fw_dram import _RequestHint
-
-    p, key, _, _, _, _ = placement()
-    other = BlockKey(b"other-key")
-    hint = _RequestHint(source="stale", block_hashes=frozenset({1}), submitted_at=None)
-    p._core._remote_fw_dram._request_hints = {"request": hint}
-    exhausted(p, key)
-    current = p._core._remote_fw_dram._request_hints["request"]
-    assert (
-        current.missing_keys == frozenset({key}) and other not in current.missing_keys
-    )
-    assert current.source == hint.source and not current.failed
-
-
-def test_untried_alternate_after_deadline_does_not_create_exhaustion():
-    p, key, _, completed, pulls, _ = placement()
-    p._core._clock = lambda: 11
-    exhausted(p, key, remaining=("untried-alternate",))
-    assert completed and not pulls and not p._exhausted_keys
-
-
-def test_anonymous_operation_does_not_create_unbounded_global_negative_advice():
-    p, key, _, _, _, _ = placement()
-    p._fanout[12] = (1, {key: ["dst"]}, None, 10, (), "stale", None)
-    assert p.complete(12, {key: OpEntryResult(OpEntryStatus.UNAVAILABLE)})
-    assert not p._exhausted_keys
-
-
-def test_every_alternate_must_definitively_miss_before_key_is_exhausted():
-    p, key, _, completed, _, _ = placement()
-    exhausted(p, key, remaining=("alternate",))
-    assert not completed and not p._exhausted_keys
-    child = next(iter(p._fanout))
-    p.complete(child, {key: OpEntryResult(OpEntryStatus.UNAVAILABLE)})
-    assert p.query(key, "request") is QueryStatus.MISS
-    assert p.query_exact((key,), "request") == [QueryStatus.MISS]

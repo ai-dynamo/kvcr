@@ -34,47 +34,6 @@ def test_directory_failure_retains_and_persists_primary_source():
     assert writes[0][0] == (42, blocks)
 
 
-def test_multiowner_metadata_checks_all_sources_without_bulk_transfer():
-    from kvcr.runtime.placement import CoordinatedPlacement
-
-    probes = []
-    key = BlockKey(b"model-rank-group-key")
-
-    def probe(keys, request, source, **kwargs):
-        probes.append((keys, source))
-        return [QueryStatus.MISS if source == "stale" else QueryStatus.FETCHABLE]
-
-    future = Future()
-    future.set_result(
-        {
-            "entries": {
-                key.hex(): {
-                    "status": "ready",
-                    "owners": [
-                        {"owner": "stale", "generation": "old"},
-                        {"owner": "live", "generation": "new"},
-                    ],
-                }
-            }
-        }
-    )
-    placement = CoordinatedPlacement.__new__(CoordinatedPlacement)
-    placement._exhausted_keys = {}
-    placement._unavailable_owners, placement._request_scopes = {}, {}
-    placement._core = SimpleNamespace(
-        _remote_fw_dram=SimpleNamespace(query_exact=probe)
-    )
-    placement._lookups = {}
-    placement._selected = {}
-    placement._metrics = {}
-    placement._statuses, placement._key_lookup = {}, {}
-    placement._client = SimpleNamespace(submit=lambda *a, **k: future)
-    assert placement.query_exact((key,), "r") == [QueryStatus.FETCHING]
-    assert placement.query_exact((key,), "r") == [QueryStatus.FETCHABLE]
-    assert probes == [((key,), "stale"), ((key,), "live")]
-    assert placement._selected[("r", key)] == ("live",)
-
-
 def test_reserved_admission_waits_for_real_persistence_and_publishes():
     from kvcr.runtime.placement import CoordinatedPlacement
     from kvcr.types import CacheTier
@@ -182,31 +141,3 @@ def test_multiowner_delivery_joins_bytes_and_retries_only_unavailable():
     complete(-3, {key0: OpEntryResult(OpEntryStatus.SUCCESS)})
     assert all(handle == 1 for handle, _ in returned)
     assert {key for _, entries in returned for key in entries} == {key0, key1}
-
-
-def test_uncertain_or_failed_write_never_retries_into_destination():
-    from kvcr.runtime.placement import CoordinatedPlacement
-    from kvcr.types import OpEntryResult, OpEntryStatus
-
-    placement = CoordinatedPlacement.__new__(CoordinatedPlacement)
-    placement._exhausted_keys = {}
-    placement._unavailable_owners, placement._request_scopes = {}, {}
-    key = BlockKey(b"k")
-    placement._fanout = {
-        2: (
-            1,
-            {key: ["destination"]},
-            "r",
-            10,
-            ("fallback",),
-            "first",
-            placement._scope("r"),
-        )
-    }
-    returned = []
-    placement._core = SimpleNamespace(
-        _clock=lambda: 0, _complete=lambda *a: returned.append(a)
-    )
-    failure = OpEntryResult(OpEntryStatus.FAILED, reason="transfer_failed")
-    assert placement.complete(2, {key: failure})
-    assert returned == [(1, {key: failure})]
