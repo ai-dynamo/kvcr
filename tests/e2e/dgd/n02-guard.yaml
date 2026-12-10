@@ -1,0 +1,1022 @@
+# N-02 Guard | AWS GB300 | CI Scope attachment
+# CI renders this bundle from the shared case and mode definitions before apply.
+# Use scripts/k8s/nightly/render.py with the filled case inputs and one runtime lock.
+# CI_DYNAMO_ARM64_IMAGE is a digest-pinned image. CI_DYNAMO_RUNTIME_VERSION
+# is the matching operator version. Both modes use the same runtime lock.
+# CI_KVCR_WHEEL_* comes from the verified wheel and its immutable ConfigMap.
+# AWS supplies CI_HOST_A, CI_MODEL_PVC, and CI_MODEL_SNAPSHOT_ROOT
+# under /models. The snapshot revision below is pinned. CI sets the namespace at apply.
+# Guard uses CI_GUARD_COMPATIBILITY_DIGEST from the qualified cache layout.
+# Verify AWS admission, stock runtime compatibility, startup, and GPU/RoCE allocation.
+# Prove Mamba-state restore independently of peer-transfer counters.
+# Guard qualification also checks effective pool backing and restart recovery.
+# The separate CI runner runs AgentX/AIPerf after readiness and saves evidence.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${CI_KVCR_WHEEL_CONFIGMAP}
+immutable: true
+data:
+  run.sh: |
+    #!/bin/sh
+    set -eu
+    expected=$1
+    shift
+    wheel=/opt/kvcr-wheel/kvcr.whl
+    printf '%s  %s\n' "$expected" "$wheel" | sha256sum --check --status
+    export PYTHONPATH="$wheel${PYTHONPATH:+:$PYTHONPATH}"
+    exec "$@"
+binaryData:
+  kvcr.whl: ${CI_KVCR_WHEEL_BASE64}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvcr-nightly-n02-inputs
+data:
+  NIGHTLY_CASE: n02
+  MODEL_ID: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+  MODEL_DIR: ${CI_MODEL_SNAPSHOT_ROOT}/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+  TP: '1'
+  MAX_SEQS: '512'
+  BATCH_TOKENS: '10240'
+  PRIMARY_BYTES: '34359738368'
+  G2_SLOTS: '512'
+  G2_ROW_BYTES: '15597568'
+  GUARD_COMPATIBILITY_DIGEST: ${CI_GUARD_COMPATIBILITY_DIGEST}
+  GUARD_POOL_GIB: '7.4375'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvcr-nightly-n02-launch
+data:
+  launch.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    if [[ $1 == state ]]; then
+      if [[ -n ${DYN_NAMESPACE_WORKER_SUFFIX:-} ]]; then
+        export DYN_NAMESPACE="$DYN_NAMESPACE-$DYN_NAMESPACE_WORKER_SUFFIX"
+      fi
+      exec python3 -m dynamo.kv_state_agent --max-slots 4
+    fi
+
+    configure_roce() {
+      local hca netdev port
+      local -a devices=()
+      for hca in /sys/class/infiniband/*; do
+        for netdev in "$hca"/device/net/*; do
+          [[ -e $netdev && -e /sys/class/net/${netdev##*/} ]] || continue
+          for port in "$hca"/ports/*; do
+            if [[ -r $port/link_layer && -r $port/state ]] &&
+              grep -qx Ethernet "$port/link_layer" && grep -Eq '^[0-9]+:[[:space:]]+ACTIVE$' "$port/state"; then
+              devices+=("${hca##*/}:${port##*/}")
+            fi
+          done
+          break
+        done
+      done
+      if (( ${#devices[@]} != 1 )); then
+        printf 'Expected one active Ethernet RDMA port visible in this pod; found %s\n' "${devices[*]:-none}" >&2
+        return 1
+      fi
+      export UCX_NET_DEVICES="${devices[0]}"
+      printf 'UCX_NET_DEVICES=%s UCX_TLS=%s\n' "$UCX_NET_DEVICES" "$UCX_TLS"
+    }
+
+    configure_roce
+    if [[ $1 == guard ]]; then
+      guard=(python3 -m kvcr.service.server --socket-path /run/kvcr/memory.sock
+        --pool-dir /dev/shm/kvcr --guard-count 1 --pool-sizes-gb "$GUARD_POOL_GIB"
+        --compatibility-digest "$GUARD_COMPATIBILITY_DIGEST" --startup-timeout-seconds 120
+        --health-host 0.0.0.0 --health-port 9092)
+      exec "${guard[@]}"
+    fi
+
+    slot=$1
+    [[ $slot =~ ^[0-3]$ ]]
+    export VLLM_HOST_IP="$POD_IP"
+    test -r "$MODEL_DIR/config.json"
+    worker=(python3 -m dynamo.vllm --model "$MODEL_DIR" --tokenizer "$MODEL_DIR"
+      --served-model-name "$MODEL_ID" --disaggregation-mode agg --tensor-parallel-size "$TP"
+      --dtype bfloat16 --max-model-len 262144 --max-num-seqs "$MAX_SEQS"
+      --max-num-batched-tokens "$BATCH_TOKENS" --scheduling-policy fcfs --stream-interval 1
+      --gpu-memory-utilization 0.90 --enable-prefix-caching --mamba-cache-dtype bfloat16
+      --mamba-ssm-cache-dtype float32 --async-scheduling
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}')
+    case "$NIGHTLY_CASE" in
+      n02) worker+=(--kv-cache-dtype auto) ;;
+      n03) worker+=(--kv-cache-dtype fp8_e4m3 --distributed-executor-backend mp
+        --language-model-only --block-size 64) ;;
+      *) exit 2 ;;
+    esac
+
+    transfer=$(python3 - "$slot" <<'PY'
+    import json
+    import os
+    import socket
+    import sys
+    import time
+
+    ip = os.environ["POD_IP"]
+    slot = int(sys.argv[1])
+    mode = os.environ["KVCR_MODE"]
+    if mode == "native":
+        allocation = {"secondary_g2_slots": int(os.environ["G2_SLOTS"])}
+    elif mode == "guard":
+        path = "/run/kvcr/memory.sock"
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(1)
+                    connection.connect(path)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"Guard socket did not become ready: {error}") from error
+                time.sleep(1)
+        allocation = {
+            "kvcr_service_socket_path": path,
+            "compatibility_digest": os.environ["GUARD_COMPATIBILITY_DIGEST"],
+        }
+    else:
+        raise SystemExit(f"Unknown KVCR mode: {mode}")
+
+    owner = f"01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/{slot:032x}"
+    print(json.dumps({
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": int(os.environ["PRIMARY_BYTES"]),
+            "self_describing_kv_events": True,
+            "dynamo_state_agent": {"raw_advertise_host": ip, "cache_owner_ids": {"0": owner}},
+            "offload_prompt_only": True,
+            "secondary_tiers": [{
+                "type": "kvcr", **allocation, "router_capabilities": ["router_hint"],
+                "control_host": "0.0.0.0", "control_ports": [23280], "control_advertise_host": ip,
+                "enable_telemetry": True, "operation_timeout_ms": 5000, "abandon_timeout_ms": 10000,
+                "policy": "lru",
+            }],
+        },
+    }))
+    PY
+    )
+    events='{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:23080","enable_kv_cache_events":true}'
+    exec "${worker[@]}" --kv-transfer-config "$transfer" --kv-events-config "$events"
+  router.yaml: |
+    worker_selection:
+      aggregated:
+        type: kvcr
+        parameters:
+          shared_cache_multiplier: 0.5
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: kvcr-nightly-n02-roce
+spec:
+  spec:
+    devices:
+      requests:
+      - name: roce
+        exactly:
+          deviceClassName: roce.networking.k8s.aws
+          allocationMode: ExactCount
+          count: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: kvcr-nightly-n02
+  annotations:
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-kube-discovery-mode: container
+    kvcr.nvidia.com/wheel-version: ${CI_KVCR_WHEEL_VERSION}
+    kvcr.nvidia.com/wheel-sha256: ${CI_KVCR_WHEEL_SHA256}
+spec:
+  backendFramework: vllm
+  env:
+  - name: KVCR_MODE
+    value: guard
+  - name: DYN_EVENT_PLANE
+    value: zmq
+  - name: DYN_REQUEST_PLANE
+    value: tcp
+  - name: HF_HUB_OFFLINE
+    value: '1'
+  - name: TRANSFORMERS_OFFLINE
+    value: '1'
+  components:
+  - name: frontend
+    type: frontend
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        containers:
+        - name: main
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - python3
+          - -m
+          - dynamo.frontend
+          - --http-port
+          - '8000'
+          - --model-path
+          - $(MODEL_DIR)
+          - --router-mode
+          - kv
+          - --router-kv-events
+          - --router-policy-config
+          - /opt/kvcr-nightly/router.yaml
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          ports:
+          - name: http
+            containerPort: 8000
+          resources:
+            requests:
+              cpu: '4'
+              memory: 8Gi
+            limits:
+              memory: 8Gi
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - name: launch
+          configMap:
+            name: kvcr-nightly-n02-launch
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+  - name: a0
+    type: worker
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+          kubernetes.io/hostname: ${CI_HOST_A}
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-nightly-n02-roce
+        containers:
+        - name: main
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - '0'
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: system
+            containerPort: 9090
+          - name: kv-events
+            containerPort: 23080
+          - name: kvcr-control
+            containerPort: 23280
+          startupProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '8'
+              memory: 64Gi
+              nvidia.com/gpu: '1'
+            limits:
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - name: kv-state-agent
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - state
+          env:
+          - name: CONTAINER_NAME
+            value: kv-state-agent
+          - name: DYN_COMPONENT
+            value: kv_state_agent
+          - name: DYN_DISCOVERY_BACKEND
+            value: kubernetes
+          - name: DYN_KUBE_DISCOVERY_MODE
+            value: container
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: 'false'
+          - name: DYN_SYSTEM_PORT
+            value: '9091'
+          - name: DYN_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-namespace']
+          - name: DYN_NAMESPACE_WORKER_SUFFIX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-worker-hash']
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: state-live
+            containerPort: 9091
+          readinessProbe:
+            httpGet:
+              path: /live
+              port: state-live
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '1'
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - name: guard
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - guard
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          ports:
+          - name: guard-health
+            containerPort: 9092
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '2'
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - name: launch
+          configMap:
+            name: kvcr-nightly-n02-launch
+        - name: guard-socket
+          emptyDir: {}
+        - name: guard-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 12Gi
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+        shareProcessNamespace: true
+    sharedMemorySize: 48Gi
+  - name: a1
+    type: worker
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+          kubernetes.io/hostname: ${CI_HOST_A}
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-nightly-n02-roce
+        containers:
+        - name: main
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - '1'
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: system
+            containerPort: 9090
+          - name: kv-events
+            containerPort: 23080
+          - name: kvcr-control
+            containerPort: 23280
+          startupProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '8'
+              memory: 64Gi
+              nvidia.com/gpu: '1'
+            limits:
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - name: guard
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - guard
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          ports:
+          - name: guard-health
+            containerPort: 9092
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '2'
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - name: launch
+          configMap:
+            name: kvcr-nightly-n02-launch
+        - name: guard-socket
+          emptyDir: {}
+        - name: guard-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 12Gi
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+        shareProcessNamespace: true
+    sharedMemorySize: 48Gi
+  - name: a2
+    type: worker
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+          kubernetes.io/hostname: ${CI_HOST_A}
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-nightly-n02-roce
+        containers:
+        - name: main
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - '2'
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: system
+            containerPort: 9090
+          - name: kv-events
+            containerPort: 23080
+          - name: kvcr-control
+            containerPort: 23280
+          startupProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '8'
+              memory: 64Gi
+              nvidia.com/gpu: '1'
+            limits:
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - name: guard
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - guard
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          ports:
+          - name: guard-health
+            containerPort: 9092
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '2'
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - name: launch
+          configMap:
+            name: kvcr-nightly-n02-launch
+        - name: guard-socket
+          emptyDir: {}
+        - name: guard-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 12Gi
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+        shareProcessNamespace: true
+    sharedMemorySize: 48Gi
+  - name: a3
+    type: worker
+    replicas: 1
+    runtimeVersionOverride: ${CI_DYNAMO_RUNTIME_VERSION}
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+          kubernetes.io/hostname: ${CI_HOST_A}
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: kvcr-nightly-n02-roce
+        containers:
+        - name: main
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - '3'
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: system
+            containerPort: 9090
+          - name: kv-events
+            containerPort: 23080
+          - name: kvcr-control
+            containerPort: 23280
+          startupProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '8'
+              memory: 64Gi
+              nvidia.com/gpu: '1'
+            limits:
+              memory: 80Gi
+              nvidia.com/gpu: '1'
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        - name: guard
+          image: ${CI_DYNAMO_ARM64_IMAGE}
+          command:
+          - /bin/sh
+          - /opt/kvcr-wheel/run.sh
+          args:
+          - ${CI_KVCR_WHEEL_SHA256}
+          - /bin/bash
+          - /opt/kvcr-nightly/launch.sh
+          - guard
+          envFrom:
+          - configMapRef:
+              name: kvcr-nightly-n02-inputs
+          env:
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          ports:
+          - name: guard-health
+            containerPort: 9092
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '2'
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: launch
+            mountPath: /opt/kvcr-nightly
+            readOnly: true
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+          - name: kvcr-wheel
+            mountPath: /opt/kvcr-wheel
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ${CI_MODEL_PVC}
+            readOnly: true
+        - name: launch
+          configMap:
+            name: kvcr-nightly-n02-launch
+        - name: guard-socket
+          emptyDir: {}
+        - name: guard-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 12Gi
+        - name: kvcr-wheel
+          configMap:
+            name: ${CI_KVCR_WHEEL_CONFIGMAP}
+        shareProcessNamespace: true
+    sharedMemorySize: 48Gi
