@@ -2,27 +2,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Observe NIXL state and resource release without changing their ordering."""
 
-import ctypes
 import threading
+from types import SimpleNamespace
 
+import msgspec
 import pytest
+import test_kvcr_remote_source
 from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
-    FakePrimaryPinning,
-    _buffer_region,
+    PendingPrimaryPinning,
     _decode_notif,
-    _mem_descriptor,
     _new_kvcr,
     _poll_until,
     _start_write_message,
-    _wait_until,
 )
 from _nvtx_test_utils import make_source, payloads, reason_of, spans, wait_for_payload
 from test_progress import _mem, _transfer_progress, _TransferAgent
 
 from kvcr import _nvtx
-from kvcr.config import LocalDramOptions
 from kvcr.types import BlockKey
 
 
@@ -98,7 +96,6 @@ def test_context_mapping_preserves_identity_and_bounded_utf8(
     encoded = value.encode("utf-8") if display else b""
     assert context["value_utf8"].tobytes()[: int(context["length"])] == encoded[:256]
     assert bool(context["truncated"]) == (len(encoded) > 256)
-    assert int(event["session_known"]) == int(event["parent_session_known"]) == 0
 
 
 def test_request_churn_does_not_evict_worker_identities(recording, monkeypatch):
@@ -122,14 +119,12 @@ def test_source_deadline_and_unresolved_close_are_not_native_completion(recordin
     agent.state = "PROC"
     pinning.complete(0)
     backend = source._core._remote_fw_dram
-    wait_for_payload(source, recording, "nixl.write.posted")
+    _poll_until(source, lambda _: bool(agent.transfers))
     source._core._clock = lambda: float("inf")
     wait_for_payload(source, recording, "source.write.cancel_requested")
-    assert not payloads(recording, "nixl.done_observed")
     assert not payloads(recording, "source.write.completed")
-    for name in ("source.write", "nixl.write"):
-        assert len(spans(recording, name)) == 1
-        assert not spans(recording, name, "end")
+    assert len(spans(recording, "source.write")) == 1
+    assert not spans(recording, "source.write", "end")
     op = next(
         o
         for o in source._core._progress._in_flight_ops.values()
@@ -137,22 +132,30 @@ def test_source_deadline_and_unresolved_close_are_not_native_completion(recordin
     )
     assert not op.close(source._core._progress)
     assert len(payloads(recording, "source.write.shutdown_unresolved")) == 1
-    for name in ("source.write", "nixl.write"):
-        assert not spans(recording, name, "end")
+    assert not spans(recording, "source.write", "end")
     agent.state = "DONE"
     final = wait_for_payload(
         source, recording, "source.write.completed", ended="source.write"
     )
     assert reason_of(final) == _nvtx.Reason.DEADLINE
     assert not backend._sources._pending_pin_ops
-    for name in ("source.write", "nixl.write"):
-        assert len(spans(recording, name, "end")) == 1
+    assert len(spans(recording, "source.write", "end")) == 1
 
 
 @pytest.mark.parametrize("level", ["low", "medium"])
 def test_source_path_connects_pin_to_transfer(recording, monkeypatch, level):
     monkeypatch.setenv("KVCR_NVTX_LEVEL", level)
-    source, agent, pinning = make_source()
+    agent, pinning, control = (
+        FakeNixlAgent(),
+        PendingPrimaryPinning(),
+        FakeBytesControl(),
+    )
+    source = _new_kvcr(agent, pinning, control, name="source")
+    message = msgspec.msgpack.decode(_start_write_message(9, BlockKey(b"k0")))
+    message["keys"].append(b"k1")
+    message["dst_descriptors"] *= 2
+    control.incoming.append(msgspec.msgpack.encode(message))
+    _poll_until(source, lambda _: bool(pinning.pending))
     pending = next(iter(source._core._remote_fw_dram._sources._source_pin_ops.values()))
     state = pending.nvtx_state
     native_submit = agent.transfer
@@ -167,12 +170,12 @@ def test_source_path_connects_pin_to_transfer(recording, monkeypatch, level):
 
     monkeypatch.setattr(agent, "transfer", submit_with_started_ranges)
     agent.state = "DONE"
-    pinning.complete(0)
+    pinning.complete(0, missing_indices=(1,))
     _poll_until(source, lambda _: pinning.unpins == ["pin"])
-    assert open_at_submit == [{"source.write", "nixl.write"}]
+    assert open_at_submit == [{"source.write"}]
     pin = payloads(recording, "source.pin.completed")[0]
-    submitted = payloads(recording, "nixl.write.posted")
-    assert len(submitted) == 1
+    submitted = payloads(recording, "source.write")
+    assert len(spans(recording, "source.write")) == 1
     assert int(submitted[0]["source_op_id"]) == int(pin["source_op_id"])
     assert int(submitted[0]["instance_hi"]) == int(pin["instance_hi"])
     assert int(submitted[0]["op_handle"]) == 9
@@ -181,13 +184,21 @@ def test_source_path_connects_pin_to_transfer(recording, monkeypatch, level):
         assert int(submitted[0]["selected_bytes"]) > 0
     else:
         assert int(submitted[0]["selected_bytes"]) == -1
-    assert len(payloads(recording, "source.write.completed")) == 1
-    for name in ("source.write", "nixl.write"):
-        assert (
-            spans(recording, name)[0][3]
-            == spans(recording, name, "end")[0][3]
-            == source._core._progress._thread.ident
-        )
+    [completed] = payloads(recording, "source.write.completed")
+    # The pin result lacks a cause; the source knows which block was absent.
+    for event, reason in (
+        (pin, _nvtx.Reason.UNKNOWN),
+        (completed, _nvtx.Reason.NOT_RESIDENT),
+    ):
+        assert int(event["requested_blocks"]) == 2
+        assert int(event["completed_blocks"]) == 1
+        assert int(event["status"]) == _nvtx.Status.PARTIAL
+        assert reason_of(event) == reason
+    assert (
+        spans(recording, "source.write")[0][3]
+        == spans(recording, "source.write", "end")[0][3]
+        == source._core._progress._thread.ident
+    )
 
 
 @pytest.mark.parametrize(
@@ -218,7 +229,6 @@ def test_pending_pin_failure_preserves_source_cause(recording, cause, reason):
     assert pinning.cancelled == ([0] if "timeout" in cause else [])
     assert pinning.unpins == ([] if "timeout" in cause else ["pin"])
     assert _decode_notif(agent.sent_notifs[0][1])["success"] is False
-    assert not payloads(recording, "nixl.write.posted")
     assert len(spans(recording, "source.write", "end")) == 1
 
 
@@ -239,7 +249,7 @@ def test_route_refusal_preserves_cause_at_source_completion(recording, monkeypat
     pinning.complete(0)
     wait_for_payload(source, recording, "source.write.completed", ended="source.write")
     assert len(payloads(recording, "source.write.refused")) == 1
-    assert not payloads(recording, "nixl.write.posted")
+    assert not agent.xfers
     completed = payloads(recording, "source.write.completed")[0]
     assert reason_of(completed) == _nvtx.Reason.ROUTE_CHANGED
 
@@ -278,49 +288,26 @@ def test_local_source_reuses_nvtx_state_on_both_write_paths(
 
         def capture(op, *args, initialize=initialize, states=states, **kwargs):
             initialize(op, *args, **kwargs)
-            states[op.op_id] = op.nvtx_state
+            states[op.op_handle] = (op.op_id, op.nvtx_state)
 
         monkeypatch.setattr(cls, "__init__", capture)
-    memory = ctypes.create_string_buffer(16)
-    agent, control = FakeNixlAgent(), FakeBytesControl()
-    source = _new_kvcr(
-        agent,
-        FakePrimaryPinning(),
-        control,
-        name="source",
-        framework_regions=[_buffer_region(memory, 16)],
-        local_dram=LocalDramOptions([("", ctypes.addressof(memory), 16)]),
+    test_kvcr_remote_source.test_local_source_starts_inline_and_holds_its_slot(
+        transfer_state="DONE", recovered=True
     )
-    agent.state = "DONE"
-    key = BlockKey(b"local")
-    source.deposit({key: [_mem_descriptor(end_point_name="source")]})
-    _poll_until(source, bool)
-    control.incoming.append(_start_write_message(12, key))
-    _wait_until(lambda: len(agent.released_xfers) == 2)  # No caller polling.
-    assert not pins
-    _poll_until(source, lambda _: not source._core._local_dram_sources_by_op)
-    monkeypatch.setattr(
-        source._core._remote_fw_dram, "_try_local_source_write", lambda *args: False
-    )
-    control.incoming.append(_start_write_message(13, key))
-    _poll_until(
-        source,
-        lambda _: (
-            len(agent.released_xfers) == 3
-            and not source._core._local_dram_sources_by_op
-        ),
-    )
-    assert len(agent.released_xfers) == 3
-    assert pins.keys() < writes.keys() and len(pins) == 1 and len(writes) == 2
-    for op_id, state in pins.items():
-        assert writes[op_id] is state
-        assert (state is None) == (level == "off")
+    assert pins.keys() == {13}
+    assert writes.keys() == {12, 13}
+    pin_id, pin_state = pins[13]
+    write_id, write_state = writes[13]
+    assert pin_id == write_id
+    assert pin_state is write_state
+    assert all((state is None) == (level == "off") for _, state in writes.values())
 
 
 def setup_transfer():
     agent = _TransferAgent()
     progress = _transfer_progress(agent)
-    trace = _nvtx.create_tracer().lifecycle(
+    tracer = _nvtx.create_tracer()
+    trace = tracer and tracer.lifecycle(
         op_handle=-9, source_op_id=2, target_agent="target-α", requested_blocks=2
     )
     return agent, progress, trace
@@ -336,81 +323,71 @@ def submit(progress, trace):
     )
 
 
-@pytest.mark.parametrize("post", ["PROC", "DONE"])
-def test_native_done_and_release_are_distinct_once(recording, post):
-    agent, progress, trace = setup_transfer()
-    agent.transfer_result = post
-    transfer, accepted = submit(progress, trace)
-    assert accepted
-    assert len(spans(recording, "nixl.write")) == 1
-    assert len(payloads(recording, "nixl.done_observed")) == (post == "DONE")
-    agent.release_failures = 1
-    assert progress.poll_transfer(transfer, require_completion=True) is None
-    assert transfer in progress._active_transfers
-    assert len(payloads(recording, "nixl.done_observed")) == 1
-    assert not spans(recording, "nixl.write", "end")
-    assert not payloads(recording, "nixl.write.released")
-    assert progress.poll_transfer(transfer, require_completion=True) == (True, None)
-    assert transfer not in progress._active_transfers
-    [done] = payloads(recording, "nixl.done_observed")
-    [released] = payloads(recording, "nixl.write.released")
-    assert int(done["transfer_id"]) == int(released["transfer_id"]) == transfer
-    assert int(done["trace_id"]) == int(released["trace_id"])
-    assert int(released["op_handle"]) == -9
-    assert len(spans(recording, "nixl.write", "end")) == 1
-    assert not recording.ranges
-    assert not recording.stack
-
-
 @pytest.mark.parametrize("post", ["ERR", "unexpected", "exception"])
 def test_rejected_or_ambiguous_post_retains_native_handle(recording, post):
     agent, progress, trace = setup_transfer()
     agent.transfer_result = post
     agent.submit_exception = post == "exception"
+    agent.get_xfer_trace_info = lambda handle: SimpleNamespace(requestId=1, execution=0)
+    reason = (
+        _nvtx.Reason.SUBMIT_REJECTED if post == "ERR" else _nvtx.Reason.SUBMIT_AMBIGUOUS
+    )
     transfer, accepted = submit(progress, trace)
     assert not accepted
-    posted = payloads(recording, "nixl.write.posted")[0]
-    assert int(posted["status"]) == int(
-        _nvtx.Status.REJECTED if post == "ERR" else _nvtx.Status.AMBIGUOUS
-    )
+    assert int(payloads(recording, "nixl.write.correlated")[0]["nixl_execution"]) == 0
+    assert trace.failure_reason == reason
     agent.state = "PROC"
     assert progress.poll_transfer(transfer, require_completion=True) is None
     assert transfer in progress._active_transfers
-    assert not payloads(recording, "nixl.write.released")
     agent.state = "DONE"
     result = progress.poll_transfer(transfer, require_completion=True)
     assert result == (post != "ERR", None)
-    assert len(payloads(recording, "nixl.done_observed")) == 1
-    assert len(payloads(recording, "nixl.write.released")) == 1
+    assert transfer not in progress._active_transfers
+    trace.complete_source(False, 0)
+    assert reason_of(payloads(recording, "source.write.completed")[0]) == reason
 
 
-def test_poll_error_and_later_native_done_are_both_observed(recording):
+@pytest.mark.parametrize("failure", ["exception", "ERR", "unexpected"])
+def test_poll_error_preserves_source_failure_after_native_done(recording, failure):
     agent, progress, trace = setup_transfer()
     transfer, _ = submit(progress, trace)
-    agent.check_exception = True
-    for _ in range(3):
-        assert progress.poll_transfer(transfer, require_completion=True) is None
-    assert len(payloads(recording, "nixl.write.error")) == 1
+    agent.check_exception = failure == "exception"
+    agent.state = failure
+    assert progress.poll_transfer(transfer, require_completion=True) is None
+    assert trace.failure_reason == _nvtx.Reason.PROGRESS_ERROR
     assert transfer in progress._active_transfers
     agent.check_exception = False
+    agent.state = "DONE"
     assert progress.poll_transfer(transfer, require_completion=True) == (False, None)
-    assert len(payloads(recording, "nixl.done_observed")) == 1
+    assert transfer not in progress._active_transfers
+    trace.complete_source(False, 0)
+    [final] = payloads(recording, "source.write.completed")
+    assert int(final["status"]) == _nvtx.Status.FAILED
+    assert reason_of(final) == _nvtx.Reason.PROGRESS_ERROR
     assert not recording.stack
 
 
-def test_creation_failure_closes_scope_and_reports_rejection(recording):
-    agent, progress, trace = setup_transfer()
+def test_creation_failure_preserves_source_reason_and_cleanup(recording):
+    source, agent, pinning = make_source()
     agent.make_prepped_xfer = lambda *a, **kw: None
-    with pytest.raises(RuntimeError, match="creation returned None"):
-        submit(progress, trace)
-    assert not progress._active_transfers
-    assert len(payloads(recording, "nixl.write.rejected")) == 1
+    pinning.complete(0)
+    final = wait_for_payload(
+        source, recording, "source.write.completed", ended="source.write"
+    )
+    assert reason_of(final) == _nvtx.Reason.CREATE_ERROR
+    assert int(final["status"]) == _nvtx.Status.FAILED
+    assert not source._core._progress._active_transfers
+    _poll_until(source, lambda _: pinning.unpins == ["pin"])
     assert not recording.stack
 
 
-@pytest.mark.parametrize("level,count", [("low", 0), ("medium", 1)])
-@pytest.mark.parametrize("failure", ["false", "exception", "missing"])
-def test_release_retry_detail_level(recording, monkeypatch, level, count, failure):
+@pytest.mark.parametrize(
+    "level,failure,count",
+    [("low", "false", 0), ("medium", "exception", 1), ("medium", "missing", 1)],
+)
+def test_release_retry_preserves_ownership_and_detail_level(
+    recording, monkeypatch, level, failure, count
+):
     monkeypatch.setenv("KVCR_NVTX_LEVEL", level)
     agent, progress, trace = setup_transfer()
     transfer, _ = submit(progress, trace)
@@ -424,8 +401,70 @@ def test_release_retry_detail_level(recording, monkeypatch, level, count, failur
     agent.release_xfer_handle = None if failure == "missing" else fail
     assert progress.poll_transfer(transfer, require_completion=True) is None
     assert transfer in progress._active_transfers
-    assert not spans(recording, "nixl.write", "end")
-    assert len(payloads(recording, "nixl.write.release_retry")) == count
+    retries = payloads(recording, "nixl.write.release_retry")
+    assert len(retries) == count
+    if retries:
+        assert int(retries[0]["transfer_id"]) == transfer
+        assert int(retries[0]["trace_id"]) == trace.trace_id
     agent.release_xfer_handle = release
     assert progress.poll_transfer(transfer, require_completion=True) == (True, None)
-    assert len(spans(recording, "nixl.write", "end")) == 1
+    assert transfer not in progress._active_transfers
+
+
+@pytest.mark.parametrize(
+    "level,native_trace",
+    [
+        ("off", "available"),
+        ("low", "available"),
+        ("medium", "available"),
+        ("low", "disabled"),
+        ("low", "missing"),
+        ("low", "error"),
+    ],
+)
+def test_native_correlation_is_optional_and_queried_once_after_post(
+    recording, monkeypatch, level, native_trace
+):
+    monkeypatch.setenv("KVCR_NVTX_LEVEL", level)
+    agent, progress, trace = setup_transfer()
+
+    def snapshot(handle):
+        agent.events.append(f"trace:{handle}")
+        if native_trace == "error":
+            raise RuntimeError("trace lookup failed")
+        if native_trace == "available":
+            return SimpleNamespace(requestId=2**64 - 1, execution=1)
+
+    if native_trace != "missing":
+        agent.get_xfer_trace_info = snapshot
+    transfer, accepted = submit(progress, trace)
+    assert accepted
+    assert progress.poll_transfer(transfer, require_completion=True) == (True, None)
+    queried = level != "off" and native_trace != "missing"
+    assert sum(event.startswith("trace:") for event in agent.events) == int(queried)
+    if queried:
+        assert agent.events.index("submit:1") < agent.events.index("trace:1")
+        assert agent.events.index("trace:1") < agent.events.index("release-transfer:1")
+    correlated = payloads(recording, "nixl.write.correlated")
+    assert len(correlated) == int(level != "off" and native_trace == "available")
+    if correlated:
+        assert int(correlated[0]["nixl_request_id"]) == 2**64 - 1
+        assert int(correlated[0]["nixl_execution"]) == 1
+        assert int(correlated[0]["transfer_id"]) == transfer
+        assert int(correlated[0]["op_handle"]) == -9
+    if trace is not None:
+        assert transfer not in progress._active_transfers
+        assert trace.failure_reason == _nvtx.Reason.UNKNOWN
+    else:
+        assert not recording.events
+    for name in (
+        "nixl.write",
+        "nixl.done_observed",
+        "nixl.write.error",
+        "nixl.write.posted",
+        "nixl.write.released",
+    ):
+        assert not payloads(recording, name)
+    assert not spans(recording, "nixl.write.submit", "push")
+    assert not recording.ranges
+    assert not recording.stack
