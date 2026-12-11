@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-E2E = Path(__file__).parents[2] / ".ci" / "e2e"
+E2E = Path(__file__).parents[1] / "e2e"
 sys.path.insert(0, str(E2E))
 
 from phase1 import cases, common, telemetry  # noqa: E402
