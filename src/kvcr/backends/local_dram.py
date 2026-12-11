@@ -1160,10 +1160,14 @@ class _LocalDram:
                 continue
             expired.append(residency_op)
             if residency_op.op_id[0] == "deposit":
+                dropped = 0
                 for key in residency_op.keys - residency_op.results.keys():
                     if key not in residency_op.active_keys:
+                        if key in residency_op.capacity_waiters:
+                            dropped += 1
                         residency_op.capacity_waiters.discard(key)
                         residency_op.results[key] = _FAILED_RESULT
+                self._count_capacity_drops(dropped)
                 continue
             if residency_op.op_id[0] != "fetch":
                 continue
@@ -1205,6 +1209,12 @@ class _LocalDram:
                 deliver_op.results[key] = _FAILED_RESULT
             self._finish_deliver_if_ready(deliver_op)
 
+    def _count_capacity_drops(self, count: int) -> None:
+        """Count deposited blocks that expired while waiting for a G2 slot."""
+        g4 = self._kvcr._g4
+        if count and g4 is not None:
+            g4._event("deposit_capacity_expired", count)
+
     def _enqueue_capacity_waiter(self, op: _PendingResidencyOp, key: BlockKey) -> None:
         if key in op.capacity_waiters:
             raise RuntimeError(f"duplicate local capacity waiter for {key!r}")
@@ -1235,6 +1245,8 @@ class _LocalDram:
                     self._capacity_waiters.popleft()
                     op.capacity_waiters.remove(waiter.key)
                     op.results[waiter.key] = _FAILED_RESULT
+                    if op.op_id[0] == "deposit":
+                        self._count_capacity_drops(1)
                     self._finish_residency_if_ready(op)
                     continue
 
