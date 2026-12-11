@@ -86,6 +86,22 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     max_inflight_writes: int = 16
     write_workers: int = 1
     spill_ahead_blocks: int = 16
+    max_query_keys: int = 64
+    max_read_batch: int = 64
+    max_inflight_reads: int = 4
+    read_workers: int = 1
+    max_cached_keys: int = 4096
+    max_persisted_keys: int = 65536
+    max_pending_queries: int = 16
+    max_pending_query_keys: int = 65536
+    max_pending_fills: int = 16
+    max_pending_read_bytes: int = 64 * 1024**3
+    direct_delivery: bool = True
+    trust_own_writes: bool = False
+    poll_interval_seconds: float = 0.001
+    breaker_failures: int = 3
+    breaker_min_backoff_seconds: float = 1.0
+    breaker_max_backoff_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         if self.root is not None and not os.path.isabs(self.root):
@@ -111,6 +127,22 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             max_inflight_writes=options.max_inflight_writes,
             write_workers=options.write_workers,
             spill_ahead_blocks=options.spill_ahead_blocks,
+            max_query_keys=options.max_query_keys,
+            max_read_batch=options.max_read_batch,
+            max_inflight_reads=options.max_inflight_reads,
+            read_workers=options.read_workers,
+            max_cached_keys=options.max_cached_keys,
+            max_persisted_keys=options.max_persisted_keys,
+            max_pending_queries=options.max_pending_queries,
+            max_pending_query_keys=options.max_pending_query_keys,
+            max_pending_fills=options.max_pending_fills,
+            max_pending_read_bytes=options.max_pending_read_bytes,
+            direct_delivery=options.direct_delivery,
+            trust_own_writes=options.trust_own_writes,
+            poll_interval_seconds=options.poll_interval_seconds,
+            breaker_failures=options.breaker_failures,
+            breaker_min_backoff_seconds=options.breaker_min_backoff_seconds,
+            breaker_max_backoff_seconds=options.breaker_max_backoff_seconds,
         )
 
     def options(self) -> G4Options:
@@ -126,6 +158,22 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             max_inflight_writes=self.max_inflight_writes,
             write_workers=self.write_workers,
             spill_ahead_blocks=self.spill_ahead_blocks,
+            max_query_keys=self.max_query_keys,
+            max_read_batch=self.max_read_batch,
+            max_inflight_reads=self.max_inflight_reads,
+            read_workers=self.read_workers,
+            max_cached_keys=self.max_cached_keys,
+            max_persisted_keys=self.max_persisted_keys,
+            max_pending_queries=self.max_pending_queries,
+            max_pending_query_keys=self.max_pending_query_keys,
+            max_pending_fills=self.max_pending_fills,
+            max_pending_read_bytes=self.max_pending_read_bytes,
+            direct_delivery=self.direct_delivery,
+            trust_own_writes=self.trust_own_writes,
+            poll_interval_seconds=self.poll_interval_seconds,
+            breaker_failures=self.breaker_failures,
+            breaker_min_backoff_seconds=self.breaker_min_backoff_seconds,
+            breaker_max_backoff_seconds=self.breaker_max_backoff_seconds,
         )
 
 
