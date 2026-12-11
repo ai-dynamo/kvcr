@@ -126,6 +126,28 @@ class G3FIFOPolicy(FIFOPolicy):
         return super().decide_eviction(meta, source)
 
 
+class G4FIFOPolicy(FIFOPolicy):
+    """Built-in FIFO policy that spills local DRAM into configured G4.
+
+    G4 blocks stay where they were written. Reclaim can be added when G4 has
+    a capacity limit.
+    """
+
+    required_tiers = FIFOPolicy.required_tiers | {CacheTier.G4}
+
+    # Failed G4 moves inherit KVCachePolicy's default warning and DROP recovery.
+    def decide_eviction(
+        self,
+        meta: BlockMeta,
+        source: CacheTier,
+    ) -> PlacementDecision:
+        if source is CacheTier.G4:
+            return (PlacementAction.KEEP, None)
+        if source is CacheTier.LOCAL_G2:
+            return (PlacementAction.MOVE_TO, CacheTier.G4)
+        return super().decide_eviction(meta, source)
+
+
 class LRUPolicy(FIFOPolicy):
     """Built-in least-recently-used eviction policy."""
 
@@ -153,4 +175,22 @@ class G3LRUPolicy(LRUPolicy):
     ) -> PlacementDecision:
         if source is CacheTier.LOCAL_G2:
             return (PlacementAction.MOVE_TO, CacheTier.G3)
+        return super().decide_eviction(meta, source)
+
+
+class G4LRUPolicy(LRUPolicy):
+    """Built-in LRU policy that spills local DRAM into configured G4.
+
+    G4 blocks stay where they were written. Reclaim can be added when G4 has
+    a capacity limit.
+    """
+
+    required_tiers = LRUPolicy.required_tiers | {CacheTier.G4}
+
+    # Failed G4 moves inherit KVCachePolicy's default warning and DROP recovery.
+    def decide_eviction(self, meta: BlockMeta, source: CacheTier) -> PlacementDecision:
+        if source is CacheTier.G4:
+            return (PlacementAction.KEEP, None)
+        if source is CacheTier.LOCAL_G2:
+            return (PlacementAction.MOVE_TO, CacheTier.G4)
         return super().decide_eviction(meta, source)

@@ -1326,12 +1326,12 @@ def test_closing_a_pending_spill_retains_its_memory_and_file_registration(
     agent.state = "PEND"
     kvcr.deposit({second: [_mem_descriptor(1)]})
     local_dram = kvcr._core._local_dram
-    _poll_until(kvcr, lambda _: local_dram._pools._capacity_eviction_key == first)
+    _poll_until(kvcr, lambda _: local_dram._pools._capacity_evictions == {first})
     g3 = kvcr._core._g3
     op = next(iter(g3._active.values()))
     _poll_until(kvcr, lambda _: op.transfer_id is not None)
     assert not op.close(kvcr._core._progress)
-    assert local_dram._pools._capacity_eviction_key == first
+    assert local_dram._pools._capacity_evictions == {first}
     assert first in kvcr._core._local_dram_sources_by_op[op.op_id]
     assert op.reservations
     registration = g3._file_registration
@@ -1343,7 +1343,7 @@ def test_closing_a_pending_spill_retains_its_memory_and_file_registration(
 
     _OPEN_KVCRS.remove(kvcr)
     kvcr.close()
-    assert local_dram._pools._capacity_eviction_key is None
+    assert not local_dram._pools._capacity_evictions
     assert registration in agent.deregistered
 
 

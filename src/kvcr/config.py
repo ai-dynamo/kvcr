@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Construction and integration configuration for KVCR."""
 
+import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
 
 import msgspec
 
+from .identity import _prefix
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -62,6 +64,197 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
+class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """S3-compatible G4 storage through a NIXL object backend."""
+
+    bucket: str
+    endpoint: str
+    access_key: str
+    secret_key: str
+    prefix: str
+    region: str = ""
+    session_token: str = ""
+    accelerated: bool = False
+    backend: str = "OBJ"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        for name in ("bucket", "endpoint", "access_key", "secret_key", "backend"):
+            value = getattr(self, name)
+            if type(value) is not str or not value:
+                raise ValueError(f"G4 object {name} must be non-empty")
+        if "/" in self.bucket or any(char.isspace() for char in self.bucket):
+            raise ValueError("G4 object bucket must be a single path segment")
+        if type(self.region) is not str or type(self.session_token) is not str:
+            raise TypeError("G4 object region and session_token must be strings")
+        if type(self.accelerated) is not bool:
+            raise TypeError("accelerated must be a bool")
+        _validate_g4_backend_options(self.backend_options)
+
+    def __repr__(self) -> str:
+        return (
+            f"G4ObjectOptions(bucket={self.bucket!r}, endpoint={self.endpoint!r}, "
+            f"prefix={self.prefix!r})"
+        )
+
+
+class G4DocaMemosOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """NVMe KV storage through the NIXL DOCA_MEMOS backend."""
+
+    device_name: str
+    prefix: str
+    num_tasks: int | None = None
+    nguid: str = ""
+    backend: str = "DOCA_MEMOS"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        if type(self.device_name) is not str or not self.device_name:
+            raise ValueError("G4 memos device_name must be non-empty")
+        if type(self.backend) is not str or not self.backend:
+            raise ValueError("G4 memos backend must be non-empty")
+        if self.num_tasks is not None and (
+            type(self.num_tasks) is not int or self.num_tasks < 1
+        ):
+            raise ValueError("G4 memos num_tasks must be a positive integer")
+        if type(self.nguid) is not str:
+            raise ValueError("G4 memos nguid must be a string")
+        _validate_g4_backend_options(self.backend_options)
+
+
+def _validate_g4_backend_options(options: Mapping[str, str]) -> None:
+    if not isinstance(options, Mapping) or any(
+        type(key) is not str or type(value) is not str for key, value in options.items()
+    ):
+        raise TypeError("G4 backend options must map strings to strings")
+
+
+class G4Options(msgspec.Struct, frozen=True, kw_only=True):
+    """Shared G4 storage through NIXL.
+
+    Configure a file root or supply one or both of ``obj`` and ``memos``.
+    """
+
+    root: Path | None = None
+    backend: str = "POSIX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+    # O_DIRECT for POSIX file opens. Other file backends reject it.
+    use_direct_io: bool = False
+    obj: G4ObjectOptions | None = None
+    memos: G4DocaMemosOptions | None = None
+    prefix: str = "kvcr"
+    max_write_batch: int = 64
+    max_inflight_writes: int = 16
+    write_workers: int = 1
+    # Keep several spills moving when a full G2 pool needs capacity. Bounded by
+    # max_inflight_writes and by a quarter of the pool, so most of a small pool
+    # stays resident.
+    spill_ahead_blocks: int = 16
+    # Presence checks run on their own agent. One call checks this many keys.
+    max_query_keys: int = 64
+    # Blocks read by one NIXL transfer. A larger load is split into transfers.
+    max_read_batch: int = 64
+    max_inflight_reads: int = 4
+    # Independent read lanes (own NIXL agent and worker thread each). A load job
+    # runs to completion on one lane. Each lane keeps up to max_inflight_reads
+    # transfers in flight.
+    read_workers: int = 1
+    max_cached_keys: int = 4096
+    max_persisted_keys: int = 65536
+    max_pending_queries: int = 16
+    max_pending_query_keys: int = 65536
+    max_pending_fills: int = 16
+    max_pending_read_bytes: int = 64 * 1024**3
+    # Read into framework CPU memory directly instead of staging through G2.
+    direct_delivery: bool = True
+    # Requires files/objects to remain immutable and retained by their owner.
+    trust_own_writes: bool = False
+    poll_interval_seconds: float = 0.001
+    # Consecutive failed checks that open the breaker; 0 disables it. A check
+    # that hangs past the operation timeout opens it at once.
+    breaker_failures: int = 3
+    # First wait before a probe check; each failed probe doubles it up to the max.
+    breaker_min_backoff_seconds: float = 1.0
+    breaker_max_backoff_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        _prefix(self.prefix)
+        for name in (
+            "max_write_batch",
+            "max_inflight_writes",
+            "write_workers",
+            "spill_ahead_blocks",
+            "max_query_keys",
+            "max_read_batch",
+            "max_inflight_reads",
+            "read_workers",
+            "max_cached_keys",
+            "max_persisted_keys",
+            "max_pending_queries",
+            "max_pending_query_keys",
+            "max_pending_fills",
+            "max_pending_read_bytes",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"G4 {name} must be a positive integer")
+        for name in ("direct_delivery", "trust_own_writes"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"G4 {name} must be a boolean")
+        interval = self.poll_interval_seconds
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not 0 < interval < float("inf")
+        ):
+            raise ValueError("G4 poll_interval_seconds must be positive and finite")
+        failures = self.breaker_failures
+        if type(failures) is not int or failures < 0:
+            raise ValueError("G4 breaker_failures must be a non-negative integer")
+        for name in ("breaker_min_backoff_seconds", "breaker_max_backoff_seconds"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value < float("inf")
+            ):
+                raise ValueError(f"G4 {name} must be positive and finite")
+        if self.breaker_min_backoff_seconds > self.breaker_max_backoff_seconds:
+            raise ValueError(
+                "G4 breaker_min_backoff_seconds must not exceed "
+                "breaker_max_backoff_seconds"
+            )
+        if self.write_workers > self.max_inflight_writes:
+            raise ValueError("G4 write_workers must not exceed max_inflight_writes")
+        if self.obj is not None and not isinstance(self.obj, G4ObjectOptions):
+            raise TypeError("G4 obj must be G4ObjectOptions")
+        if self.memos is not None and not isinstance(self.memos, G4DocaMemosOptions):
+            raise TypeError("G4 memos must be G4DocaMemosOptions")
+        if self.obj is not None or self.memos is not None:
+            if (
+                self.root is not None
+                or self.backend != "POSIX"
+                or self.backend_options
+                or self.use_direct_io is not False
+            ):
+                storage = "object" if self.obj is not None else "memos"
+                raise ValueError(f"G4 {storage} storage cannot use file options")
+            return
+        if not isinstance(self.root, Path):
+            raise TypeError("G4 file root must be a path")
+        if type(self.backend) is not str or not self.backend:
+            raise ValueError("G4 file backend must be non-empty")
+        _validate_g4_backend_options(self.backend_options)
+        if type(self.use_direct_io) is not bool:
+            raise ValueError("use_direct_io must be a boolean")
+        if self.use_direct_io and self.backend != "POSIX":
+            raise ValueError("use_direct_io requires the POSIX file backend")
+        if self.use_direct_io and not getattr(os, "O_DIRECT", 0):
+            raise ValueError("use_direct_io requires O_DIRECT support")
+
+
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     framework_regions: list[RegionDescriptor] = msgspec.field(default_factory=list)
     local_dram: LocalDramOptions | None = None
@@ -69,6 +262,7 @@ class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     remote_fw_dram: RemoteFWDramOptions = msgspec.field(
         default_factory=RemoteFWDramOptions
     )
+    g4: G4Options | None = None
 
 
 class TelemetryStats(Protocol):

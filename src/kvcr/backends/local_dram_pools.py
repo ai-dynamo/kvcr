@@ -236,7 +236,10 @@ class _LocalDramPools:
         self._evictable = _EvictionQueue()
         self._evictable_slots: Counter[str] = Counter()
         self._unscored: set[BlockKey] = set()
-        self._capacity_eviction_key: BlockKey | None = None
+        # In-flight spills from the same admission. One allocation may need
+        # several victims; drop each key when its spill lands or is abandoned,
+        # or later admissions stay refused.
+        self._capacity_evictions: set[BlockKey] = set()
         # Handle -> (key, residency, retention); retention marks a no_evict claim.
         self._public_claims: dict[
             ReleaseHandle, tuple[BlockKey, _LocalDramResidency, bool]
@@ -595,8 +598,7 @@ class _LocalDramPools:
         move is abandoned, that reservation has to be dropped or every later admission
         is refused for the life of the process.
         """
-        if self._capacity_eviction_key == key:
-            self._capacity_eviction_key = None
+        self._capacity_evictions.discard(key)
 
     def close(self) -> None:
         # Drain pending source cleanup before dropping public claims.
@@ -740,7 +742,9 @@ class _LocalDramPools:
                 [],
                 False,
             )
-        if self._capacity_eviction_key is not None:
+        # In-flight spills reserve their slots for the waiter already queued
+        # behind them. A single allocation may still start every spill it needs.
+        if self._capacity_evictions:
             return None, [], True
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
@@ -749,6 +753,19 @@ class _LocalDramPools:
         # back, they are taken, oldest first, before any newer candidate.
         approved: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
         freed: Counter[str] = Counter()
+        g4 = self._kvcr._g4
+        spill_target = 1
+        if g4 is not None and self._kvcr._g3 is None:
+            # Spill a bounded window ahead of the first capacity waiter. Leave
+            # most of a small pool resident, and preserve FIFO waiter ordering.
+            capacity = sum(
+                length // size for _addr, length, size in self._regions.values()
+            )
+            spill_target = min(
+                g4._config.spill_ahead_blocks,
+                g4._config.max_inflight_writes,
+                max(1, capacity // 4),
+            )
         deficient: set[str] = set()
 
         def refresh_deficient() -> None:
@@ -760,6 +777,8 @@ class _LocalDramPools:
                 for name, count in required.items()
                 if len(self._free_slots[name]) + freed[name] < count
             )
+            if not deficient and 0 < len(self._capacity_evictions) < spill_target:
+                deficient.update(required)
 
         def take(
             victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
@@ -793,6 +812,10 @@ class _LocalDramPools:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
+                    # An in-flight spill is claimed, so it is no longer a
+                    # candidate. Wait for its slot when nothing else can spill.
+                    if self._capacity_evictions:
+                        return None, [], True
                     return None, [], False
                 record = self._kvcr._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
@@ -820,8 +843,16 @@ class _LocalDramPools:
                 if not deficient:
                     break
                 if eviction_pending:
-                    self._capacity_eviction_key = key
-                    return None, [], True
+                    self._capacity_evictions.add(key)
+                    if decision != (PlacementAction.MOVE_TO, CacheTier.G4):
+                        # G3 reserves one victim and makes the waiter wait for it.
+                        return None, [], True
+                    # G4 can keep several spills moving. Credit this victim's
+                    # slots so the scan can start the rest of the window.
+                    for pool, count in residency.pool_counts:
+                        freed[pool] += count
+                    refresh_deficient()
+                    continue
                 if decision[0] is PlacementAction.KEEP:
                     continue
                 # The scan offered this block for a short pool, but the policy
@@ -830,6 +861,16 @@ class _LocalDramPools:
                     approved.append((key, record, residency, size_bytes))
                     continue
                 take((key, record, residency, size_bytes))
+
+        ready: Counter[str] = Counter(
+            {name: len(slots) for name, slots in self._free_slots.items()}
+        )
+        for _, _, residency, _ in victims:
+            for pool, count in residency.pool_counts:
+                ready[pool] += count
+        if any(ready[name] < count for name, count in required.items()):
+            # In-flight spills cover the rest. Their slots are not free yet.
+            return None, [], bool(self._capacity_evictions)
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
