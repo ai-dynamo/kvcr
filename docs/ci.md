@@ -7,8 +7,8 @@ the two-GPU runner:
 
 | Job | What it verifies |
 | --- | --- |
-| `peer-transfer` | `.ci/e2e/run_vllm_kvcr.py`: data-parallel 2, seed rank 0, retrieve on rank 1; positive cached tokens and successful transfer / `remote_deliver` telemetry |
-| `phase1` | `.ci/e2e/run_phase1.py --mode guard --cases TC-01,TC-02,TC-03,TC-04`: KVCR-disabled reference engine, then Guard-mode TC-01 (store/commit/reuse), TC-02 (local DRAM flow incl. partial prefix), TC-03 (hinted peer transfer), TC-04 (Guard takeover and replacement) with token comparison and telemetry reconciliation on every request |
+| `peer-transfer` | `tests/e2e/run_vllm_kvcr.py`: data-parallel 2, seed rank 0, retrieve on rank 1; positive cached tokens and successful transfer / `remote_deliver` telemetry |
+| `phase1` | `tests/e2e/run_phase1.py --mode guard --cases TC-01,TC-02,TC-03,TC-04`: KVCR-disabled reference engine, then Guard-mode TC-01 (store/commit/reuse), TC-02 (local DRAM flow incl. partial prefix), TC-03 (hinted peer transfer), TC-04 (Guard takeover and replacement) with token comparison and telemetry reconciliation on every request |
 | `phase1-2p1d` | `run_phase1.py --topology disagg --gpus 0,0,1 --gpu-memory-utilization 0.35 --cases TC-01,TC-02,TC-03,TC-04`: 2P+1D on two GPUs, prefill workers share GPU 0, decode on GPU 1, `kvcr-service` sidecars as background processes of the step; functional verdicts only, latencies are not comparable with a dedicated-GPU layout |
 
 Guard mode needs a runner kernel of 6.5 or newer (`SO_PEERPIDFD`); otherwise the
@@ -21,7 +21,7 @@ Inside any image that has KVCR, vLLM, Dynamo and NIXL installed, with two visibl
 GPUs:
 
 ```bash
-python3 .ci/e2e/run_phase1.py --output-dir artifacts/phase1/run --mode guard \
+python3 tests/e2e/run_phase1.py --output-dir artifacts/phase1/run --mode guard \
   --batch-invariant --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
   --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
   --cases TC-01,TC-02,TC-03,TC-04
