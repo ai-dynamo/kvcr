@@ -530,6 +530,11 @@ def test_tc02_accepts_the_signals_of_an_expected_partial_delivery(
             {"tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(1)})},
             ["tc02-present-w1: remaining blocks delivered from worker 0 via KVCR"],
         ),
+        # Worker 1 must not fetch again a block it already holds.
+        (
+            {"tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(BLOCKS - HELD + 1)})},
+            ["tc02-present-w1: remaining blocks delivered from worker 0 via KVCR"],
+        ),
         (
             {
                 "tc02-present-w1": Step(
