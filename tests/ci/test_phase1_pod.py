@@ -44,7 +44,7 @@ def test_rendered_objects_use_only_the_given_names_and_paths(layout):
         environment = {item["name"]: item["value"] for item in main["env"]}
         assert environment["HF_HOME"] == "/cache/team/kvcr/hf"
     harness = json.loads(pods[-1]["metadata"]["annotations"]["kvcr.phase1/harness"])
-    assert harness[1] == "/cache/team/kvcr/tests/.ci/e2e/run_phase1.py"
+    assert harness[1] == "/cache/team/kvcr/tests/tests/e2e/run_phase1.py"
     output = harness[harness.index("--output-dir") + 1]
     assert output == "/cache/team/kvcr/evidence/run-1/run"
     # Tests, evidence and the model cache: nothing outside the work directory.

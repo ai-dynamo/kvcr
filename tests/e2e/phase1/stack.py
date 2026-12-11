@@ -130,7 +130,7 @@ class Settings:
     max_model_len: int = 32000
     gpu_memory_utilization: float = 0.8
     # Two-node run: worker index -> node-agent URL on the other node
-    # (.ci/e2e/phase1/node_agent.py); that node also hosts the worker's
+    # (tests/e2e/phase1/node_agent.py); that node also hosts the worker's
     # kvcr_service sidecar. Needs etcd_endpoints: Dynamo's file discovery
     # watches with inotify, which does not cross nodes.
     remote_workers: dict[int, str] | None = None
