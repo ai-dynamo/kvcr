@@ -8,7 +8,7 @@ Single node (default): one pod, 2 GPUs.
 
 Two nodes (--two-node): two pods on different nodes, 1 GPU each, plus headless
 Services for DNS.
-  <run>-b   kvcr-svc-1 sidecar + node agent (.ci/e2e/phase1/node_agent.py) that
+  <run>-b   kvcr-svc-1 sidecar + node agent (tests/e2e/phase1/node_agent.py) that
             spawns worker 1 on the harness's behalf
   <run>-a   etcd sidecar (Dynamo discovery; the file store's inotify watch is
             node-local) + kvcr-svc-0 sidecar + main (frontend, state agent,
@@ -115,7 +115,7 @@ for item in args.extra_env:
 run_id = args.name or f"kvcr-phase1-{time.strftime('%m%d-%H%M')}"
 ns = args.namespace
 digest = f"{run_id}-{args.tests_sha}"
-tests = f"{work}/tests/.ci/e2e"
+tests = f"{work}/tests/tests/e2e"
 evidence = f"{work}/evidence/{run_id}"
 stack_dir = f"{evidence}/run/stack"  # Stack.evidence: where a remote sidecar must log
 labels = {

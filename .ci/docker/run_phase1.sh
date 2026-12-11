@@ -59,7 +59,7 @@ if not 60 <= args.timeout <= 7200:
 
 repo = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True,
                            capture_output=True, text=True).stdout.strip())
-tests = repo / ".ci" / "e2e"
+tests = repo / "tests" / "e2e"
 image = args.image
 run_id = uuid.uuid4().hex[:12]
 output = (args.output_dir or Path("artifacts/phase1") / run_id).resolve()
