@@ -38,13 +38,13 @@ class _PolicyInvoker:
     ) -> float | None:
         try:
             score = self._policy.eviction_score(meta, source)
+            if type(score) in (int, float) and math.isfinite(score):
+                return float(score)
         except Exception:
             logger.warning("KVCR eviction_score failed", exc_info=True)
             return previous_score
-        if type(score) not in (int, float) or not math.isfinite(score):
-            logger.warning("KVCR eviction_score returned invalid score %r", score)
-            return previous_score
-        return float(score)
+        logger.warning("KVCR eviction_score returned invalid score %r", score)
+        return previous_score
 
     def decide_ingest(
         self,
@@ -167,12 +167,17 @@ class _EvictionHeap:
         entry = self._live.get(key)
         return entry[0] if entry is not None else None
 
-    def insert(self, key: BlockKey, score: float) -> bool:
-        """Refresh a score, returning whether the key newly became evictable."""
+    def insert(self, key: BlockKey, score: float, sequence: int | None = None) -> bool:
+        """Refresh a score, returning whether the key newly became evictable.
+
+        A sequence is the rank of a suspended key that returns with its old score.
+        """
         previous = self._live.get(key)
         if previous is not None and previous[0] == score:
             return False
-        entry = (score, next(self._sequence), key)
+        # A reused rank's old heap entry may already be gone. A new tuple also
+        # makes a stale entry with the same rank distinguishable by identity.
+        entry = (score, next(self._sequence) if sequence is None else sequence, key)
         self._live[key] = entry
         heapq.heappush(self._heap, entry)
         if len(self._heap) > 2 * len(self._live):
@@ -186,8 +191,8 @@ class _EvictionHeap:
             heapq.heapify(self._heap)
         return previous is None
 
-    def remove(self, key: BlockKey) -> bool:
-        return self._live.pop(key, None) is not None
+    def remove(self, key: BlockKey) -> tuple[float, int, BlockKey] | None:
+        return self._live.pop(key, None)
 
     def peek(self) -> tuple[float, int, BlockKey] | None:
         """The lowest-scored live entry, dropping the stale entries above it."""
@@ -222,13 +227,18 @@ class _EvictionQueue:
         self._partition: dict[BlockKey, _Partition] = {}
         # One sequence across heaps breaks equal scores in insertion order.
         self._sequence = itertools.count()
+        # Entries of keys held out of the queue for a queued hint slice.
+        self._suspended: dict[BlockKey, tuple[float, int, BlockKey]] = {}
 
     def __len__(self) -> int:
         return len(self._partition)
 
-    def score(self, key: BlockKey) -> float | None:
+    def score(self, key: BlockKey, *, include_suspended: bool = False) -> float | None:
         partition = self._partition.get(key)
-        return None if partition is None else partition[1].score(key)
+        if partition is not None:
+            return partition[1].score(key)
+        entry = self._suspended.get(key) if include_suspended else None
+        return None if entry is None else entry[0]
 
     def insert(
         self, key: BlockKey, score: float, pools: frozenset[str] = frozenset()
@@ -249,14 +259,21 @@ class _EvictionQueue:
         if partition is None:
             partition = self._heaps[pools] = (pools, _EvictionHeap(self._sequence))
         self._partition[key] = partition
-        return partition[1].insert(key, score)
+        prior = self._suspended.pop(key, None) if self._suspended else None
+        sequence = prior[1] if prior is not None and prior[0] == score else None
+        return partition[1].insert(key, score, sequence)
 
-    def remove(self, key: BlockKey) -> bool:
+    def remove(self, key: BlockKey, *, suspend: bool = False) -> bool:
         partition = self._partition.pop(key, None)
+        if not suspend and self._suspended:
+            # A real claim or removal ends this occupancy's old queue rank.
+            self._suspended.pop(key, None)
         if partition is None:
             return False
         pools, heap = partition
-        heap.remove(key)
+        entry = heap.remove(key)
+        if suspend and entry is not None:
+            self._suspended[key] = entry
         if not heap:
             # Drop the emptied heap. An open scan restores only entries still
             # live in the heap it popped them from, so it loses nothing.

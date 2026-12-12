@@ -17,6 +17,7 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     FakeTelemetryStats,
     PendingPrimaryPinning,
+    _await_control_turn,
     _buffer_region,
     _decode_control_message,
     _decode_notif,
@@ -72,8 +73,13 @@ def test_resolve_hashes_after_deposit_and_invalidation(second):
     assert kvcr._core.resolve_hashes((123,)) == (shared if second == 123 else unique)
     _invalidate(kvcr, (b"b",))
     kvcr.poll_completed()
-    _invalidate(kvcr, (b"a",))
-    assert kvcr._core.resolve_hashes((123,)) == ({}, {123: "source_not_transferable"})
+    # Observe withdrawal before background progress can drain the invalidation.
+    with kvcr._core._state_lock:
+        _invalidate(kvcr, (b"a",))
+        assert kvcr._core.resolve_hashes((123,)) == (
+            {},
+            {123: "source_not_transferable"},
+        )
     kvcr.poll_completed()
     assert at_remove == [unique, ({}, {123: "not_found"})]
 
@@ -1387,18 +1393,25 @@ def test_source_lifecycles_distinguish_targets_reusing_the_same_handle(local_sou
         source.close()
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
+@pytest.mark.parametrize("case", ["copy", "mixed", "g2_only", "g2_only_shutdown"])
+def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(case):
+    mixed, shutdown = case == "mixed", case == "g2_only_shutdown"
     now = 0.0
     memory = ctypes.create_string_buffer(16)
     descriptor = _mem_descriptor(end_point_name="source")
     agent, control, errors = FakeNixlAgent(), FakeBytesControl(), []
+
+    def on_resilience_event(error):
+        residency = source._core._block_record_map[key].local_dram
+        assert residency.claim_count + residency.source_readers == 1
+        errors.append(error)
+
     source = _new_kvcr(
         agent,
         FakePrimaryPinning(missing_indices=(0,)),
         control,
         name="source",
-        on_resilience_event=errors.append,
+        on_resilience_event=on_resilience_event,
         local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
         framework_regions=[RegionDescriptor(addr=ctypes.addressof(memory), size=16)],
     )
@@ -1419,6 +1432,7 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
             _start_write_message(12, key, target_agent="target")
         )
         payload["keys"] = [key, missing, framework_hit] if mixed else [key]
+        payload["g2_only"] = case.startswith("g2_only")
         payload["dst_descriptors"] = [
             [_TransferRef("target", index)] for index in range(len(payload["keys"]))
         ]
@@ -1434,14 +1448,25 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         ]
         residency = source._core._block_record_map[key].local_dram
         assert residency.claim_count + residency.source_readers == 1
+        if shutdown:
+            source._core._progress._submissions.put(_STOP)
+            _wait_until(lambda: source._core._progress._startup_stage == "cleanup")
         agent.state = "DONE"
-        assert _poll_until(source, lambda _: len(errors) == 2) == []
+        if shutdown:
+            source.close()
+        else:
+            _wait_until(lambda: not source._core._progress._in_flight_ops)
+            _await_control_turn(source, control)
+            assert _poll_until(source, lambda _: len(errors) == 2) == []
         assert [error.state for error in errors] == ["uncertain", "quiesced"]
         assert residency.claim_count + residency.source_readers == 0
+        assert not _has_outstanding_operations(source)
         assert errors[1].source_blocks == expected_sources
         for error in errors:
             assert error.source_owners == expected_owners
             assert error.destination_regions is error.destination_owner is None
+        if shutdown:
+            return
         deposit = source.deposit({replacement: [descriptor]})
         assert _poll_until(source, bool) == [
             (deposit, _op_entries({replacement: True}))
@@ -1722,6 +1747,26 @@ def test_pending_pin_waiters_share_partial_results_and_request_uncovered_keys(
     assert pinning.searches == expected_searches
     agent.state = "DONE"
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
+
+
+def test_idle_framework_records_telemetry_without_queueing(monkeypatch):
+    control = FakeBytesControl("tcp://source:1")
+    config = KVCRConfig(
+        nixl_agent_name="source", pool_layouts=[("", 16)], enable_telemetry=True
+    )
+    kvcr = _new_kvcr(FakeNixlAgent(), FakePrimaryPinning(), control, config)
+    core = kvcr._core
+    _await_control_turn(kvcr, control)
+    _wait_until(lambda: core._stats.records)
+    # The framework never polled, and nothing waits for it to.
+    assert core._progress._completed.empty()
+    stats = Mock(side_effect=RuntimeError("stats"))
+    monkeypatch.setattr(core._stats, "observe_histogram", stats)
+    _await_control_turn(kvcr, control, "again")
+    _wait_until(lambda: core._background_error is not None)
+    with pytest.raises(RuntimeError, match="stats"):
+        kvcr.poll_completed()
+    assert core._progress._thread.is_alive() and kvcr.poll_completed() == []
 
 
 @pytest.mark.parametrize("evict_on_finish", [False, True])
