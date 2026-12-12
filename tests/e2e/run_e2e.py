@@ -673,7 +673,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="INDEX=URL",
         help="two-node topology: run worker INDEX (and expect its kvcr_service "
         "sidecar) on "
-        "the node whose phase1.node_agent listens at URL; repeatable; requires "
+        "the node whose kvcr_e2e.node_agent listens at URL; repeatable; requires "
         "--external-services and --etcd",
     )
     parser.add_argument(
