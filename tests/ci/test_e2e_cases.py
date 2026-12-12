@@ -1,0 +1,501 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Drive the E2E cases and the runner verdict on the CPU.
+
+A fake stack and client answer every request from a script and append the
+metrics sample a real worker would log. Each test changes one observation and
+names the check that must catch it; these never claim a GPU pass.
+"""
+
+import importlib.util
+import json
+import sys
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+E2E = Path(__file__).parents[1] / "e2e"
+sys.path.insert(0, str(E2E))
+
+from kvcr_e2e import cases, common, telemetry  # noqa: E402
+from kvcr_e2e.client import Response  # noqa: E402
+
+_SPEC = importlib.util.spec_from_file_location(
+    "kvcr_e2e_runner_cases", E2E / "run_e2e.py"
+)
+assert _SPEC is not None and _SPEC.loader is not None
+runner = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(runner)
+
+BLOCK = common.BLOCK_SIZE
+PAGE = 7340032  # bytes of one KV block of the CI model; any constant works here
+PROMPT_TOKENS = 1443  # 22 full blocks and a partial one
+BLOCKS = PROMPT_TOKENS // BLOCK
+PROMPT_IDS = tuple(range(PROMPT_TOKENS))
+COMPLETION = [7, 8, 9]
+STORE_FAILURES = telemetry.STORE_FAILURES
+
+
+def blocks(scope):
+    return telemetry.metric(telemetry.TRANSFER_BLOCKS, scope)
+
+
+def transfer_bytes(scope):
+    return telemetry.metric(telemetry.TRANSFER_BYTES, scope)
+
+
+def fill(count):
+    """What a worker logs after it commits `count` blocks into its pool."""
+    return {
+        blocks(telemetry.LOCAL_FILL): count,
+        transfer_bytes(telemetry.LOCAL_FILL): count * PAGE,
+        telemetry.duration_count(telemetry.LOCAL_FILL): 1,
+        telemetry.TIER_WRITE_BYTES: count * PAGE,
+    }
+
+
+def deliver(count):
+    """What a worker logs after it reads `count` blocks back from its pool."""
+    return {
+        blocks(telemetry.LOCAL_DELIVER): count,
+        transfer_bytes(telemetry.LOCAL_DELIVER): count * PAGE,
+        telemetry.duration_count(telemetry.LOCAL_DELIVER): 1,
+        telemetry.TIER_READ_BYTES: count * PAGE,
+    }
+
+
+@dataclass
+class Step:
+    """One scripted answer: the hit it reports and what each worker logs."""
+
+    cached: int = 0
+    logs: dict[int, dict[str, int]] = field(default_factory=dict)
+    prompt_ids: tuple[int, ...] = PROMPT_IDS
+    status: int = 200
+
+
+class Clock:
+    """One second per request, so no sample falls into a neighbour's window."""
+
+    def __init__(self):
+        self.now = datetime(2026, 9, 25, 10, 0, 0, tzinfo=timezone.utc)
+        self.lock = threading.Lock()
+
+    def tick(self):
+        with self.lock:
+            self.now += timedelta(seconds=1)
+            return self.now
+
+    def stamp(self):
+        return self.tick().isoformat(timespec="milliseconds")
+
+
+class FakeWorker:
+    def __init__(self, log_path):
+        self.log_path = log_path
+        log_path.write_text("")
+
+
+class FakeStack:
+    served_role = "decode"
+
+    def __init__(self, root, workers=2):
+        self.workers = {i: FakeWorker(root / f"worker-{i}.log") for i in range(workers)}
+        self.worker_ids = {i: f"instance-{i}" for i in range(workers)}
+
+    def check_children(self, *names):
+        pass
+
+    def pin(self, index):
+        return {"worker": self.worker_ids[index]}
+
+    def identity(self, body):
+        return common.worker_identity(body, self.served_role)[0]
+
+
+class FakeClient:
+    def __init__(self, stack, clock, script):
+        self.stack = stack
+        self.clock = clock
+        self.script = script
+        self.stages = []
+        self.log = []
+
+    def completion(self, stage, prompt, *, worker=None, max_tokens=None, **_):
+        step = self.script[stage] if stage in self.script else self.script["*"]
+        started = self.clock.tick()
+        with self.clock.lock:
+            self.stages.append(stage)
+            for index, metrics in step.logs.items():
+                stamp = (started + timedelta(milliseconds=250)).isoformat()
+                values = ", ".join(f"{name}={value}" for name, value in metrics.items())
+                with self.stack.workers[index].log_path.open("a") as log:
+                    log.write(
+                        f"{stamp} INFO metrics.log: KV Transfer metrics: {values}\n"
+                    )
+        body = {
+            "choices": [{"text": "x", "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": len(step.prompt_ids),
+                "prompt_tokens_details": {"cached_tokens": step.cached},
+            },
+            "nvext": {
+                "prompt_token_ids": list(step.prompt_ids),
+                "completion_token_ids": COMPLETION,
+                "worker_id": {"decode_worker_id": worker, "decode_dp_rank": 0},
+            },
+        }
+        return Response(
+            stage=stage,
+            started_at=started.isoformat(timespec="milliseconds"),
+            finished_at=(started + timedelta(milliseconds=500)).isoformat(
+                timespec="milliseconds"
+            ),
+            latency_seconds=0.5,
+            http_status=step.status,
+            body=body if step.status == 200 else None,
+            error=None if step.status == 200 else f"status {step.status}",
+            request_file=f"{stage}.request.json",
+            response_file=f"{stage}.response.json",
+        )
+
+
+def reference(prompt_ids=PROMPT_IDS):
+    return common.TokenSample(tuple(prompt_ids), tuple(COMPLETION), "length")
+
+
+def context(tmp_path, monkeypatch, script, references=None, **options):
+    clock = Clock()
+    monkeypatch.setattr(cases, "utc_now", clock.stamp)
+    stack = FakeStack(tmp_path)
+    client = FakeClient(stack, clock, script)
+    prompts = cases.Prompts("run")
+    return cases.Context(
+        stack,
+        client,
+        prompts,
+        {**dict.fromkeys(prompts.all(), reference()), **(references or {})},
+        index_wait=0,
+        telemetry_timeout=0,
+        **options,
+    )
+
+
+def failed_checks(result):
+    return [check.name for check in result.checks if not check.passed]
+
+
+# -- TC-01 -------------------------------------------------------------------
+
+
+READ_BACK = (
+    "tc01-dram-w0: hit read back from the KVCR pool (local_deliver == hit blocks)"
+)
+
+
+def tc01_script(**changes):
+    script = {
+        "tc01-cold-w0": Step(0, {0: fill(BLOCKS)}),
+        "tc01-reuse-w0": Step(BLOCKS * BLOCK, {0: {blocks(telemetry.LOCAL_FILL): 0}}),
+        "tc01-dram-w0": Step(BLOCKS * BLOCK, {0: deliver(BLOCKS)}),
+        "*": Step(0, {0: fill(20)}),  # eviction fillers
+    }
+    script.update(changes)
+    return script
+
+
+def test_tc01_passes_and_reads_the_hit_back_from_the_pool(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc01_script(), tc01_evict_filler=3)
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    stages = ctx.client.stages
+    assert stages[:2] == ["tc01-cold-w0", "tc01-reuse-w0"]
+    assert sorted(stages[2:-1]) == [f"tc01-evict-filler_{i}" for i in range(3)]
+    assert stages[-1] == "tc01-dram-w0"
+    names = [check.name for check in result.checks]
+    assert any("local_deliver == hit blocks" in name for name in names)
+    assert result.measurements["dram_window"][blocks(telemetry.LOCAL_DELIVER)] == BLOCKS
+
+
+def test_tc01_without_fillers_skips_the_read_back(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc01_script())
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    assert ctx.client.stages == ["tc01-cold-w0", "tc01-reuse-w0"]
+
+
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        # The pool returned one block less than the hit: something else served it.
+        (
+            {"tc01-dram-w0": Step(BLOCKS * BLOCK, {0: deliver(BLOCKS - 1)})},
+            [READ_BACK],
+        ),
+        # The pool tier read fewer bytes than KVCR says it delivered.
+        (
+            {
+                "tc01-dram-w0": Step(
+                    BLOCKS * BLOCK,
+                    {0: {**deliver(BLOCKS), telemetry.TIER_READ_BYTES: PAGE}},
+                )
+            },
+            ["tc01-dram-w0: local_deliver bytes == kvcr tier read bytes"],
+        ),
+        # A correct answer that was recomputed is not a read-back.
+        (
+            {"tc01-dram-w0": Step(0, {0: deliver(0)})},
+            [
+                "tc01-dram-w0: cache hit is positive and block-aligned",
+                READ_BACK,
+                "tc01-dram-w0: local_deliver bytes == kvcr tier read bytes",
+            ],
+        ),
+        # The cold request committed nothing into the pool.
+        (
+            {"tc01-cold-w0": Step(0, {0: fill(0)})},
+            ["tc01 store->commit: KVCR local_fill committed blocks after cold request"],
+        ),
+        # The first request must be cold, or it proves no store.
+        (
+            {"tc01-cold-w0": Step(BLOCK, {0: fill(BLOCKS)})},
+            ["tc01-cold-w0: cold request has 0 cached tokens"],
+        ),
+        # A store that found no room reaches only vLLM's tiering counter.
+        (
+            {"tc01-cold-w0": Step(0, {0: {**fill(10), STORE_FAILURES: 2}})},
+            ["tc01 store->commit: no positive KVCR failed/partial metrics"],
+        ),
+        (
+            {
+                "tc01-dram-w0": Step(
+                    BLOCKS * BLOCK,
+                    {
+                        0: {
+                            **deliver(BLOCKS),
+                            telemetry.duration_count(
+                                telemetry.LOCAL_DELIVER, "failed"
+                            ): 1,
+                        }
+                    },
+                )
+            },
+            ["tc01-dram-w0: no positive KVCR failed/partial metrics"],
+        ),
+        (
+            {"tc01-reuse-w0": Step(0, {0: {blocks(telemetry.LOCAL_FILL): 0}})},
+            ["tc01-reuse-w0: cache hit is positive and block-aligned"],
+        ),
+        (
+            {
+                "tc01-reuse-w0": Step(
+                    BLOCKS * BLOCK,
+                    {0: {telemetry.duration_count(telemetry.LOCAL_FILL, "failed"): 1}},
+                )
+            },
+            ["tc01-reuse-w0: no positive KVCR failed/partial metrics"],
+        ),
+        (
+            {"tc01-reuse-w0": Step(BLOCKS * BLOCK, prompt_ids=PROMPT_IDS[:-1])},
+            ["tc01-reuse-w0: tokens equal reference (tc01)"],
+        ),
+        (
+            {"*": Step(status=500)},
+            ["tc01 evict: every filler request succeeded on worker 0"],
+        ),
+    ],
+)
+def test_tc01_fails_on_the_check_that_names_the_defect(
+    tmp_path, monkeypatch, change, failed
+):
+    ctx = context(tmp_path, monkeypatch, tc01_script(**change), tc01_evict_filler=3)
+    result = cases.tc01(ctx)
+    assert result.status == common.FAIL
+    assert failed_checks(result) == failed
+
+
+def test_tc01_stops_when_the_request_reaches_the_wrong_worker(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc01_script(), tc01_evict_filler=3)
+    ctx.stack.worker_ids[0] = "replaced"
+    monkeypatch.setattr(ctx.stack, "pin", lambda index: {"worker": "instance-0"})
+    result = cases.tc01(ctx)
+    assert result.status == common.FAIL
+    assert failed_checks(result) == ["tc01-cold-w0: served by worker 0"]
+    assert ctx.client.stages == ["tc01-cold-w0"]
+
+
+# -- runner verdict ----------------------------------------------------------
+
+
+def make_runner(tmp_path, monkeypatch, *extra):
+    run = runner.Runner(
+        runner.arguments(
+            ["--output-dir", str(tmp_path / "out"), "--cases", "TC-01", *extra]
+        )
+    )
+    monkeypatch.setattr(runner, "provenance", lambda _args: {})
+    monkeypatch.setattr(run.stack, "preflight", lambda: {})
+    monkeypatch.setattr(run, "reference_phase", lambda: None)
+    monkeypatch.setattr(run, "stack_phase", lambda: None)
+    return run
+
+
+def record(run, status):
+    return lambda _client: run.result["cases"].append(
+        {"case": "TC-01", "title": "t", "status": status, "checks": []}
+    )
+
+
+@pytest.mark.parametrize(
+    "status, extra, exit_code",
+    [
+        ("PASS", [], 0),
+        ("FAIL", [], 1),
+        ("BLOCKED", [], 1),
+        ("BLOCKED", ["--allow-blocked"], 0),
+    ],
+)
+def test_run_status_and_exit_follow_the_cases(
+    tmp_path, monkeypatch, status, extra, exit_code
+):
+    run = make_runner(tmp_path, monkeypatch, *extra)
+    monkeypatch.setattr(run, "cases_phase", record(run, status))
+    assert run.run() == exit_code
+    assert run.result["status"] == status
+    saved = json.loads((tmp_path / "out" / "result.json").read_text())
+    assert saved["status"] == status and saved["missing_cases"] == []
+
+
+def test_run_fails_when_a_selected_case_did_not_run(tmp_path, monkeypatch):
+    run = make_runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "cases_phase", lambda _client: None)
+    assert run.run() == 1
+    assert run.result["status"] == "FAIL" and run.result["missing_cases"] == ["TC-01"]
+
+
+def test_run_fails_on_a_cleanup_error_after_passing_cases(tmp_path, monkeypatch):
+    run = make_runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "cases_phase", record(run, "PASS"))
+
+    def cleanup():
+        raise RuntimeError("left a process behind")
+
+    monkeypatch.setattr(run.stack, "cleanup", cleanup)
+    assert run.run() == 1
+    assert run.result["status"] == "FAIL"
+    assert run.result["cleanup_error"] == "left a process behind"
+
+
+def test_run_reports_blocked_for_every_case_when_the_stack_is_blocked(
+    tmp_path, monkeypatch
+):
+    run = make_runner(tmp_path, monkeypatch)
+
+    def blocked():
+        raise common.BlockedError("needs Linux 6.5")
+
+    monkeypatch.setattr(run, "reference_phase", blocked)
+    assert run.run() == 1
+    assert run.result["status"] == "BLOCKED"
+    assert [(c["case"], c["error"]) for c in run.result["cases"]] == [
+        ("TC-01", "needs Linux 6.5")
+    ]
+
+
+# -- reference phase ---------------------------------------------------------
+
+
+class ReferenceWorker:
+    name = "worker-0-reference"
+
+    def __init__(self, log):
+        self.log = log
+
+    def log_text(self):
+        return self.log
+
+
+def reference_runner(
+    tmp_path, monkeypatch, *, command, log="engine ready\n", flip=False
+):
+    """A runner whose reference engine is a fake launched with `command`."""
+    run = runner.Runner(
+        runner.arguments(["--output-dir", str(tmp_path / "out"), "--cases", "TC-01"])
+    )
+    stack = run.stack
+    worker = ReferenceWorker(log)
+
+    def start_worker(index, *, kvcr, tag):
+        assert (index, kvcr, tag) == (0, False, "-reference")
+        common.save_json(
+            stack.evidence / f"{worker.name}.launch.json", {"command": command}
+        )
+        return worker
+
+    monkeypatch.setattr(stack, "start_frontend", lambda port, name: None)
+    monkeypatch.setattr(stack, "start_worker", start_worker)
+    monkeypatch.setattr(stack, "wait_model", lambda client: {})
+    monkeypatch.setattr(stack, "discover_worker", lambda client, index: "instance-0")
+    monkeypatch.setattr(stack, "stop", lambda *children: [])
+    monkeypatch.setattr(stack, "reset_discovery", lambda: None)
+
+    class Client:
+        def __init__(self, *_args, **_kwargs):
+            self.calls = 0
+
+        def completion(self, stage, prompt, **_):
+            self.calls += 1
+            completion = [7, 8, 9 + self.calls] if flip else COMPLETION
+            body = {
+                "choices": [{"text": "x", "finish_reason": "length"}],
+                "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+                "nvext": {
+                    "prompt_token_ids": [1, 2],
+                    "completion_token_ids": completion,
+                },
+            }
+            return Response(stage, "", "", 0.0, 200, body, None, "", "")
+
+    monkeypatch.setattr(runner, "Client", Client)
+    return run
+
+
+BARE = ["python", "-m", "dynamo.vllm", "--model", "m"]
+
+
+def test_reference_phase_keeps_stable_tokens_of_a_kvcr_free_engine(
+    tmp_path, monkeypatch
+):
+    run = reference_runner(tmp_path, monkeypatch, command=BARE)
+    run.reference_phase()
+    assert run.references == {"tc01": common.TokenSample((1, 2), (7, 8, 9), "length")}
+    assert run.result["reference"]["kvcr_disabled_in_launch"] is True
+
+
+@pytest.mark.parametrize(
+    "command, log",
+    [
+        (
+            [*BARE, "--kv-transfer-config", '{"kv_connector": "OffloadingConnector"}'],
+            "engine ready\n",
+        ),
+        ([*BARE, "--kv-transfer-config", '{"type": "kvcr"}'], "engine ready\n"),
+        (BARE, "INFO KVCR tier attached\n"),
+    ],
+)
+def test_reference_phase_rejects_an_engine_that_is_not_kvcr_free(
+    tmp_path, monkeypatch, command, log
+):
+    run = reference_runner(tmp_path, monkeypatch, command=command, log=log)
+    with pytest.raises(common.ValidationError, match="not verified KVCR-free"):
+        run.reference_phase()
+
+
+def test_reference_phase_rejects_unstable_generation(tmp_path, monkeypatch):
+    run = reference_runner(tmp_path, monkeypatch, command=BARE, flip=True)
+    with pytest.raises(common.ValidationError, match="unstable"):
+        run.reference_phase()
+    assert run.references == {}
