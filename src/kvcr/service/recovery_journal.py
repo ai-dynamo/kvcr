@@ -101,16 +101,21 @@ class _RecoveryBlock(msgspec.Struct, frozen=True, array_like=True):
     ) = None
     position: Annotated[int, msgspec.Meta(ge=-1)] = -1
     block_hash: int | bytes | None = None
+    # Last so a frame written without it still decodes, as never accessed.
+    last_access: float | None = None
 
 
 _RECOVERY_ENCODER = msgspec.msgpack.Encoder()
 _RECOVERY_DECODER = msgspec.msgpack.Decoder(_RecoveryBlock)
 
 
-# TODO: Carry access history. Recovered blocks arrive with last_access unset,
-# so LRU uses position until first access and their relative recency is lost.
-# Journaling recency faithfully would cost a write per cache hit, since
-# last_access changes on every access.
+# A record carries the block's last access as of the moment it is written. The
+# handback snapshot is written once from the closed core's table, so it carries
+# the Guard's own serves. A journal frame is written only when a residency
+# changes, so a promoted Guard sees the access of that write, not of any cache
+# hit since: journaling every hit would cost a write per access. Times come
+# from time.monotonic(); processes that map one pool share a host and so its
+# CLOCK_MONOTONIC, which lets recovered times rank against fresh accesses.
 def _is_recoverable(record: _BlockRecord) -> bool:
     """Whether this record still names bytes a later holder of the pool can use.
 
@@ -139,6 +144,7 @@ def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
         g3=(disk.layout, disk.slots) if disk is not None else None,
         position=record.position,
         block_hash=record.block_hash if complete or disk is not None else None,
+        last_access=record.last_access if complete or disk is not None else None,
     )
 
 
@@ -173,6 +179,7 @@ def _decode_recovery_record(
         g3=disk,
         position=recovered.position,
         block_hash=recovered.block_hash,
+        last_access=recovered.last_access,
     )
 
 
@@ -406,7 +413,8 @@ class _RecoveryMirror:
             record.fw_mem = None
             record.in_flight_ops = None
             record.access_count = 0
-            record.last_access = None
+            # Kept: the handback snapshot carries it too, and a later promotion
+            # must rank these records as the replacement does.
             if not _is_recoverable(record):
                 stale.append(key)
         for key in stale:

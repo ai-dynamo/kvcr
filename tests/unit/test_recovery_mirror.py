@@ -30,7 +30,7 @@ def _payload(record: _BlockRecord) -> bytes:
     return _RECOVERY_ENCODER.encode(_project_recovery_record(record))
 
 
-# Live-only fields are stripped; complete residencies and position survive.
+# Live-only fields are stripped; complete residencies, position and last access survive.
 _FULLY_LOADED_RECORD = _BlockRecord(
     fw_mem=object(),
     local_dram=_LocalDramResidency(
@@ -54,7 +54,7 @@ _FULLY_LOADED_RECORD = _BlockRecord(
             _FULLY_LOADED_RECORD,
             _ONE_POOL,
             [[["", 3]], [[""], [5]], 3],
-            replace(_recovered_record(g2=[("", 3)], g3=5), position=3),
+            replace(_recovered_record(g2=[("", 3)], g3=5), position=3, last_access=9.0),
         ),
         (
             _recovered_record(
@@ -129,14 +129,19 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     legacy_wire: list[object],
     recovered: _BlockRecord,
 ) -> None:
-    """Complete residencies survive; decode rebuilds other live state."""
+    """Complete residencies and their last access survive; decode rebuilds the rest."""
     encoded = _payload(record)
 
     # The outer record stays positional; G2 locations carry their pool names.
-    assert msgspec.msgpack.decode(encoded) == [*legacy_wire, recovered.block_hash]
+    assert msgspec.msgpack.decode(encoded) == [
+        *legacy_wire,
+        recovered.block_hash,
+        recovered.last_access,
+    ]
     assert _decode_recovery_record(encoded, pool_names) == recovered
+    # A frame written before last_access was carried decodes as never accessed.
     old = _decode_recovery_record(msgspec.msgpack.encode(legacy_wire), pool_names)
-    assert old == replace(recovered, block_hash=None)
+    assert old == replace(recovered, block_hash=None, last_access=None)
 
 
 def test_recovery_encoding_accepts_a_field_appended_later() -> None:
@@ -302,7 +307,11 @@ def test_mirror_adopts_exactly_what_a_handback_region_would_carry() -> None:
     assert partially_ready not in mirror._records
     assert mirror._records == framed
     assert mirror._records == {
-        ready: replace(_recovered_record(g2=[("full", 0), ("swa", 10)]), position=7),
+        ready: replace(
+            _recovered_record(g2=[("full", 0), ("swa", 10)]),
+            position=7,
+            last_access=99.5,
+        ),
         spilled: _recovered_record(g3=3, g3_pool="full"),
         filling_spill: _recovered_record(g3=4, g3_pool="full"),
         discarding_spill: _recovered_record(g3=5, g3_pool="full"),
