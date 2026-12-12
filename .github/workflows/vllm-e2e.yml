@@ -70,8 +70,8 @@ jobs:
           path: e2e-artifacts/
           retention-days: 7
 
-  phase1:
-    # KVCR test plan Phase 1 functional gate in Guard mode on the same image and
+  correctness:
+    # KVCR E2E correctness gate in Guard mode on the same image and
     # runner, after the peer-transfer smoke test. Guard mode needs a runner kernel
     # of 6.5 or newer; otherwise the harness reports BLOCKED and the job fails.
     # --batch-invariant keeps the bare-engine reference deterministic so token
@@ -96,39 +96,39 @@ jobs:
         run: nvidia-smi
       # TC-01's read-back step needs the measured prompt gone from every cache
       # in front of the KVCR pool. --num-gpu-blocks-override caps the GPU prefix
-      # cache at 128 blocks (8k tokens; every Phase 1 prompt is under 2k, hence
+      # cache at 128 blocks (8k tokens; every test prompt is under 2k, hence
       # --max-model-len 4096) and --cpu-bytes-to-use caps vLLM's own host tier at
       # 1 GB (~136 blocks); TC-01's 10 filler prompts (~210-260 blocks) evict
       # both while the 2 GiB KVCR pool (292 slots) keeps the blocks, so the
       # re-request has to read them back through KVCR (local_deliver).
-      - name: Run Phase 1 (TC-01,TC-02,TC-03,TC-04) in Guard mode
+      - name: Run the correctness cases (TC-01,TC-02,TC-03,TC-04) in Guard mode
         shell: bash
         env:
           MODEL: ${{ inputs.model }}
         run: |
           set -euo pipefail
-          python3 -u tests/e2e/run_phase1.py --output-dir artifacts/phase1/run \
+          python3 -u tests/e2e/run_e2e.py --output-dir artifacts/correctness/run \
             --model "$MODEL" --mode guard --batch-invariant --timeout 2400 \
             --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
             --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
             --cases TC-01,TC-02,TC-03,TC-04
-      - name: Save Phase 1 evidence
+      - name: Save the correctness evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: kvcr-phase1-${{ github.run_attempt }}
-          path: artifacts/phase1/
+          name: kvcr-correctness-${{ github.run_attempt }}
+          path: artifacts/correctness/
           retention-days: 14
 
-  phase1-2p1d:
+  correctness-2p1d:
     # 2P+1D on the two-GPU runner: prefill workers 0 and 1 share GPU 0 at
     # --gpu-memory-utilization 0.35, the decode worker has GPU 1. Functional
     # verdicts only (Guard takeover, hinted delivery). kvcr-service sidecars run as
     # background processes of this step, as the harness requires for disagg.
-    # Runs after phase1. Every GPU job starts with an empty Hugging Face cache,
+    # Runs after correctness. Every GPU job starts with an empty Hugging Face cache,
     # and two engines fetching the same model at once fail on its blob lock, so
     # the harness fetches the model once before its two reference engines.
-    needs: [peer-transfer, phase1]
+    needs: [peer-transfer, correctness]
     runs-on: prod-kvcr-tester-amd-gpu-2-v1
     environment: gpu-e2e
     container:
@@ -144,11 +144,11 @@ jobs:
           persist-credentials: false
       - name: Show NVIDIA devices
         run: nvidia-smi
-      - name: Run Phase 1 2P+1D (TC-01,TC-02,TC-03,TC-04) with shared prefill GPU
+      - name: Run the correctness cases on 2P+1D (TC-01,TC-02,TC-03,TC-04) with shared prefill GPU
         shell: bash
         env:
           MODEL: ${{ inputs.model }}
-          DIGEST: phase1-2p1d-${{ github.run_id }}-${{ github.run_attempt }}
+          DIGEST: correctness-2p1d-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           SVC=/tmp/kvcr-svc; mkdir -p "$SVC" /dev/shm/kvcr-2p1d/0 /dev/shm/kvcr-2p1d/1
@@ -161,7 +161,7 @@ jobs:
               --compatibility-digest "$DIGEST" --log-level DEBUG \
               > "$SVC/kvcr-service-$i.log" 2>&1 &
           done
-          python3 -u tests/e2e/run_phase1.py --output-dir artifacts/phase1-2p1d/run \
+          python3 -u tests/e2e/run_e2e.py --output-dir artifacts/correctness-2p1d/run \
             --model "$MODEL" --mode guard --batch-invariant --timeout 2400 \
             --topology disagg --gpus 0,0,1 --gpu-memory-utilization 0.35 \
             --external-services "$SVC" --compatibility-digest "$DIGEST" \
@@ -170,8 +170,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: kvcr-phase1-2p1d-${{ github.run_attempt }}
+          name: kvcr-correctness-2p1d-${{ github.run_attempt }}
           path: |
-            artifacts/phase1-2p1d/
+            artifacts/correctness-2p1d/
             /tmp/kvcr-svc/*.log
           retention-days: 14
