@@ -334,6 +334,79 @@ def test_frontend_starts_with_the_kvcr_router_policy(tmp_path):
     assert command[command.index("--router-mode") + 1] == "kv"
     policy = Path(command[command.index("--router-policy-config") + 1])
     assert policy.read_text() == "worker_selection:\n  aggregated:\n    type: kvcr\n"
+    disagg = stack.Settings(
+        model="m", output=tmp_path, mode=stack.GUARD, topology="disagg"
+    )
+    command = stack.Stack(disagg, tmp_path / "d").frontend_command(8000)
+    policy = Path(command[command.index("--router-policy-config") + 1])
+    assert policy.read_text() == "worker_selection:\n  prefill:\n    type: kvcr\n"
+
+
+def test_disagg_prefill_worker_attaches_the_state_agent(tmp_path, monkeypatch):
+    # Dynamo reads dynamo_state_agent only from the top-level extra config.
+    monkeypatch.setattr(stack.Stack, "advertise_host", staticmethod(lambda: "10.0.0.5"))
+    settings = stack.Settings(
+        model="m", output=tmp_path, mode=stack.GUARD, topology="disagg"
+    )
+    command = stack.Stack(settings, tmp_path / "d").worker_command(0, kvcr=True)
+    transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
+    assert transfer["kv_connector"] == "MultiConnector"
+    extra = transfer["kv_connector_extra_config"]
+    kvcr = extra["connectors"][0]["kv_connector_extra_config"]
+    assert extra["dynamo_state_agent"] == kvcr["dynamo_state_agent"]
+    off = stack.Settings(
+        model="m",
+        output=tmp_path,
+        mode=stack.GUARD,
+        topology="disagg",
+        state_agent=False,
+    )
+    command = stack.Stack(off, tmp_path / "o").worker_command(0, kvcr=True)
+    transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
+    assert set(transfer["kv_connector_extra_config"]) == {"connectors"}
+
+
+# -- model fetch -------------------------------------------------------------
+
+
+def fake_dynamo(tmp_path, monkeypatch, body):
+    """Put a dynamo.common.model_fetch whose fetch_model runs `body` on the path."""
+    package = tmp_path / "fake" / "dynamo" / "common"
+    package.mkdir(parents=True)
+    for init in (package.parent / "__init__.py", package / "__init__.py"):
+        init.write_text("")
+    (package / "model_fetch.py").write_text(
+        f"import asyncio\n\n\nasync def fetch_model(name):\n    {body}\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "fake"))
+
+
+def fetching_stack(tmp_path, **settings):
+    return stack.Stack(
+        stack.Settings(model="org/model", output=tmp_path, **settings), tmp_path / "s"
+    )
+
+
+def test_fetch_model_downloads_the_model_the_way_an_engine_does(tmp_path, monkeypatch):
+    fake_dynamo(tmp_path, monkeypatch, "print('fetched', name)")
+    fetching_stack(tmp_path).fetch_model()
+    assert (tmp_path / "s" / "model-fetch.log").read_text() == "fetched org/model\n"
+
+
+@pytest.mark.parametrize(
+    "body, timeout, error",
+    [
+        ("raise OSError('no route to the hub')", 600, "exited with status 1"),
+        ("await asyncio.sleep(60)", 0.5, "timed out"),
+    ],
+)
+def test_fetch_model_stops_the_run_when_the_download_does_not_finish(
+    tmp_path, monkeypatch, body, timeout, error
+):
+    fake_dynamo(tmp_path, monkeypatch, body)
+    fetching = fetching_stack(tmp_path, readiness_timeout=timeout)
+    with pytest.raises(common.ValidationError, match=error):
+        fetching.fetch_model()
 
 
 def test_kernel_release_parsing(monkeypatch):
@@ -360,6 +433,40 @@ def test_arguments_validate_gpus_and_cases(tmp_path):
     ):
         with pytest.raises(SystemExit):
             runner.arguments(["--output-dir", str(tmp_path), *bad])
+
+
+DISAGG = [
+    "--topology",
+    "disagg",
+    "--gpus",
+    "0,0,1",
+    "--gpu-memory-utilization",
+    "0.35",
+]
+SERVICES = ["--external-services", "svc", "--compatibility-digest", "d"]
+TWO_NODES = ["--remote-worker", "1=http://b:9800", "--etcd", "http://a:2379"]
+
+
+@pytest.mark.parametrize(
+    "extra, deployment, topology, layout",
+    [
+        ([], "aggregated", "agg", "single-container"),
+        (SERVICES, "aggregated", "agg", "sidecar"),
+        ([*DISAGG, *SERVICES], "disaggregated", "disagg", "sidecar"),
+        ([*DISAGG, *SERVICES, *TWO_NODES], "disaggregated", "disagg", "two-node"),
+    ],
+)
+def test_result_tells_the_deployment_from_the_process_layout(
+    tmp_path, extra, deployment, topology, layout
+):
+    output = tmp_path / "out"
+    runner.Runner(runner.arguments(["--output-dir", str(output), *extra]))
+    saved = json.loads((output / "result.json").read_text())
+    assert (saved["deployment"], saved["topology"], saved["layout"]) == (
+        deployment,
+        topology,
+        layout,
+    )
 
 
 def test_runner_refuses_non_empty_output(tmp_path):
@@ -418,7 +525,7 @@ def test_state_agent_config_only_in_guard_mode(tmp_path, monkeypatch):
     )
 
 
-# -- verdicts -------------------------------------------------------------------
+# -- negative verdicts (review of #103) ----------------------------------------
 
 
 def _ctx(**geometry):

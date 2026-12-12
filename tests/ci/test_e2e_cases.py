@@ -1103,23 +1103,38 @@ class ReferenceWorker:
 
 
 def reference_runner(
-    tmp_path, monkeypatch, *, command, log="engine ready\n", flip=False, case="TC-01"
+    tmp_path,
+    monkeypatch,
+    *,
+    command,
+    log="engine ready\n",
+    flip=False,
+    case="TC-01",
+    extra=(),
 ):
-    """A runner whose reference engine is a fake launched with `command`."""
+    """A runner whose reference engine is a fake launched with `command`.
+
+    `run.started` lists the model fetch and the engines in the order they start.
+    """
     run = runner.Runner(
-        runner.arguments(["--output-dir", str(tmp_path / "out"), "--cases", case])
+        runner.arguments(
+            ["--output-dir", str(tmp_path / "out"), "--cases", case, *extra]
+        )
     )
     stack = run.stack
     worker = ReferenceWorker(log)
+    run.started = []
 
     def start_worker(index, *, kvcr, tag):
-        assert (index, kvcr, tag) == (0, False, "-reference")
+        assert (kvcr, tag) == (False, "-reference")
+        run.started.append(f"worker-{index}")
         common.save_json(
             stack.evidence / f"{worker.name}.launch.json", {"command": command}
         )
         return worker
 
     monkeypatch.setattr(stack, "start_frontend", lambda port, name: None)
+    monkeypatch.setattr(stack, "fetch_model", lambda: run.started.append("fetch"))
     monkeypatch.setattr(stack, "start_worker", start_worker)
     monkeypatch.setattr(stack, "wait_model", lambda client: {})
     monkeypatch.setattr(stack, "discover_worker", lambda client, index: "instance-0")
@@ -1157,6 +1172,23 @@ def test_reference_phase_keeps_stable_tokens_of_a_kvcr_free_engine(
     run.reference_phase()
     assert run.references == {"tc01": common.TokenSample((1, 2), (7, 8, 9), "length")}
     assert run.result["reference"]["kvcr_disabled_in_launch"] is True
+    assert run.started == ["worker-0"]
+
+
+def test_disagg_reference_phase_fetches_the_model_before_its_two_engines(
+    tmp_path, monkeypatch
+):
+    # Both engines start together; with an empty cache they would race for the
+    # blob lock of the model.
+    disagg = [
+        *("--topology", "disagg", "--gpus", "0,0,1"),
+        *("--gpu-memory-utilization", "0.35"),
+        *("--external-services", str(tmp_path / "svc"), "--compatibility-digest", "d"),
+    ]
+    run = reference_runner(tmp_path, monkeypatch, command=BARE, extra=disagg)
+    run.reference_phase()
+    assert run.started == ["fetch", "worker-0", "worker-2"]
+    assert set(run.references) == {"tc01"}
 
 
 @pytest.mark.parametrize(
