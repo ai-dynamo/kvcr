@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Run KVCR test plan v7 Phase 1 on one node with two GPUs.
+"""Run the KVCR E2E correctness cases on one node with two GPUs.
 
 Sequence:
   1. preflight        GPUs, shared memory, kernel (Guard), ports
@@ -33,9 +33,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from phase1.cases import CASES, Context, Prompts, run_case  # noqa: E402
-from phase1.client import Client  # noqa: E402
-from phase1.common import (  # noqa: E402
+from kvcr_e2e.cases import CASES, Context, Prompts, run_case  # noqa: E402
+from kvcr_e2e.client import Client  # noqa: E402
+from kvcr_e2e.common import (  # noqa: E402
     BLOCKED,
     FAIL,
     PASS,
@@ -48,7 +48,7 @@ from phase1.common import (  # noqa: E402
     utc_now,
     write_junit,
 )
-from phase1.stack import GUARD, MODES, Settings, Stack  # noqa: E402
+from kvcr_e2e.stack import GUARD, MODES, Settings, Stack  # noqa: E402
 
 
 def provenance(args: argparse.Namespace) -> dict[str, Any]:
@@ -66,7 +66,7 @@ def provenance(args: argparse.Namespace) -> dict[str, Any]:
         except importlib.metadata.PackageNotFoundError:
             versions[distribution] = None
     manifest = Path("/opt/kvcr-build/source-revisions.json")
-    package = Path(__file__).resolve().parent / "phase1"
+    package = Path(__file__).resolve().parent / "kvcr_e2e"
     digest = hashlib.sha256()
     for path in sorted(package.glob("*.py")) + [Path(__file__).resolve()]:
         digest.update(path.name.encode())
@@ -130,7 +130,7 @@ class Runner:
         # in order; tells a case what the engine alone can reuse.
         self.reference_cached: dict[str, list[int | None]] = {}
         self.result: dict[str, Any] = {
-            "plan": "KVCR Test Plan v7, Phase 1 (Guard-mode critical path)",
+            "plan": "KVCR Test Plan v7 (Guard-mode critical path)",
             "started_at": utc_now(),
             "status": "running",
             "mode": args.mode,

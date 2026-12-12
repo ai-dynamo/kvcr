@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Parse vLLM reset-interval KV transfer metrics from one worker's log.
 
-Each Phase 1 worker runs one data-parallel rank, so every metric line in a log
+Each worker runs one data-parallel rank, so every metric line in a log
 belongs to that worker. Values are interval samples; a window sums the samples
 whose timestamps fall inside [start, end]. Nothing is subtracted between lines.
 """

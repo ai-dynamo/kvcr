@@ -70,8 +70,8 @@ jobs:
           path: e2e-artifacts/
           retention-days: 7
 
-  phase1:
-    # KVCR test plan Phase 1 functional gate in Guard mode on the same image and
+  correctness:
+    # KVCR E2E correctness gate in Guard mode on the same image and
     # runner, after the peer-transfer smoke test. Guard mode needs a runner kernel
     # of 6.5 or newer; otherwise the harness reports BLOCKED and the job fails.
     # --batch-invariant keeps the bare-engine reference deterministic so token
@@ -96,26 +96,26 @@ jobs:
         run: nvidia-smi
       # TC-01's read-back step needs the measured prompt gone from every cache
       # in front of the KVCR pool. --num-gpu-blocks-override caps the GPU prefix
-      # cache at 128 blocks (8k tokens; every Phase 1 prompt is under 2k, hence
+      # cache at 128 blocks (8k tokens; every test prompt is under 2k, hence
       # --max-model-len 4096) and --cpu-bytes-to-use caps vLLM's own host tier at
       # 1 GB (~136 blocks); TC-01's 10 filler prompts (~210-260 blocks) evict
       # both while the 2 GiB KVCR pool (292 slots) keeps the blocks, so the
       # re-request has to read them back through KVCR (local_deliver).
-      - name: Run Phase 1 (TC-01) in Guard mode
+      - name: Run the correctness cases (TC-01) in Guard mode
         shell: bash
         env:
           MODEL: ${{ inputs.model }}
         run: |
           set -euo pipefail
-          python3 -u tests/e2e/run_phase1.py --output-dir artifacts/phase1/run \
+          python3 -u tests/e2e/run_e2e.py --output-dir artifacts/correctness/run \
             --model "$MODEL" --mode guard --batch-invariant --timeout 2400 \
             --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
             --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
             --cases TC-01
-      - name: Save Phase 1 evidence
+      - name: Save the correctness evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: kvcr-phase1-${{ github.run_attempt }}
-          path: artifacts/phase1/
+          name: kvcr-correctness-${{ github.run_attempt }}
+          path: artifacts/correctness/
           retention-days: 14
