@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Drive the Phase 1 cases and the runner verdict on the CPU.
+"""Drive the E2E cases and the runner verdict on the CPU.
 
 A fake stack and client answer every request from a script and append the
 metrics sample a real worker would log. Each test changes one observation and
@@ -33,7 +33,7 @@ from phase1.stack import (  # noqa: E402
 )
 
 _SPEC = importlib.util.spec_from_file_location(
-    "kvcr_phase1_runner_cases", E2E / "run_phase1.py"
+    "kvcr_e2e_runner_cases", E2E / "run_e2e.py"
 )
 assert _SPEC is not None and _SPEC.loader is not None
 runner = importlib.util.module_from_spec(_SPEC)
