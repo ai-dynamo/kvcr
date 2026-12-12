@@ -9,11 +9,13 @@ names the check that must catch it; these never claim a GPU pass.
 
 import importlib.util
 import json
+import signal
 import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +24,13 @@ sys.path.insert(0, str(E2E))
 
 from kvcr_e2e import cases, common, telemetry  # noqa: E402
 from kvcr_e2e.client import Response  # noqa: E402
+from kvcr_e2e.stack import (  # noqa: E402
+    GUARD,
+    NON_GUARD,
+    RECOVERY_DISABLED,
+    Settings,
+    Stack,
+)
 
 _SPEC = importlib.util.spec_from_file_location(
     "kvcr_e2e_runner_cases", E2E / "run_e2e.py"
@@ -94,6 +103,8 @@ class Step:
     logs: dict[int, dict[str, int]] = field(default_factory=dict)
     prompt_ids: tuple[int, ...] = PROMPT_IDS
     status: int = 200
+    # Lines the KVCR service of worker 0 logs while it serves this request.
+    service: tuple[str, ...] = ()
 
 
 class Clock:
@@ -118,12 +129,49 @@ class FakeWorker:
         log_path.write_text("")
 
 
+class FakeService:
+    name = "kvcr-service-0"
+
+    def __init__(self):
+        self.lines = []
+        self.running = True
+
+    def log_text(self):
+        return "".join(line + "\n" for line in self.lines)
+
+    def alive(self):
+        return self.running
+
+
+def promoted(recovered):
+    return (
+        "INFO:kvcr.service.guard:KVCR_EVENT guard_promoted guard=0 pool=pool_0 "
+        f"recovered_blocks={recovered} agent=KVCR-Guard-x control=0.0.0.0:17771"
+    )
+
+
+def guard_sent(count, result="success"):
+    """The line a promoted Guard logs after it writes `count` blocks for a peer."""
+    return (
+        "DEBUG:kvcr.runtime.core:KVCR_EVENT source_transfer_completed op=7 "
+        f"source_op=1 target=KVCR-y blocks={count} bytes={count * PAGE} "
+        f"result={result} unserved=-"
+    )
+
+
 class FakeStack:
     served_role = "decode"
 
     def __init__(self, root, workers=2):
+        self.root = root
         self.workers = {i: FakeWorker(root / f"worker-{i}.log") for i in range(workers)}
         self.worker_ids = {i: f"instance-{i}" for i in range(workers)}
+        self.settings = SimpleNamespace(mode=GUARD)
+        self.services = {0: FakeService()}
+        # What the service of worker 0 logs when its worker dies and when a
+        # replacement attaches.
+        self.on_kill = [promoted(2 * BLOCKS)]
+        self.on_attach = []
 
     def check_children(self, *names):
         pass
@@ -134,12 +182,36 @@ class FakeStack:
     def identity(self, body):
         return common.worker_identity(body, self.served_role)[0]
 
+    def kill_worker(self, index):
+        self.workers.pop(index)
+        self.services[index].lines += self.on_kill
+        return {"worker": f"worker-{index}", "instance_id": self.worker_ids.pop(index)}
+
+    def wait_log(self, child, needle, timeout, count=1):
+        if child.log_text().count(needle) < count:
+            raise common.ValidationError(
+                f"{child.name} did not log {needle!r} within {timeout}s"
+            )
+        return child.log_text()
+
+    def start_worker(self, index, *, tag=""):
+        self.workers[index] = FakeWorker(self.root / f"worker-{index}{tag}.log")
+        self.services[index].lines += self.on_attach
+
+    def wait_model(self, client):
+        return {}
+
+    def discover_worker(self, client, index):
+        self.worker_ids[index] = f"instance-{index}-replacement"
+        return self.worker_ids[index]
+
 
 class FakeClient:
     def __init__(self, stack, clock, script):
         self.stack = stack
         self.clock = clock
         self.script = script
+        self.evidence = stack.root
         self.stages = []
         self.log = []
 
@@ -148,6 +220,7 @@ class FakeClient:
         started = self.clock.tick()
         with self.clock.lock:
             self.stages.append(stage)
+            self.stack.services[0].lines += step.service
             for index, metrics in step.logs.items():
                 stamp = (started + timedelta(milliseconds=250)).isoformat()
                 values = ", ".join(f"{name}={value}" for name, value in metrics.items())
@@ -199,6 +272,7 @@ def context(tmp_path, monkeypatch, script, references=None, **options):
         {**dict.fromkeys(prompts.all(), reference()), **(references or {})},
         index_wait=0,
         telemetry_timeout=0,
+        recovery_timeout=0,
         **options,
     )
 
@@ -643,6 +717,258 @@ def test_tc03_fails_on_the_check_that_names_the_defect(
     assert failed_checks(result) == failed
 
 
+# -- TC-04 -------------------------------------------------------------------
+
+SERVED = "tc04-guard-served-w1"
+PRESERVED = "tc04-preserved-w0-replacement"
+SINGLE_OWNER = "tc04: replacement attached without a second promotion (single owner)"
+
+
+def guard_served(count=BLOCKS, lines=None):
+    return Step(
+        count * BLOCK,
+        {1: target(count)},
+        service=(guard_sent(count),) if lines is None else lines,
+    )
+
+
+def tc04_script(**changes):
+    script = {
+        "tc04-protect-w0": Step(0, {0: fill(BLOCKS)}),
+        "tc04-protect-second-w0": Step(0, {0: fill(BLOCKS)}),
+        SERVED: guard_served(),
+        "tc04-guard-served-second-w1": guard_served(),
+        PRESERVED: Step(BLOCKS * BLOCK, {0: deliver(BLOCKS)}),
+        "tc04-fresh-w0-replacement": Step(0, {0: fill(BLOCKS)}),
+    }
+    script.update(changes)
+    return script
+
+
+def test_tc04_passes_and_reads_the_preserved_prefix_before_new_data(
+    tmp_path, monkeypatch
+):
+    ctx = context(tmp_path, monkeypatch, tc04_script())
+    result = cases.tc04(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    # The read-back comes first: a commit into a full pool evicts preserved blocks.
+    assert ctx.client.stages == list(tc04_script())
+    assert result.measurements["guard_recovered_blocks"] == 2 * BLOCKS
+    assert result.measurements["committed_blocks_before_failure"] == 2 * BLOCKS
+    assert ctx.stack.worker_ids[0] == "instance-0-replacement"
+    assert (tmp_path / "TC-04.kill.json").exists()
+
+
+def test_tc04_is_blocked_outside_guard_mode(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc04_script())
+    ctx.stack.settings.mode = NON_GUARD
+    result = cases.run_case("TC-04", ctx)
+    assert result.status == common.BLOCKED and ctx.client.stages == []
+
+
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        # As in CI before the read-back moved: 21 of 22 blocks came from the pool.
+        (
+            {PRESERVED: Step((BLOCKS - 1) * BLOCK, {0: deliver(BLOCKS - 1)})},
+            [f"{PRESERVED}: hit covers the whole preserved prefix"],
+        ),
+        (
+            {PRESERVED: Step(BLOCKS * BLOCK, {0: deliver(BLOCKS - 1)})},
+            [
+                f"{PRESERVED}: preserved blocks read back from the reclaimed pool "
+                "(local_deliver == hit blocks)"
+            ],
+        ),
+        (
+            {
+                PRESERVED: Step(
+                    BLOCKS * BLOCK,
+                    {0: {**deliver(BLOCKS), telemetry.TIER_READ_BYTES: PAGE}},
+                )
+            },
+            [f"{PRESERVED}: local_deliver bytes == kvcr tier read bytes"],
+        ),
+        (
+            {
+                PRESERVED: Step(
+                    BLOCKS * BLOCK,
+                    {
+                        0: {
+                            **deliver(BLOCKS),
+                            telemetry.duration_count(
+                                telemetry.LOCAL_DELIVER, "failed"
+                            ): 1,
+                        }
+                    },
+                )
+            },
+            [f"{PRESERVED}: no positive KVCR failed/partial metrics"],
+        ),
+        # The Guard served 3 of 22 blocks; its log and worker 1 agree on that.
+        (
+            {SERVED: guard_served(3)},
+            [f"{SERVED}: hit covers the whole preserved prefix"],
+        ),
+        (
+            {
+                SERVED: Step(
+                    BLOCKS * BLOCK,
+                    {1: target(BLOCKS - 1)},
+                    service=(guard_sent(BLOCKS - 1),),
+                )
+            },
+            [f"{SERVED}: Guard-served blocks delivered to worker 1 (remote_deliver)"],
+        ),
+        # Worker 1 read more bytes than the Guard sent.
+        (
+            {SERVED: guard_served(lines=(guard_sent(BLOCKS - 1),))},
+            [f"{SERVED}: Guard source bytes == worker 1 tier read bytes"],
+        ),
+        # The Guard logged no transfer: something else answered the hit.
+        (
+            {SERVED: guard_served(lines=())},
+            [f"{SERVED}: Guard source bytes == worker 1 tier read bytes"],
+        ),
+        (
+            {SERVED: guard_served(lines=(guard_sent(BLOCKS, "failed"),))},
+            [f"{SERVED}: Guard source bytes == worker 1 tier read bytes"],
+        ),
+        (
+            {
+                SERVED: Step(
+                    BLOCKS * BLOCK,
+                    {
+                        1: {
+                            **target(BLOCKS),
+                            telemetry.duration_count(
+                                telemetry.REMOTE_DELIVER, "partial"
+                            ): 1,
+                        }
+                    },
+                    service=(guard_sent(BLOCKS),),
+                )
+            },
+            [f"{SERVED}: no positive KVCR failed/partial metrics while Guard served"],
+        ),
+        (
+            {"tc04-fresh-w0-replacement": Step(BLOCK, {0: fill(BLOCKS)})},
+            ["tc04-fresh-w0-replacement: cold request has 0 cached tokens"],
+        ),
+    ],
+)
+def test_tc04_fails_on_the_check_that_names_the_defect(
+    tmp_path, monkeypatch, change, failed
+):
+    ctx = context(tmp_path, monkeypatch, tc04_script(**change))
+    result = cases.tc04(ctx)
+    assert result.status == common.FAIL
+    assert failed_checks(result) == failed
+
+
+def tc04_with_stack(tmp_path, monkeypatch, prepare):
+    ctx = context(tmp_path, monkeypatch, tc04_script())
+    prepare(ctx.stack)
+    return cases.run_case("TC-04", ctx)
+
+
+def test_tc04_fails_when_the_guard_recovers_fewer_blocks_than_were_committed(
+    tmp_path, monkeypatch
+):
+    def prepare(stack):
+        stack.on_kill = [promoted(2 * BLOCKS - 1)]
+
+    result = tc04_with_stack(tmp_path, monkeypatch, prepare)
+    assert failed_checks(result) == ["tc04: Guard recovered the committed blocks"]
+
+
+def test_tc04_fails_when_the_guard_never_promotes(tmp_path, monkeypatch):
+    def prepare(stack):
+        stack.on_kill = []
+
+    result = tc04_with_stack(tmp_path, monkeypatch, prepare)
+    assert result.status == common.FAIL
+    assert "did not log 'KVCR_EVENT guard_promoted'" in result.error
+
+
+def test_tc04_fails_when_the_service_dies_with_its_worker(tmp_path, monkeypatch):
+    def prepare(stack):
+        kill = stack.kill_worker
+
+        def kill_both(index):
+            stack.services[index].running = False
+            return kill(index)
+
+        stack.kill_worker = kill_both
+
+    result = tc04_with_stack(tmp_path, monkeypatch, prepare)
+    assert failed_checks(result) == [
+        "tc04: service kept running and promoted its Guard after engine death",
+        SINGLE_OWNER,
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        promoted(2 * BLOCKS),  # a second promotion: two owners of one pool
+        f"WARNING:kvcr.service.guard:{RECOVERY_DISABLED}; claimable but cold",
+    ],
+)
+def test_tc04_fails_when_the_replacement_does_not_take_the_pool_back_cleanly(
+    tmp_path, monkeypatch, line
+):
+    def prepare(stack):
+        stack.on_attach = [line]
+
+    result = tc04_with_stack(tmp_path, monkeypatch, prepare)
+    assert failed_checks(result) == [SINGLE_OWNER]
+
+
+def test_tc04_fails_when_recovery_is_disabled_before_the_failure(tmp_path, monkeypatch):
+    def prepare(stack):
+        stack.services[0].lines.append(
+            f"WARNING:kvcr.service.guard:{RECOVERY_DISABLED}"
+        )
+
+    result = tc04_with_stack(tmp_path, monkeypatch, prepare)
+    assert failed_checks(result) == [
+        "tc04: warm recovery still enabled before failure",
+        SINGLE_OWNER,
+    ]
+
+
+class RecordingWorker:
+    name = "worker-0"
+    pid = 4242
+    stopped = False
+
+    def __init__(self):
+        self.signals = []
+        self.process = SimpleNamespace(wait=lambda timeout: -9)
+
+    def signal_group(self, number):
+        self.signals.append(number)
+        return True
+
+
+def test_kill_worker_sends_sigkill_and_retires_the_instance_id(tmp_path):
+    stack = Stack(Settings(model="m", output=tmp_path, mode=GUARD), tmp_path / "s")
+    worker = RecordingWorker()
+    stack.workers[0] = worker
+    stack.worker_ids[0] = "old"
+    report = stack.kill_worker(0)
+    assert worker.signals == [signal.SIGKILL] and worker.stopped
+    assert stack.workers == {} and stack.worker_ids == {}
+    assert stack.retired_ids == {"old"}
+    assert (report["worker"], report["pid"], report["instance_id"]) == (
+        "worker-0",
+        4242,
+        "old",
+    )
+
+
 # -- runner verdict ----------------------------------------------------------
 
 
@@ -721,6 +1047,48 @@ def test_run_reports_blocked_for_every_case_when_the_stack_is_blocked(
     ]
 
 
+def test_cases_phase_hands_the_run_options_to_every_case(tmp_path, monkeypatch):
+    run = runner.Runner(
+        runner.arguments(
+            [
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--cases",
+                "TC-01,TC-04",
+                "--recovery-timeout",
+                "77",
+                "--telemetry-timeout",
+                "9",
+                "--index-wait",
+                "3",
+                "--tc01-evict-filler",
+                "5",
+            ]
+        )
+    )
+    seen = []
+
+    def run_case(name, ctx):
+        seen.append(
+            (
+                name,
+                ctx.recovery_timeout,
+                ctx.telemetry_timeout,
+                ctx.index_wait,
+                ctx.tc01_evict_filler,
+            )
+        )
+        result = common.CaseResult(name, name, "")
+        result.check("ran", True)
+        result.finish()
+        return result
+
+    monkeypatch.setattr(runner, "run_case", run_case)
+    run.cases_phase(SimpleNamespace(log=[]))
+    assert seen == [("TC-01", 77, 9, 3, 5), ("TC-04", 77, 9, 3, 5)]
+    assert [case["status"] for case in run.result["cases"]] == ["PASS", "PASS"]
+
+
 # -- reference phase ---------------------------------------------------------
 
 
@@ -796,6 +1164,7 @@ def test_reference_phase_keeps_stable_tokens_of_a_kvcr_free_engine(
     [
         ("TC-02", {"tc02_full", "tc02_partial", "tc02_absent"}),
         ("TC-03", {"tc03", "tc03_isolated"}),
+        ("TC-04", {"tc04", "tc04_fresh", "tc04_second"}),
     ],
 )
 def test_reference_phase_generates_every_prompt_of_the_selected_case(
