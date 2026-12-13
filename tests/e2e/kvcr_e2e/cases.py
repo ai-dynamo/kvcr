@@ -398,7 +398,17 @@ class Context:
         'partial' since kvcr#155 (which also counts the blocks it could not
         serve in kvcr_unserved_blocks); either is accepted, the block and byte
         equalities above are what prove the transfer.
+
+        A hit of zero blocks has no transfer to account for, and check_hit has
+        already failed the case: the waits below need a hit and would only run
+        into the telemetry timeout, so both windows are recorded as they are.
         """
+        if hit_blocks <= 0:
+            result.measurements[label] = {
+                "source_window": self.settle(source, start).totals,
+                "target_window": self.settle(target, start).totals,
+            }
+            return
         source_window = self.wait_window(
             source,
             start,
@@ -660,7 +670,7 @@ def tc02(ctx: Context) -> CaseResult:
     vLLM's host tier on that worker, so the after-evict step below can only
     record where a received prefix lives.
     """
-    result = CaseResult("TC-02", "Local DRAM full flow", "R2")
+    result = ctx.open_case("TC-02", "Local DRAM full flow", "R2")
     p = ctx.prompts
     if ctx.tc02_seed_prefix:
         prefix_req = ctx.request("tc02-seed-prefix-w0", p.tc02_p1, 0)
@@ -690,6 +700,9 @@ def tc02(ctx: Context) -> CaseResult:
 
     # Complete blocks of the seeded prompt that worker 1 holds after the partial
     # step; None when that is not known (hybrid model, or the eviction step ran).
+    # Worker 1 computes whatever part of the shared prefix was not delivered, so
+    # it holds the whole shared prefix even after a shorter hit: this is the
+    # bound, not the hit the partial step reported.
     held: int | None = None
     # partial hit: worker 1 is cold; only the shared P1 blocks can be delivered.
     partial = ctx.request("tc02-partial-w1", p.tc02_partial, 1)
@@ -853,20 +866,24 @@ def tc02(ctx: Context) -> CaseResult:
         ctx.compare(result, present, "tc02_full")
         blocks = ctx.check_hit(result, present)
         ctx.check_whole_prefix(result, present, blocks, "seeded")
-        # Worker 1 kept the shared-prefix blocks of the partial step, so the
-        # rest of this hit can only come from worker 0's pool.
-        remaining = 1 if held is None else max(1, blocks - held)
-        window = ctx.wait_window(
-            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
-        )
-        delivered = window.blocks(REMOTE_DELIVER)
-        result.check(
-            "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
-            (delivered > 0 if held is None else delivered == blocks - held)
-            and window.successes(REMOTE_DELIVER) >= 1,
-            f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
-            f"blocks already on worker 1={held}",
-        )
+        if blocks:
+            # Worker 1 kept the shared-prefix blocks of the partial step, so the
+            # rest of this hit can only come from worker 0's pool.
+            remaining = 1 if held is None else max(1, blocks - held)
+            window = ctx.wait_window(
+                1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
+            )
+            delivered = window.blocks(REMOTE_DELIVER)
+            result.check(
+                "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
+                (delivered > 0 if held is None else delivered == blocks - held)
+                and window.successes(REMOTE_DELIVER) >= 1,
+                f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
+                f"blocks already on worker 1={held}",
+            )
+        else:
+            # No hit (check_hit has failed the case), so no delivery to wait for.
+            window = ctx.settle(1, present.started_at)
         result.check(
             "tc02-present-w1: no positive KVCR failed/partial metrics",
             not window.peer_failures,
@@ -907,7 +924,7 @@ def tc02(ctx: Context) -> CaseResult:
 
 
 def tc03(ctx: Context) -> CaseResult:
-    result = CaseResult("TC-03", "Request hints and peer transfer, same-node", "R4")
+    result = ctx.open_case("TC-03", "Request hints and peer transfer, same-node", "R4")
     p = ctx.prompts
     seed = ctx.request("tc03-seed-w0", p.tc03, 0)
     result.evidence += [seed.request_file, seed.response_file]

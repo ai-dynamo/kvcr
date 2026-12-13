@@ -578,6 +578,69 @@ def test_tc02_fails_on_the_check_that_names_the_defect(
     assert failed_checks(result) == failed
 
 
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        (
+            {"tc02-partial-w1": Step(0, prompt_ids=PARTIAL_IDS)},
+            [
+                "tc02-partial-w1: cache hit is positive and block-aligned",
+                "tc02-partial-w1: hit covers the whole shared prefix",
+            ],
+        ),
+        (
+            {"tc02-present-w1": Step(0)},
+            [
+                "tc02-present-w1: cache hit is positive and block-aligned",
+                "tc02-present-w1: hit covers the whole seeded prefix",
+            ],
+        ),
+    ],
+)
+def test_tc02_does_not_wait_for_the_delivery_of_a_hit_of_zero_blocks(
+    tmp_path, monkeypatch, change, failed
+):
+    ctx = context(
+        tmp_path,
+        monkeypatch,
+        tc02_script(**change),
+        references={"tc02_partial": reference(PARTIAL_IDS)},
+    )
+    unsatisfied = []
+    wait_window = ctx.wait_window
+
+    def spy(worker, start, predicate, **options):
+        window = wait_window(worker, start, predicate, **options)
+        if not predicate(window):
+            unsatisfied.append((worker, start))
+        return window
+
+    monkeypatch.setattr(ctx, "wait_window", spy)
+    result = cases.tc02(ctx)
+    # The hit check fails the case; no wait is left that only the telemetry
+    # timeout could end, and what the workers logged is still recorded.
+    assert failed_checks(result) == failed
+    assert unsatisfied == []
+    stage = next(iter(change)).removeprefix("tc02-").removesuffix("-w1")
+    assert f"tc02 {stage} deliver" in result.measurements
+
+
+def test_tc02_keeps_the_shared_prefix_as_held_after_a_shorter_partial_hit(
+    tmp_path, monkeypatch
+):
+    # Worker 1 got 2 of the 11 shared blocks delivered and computed the other 9,
+    # so the seeded prompt then needs only the blocks past the shared prefix.
+    script = tc02_script(**{"tc02-partial-w1": partial_step(2)})
+    result, _ = run_tc02(tmp_path, monkeypatch, script)
+    assert failed_checks(result) == [
+        "tc02-partial-w1: hit covers the whole shared prefix"
+    ]
+    present = "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR"
+    detail = next(check.detail for check in result.checks if check.name == present)
+    assert f"remote_deliver blocks={BLOCKS - HELD}" in detail
+    assert f"blocks already on worker 1={HELD}" in detail
+
+
 def test_tc02_fails_when_the_partial_prompt_shares_the_whole_seeded_prompt(
     tmp_path, monkeypatch
 ):
