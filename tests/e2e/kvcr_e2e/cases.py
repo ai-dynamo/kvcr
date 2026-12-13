@@ -224,6 +224,15 @@ class Context:
         self.engine_cached = engine_cached or {}
         self.tc02_seed_prefix = tc02_seed_prefix
         self.tc02_evict_target = tc02_evict_target
+        # Result of the case that is running; see open_case.
+        self.current: CaseResult | None = None
+
+    def open_case(self, case: str, title: str, requirement: str) -> CaseResult:
+        """Create the result of a case and keep it here, so that run_case can
+        still report its checks, evidence and measurements when the case stops
+        on an exception."""
+        self.current = CaseResult(case, title, requirement)
+        return self.current
 
     @property
     def engine_partial_prefix_reuse(self) -> bool | None:
@@ -419,7 +428,17 @@ class Context:
         'partial' since kvcr#155 (which also counts the blocks it could not
         serve in kvcr_unserved_blocks); either is accepted, the block and byte
         equalities above are what prove the transfer.
+
+        A hit of zero blocks has no transfer to account for, and check_hit has
+        already failed the case: the waits below need a hit and would only run
+        into the telemetry timeout, so both windows are recorded as they are.
         """
+        if hit_blocks <= 0:
+            result.measurements[label] = {
+                "source_window": self.settle(source, start).totals,
+                "target_window": self.settle(target, start).totals,
+            }
+            return
         source_window = self.wait_window(
             source,
             start,
@@ -544,7 +563,7 @@ def hit_verdict(
 
 
 def tc01(ctx: Context) -> CaseResult:
-    result = CaseResult("TC-01", "Integration generation correctness", "R1")
+    result = ctx.open_case("TC-01", "Integration generation correctness", "R1")
     prompt = ctx.prompts.tc01
     cold = ctx.request("tc01-cold-w0", prompt, 0)
     result.evidence += [cold.request_file, cold.response_file]
@@ -605,18 +624,33 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         responses = list(pool.map(one, fillers))
-    prompt_tokens = sum(
+    filler_tokens = [
         ((r.body or {}).get("usage") or {}).get("prompt_tokens") or 0 for r in responses
-    )
+    ]
+    prompt_tokens = sum(filler_tokens)
     result.check(
         "tc01 evict: every filler request succeeded on worker 0",
         all(r.ok for r in responses),
         f"{sum(r.ok for r in responses)} of {len(responses)} ok, "
         f"{prompt_tokens} prompt tokens",
     )
-    # The fillers commit their own blocks; wait for that sample so the
-    # read-back window below is not confused with it.
-    ctx.wait_window(0, evict_start, lambda w: w.blocks(LOCAL_FILL) > 0)
+    # The fillers commit their own blocks. Wait until all of them are in the
+    # pool, so that no filler commit is still in flight when the read-back
+    # request starts. A dense model stores every complete block of a prompt;
+    # for other block geometries only a positive count is known.
+    expected = 1
+    if ctx.hit_block_tokens == BLOCK_SIZE:
+        expected = max(
+            1, sum(max(0, tokens - 1) // BLOCK_SIZE for tokens in filler_tokens)
+        )
+    committed = ctx.wait_window(
+        0, evict_start, lambda w: w.blocks(LOCAL_FILL) >= expected
+    ).blocks(LOCAL_FILL)
+    result.check(
+        "tc01 evict: the filler blocks were committed into the KVCR pool",
+        committed >= expected,
+        f"local_fill blocks={committed}, expected at least {expected}",
+    )
     time.sleep(ctx.index_wait)
     again = ctx.request("tc01-dram-w0", prompt, 0)
     result.evidence += [again.request_file, again.response_file]
@@ -654,6 +688,7 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
     result.measurements["dram_eviction"] = {
         "filler_prompts": len(fillers),
         "filler_prompt_tokens": prompt_tokens,
+        "filler_local_fill_blocks": committed,
     }
 
 
@@ -670,7 +705,7 @@ def tc02(ctx: Context) -> CaseResult:
     vLLM's host tier on that worker, so the after-evict step below can only
     record where a received prefix lives.
     """
-    result = CaseResult("TC-02", "Local DRAM full flow", "R2")
+    result = ctx.open_case("TC-02", "Local DRAM full flow", "R2")
     p = ctx.prompts
     if ctx.tc02_seed_prefix:
         prefix_req = ctx.request("tc02-seed-prefix-w0", p.tc02_p1, 0)
@@ -700,6 +735,9 @@ def tc02(ctx: Context) -> CaseResult:
 
     # Complete blocks of the seeded prompt that worker 1 holds after the partial
     # step; None when that is not known (hybrid model, or the eviction step ran).
+    # Worker 1 computes whatever part of the shared prefix was not delivered, so
+    # it holds the whole shared prefix even after a shorter hit: this is the
+    # bound, not the hit the partial step reported.
     held: int | None = None
     # partial hit: worker 1 is cold; only the shared P1 blocks can be delivered.
     partial = ctx.request("tc02-partial-w1", p.tc02_partial, 1)
@@ -863,20 +901,24 @@ def tc02(ctx: Context) -> CaseResult:
         ctx.compare(result, present, "tc02_full")
         blocks = ctx.check_hit(result, present)
         ctx.check_whole_prefix(result, present, blocks, "seeded")
-        # Worker 1 kept the shared-prefix blocks of the partial step, so the
-        # rest of this hit can only come from worker 0's pool.
-        remaining = 1 if held is None else max(1, blocks - held)
-        window = ctx.wait_window(
-            1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
-        )
-        delivered = window.blocks(REMOTE_DELIVER)
-        result.check(
-            "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
-            (delivered > 0 if held is None else delivered == blocks - held)
-            and window.successes(REMOTE_DELIVER) >= 1,
-            f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
-            f"blocks already on worker 1={held}",
-        )
+        if blocks:
+            # Worker 1 kept the shared-prefix blocks of the partial step, so the
+            # rest of this hit can only come from worker 0's pool.
+            remaining = 1 if held is None else max(1, blocks - held)
+            window = ctx.wait_window(
+                1, present.started_at, lambda w: w.blocks(REMOTE_DELIVER) >= remaining
+            )
+            delivered = window.blocks(REMOTE_DELIVER)
+            result.check(
+                "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR",
+                (delivered > 0 if held is None else delivered == blocks - held)
+                and window.successes(REMOTE_DELIVER) >= 1,
+                f"remote_deliver blocks={delivered}, hit blocks={blocks}, "
+                f"blocks already on worker 1={held}",
+            )
+        else:
+            # No hit (check_hit has failed the case), so no delivery to wait for.
+            window = ctx.settle(1, present.started_at)
         result.check(
             "tc02-present-w1: no positive KVCR failed/partial metrics",
             not window.peer_failures,
@@ -917,7 +959,7 @@ def tc02(ctx: Context) -> CaseResult:
 
 
 def tc03(ctx: Context) -> CaseResult:
-    result = CaseResult("TC-03", "Request hints and peer transfer, same-node", "R4")
+    result = ctx.open_case("TC-03", "Request hints and peer transfer, same-node", "R4")
     p = ctx.prompts
     seed = ctx.request("tc03-seed-w0", p.tc03, 0)
     result.evidence += [seed.request_file, seed.response_file]
@@ -1164,18 +1206,20 @@ CASES = {"TC-01": tc01, "TC-02": tc02, "TC-03": tc03, "TC-04": tc04}
 
 def run_case(name: str, ctx: Context) -> CaseResult:
     started = utc_now()
+    ctx.current = None
     try:
-        result = CASES[name](ctx)
+        return CASES[name](ctx)
     except BlockedError as blocked:
+        status, error = "BLOCKED", str(blocked)
+    except Exception as failure:  # noqa: BLE001 - every failure becomes evidence
+        status, error = "FAIL", f"{type(failure).__name__}: {failure}"
+    # Keep what the case recorded before it stopped: those checks, evidence
+    # files and measurements belong to the failure.
+    result = ctx.current
+    if result is None:
         result = CaseResult(name, name, "")
-        result.status = "BLOCKED"
-        result.error = str(blocked)
         result.started_at = started
-        result.finish()
-    except Exception as error:  # noqa: BLE001 - every failure becomes evidence
-        result = CaseResult(name, name, "")
-        result.status = "FAIL"
-        result.error = f"{type(error).__name__}: {error}"
-        result.started_at = started
-        result.finish()
+    result.status = status
+    result.error = error
+    result.finish()
     return result

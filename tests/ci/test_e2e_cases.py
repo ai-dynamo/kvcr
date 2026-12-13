@@ -289,12 +289,15 @@ READ_BACK = (
 )
 
 
+FILLERS_COMMITTED = "tc01 evict: the filler blocks were committed into the KVCR pool"
+
+
 def tc01_script(**changes):
     script = {
         "tc01-cold-w0": Step(0, {0: fill(BLOCKS)}),
         "tc01-reuse-w0": Step(BLOCKS * BLOCK, {0: {blocks(telemetry.LOCAL_FILL): 0}}),
         "tc01-dram-w0": Step(BLOCKS * BLOCK, {0: deliver(BLOCKS)}),
-        "*": Step(0, {0: fill(20)}),  # eviction fillers
+        "*": Step(0, {0: fill(BLOCKS)}),  # eviction fillers
     }
     script.update(changes)
     return script
@@ -397,8 +400,13 @@ def test_tc01_without_fillers_skips_the_read_back(tmp_path, monkeypatch):
         ),
         (
             {"*": Step(status=500)},
-            ["tc01 evict: every filler request succeeded on worker 0"],
+            [
+                "tc01 evict: every filler request succeeded on worker 0",
+                FILLERS_COMMITTED,
+            ],
         ),
+        # One block of every filler is still missing when the wait gives up.
+        ({"*": Step(0, {0: fill(BLOCKS - 1)})}, [FILLERS_COMMITTED]),
     ],
 )
 def test_tc01_fails_on_the_check_that_names_the_defect(
@@ -408,6 +416,77 @@ def test_tc01_fails_on_the_check_that_names_the_defect(
     result = cases.tc01(ctx)
     assert result.status == common.FAIL
     assert failed_checks(result) == failed
+
+
+def test_tc01_waits_for_every_filler_commit_before_the_read_back(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc01_script(), tc01_evict_filler=3)
+    waits = []
+    wait_window = ctx.wait_window
+
+    def spy(worker, start, predicate, **options):
+        window = wait_window(worker, start, predicate, **options)
+        waits.append((window.blocks(telemetry.LOCAL_FILL), predicate(window)))
+        return window
+
+    monkeypatch.setattr(ctx, "wait_window", spy)
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    # The second wait is the eviction step: it is satisfied by the commits of
+    # all three fillers together, not by the first one.
+    assert waits[1] == (3 * BLOCKS, True)
+    assert (
+        result.measurements["dram_eviction"]["filler_local_fill_blocks"] == 3 * BLOCKS
+    )
+
+
+def test_tc01_block_count_of_the_fillers_is_not_assumed_for_other_block_sizes(
+    tmp_path, monkeypatch
+):
+    script = tc01_script(**{"*": Step(0, {0: fill(2)})})
+    script["tc01-reuse-w0"] = Step(576, {0: {blocks(telemetry.LOCAL_FILL): 0}})
+    script["tc01-dram-w0"] = Step(576, {0: deliver(1)})
+    ctx = context(
+        tmp_path, monkeypatch, script, tc01_evict_filler=3, hit_block_tokens=576
+    )
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [(RuntimeError("boom"), common.FAIL), (common.BlockedError("no"), common.BLOCKED)],
+)
+def test_run_case_keeps_what_the_case_recorded_before_it_stopped(
+    tmp_path, monkeypatch, error, status
+):
+    def stops(ctx):
+        result = ctx.open_case("TC-S", "stops half way", "R0")
+        result.check("first step", True, "seen")
+        result.evidence.append("first.response.json")
+        result.measurements["window"] = {"blocks": 3}
+        raise error
+
+    monkeypatch.setitem(cases.CASES, "TC-S", stops)
+    ctx = context(tmp_path, monkeypatch, {})
+    result = cases.run_case("TC-S", ctx)
+    assert (result.status, result.title) == (status, "stops half way")
+    assert str(error) in result.error and result.finished_at is not None
+    assert [(check.name, check.passed) for check in result.checks] == [
+        ("first step", True)
+    ]
+    assert result.evidence == ["first.response.json"]
+    assert result.measurements == {"window": {"blocks": 3}}
+
+
+def test_run_case_does_not_reuse_the_result_of_the_previous_case(tmp_path, monkeypatch):
+    def before_any_result(_ctx):
+        raise RuntimeError("early")
+
+    monkeypatch.setitem(cases.CASES, "TC-E", before_any_result)
+    ctx = context(tmp_path, monkeypatch, tc01_script())
+    assert cases.run_case("TC-01", ctx).status == common.PASS
+    result = cases.run_case("TC-E", ctx)
+    assert (result.case, result.status, result.checks) == ("TC-E", common.FAIL, [])
 
 
 def test_tc01_stops_when_the_request_reaches_the_wrong_worker(tmp_path, monkeypatch):
@@ -571,6 +650,69 @@ def test_tc02_fails_on_the_check_that_names_the_defect(
     result, _ = run_tc02(tmp_path, monkeypatch, tc02_script(**change))
     assert result.status == common.FAIL
     assert failed_checks(result) == failed
+
+
+@pytest.mark.parametrize(
+    "change, failed",
+    [
+        (
+            {"tc02-partial-w1": Step(0, prompt_ids=PARTIAL_IDS)},
+            [
+                "tc02-partial-w1: cache hit is positive and block-aligned",
+                "tc02-partial-w1: hit covers the whole shared prefix",
+            ],
+        ),
+        (
+            {"tc02-present-w1": Step(0)},
+            [
+                "tc02-present-w1: cache hit is positive and block-aligned",
+                "tc02-present-w1: hit covers the whole seeded prefix",
+            ],
+        ),
+    ],
+)
+def test_tc02_does_not_wait_for_the_delivery_of_a_hit_of_zero_blocks(
+    tmp_path, monkeypatch, change, failed
+):
+    ctx = context(
+        tmp_path,
+        monkeypatch,
+        tc02_script(**change),
+        references={"tc02_partial": reference(PARTIAL_IDS)},
+    )
+    unsatisfied = []
+    wait_window = ctx.wait_window
+
+    def spy(worker, start, predicate, **options):
+        window = wait_window(worker, start, predicate, **options)
+        if not predicate(window):
+            unsatisfied.append((worker, start))
+        return window
+
+    monkeypatch.setattr(ctx, "wait_window", spy)
+    result = cases.tc02(ctx)
+    # The hit check fails the case; no wait is left that only the telemetry
+    # timeout could end, and what the workers logged is still recorded.
+    assert failed_checks(result) == failed
+    assert unsatisfied == []
+    stage = next(iter(change)).removeprefix("tc02-").removesuffix("-w1")
+    assert f"tc02 {stage} deliver" in result.measurements
+
+
+def test_tc02_keeps_the_shared_prefix_as_held_after_a_shorter_partial_hit(
+    tmp_path, monkeypatch
+):
+    # Worker 1 got 2 of the 11 shared blocks delivered and computed the other 9,
+    # so the seeded prompt then needs only the blocks past the shared prefix.
+    script = tc02_script(**{"tc02-partial-w1": partial_step(2)})
+    result, _ = run_tc02(tmp_path, monkeypatch, script)
+    assert failed_checks(result) == [
+        "tc02-partial-w1: hit covers the whole shared prefix"
+    ]
+    present = "tc02-present-w1: remaining blocks delivered from worker 0 via KVCR"
+    detail = next(check.detail for check in result.checks if check.name == present)
+    assert f"remote_deliver blocks={BLOCKS - HELD}" in detail
+    assert f"blocks already on worker 1={HELD}" in detail
 
 
 def test_tc02_fails_when_the_partial_prompt_shares_the_whole_seeded_prompt(
