@@ -136,15 +136,18 @@ class KVCR:
             if guard_config is not None and guard_config.ssd_mode is not None:
                 from .guard_mosaic import _DeferredMosaic
 
-                core._deferred_mosaic = _DeferredMosaic(
+                deferred = _DeferredMosaic(
                     core,
                     backend_configs.nixlmosaic_g3,
                     guard_config.ssd_assignment,
                     guard_config.ssd_mode,
-                    lambda: pool_hold.claim_ssd(guard_config.ssd_assignment),
+                    lambda: pool_hold.claim_ssd(
+                        guard_config.ssd_assignment, cancel_event=deferred.stop_event
+                    ),
                     pool_hold.release_ssd,
                 )
-                core._deferred_mosaic.start()
+                core._deferred_mosaic = deferred
+                deferred.start()
         except BaseException as exc:
             close_failed = False
             if core is not None:

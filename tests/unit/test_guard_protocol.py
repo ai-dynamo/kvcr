@@ -611,3 +611,26 @@ def test_ssd_claim_decoder_rejects_an_unsupported_version() -> None:
     )
     with pytest.raises(msgspec.ValidationError, match="version"):
         protocol_module._HOLD_DECODER.decode(wire)
+
+
+def test_deferred_ssd_claim_cancels_pending_request(monkeypatch):
+    from kvcr.guard_ssd import SSDAssignment, SSDDevice
+
+    device = SSDDevice(b"a" * 32, b"b" * 16, 32768, 4096, 4096, 32, 4, 4096, 4096)
+    assignment = SSDAssignment(b"pool_3", b"namespace", b"d" * 32, (device,))
+    nonce = "3" * 32
+    monkeypatch.setattr(protocol_module.uuid, "uuid4", lambda: Mock(hex=nonce))
+    connection = _RecordingConnection(
+        [protocol_module._SSDPending(2, nonce), protocol_module._SSDCancelled(2, nonce)]
+    )
+    os.close(connection.received_fd)
+    connection.received_fd = None
+    hold = KVCRPoolHold(_local_dram(), _WIRE_POOLS, _Attachment(), connection)
+    cancel = protocol_module.threading.Event()
+    cancel.set()
+    with pytest.raises(KVCRServiceError, match="cancelled"):
+        hold.claim_ssd(assignment, cancel_event=cancel)
+    assert connection.sent == [
+        protocol_module._SSDClaim(2, assignment, nonce),
+        protocol_module._SSDCancel(2, nonce),
+    ]

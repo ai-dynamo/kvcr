@@ -1838,7 +1838,12 @@ def test_replacement_death_during_guard_ssd_drain(tmp_path, monkeypatch):
     import json
     from types import ModuleType
 
-    from kvcr.guard_ssd import SSDAssignment, SSDDevice, SSDLeaseError
+    from kvcr.guard_ssd import (
+        SSDAssignment,
+        SSDDevice,
+        SSDLeaseBusyError,
+        SSDLeaseError,
+    )
 
     native = ModuleType("nixl.ssd_pooling")
     native.live_index_region_bytes = lambda units: 4096 * sum(units)
@@ -1853,9 +1858,11 @@ def test_replacement_death_during_guard_ssd_drain(tmp_path, monkeypatch):
     child_code = """
 import os
 import sys
+import time
 from types import ModuleType
 import msgspec
-from kvcr import KVCRClient, KVCRServiceError
+from kvcr import KVCRClient
+from kvcr import guard_protocol
 from kvcr.guard_ssd import SSDAssignment
 
 path, port, digest, encoded, role = sys.argv[1:]
@@ -1869,18 +1876,22 @@ hold = KVCRClient(path).claim(
     0, [("pool0", 1024)], digest, ("127.0.0.1", int(port)), shared_ssd=True,
 )
 assignment = msgspec.msgpack.decode(bytes.fromhex(encoded), type=SSDAssignment)
-if role == "primary":
+if role in ("primary", "granted", "opening"):
     _, fd, _ = hold.claim_ssd(assignment)
-    print(os.fstat(fd).st_ino, flush=True)
+    # opening models a stopped Agent constructor after receiving the grant.
+    print(f"{role}:{os.fstat(fd).st_ino}", flush=True)
+    sys.stdin.readline()
 else:
-    try:
-        hold.claim_ssd(assignment)
-    except KVCRServiceError as error:
-        assert "already leased" in str(error), error
-        print("g2-only", flush=True)
-    else:
-        raise AssertionError("replacement received an SSD grant while Guard owned it")
-sys.stdin.readline()
+    announced = False
+    while True:
+        hold._connection.send(guard_protocol._SSDClaim(2, assignment, "waiting"))
+        reply = hold._connection.receive(guard_protocol._SSD_RESPONSE_DECODER)
+        if not isinstance(reply, guard_protocol._SSDPending):
+            raise AssertionError(f"unexpected SSD response: {reply}")
+        if not announced:
+            print("g2-only", flush=True)
+            announced = True
+        time.sleep(0.01)
 """
     timeline = []
 
@@ -1897,6 +1908,17 @@ sys.stdin.readline()
         manager = registry.ssd_leases
         monkeypatch.setattr(guard, "_prepare_core", Mock())
         monkeypatch.setattr(guard, "_promote", Mock())
+        busy = threading.Event()
+        original_grant = manager.grant
+
+        def observe_guard_busy(*args, **kwargs):
+            try:
+                return original_grant(*args, **kwargs)
+            except SSDLeaseBusyError:
+                busy.set()
+                raise
+
+        monkeypatch.setattr(manager, "grant", observe_guard_busy)
 
         @contextmanager
         def claimant(role):
@@ -1926,7 +1948,7 @@ sys.stdin.readline()
                     assert process.wait(timeout=5) == -signal.SIGKILL
 
         with claimant("primary") as first_inode:
-            inode = int(first_inode)
+            inode = int(first_inode.split(":")[1])
             record("primary authorized", "primary")
         _wait_until(lambda: guard._phase is _Phase.STANDBY, timeout=5)
         record("primary exit confirmed", None)
@@ -1937,7 +1959,8 @@ sys.stdin.readline()
             record("Guard authorized", "Guard")
             with claimant("replacement") as reply:
                 assert reply == "g2-only"
-                record("replacement G2 ready and G3 refused", "Guard")
+                assert busy.wait(5)  # Guard ownership, not merely allocation delay.
+                record("replacement G2 ready and G3 pending", "Guard")
             _wait_until(lambda: guard._phase is _Phase.STANDBY, timeout=5)
             assert manager.held_by(0, guard)
             record("replacement exit confirmed", "Guard")
@@ -1945,6 +1968,13 @@ sys.stdin.readline()
             os.close(guard_fd)
             guard.release_ssd(manager, guard_token)
         record("Guard close and release", None)
+
+        for role in ("granted", "opening"):
+            with claimant(role) as reply:
+                assert reply == f"{role}:{inode}"
+                record(f"replacement {role}", role)
+            _wait_until(lambda: guard._phase is _Phase.STANDBY, timeout=5)
+            record(f"replacement {role} exited", None)
 
         hold = harness.client.claim(
             0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind(), shared_ssd=True
@@ -2048,4 +2078,75 @@ def test_failed_ssd_grant_send_discards_virgin_region(tmp_path, monkeypatch):
         )
         assert not harness.server._registry._guards[0]._ssd_shared
         with suppress(KVCRServiceError, OSError):
+            hold.release()
+
+
+def test_replacement_waits_for_guard_fence_then_claims(tmp_path, monkeypatch):
+    """The same live G2 claimant retries until the Guard releases SSD."""
+    from types import ModuleType
+
+    from kvcr.guard_ssd import (
+        SSDAssignment,
+        SSDDevice,
+        SSDLeaseBusyError,
+    )
+
+    native = ModuleType("nixl.ssd_pooling")
+    native.live_index_region_bytes = lambda units: 4096 * sum(units)
+    nixl = ModuleType("nixl")
+    nixl.ssd_pooling = native
+    monkeypatch.setitem(sys.modules, "nixl", nixl)
+    monkeypatch.setitem(sys.modules, "nixl.ssd_pooling", native)
+    device = SSDDevice(b"a" * 32, b"b" * 16, 65536, 4096, 4096, 32, 7, 4096, 4096)
+    assignment = SSDAssignment(b"pool_0", b"ns", b"x" * 32, (device,))
+    with _running_server(tmp_path, guard_count=1) as harness:
+        manager = harness.server._registry.ssd_leases
+        guard = harness.server._registry._guards[0]
+        hold = harness.client.claim(
+            0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind(), shared_ssd=True
+        )
+        first_token, first_fd, _ = hold.claim_ssd(assignment)
+        inode = os.fstat(first_fd).st_ino
+        os.close(first_fd)
+        hold.release_ssd(first_token)
+        guard_token, guard_fd, _ = manager.grant_guard(0, guard)
+        os.close(guard_fd)
+        pending = threading.Event()
+        grant = manager.grant
+
+        def observe(*args, **kwargs):
+            try:
+                return grant(*args, **kwargs)
+            except SSDLeaseBusyError:
+                pending.set()
+                raise
+
+        monkeypatch.setattr(manager, "grant", observe)
+        outcome = []
+        cancel = threading.Event()
+
+        def claim():
+            try:
+                outcome.append(hold.claim_ssd(assignment, cancel_event=cancel))
+            except Exception as error:
+                outcome.append(error)
+
+        worker = threading.Thread(target=claim)
+        worker.start()
+        try:
+            assert pending.wait(5)
+            assert worker.is_alive() and manager.held_by(0, guard)
+            manager.release(0, guard, guard_token)
+            worker.join(5)
+            assert not worker.is_alive()
+            assert len(outcome) == 1 and isinstance(outcome[0], tuple)
+            token, fd, _ = outcome[0]
+            assert os.fstat(fd).st_ino == inode
+            os.close(fd)
+            hold.release_ssd(token)
+        finally:
+            if manager.held_by(0, guard):
+                cancel.set()
+                manager.release(0, guard, guard_token)
+            worker.join(5)
             hold.release()

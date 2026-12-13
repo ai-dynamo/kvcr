@@ -47,12 +47,13 @@ DIGEST = hashlib.sha256(b"native SSD promotion").hexdigest()
 COMMIT_OFFSET = 16
 
 
-def guarded_primary(disk, socket_path, port, scenario):
+def guarded_primary(disk, socket_path, port, scenario, *, assignment=None):
     path = Path(disk)
     shared = scenario != "disk"
-    assignment = SSDAssignment(
-        b"pool_0", NAMESPACE.encode(), bytes.fromhex(DIGEST), (device(path),)
-    )
+    if assignment is None:
+        assignment = SSDAssignment(
+            b"pool_0", NAMESPACE.encode(), bytes.fromhex(DIGEST), (device(path),)
+        )
     return Primary(
         path,
         create=False,

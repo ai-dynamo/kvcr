@@ -1564,11 +1564,11 @@ class _KVCRCore:
         from .remote_fw_dram import _TargetPullOp, _TargetPullState
 
         work = self._control_dispatcher.poll() if self._control_dispatcher else False
-        from .guard_mosaic import _InstallMosaic
+        from .guard_mosaic import _DetachMosaic, _InstallMosaic
 
         dram_items = []
         for item in submissions:
-            if isinstance(item, _InstallMosaic):
+            if isinstance(item, (_InstallMosaic, _DetachMosaic)):
                 item.install(progress)
                 continue
             if isinstance(item, _PeerMetadataRequest):

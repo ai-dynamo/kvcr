@@ -13,6 +13,10 @@ from .g3_adapters.nixlmosaic.backend import _check_available, _NixlMosaicG3
 
 logger = logging.getLogger(__name__)
 
+# Retain failed drains, including their Agent and descriptor, until process exit.
+_drains = set()
+_drains_lock = threading.Lock()
+
 
 @dataclass
 class _InstallMosaic:
@@ -35,6 +39,75 @@ class _InstallMosaic:
             logger.exception("Guard Mosaic registration with KVCR failed")
         finally:
             self.done.set()
+
+
+@dataclass
+class _DetachMosaic:
+    owner: "_DeferredMosaic"
+    done: threading.Event = field(default_factory=threading.Event)
+
+    def install(self, progress) -> None:
+        core = self.owner.core
+        with self.owner.lock:
+            if core._g3 is self.owner.backend:
+                core._g3 = None
+            core._deferred_mosaic = None
+        self.done.set()
+
+
+def drain_for_handback(core):
+    """Withdraw on the progress thread; retain SSD ownership through close."""
+    owner = core._deferred_mosaic
+    if owner is None:
+        return None
+    with owner.lock:
+        owner.stopping = True
+        owner.stop_event.set()
+    event = _DetachMosaic(owner)
+    with _drains_lock:
+        _drains.add(owner)
+    core._progress.submit(event)
+    if not event.done.wait(10):
+        raise RuntimeError("Guard Mosaic withdrawal timed out; SSD fence retained")
+    g2_closed = threading.Event()
+
+    def drain():
+        try:
+            logger.info(
+                "KVCR_EVENT guard_mosaic_drain_start monotonic_ns=%d",
+                time.monotonic_ns(),
+            )
+            owner.stop(timeout=None)
+            if owner.backend is not None and owner.installed:
+                owner.backend.close_progress()
+            logger.info(
+                "KVCR_EVENT guard_mosaic_closed monotonic_ns=%d", time.monotonic_ns()
+            )
+            # close_main may inspect the old G2 progress registration.
+            g2_closed.wait()
+            if owner.backend is not None and owner.installed:
+                owner.backend.close_main()
+            owner.finish()
+            logger.info(
+                "KVCR_EVENT guard_mosaic_released monotonic_ns=%d", time.monotonic_ns()
+            )
+        except BaseException:
+            logger.exception(
+                "Guard Mosaic drain failed; SSD fence and resources retained"
+            )
+            return
+        with _drains_lock:
+            _drains.discard(owner)
+
+    try:
+        threading.Thread(
+            target=drain, name="kvcr-guard-mosaic-drain", daemon=True
+        ).start()
+    except RuntimeError:
+        logger.exception(
+            "Guard Mosaic drain worker could not start; SSD fence retained"
+        )
+    return g2_closed
 
 
 class _DeferredMosaic:
@@ -60,6 +133,7 @@ class _DeferredMosaic:
         self.on_start_failure = on_start_failure
         self.lock = threading.Lock()
         self.stopping = False
+        self.stop_event = threading.Event()
         self.installed = False
         self.backend = None
         self.token = None
@@ -113,11 +187,12 @@ class _DeferredMosaic:
         except Exception:
             logger.exception("Guard Mosaic startup failed; G2 remains available")
 
-    def stop(self):
+    def stop(self, timeout=10):
         with self.lock:
             self.stopping = True
+            self.stop_event.set()
         if self.thread.ident is not None:
-            self.thread.join(timeout=10)
+            self.thread.join(timeout=timeout)
         if self.thread.is_alive():
             raise RuntimeError(
                 "Guard Mosaic startup has not stopped; SSD fence retained"

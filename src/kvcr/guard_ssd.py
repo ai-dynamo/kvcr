@@ -263,6 +263,8 @@ class SSDLeaseManager:
                 if region.assignment != assignment:
                     raise SSDLeaseError("SSD assignment does not match group")
                 if owner is not None:
+                    if owner_fd is None:
+                        raise SSDLeaseBusyError("SSD assignment is already leased")
                     raise SSDLeaseError("SSD assignment is already leased")
             token = uuid.uuid4().hex
             fd = region.duplicate()

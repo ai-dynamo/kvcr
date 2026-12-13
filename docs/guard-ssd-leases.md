@@ -5,8 +5,10 @@ SSD Pooling lease. The service binds grants to the existing claimant
 generation, which is the current accepted connection and its verified pidfd.
 The SSD fence retains a duplicate pidfd across G2 release, heartbeat takeover,
 and socket EOF. Guard-owned SSD leases end only on explicit release after Agent
-close. Plan 06 connects the lease to production Agent startup and peer
-readiness. Plan 07 connects it to native drain and close during handback.
+close. A promoted Guard withdraws its G3 capability and drains the native
+Agent on a background worker while the replacement takes the G2 pool and
+control listener. The Guard retains the Agent, native staging, index mapping
+and fence until clean close and resource retirement succeed.
 
 | Event | G2 pool and listener | G3 owner and readiness | Cleanup |
 | --- | --- | --- | --- |
@@ -55,7 +57,7 @@ listener as before. SSD messages use version 2 on the held connection.
 | Message | Fields and effect |
 | --- | --- |
 | `ssd_claim` | Assignment and fresh request nonce. The service checks the connection's claimant, opted-in mode and assignment before reservation. |
-| `ssd_pending` | Echoes the nonce while allocation runs. The client retries with the same nonce. A busy owner causes a retryable service error. |
+| `ssd_pending` | Echoes the nonce while allocation runs or the promoted Guard still holds the SSD fence. The client retries with the same nonce. The service rechecks the live claimant each time. |
 | `ssd_cancel`, `ssd_cancelled` | Echo the nonce to retire unpublished preparation. The client cancels after its allocation wait budget. |
 | `ssd_granted` | Echoes the nonce with a fresh grant token, full assignment, digest, region length and exactly one FD. It reserves ownership pending acknowledgement. |
 | `ssd_ack`, `ssd_acked` | Bind the token and nonce to the held claimant. The service rechecks liveness, generation and the current reservation before confirming. The client may open after confirmation. |
@@ -63,6 +65,10 @@ listener as before. SSD messages use version 2 on the held connection.
 
 The client checks the nonce, assignment, digest, region length and seals
 before acknowledging. Framing rejects surplus descriptors and closes them.
+A deferred replacement can wait for the Guard fence for the lifetime of its
+G2 claim. Closing the replacement cancels its pending request over the held
+connection. A stalled or failed native close leaves the fence with the Guard
+and the replacement can continue serving G2.
 The request transaction serializes responses while heartbeat writes can pass
 during preparation. A stale token or nonce cannot change the current grant.
 

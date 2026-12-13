@@ -32,7 +32,7 @@ from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
 from .health import _serve_health
-from ..guard_ssd import SSDLeaseError, SSDLeaseManager
+from ..guard_ssd import SSDLeaseBusyError, SSDLeaseError, SSDLeaseManager
 from .memory import (
     _OPEN_FLAGS,
     _POOL_PREFIX,
@@ -486,6 +486,11 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                         if not consumed and results[0] is not None:
                             results[0].close()
                         preparation = None
+                    except SSDLeaseBusyError:
+                        # Keep the prepared candidate and nonce. Every retry goes
+                        # through grant_ssd, which revalidates the live claimant.
+                        self.channel.send(_SSDPending(2, message.nonce))
+                        continue
                     except (
                         SSDLeaseError,
                         KVCRServiceError,

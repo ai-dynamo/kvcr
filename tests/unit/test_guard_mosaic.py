@@ -173,3 +173,144 @@ def test_thread_start_failure_retains_g2_and_closes_guard_pidfd(monkeypatch):
         os.fstat(fd)
     deferred.stop()
     deferred.finish()
+
+
+def test_handback_detaches_before_blocked_native_close_and_releases_after_g2():
+    gate = threading.Event()
+    entered = threading.Event()
+    released = threading.Event()
+    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+
+    class BlockingBackend(Backend):
+        def close_progress(self):
+            entered.set()
+            assert gate.wait(5)
+            super().close_progress()
+
+    backend = BlockingBackend()
+    core._progress = SimpleNamespace(submit=lambda event: event.install(None))
+    owner = guard_mosaic._DeferredMosaic(
+        core, None, None, "shared", lambda: None, lambda token: released.set()
+    )
+    owner.backend = backend
+    owner.installed = True
+    owner.token = "fence"
+    core._g3 = backend
+    core._deferred_mosaic = owner
+    g2_closed = guard_mosaic.drain_for_handback(core)
+    assert entered.wait(2)
+    assert core._g3 is None and core._deferred_mosaic is None
+    assert not released.is_set()
+    g2_closed.set()
+    assert not released.is_set()
+    gate.set()
+    assert released.wait(2)
+    assert backend.closed
+
+
+def test_handback_failed_native_close_retains_fence_and_backend():
+    attempted = threading.Event()
+    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+    core._progress = SimpleNamespace(submit=lambda event: event.install(None))
+
+    class FailedBackend(Backend):
+        def close_progress(self):
+            attempted.set()
+            raise RuntimeError("close failed")
+
+    owner = guard_mosaic._DeferredMosaic(core, None, None, "shared", None, None)
+    owner.backend = FailedBackend()
+    owner.installed = True
+    owner.token = "fence"
+    core._g3 = owner.backend
+    core._deferred_mosaic = owner
+    done = guard_mosaic.drain_for_handback(core)
+    done.set()
+    assert attempted.wait(2)
+    assert owner.token == "fence"
+    assert owner in guard_mosaic._drains
+    assert core._g3 is None
+
+
+def test_handback_cancels_delayed_start_before_publication(monkeypatch):
+    monkeypatch.setattr(guard_mosaic, "_check_available", lambda: None)
+    monkeypatch.setattr(guard_mosaic, "_NixlMosaicG3", Backend)
+    gate = threading.Event()
+    acquiring = threading.Event()
+    released = threading.Event()
+    core = SimpleNamespace(pool_layouts=[("", 4096)], _g3=None)
+    core._progress = SimpleNamespace(submit=lambda event: event.install(None))
+    fd = os.open(os.devnull, os.O_RDONLY)
+
+    def acquire():
+        acquiring.set()
+        assert gate.wait(5)
+        return "fence", fd, {"fd": fd}
+
+    owner = guard_mosaic._DeferredMosaic(
+        core, None, None, "shared", acquire, lambda token: released.set()
+    )
+    core._deferred_mosaic = owner
+    owner.start()
+    assert acquiring.wait(2)
+    done = guard_mosaic.drain_for_handback(core)
+    done.set()
+    assert not released.is_set()
+    gate.set()
+    assert released.wait(2)
+    assert core._g3 is None and owner.backend is None
+
+
+def test_late_install_from_old_generation_cannot_publish_or_release_new_owner():
+    released_event = threading.Event()
+    released = []
+    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+    core._progress = SimpleNamespace(submit=lambda event: event.install(None))
+
+    def release(token):
+        released.append(token)
+        released_event.set()
+
+    old = guard_mosaic._DeferredMosaic(core, None, None, "shared", None, release)
+    old.backend = Backend()
+    old.token = "old"
+    core._deferred_mosaic = old
+    late = guard_mosaic._InstallMosaic(old)
+    done = guard_mosaic.drain_for_handback(core)
+    done.set()
+    new_backend = Backend()
+    core._g3 = new_backend
+    late.install(None)
+    assert core._g3 is new_backend
+    # The old worker releases only its own token; the lease manager checks it.
+    assert released_event.wait(2)
+    assert released == ["old"]
+    assert core._g3 is new_backend
+
+
+def test_repeated_handbacks_close_each_grant_descriptor():
+    for _ in range(8):
+        released = threading.Event()
+        core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+        core._progress = SimpleNamespace(submit=lambda event: event.install(None))
+        owner = guard_mosaic._DeferredMosaic(
+            core, None, None, "shared", None, lambda token: released.set()
+        )
+        owner.backend = Backend()
+        owner.installed = True
+        owner.token = "fence"
+        owner.fd = os.open(os.devnull, os.O_RDONLY)
+        fd = owner.fd
+        core._g3 = owner.backend
+        core._deferred_mosaic = owner
+        done = guard_mosaic.drain_for_handback(core)
+        done.set()
+        assert released.wait(2)
+        # release precedes descriptor close by a few instructions.
+        for _ in range(200):
+            if owner.fd is None:
+                break
+            threading.Event().wait(0.01)
+        assert owner.fd is None
+        with pytest.raises(OSError):
+            os.fstat(fd)

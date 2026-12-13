@@ -395,7 +395,6 @@ class _Guard:
         self._pool_lease = _PoolLease(guard_index)
         self._ssd_shared = False
         self._ssd_manager = ssd_manager
-        self._ssd_candidate = None
         self._dead_incarnations: set[str] = set()
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
@@ -500,7 +499,9 @@ class _Guard:
             result = manager.grant(self._guard_index, assignment, lease, candidate)
             return result
 
-    def take_ssd(self, manager: SSDLeaseManager) -> tuple[str, int, dict[str, object]]:
+    def take_ssd(
+        self, manager: SSDLeaseManager, candidate=None
+    ) -> tuple[str, int, dict[str, object]]:
         """Acquire the SSD fence for promotion after confirmed claimant death."""
         with self._phase_lock:
             if (
@@ -511,9 +512,9 @@ class _Guard:
                 or self._reserved is not None
             ):
                 raise KVCRServiceError("Guard is not ready for SSD promotion")
-            if self._ssd_candidate is None:
+            if candidate is None:
                 return manager.grant_guard(self._guard_index, self)
-            return manager.grant_guard(self._guard_index, self, self._ssd_candidate)
+            return manager.grant_guard(self._guard_index, self, candidate)
 
     def release_ssd(self, manager: SSDLeaseManager, token: str) -> None:
         """Release the Guard fence after the native Agent has fully closed."""
@@ -970,8 +971,8 @@ class _Guard:
                         if any(flags & select.POLLIN for _, flags in events):
                             break
                         raise RuntimeError("Guard SSD claimant pidfd failed")
-                    with core._deferred_mosaic.lock:
-                        if core._deferred_mosaic.stopping:
+                    with deferred.lock:
+                        if deferred.stopping:
                             raise RuntimeError("Guard Mosaic startup cancelled")
                 return acquire_after_death()
             finally:
@@ -979,15 +980,17 @@ class _Guard:
 
         def acquire_after_death():
             while True:
-                with core._deferred_mosaic.lock:
-                    if core._deferred_mosaic.stopping:
+                with deferred.lock:
+                    if deferred.stopping:
                         raise RuntimeError("Guard Mosaic startup cancelled")
                 candidate = self._ssd_manager.prepare(
                     self._guard_index, self._configured.ssd_assignment
                 )
-                self._ssd_candidate = candidate
                 try:
-                    result = self.take_ssd(self._ssd_manager)
+                    with deferred.lock:
+                        if deferred.stopping:
+                            raise RuntimeError("Guard Mosaic startup cancelled")
+                        result = self.take_ssd(self._ssd_manager, candidate)
                     candidate = (
                         None  # Manager owns a new region after a successful grant.
                     )
@@ -995,11 +998,10 @@ class _Guard:
                 except (KVCRServiceError, SSDLeaseBusyError):
                     time.sleep(0.01)
                 finally:
-                    self._ssd_candidate = None
                     if candidate is not None:
                         candidate.close()
 
-        core._deferred_mosaic = _DeferredMosaic(
+        deferred = _DeferredMosaic(
             core,
             self._configured.mosaic_g3,
             self._configured.ssd_assignment,
@@ -1009,7 +1011,8 @@ class _Guard:
             source_only=True,
             on_start_failure=lambda: os.close(pidfd),
         )
-        core._deferred_mosaic.start()
+        core._deferred_mosaic = deferred
+        deferred.start()
 
     def _escalate(self, error: BaseException) -> None:
         logger.critical("KVCR Guard %d failed", self._guard_index)
@@ -1261,7 +1264,18 @@ class _Guard:
         if core is None or self._recovery.mirror is None:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
+        drain_done = None
+        if (
+            self._configured is not None
+            and self._configured.mosaic_g3 is not None
+            and core._deferred_mosaic is not None
+        ):
+            from .guard_mosaic import drain_for_handback
+
+            drain_done = drain_for_handback(core)
         core.close()
+        if drain_done is not None:
+            drain_done.set()
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")

@@ -355,16 +355,16 @@ class KVCRPoolHold:
                     return
 
     def claim_ssd(
-        self, assignment: SSDAssignment
+        self, assignment: SSDAssignment, *, cancel_event: threading.Event | None = None
     ) -> tuple[str, int, dict[str, object]]:
         """Acquire the independent SSD fence and its shared index descriptor."""
         with self._transaction_lock:
-            return self._claim_ssd(assignment)
+            return self._claim_ssd(assignment, cancel_event=cancel_event)
 
     def _claim_ssd(
-        self, assignment: SSDAssignment
+        self, assignment: SSDAssignment, *, cancel_event: threading.Event | None = None
     ) -> tuple[str, int, dict[str, object]]:
-        deadline = time.monotonic() + 60.0
+        deadline = time.monotonic() + 60.0 if cancel_event is None else None
         nonce = uuid.uuid4().hex
         while True:
             with self._send_lock:
@@ -379,12 +379,18 @@ class KVCRPoolHold:
                 )
             if response.nonce != nonce:
                 raise KVCRGuardProtocolError("SSD pending nonce mismatch")
-            if time.monotonic() >= deadline:
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            if cancelled or (deadline is not None and time.monotonic() >= deadline):
                 with self._send_lock:
                     self._connection.send(_SSDCancel(2, nonce))
                 self._connection.receive(_SSD_RESPONSE_DECODER)
+                if cancelled:
+                    raise KVCRServiceError("SSD claim cancelled")
                 raise KVCRServiceError("SSD region preparation timed out")
-            time.sleep(0.01)
+            if cancel_event is None:
+                time.sleep(0.01)
+            else:
+                cancel_event.wait(0.01)
         try:
             if isinstance(response, _Error):
                 raise KVCRServiceError(response.message)
