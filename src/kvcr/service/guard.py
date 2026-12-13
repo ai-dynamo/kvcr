@@ -30,6 +30,7 @@ from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..g3_adapters.file.backend import _G3Residency
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
+from ..guard_ssd import SSDAssignment, SSDLeaseManager, SSDRegion
 from .memory import (
     KVCRPoolAttachment,
     KVCRPoolSpec,
@@ -390,6 +391,7 @@ class _Guard:
         self._owner = owner
         self._refusing = refusing
         self._pool_lease = _PoolLease(guard_index)
+        self._ssd_shared = False
         self._dead_incarnations: set[str] = set()
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
@@ -464,6 +466,66 @@ class _Guard:
     def release(self, lease: "_Lease") -> None:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
         self._end_lease(lease, "release")
+
+    def grant_ssd(
+        self,
+        manager: SSDLeaseManager,
+        assignment: SSDAssignment,
+        lease: "_Lease",
+        candidate: SSDRegion | None,
+    ) -> tuple[str, int, dict[str, object], bool]:
+        """Reserve SSD authority while the claimant remains the current owner."""
+        with self._phase_lock:
+            if (
+                self._pool_lease.current is not lease
+                or self._closing
+                or self._refusing()
+                or self._reserved is not None
+            ):
+                raise KVCRServiceError("stale SSD claimant")
+            if self._pool_lease.poll_pidfd(lease) is not None:
+                raise KVCRServiceError("SSD claimant has exited")
+            if not lease.shared_ssd:
+                raise KVCRServiceError("SSD claimant did not opt into shared SSD")
+            result = manager.grant(self._guard_index, assignment, lease, candidate)
+            return result
+
+    def take_ssd(self, manager: SSDLeaseManager) -> tuple[str, int, dict[str, object]]:
+        """Acquire the SSD fence for promotion after confirmed claimant death."""
+        with self._phase_lock:
+            if (
+                self._closing
+                or self._refusing()
+                or self._phase != _Phase.STANDBY
+                or self._pool_lease.current is not None
+                or self._reserved is not None
+            ):
+                raise KVCRServiceError("Guard is not ready for SSD promotion")
+            return manager.grant_guard(self._guard_index, self)
+
+    def release_ssd(self, manager: SSDLeaseManager, token: str) -> None:
+        """Release the Guard fence after the native Agent has fully closed."""
+        manager.release(self._guard_index, self, token)
+
+    def acknowledge_ssd(
+        self, manager: SSDLeaseManager, lease: "_Lease", token: str
+    ) -> None:
+        with self._phase_lock:
+            if (
+                self._pool_lease.current is not lease
+                or self._closing
+                or self._refusing()
+                or self._reserved is not None
+                or self._pool_lease.poll_pidfd(lease) is not None
+                or not manager.matches(self._guard_index, lease, token)
+            ):
+                raise KVCRServiceError("stale SSD acknowledgement")
+            manager.confirm(self._guard_index, lease, token)
+            self._ssd_shared = True
+
+    def cancel_ssd(self, manager: SSDLeaseManager, lease: "_Lease", token: str) -> None:
+        with self._phase_lock:
+            manager.cancel(self._guard_index, lease, token)
 
     def heartbeat(self, lease: "_Lease") -> None:
         """Record a beat from the current primary, arming the timeout."""
@@ -770,6 +832,8 @@ class _Guard:
         All fallible work runs before the lease exists, and commit and refusal
         share one lock: a lease is never half-granted.
         """
+        if self._ssd_shared and not liveness.shared_ssd:
+            raise KVCRServiceError("shared SSD group requires opt-in")
         listener, bound_here = self._pool_lease.bind(bind)
         granted_fd = -1
         try:
