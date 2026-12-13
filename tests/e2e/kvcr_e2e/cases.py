@@ -1015,9 +1015,14 @@ def tc03(ctx: Context) -> CaseResult:
 
 
 def tc04(ctx: Context) -> CaseResult:
-    result = CaseResult("TC-04", "Guard protection, takeover, re-attach", "R3")
+    result = ctx.open_case("TC-04", "Guard protection, takeover, re-attach", "R3")
     if ctx.stack.settings.mode != GUARD:
         raise BlockedError("TC-04 runs only in Guard mode")
+    if not ctx.stack.settings.state_agent:
+        raise BlockedError(
+            "TC-04 needs dynamo.kv_state_agent (--no-state-agent was given): "
+            "without it worker 1 gets no hint for the blocks the Guard holds"
+        )
     p = ctx.prompts
     service = ctx.stack.services[0]
     seed = ctx.request("tc04-protect-w0", p.tc04, 0)
@@ -1094,11 +1099,13 @@ def tc04(ctx: Context) -> CaseResult:
         ctx.compare(result, served, key)
         blocks = ctx.check_hit(result, served)
         ctx.check_whole_prefix(result, served, blocks, "preserved")
-        window = ctx.wait_window(
-            1,
-            served.started_at,
-            lambda w, b=blocks: w.blocks(REMOTE_DELIVER) >= b and b > 0,
-        )
+        if blocks:
+            window = ctx.wait_window(
+                1, served.started_at, lambda w, b=blocks: w.blocks(REMOTE_DELIVER) >= b
+            )
+        else:
+            # No hit (check_hit has failed the case), so no delivery to wait for.
+            window = ctx.settle(1, served.started_at)
         result.check(
             f"{stage}: Guard-served blocks delivered to worker 1 (remote_deliver)",
             ctx.delivery_covers(window.blocks(REMOTE_DELIVER), blocks)

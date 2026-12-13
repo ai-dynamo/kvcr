@@ -465,7 +465,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default="0,1",
         help="two CUDA device indices, e.g. 0,1",
     )
-    parser.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-04")
+    parser.add_argument(
+        "--cases",
+        default="TC-01,TC-02,TC-03,TC-04",
+        help="comma-separated cases. TC-04 needs --mode guard and the state agent; "
+        "elsewhere it is reported BLOCKED, which fails the run unless "
+        "--allow-blocked is given",
+    )
     parser.add_argument("--http-port", type=int, default=8000)
     parser.add_argument("--reference-http-port", type=int, default=8001)
     parser.add_argument(

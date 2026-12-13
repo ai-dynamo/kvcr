@@ -166,7 +166,7 @@ class FakeStack:
         self.root = root
         self.workers = {i: FakeWorker(root / f"worker-{i}.log") for i in range(workers)}
         self.worker_ids = {i: f"instance-{i}" for i in range(workers)}
-        self.settings = SimpleNamespace(mode=GUARD)
+        self.settings = SimpleNamespace(mode=GUARD, state_agent=True)
         self.services = {0: FakeService()}
         # What the service of worker 0 logs when its worker dies and when a
         # replacement attaches.
@@ -906,6 +906,37 @@ def test_tc04_is_blocked_outside_guard_mode(tmp_path, monkeypatch):
     ctx.stack.settings.mode = NON_GUARD
     result = cases.run_case("TC-04", ctx)
     assert result.status == common.BLOCKED and ctx.client.stages == []
+
+
+def test_tc04_is_blocked_without_the_state_agent(tmp_path, monkeypatch):
+    # No state agent, no hint for the blocks the Guard holds: the takeover
+    # cannot be shown, which is a missing precondition and not a KVCR defect.
+    ctx = context(tmp_path, monkeypatch, tc04_script())
+    ctx.stack.settings.state_agent = False
+    result = cases.run_case("TC-04", ctx)
+    assert result.status == common.BLOCKED and ctx.client.stages == []
+    assert "kv_state_agent" in result.error
+    assert result.title == "Guard protection, takeover, re-attach"
+
+
+def test_tc04_does_not_wait_for_the_delivery_of_a_hit_of_zero_blocks(
+    tmp_path, monkeypatch
+):
+    ctx = context(tmp_path, monkeypatch, tc04_script(**{SERVED: Step(0)}))
+    unsatisfied = []
+    wait_window = ctx.wait_window
+
+    def spy(worker, start, predicate, **options):
+        window = wait_window(worker, start, predicate, **options)
+        if not predicate(window):
+            unsatisfied.append((worker, start))
+        return window
+
+    monkeypatch.setattr(ctx, "wait_window", spy)
+    result = cases.tc04(ctx)
+    assert f"{SERVED}: cache hit is positive and block-aligned" in failed_checks(result)
+    assert unsatisfied == []
+    assert "guard_served_window_1" in result.measurements
 
 
 @pytest.mark.parametrize(
