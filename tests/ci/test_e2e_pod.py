@@ -80,3 +80,60 @@ def test_work_directory_must_be_on_the_mounted_volume():
     arguments = [*TEAM[: TEAM.index("--work-dir")], "--work-dir", "/data/kvcr"]
     done = render(*arguments)
     assert done.returncode == 2 and "under /cache" in done.stderr
+
+
+def start_command(tmp_path, layout, role, overlay):
+    """The start command of one GPU container, with the work directory moved
+    under tmp_path so that it can run here."""
+    done = render(*TEAM, "--name", "run-1", *layout, "--overlay", overlay)
+    assert done.returncode == 0, done.stderr
+    pods = [item for item in json.loads(done.stdout)["items"] if item["kind"] == "Pod"]
+    pod = next(item for item in pods if item["metadata"]["labels"]["role"] == role)
+    shell, flag, script, *_ = pod["spec"]["containers"][0]["command"]
+    assert [shell, flag] == ["sh", "-c"]
+    return script.replace("/cache/team/kvcr", str(tmp_path))
+
+
+def node_agent_stub(tmp_path):
+    package = tmp_path / "tests" / "tests" / "e2e" / "kvcr_e2e"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "node_agent.py").write_text("print('started')\n")
+
+
+OVERLAY = "/cache/team/kvcr/patch/module.py:/cache/team/kvcr/image/module.py"
+CONTAINERS = pytest.mark.parametrize(
+    "layout, role", [([], "single"), (["--two-node"], "a"), (["--two-node"], "b")]
+)
+
+
+@CONTAINERS
+def test_a_failed_overlay_copy_stops_the_container_before_the_harness(
+    tmp_path, layout, role
+):
+    # patch/module.py does not exist: the copy fails and nothing may start.
+    node_agent_stub(tmp_path)
+    script = start_command(tmp_path, layout, role, OVERLAY)
+    done = subprocess.run(
+        ["sh", "-c", script, "--", "echo", "started"], capture_output=True, text=True
+    )
+    assert done.returncode != 0 and "started" not in done.stdout
+    assert not (tmp_path / "evidence").exists()
+
+
+@CONTAINERS
+def test_the_container_starts_the_harness_after_the_overlay_copy(
+    tmp_path, layout, role
+):
+    node_agent_stub(tmp_path)
+    (tmp_path / "patch").mkdir()
+    (tmp_path / "patch" / "module.py").write_text("patched")
+    (tmp_path / "image").mkdir()
+    script = start_command(tmp_path, layout, role, OVERLAY)
+    done = subprocess.run(
+        ["sh", "-c", script, "--", "echo", "started"], capture_output=True, text=True
+    )
+    # A refused ulimit does not stop the container.
+    assert done.returncode == 0 and "started" in done.stdout, done.stderr
+    assert (tmp_path / "image" / "module.py").read_text() == "patched"
+    assert (tmp_path / "evidence" / "run-1").is_dir() == (role != "b")

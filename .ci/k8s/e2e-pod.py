@@ -104,7 +104,7 @@ for item in args.overlay:
     src, sep, dst = item.partition(":")
     if not sep or not src.startswith("/") or not dst.startswith("/"):
         p.error(f"--overlay expects /pvc/path:/image/path, got {item!r}")
-    overlay_cmd += f"cp {src} {dst} && "
+    overlay_cmd += f"cp {src} {dst}; "
 extra_env = []
 for item in args.extra_env:
     key, sep, value = item.partition("=")
@@ -330,13 +330,17 @@ def headless(name: str, role: str, port: int, port_name: str) -> dict:
     }
 
 
+# The start commands run under `set -e`: a failed overlay copy or mkdir stops the
+# container, so the harness never starts without its patch or evidence
+# directory. Raising the limits may be refused and is allowed to fail.
+limits_cmd = (
+    "ulimit -l unlimited 2>/dev/null || true; ulimit -s 65536 2>/dev/null || true; "
+)
 main_cmd = [
     "sh",
     "-c",
-    overlay_cmd
-    + f"mkdir -p {evidence} && ulimit -l unlimited 2>/dev/null; "
-    + "ulimit -s 65536 2>/dev/null; "
-    'cd /tmp && exec "$@"',
+    "set -e; " + overlay_cmd + f"mkdir -p {evidence}; " + limits_cmd + "cd /tmp; "
+    'exec "$@"',
     "--",
     *harness,
 ]
@@ -359,9 +363,7 @@ else:
     agent_cmd = [
         "sh",
         "-c",
-        overlay_cmd
-        + "ulimit -l unlimited 2>/dev/null; ulimit -s 65536 2>/dev/null; "
-        + f"cd {tests} && "
+        "set -e; " + overlay_cmd + limits_cmd + f"cd {tests}; "
         f"exec python3 -m kvcr_e2e.node_agent --port {args.agent_port}",
     ]
     items.append(headless(f"{run_id}-b", "b", args.agent_port, "agent"))
