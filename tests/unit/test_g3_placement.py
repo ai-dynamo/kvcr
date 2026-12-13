@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
+from _kvcr_test_utils import _PrefixAdapter
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.api import _recovery
@@ -18,8 +19,8 @@ from kvcr.config import (
     KVCRGuardConfig,
     NixlMosaicG3Options,
 )
-from kvcr.control_channels import ZmqPeerControlChannel
 from kvcr.g3_adapters import placement
+from kvcr.runtime.control_channels import ZmqPeerControlChannel
 
 SIZE = 8192
 PORT = 19000
@@ -266,7 +267,13 @@ def test_resolves_before_guard_claim(topology, monkeypatch):
     with pytest.raises(StopAfterClaim):
         KVCR(
             KVCRConfig("test", POOL_LAYOUTS),
-            KVCRBindings(Mock(), Mock(), Mock(), framework_control=control()),
+            KVCRBindings(
+                Mock(),
+                Mock(),
+                Mock(),
+                framework_control=control(),
+                key_adapter=_PrefixAdapter(),
+            ),
             file_config(raw),
             KVCRGuardConfig("unused", 0, "test"),
         )

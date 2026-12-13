@@ -15,8 +15,15 @@ from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
+from kvcr.runtime.progress import (
+    _KVCRProgress,
+    _MemDescriptor,
+    _OpId,
+    _ProgressOp,
+    _TransferRef,
+)
+
 from ...config import NixlMosaicG3Options
-from ...progress import _KVCRProgress, _MemDescriptor, _OpId, _ProgressOp, _TransferRef
 from ...types import (
     BlockKey,
     BlockMeta,
@@ -35,7 +42,8 @@ from .peers import _Peer, _PeerDirectory
 from .staging import _StagingPool
 
 if TYPE_CHECKING:
-    from ...core import _BlockRecord, _KVCRCore
+    from kvcr.runtime.core import _BlockRecord, _KVCRCore
+
     from ..backend import _OwnershipHint
 
 logger = logging.getLogger(__name__)
@@ -865,7 +873,7 @@ class _NixlMosaicG3:
             if op.transfer_kind == "store":
                 self._kvcr._release_local_dram_sources(op.op_id)
                 for key in op.keys:
-                    self._kvcr._local_dram.abandon_capacity_eviction(key)
+                    self._kvcr._local_dram._pools.abandon_capacity_eviction(key)
             self._kvcr._remove_block_dependencies(op)
         self._active.clear()
         self._completed_stores.clear()
@@ -957,20 +965,20 @@ class _NixlMosaicG3:
             return (PlacementAction.KEEP, None), False
         if _encode_key(key) is None:
             self._recover_store(key, "key is ineligible for NIXL Mosaic G3")
-            self._kvcr._local_dram.retire_sources((key,))
+            self._kvcr._local_dram._pools.retire_sources((key,))
             self._kvcr._release_local_dram_sources(op_id)
             return (PlacementAction.KEEP, None), False
         try:
-            ref = self._kvcr._local_dram.source_refs(sources[key], [0])[0]
+            ref = self._kvcr._local_dram._pools.source_refs(sources[key], [0])[0]
             self._start_transfer("store", key, {key: ref}, deadline)
         except Exception:
             logger.warning("NIXL Mosaic G3 store could not start", exc_info=True)
             try:
                 self._recover_store(key, "NIXL Mosaic store could not start")
-                self._kvcr._local_dram.retire_sources((key,))
+                self._kvcr._local_dram._pools.retire_sources((key,))
             finally:
                 self._kvcr._release_local_dram_sources(op_id)
-                self._kvcr._local_dram.abandon_capacity_eviction(key)
+                self._kvcr._local_dram._pools.abandon_capacity_eviction(key)
             return (PlacementAction.KEEP, None), False
         return (PlacementAction.KEEP, None), True
 
@@ -1084,6 +1092,11 @@ class _NixlMosaicG3:
     ) -> frozenset[BlockKey]:
         if self._source_only:
             return frozenset()
+        blocks = {
+            key: refs[0] if isinstance(refs, (list, tuple)) else refs
+            for key, refs in blocks.items()
+            if not isinstance(refs, (list, tuple)) or len(refs) == 1
+        }
         remote_endpoint = self._hint_endpoint(hint)
         local: dict[BlockKey, _TransferRef] = {}
         remote: dict[BlockKey, _TransferRef] = {}
@@ -1269,7 +1282,7 @@ class _NixlMosaicG3:
                 if not stream_incomplete:
                     self._unobserved_stores.update(successful)
                 for key in op.keys:
-                    self._kvcr._local_dram.abandon_capacity_eviction(key)
+                    self._kvcr._local_dram._pools.abandon_capacity_eviction(key)
                 self._kvcr._release_local_dram_sources(op.op_id)
                 return
             if any(
@@ -1277,13 +1290,13 @@ class _NixlMosaicG3:
                 for key in successful
             ):
                 for key in op.keys:
-                    self._kvcr._local_dram.abandon_capacity_eviction(key)
+                    self._kvcr._local_dram._pools.abandon_capacity_eviction(key)
                 self._kvcr._release_local_dram_sources(op.op_id)
                 return
             try:
                 for key in op.keys - set(successful):
                     self._recover_store(key, "NIXL Mosaic store failed")
-                self._kvcr._local_dram.retire_sources(op.keys)
+                self._kvcr._local_dram._pools.retire_sources(op.keys)
             finally:
                 self._kvcr._release_local_dram_sources(op.op_id)
             return
@@ -1311,7 +1324,7 @@ class _NixlMosaicG3:
                 self._kvcr._complete(op.completion_handle, op.results)
 
     def _admit_g3(self, key: BlockKey, record: "_BlockRecord") -> None:
-        from ...local_dram import _LocalDramState
+        from ...backends.local_dram_pools import _LocalDramState
 
         meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
         if record.local_dram is not None and record.local_dram.state in (
@@ -1346,7 +1359,7 @@ class _NixlMosaicG3:
         advertised = record.g3.sequence > 0
         record.g3 = None
         self.notify_residency(key, record)
-        from ...local_dram import _LocalDramState
+        from ...backends.local_dram_pools import _LocalDramState
 
         meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
         if record.local_dram is not None and record.local_dram.state in (

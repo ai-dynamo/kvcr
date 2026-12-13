@@ -498,10 +498,13 @@ def test_large_concurrent_disk_serving(tmp_path):
 
         agent.get_results = observed
         samples = []
+        sentinel = bytes([0xA5]) * size
         for batch in range(27):
             selected = keys[(batch % 2) * 4 : (batch % 2 + 1) * 4]
             owners.clear()
             handles = {}
+            for slot in range(4):
+                reader.write(slot, sentinel)
             batch_start = time.monotonic_ns()
             for slot, key in enumerate(selected):
                 request = f"large-{batch}-{slot}"

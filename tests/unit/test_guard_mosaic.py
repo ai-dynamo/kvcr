@@ -106,7 +106,7 @@ def test_failed_unpublished_agent_close_keeps_fence(monkeypatch):
 def test_pidfd_dup_failure_does_not_block_g2_promotion(monkeypatch):
     from unittest.mock import Mock
 
-    from kvcr.guard import _Guard, _Phase
+    from kvcr.service.guard import _Guard, _Phase
 
     guard = _Guard.__new__(_Guard)
     guard._configured = SimpleNamespace(mosaic_g3=object())
@@ -127,8 +127,8 @@ def test_pidfd_dup_failure_does_not_block_g2_promotion(monkeypatch):
 def test_non_pollin_pidfd_event_never_grants_ssd(monkeypatch):
     from unittest.mock import Mock
 
-    from kvcr import guard as guard_module
-    from kvcr.guard import _Guard
+    from kvcr.service import guard as guard_module
+    from kvcr.service.guard import _Guard
 
     class Poller:
         def register(self, fd, flags):
@@ -154,7 +154,7 @@ def test_non_pollin_pidfd_event_never_grants_ssd(monkeypatch):
 def test_thread_start_failure_retains_g2_and_closes_guard_pidfd(monkeypatch):
     from unittest.mock import Mock
 
-    from kvcr.guard import _Guard
+    from kvcr.service.guard import _Guard
 
     guard = _Guard.__new__(_Guard)
     guard._ssd_manager = object()

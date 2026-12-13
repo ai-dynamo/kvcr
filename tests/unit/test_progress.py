@@ -1098,6 +1098,8 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
 def test_cleanup_retry_drains_operations_before_closing_transport():
     initialized = []
     closed = []
@@ -1175,7 +1177,7 @@ def test_cleanup_retry_preserves_original_work_failure(same_error):
 def test_close_never_starts_cleanup_successor_while_previous_worker_is_alive(
     monkeypatch,
 ):
-    import kvcr.progress as module
+    import kvcr.runtime.progress as module
 
     entered, resume = threading.Event(), threading.Event()
     closed = []

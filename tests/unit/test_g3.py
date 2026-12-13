@@ -35,7 +35,6 @@ from kvcr import (
     TRANSFER_BLOCKS_METRIC,
     TRANSFER_BYTES_METRIC,
 )
-from kvcr.backends.local_disk import _G3, _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramState
 from kvcr.config import (
     G3Options,
@@ -43,6 +42,7 @@ from kvcr.config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
+from kvcr.g3_adapters.file.backend import _G3, _G3Residency
 from kvcr.policy import FIFOPolicy, G3FIFOPolicy, G3LRUPolicy
 from kvcr.runtime.core import _BlockRecord
 from kvcr.service.recovery_journal import install_recovery_records
@@ -1578,7 +1578,7 @@ def test_g3_preserves_local_and_hinted_peer_source_order(
 
 
 def test_file_g3_reads_share_public_handle_without_sharing_internal_ids(tmp_path):
-    from kvcr.progress import _TransferRef
+    from kvcr.runtime.progress import _TransferRef
 
     page = os.sysconf("SC_PAGE_SIZE")
     primary = ctypes.create_string_buffer(page * 5)

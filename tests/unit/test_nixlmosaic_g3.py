@@ -10,12 +10,14 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from _kvcr_test_utils import _PrefixAdapter
 
 from kvcr.config import NixlMosaicG3Options
 from kvcr.g3_adapters.nixlmosaic import backend as mosaic
-from kvcr.progress import _KVCRProgress
+from kvcr.runtime.progress import _KVCRProgress
 from kvcr.types import BlockKey, RegionDescriptor
 
 _DISK_IDENTITIES = itertools.count()
@@ -158,9 +160,11 @@ def backend(monkeypatch, config=None, regions=None):
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=regions or ({}, {}),
     )
-    from kvcr.core import _KVCRCore
+    from kvcr.runtime.core import _KVCRCore
 
     core._block_record_map = {}
+    core._retained_g3_keys = set()
+    core._update_block_hash_index = Mock()
     core._block_record = lambda key: _KVCRCore._block_record(core, key)
     core._block_meta = lambda key, record, size: _KVCRCore._block_meta(
         core, key, record, size
@@ -541,7 +545,10 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
         KVCR(
             KVCRConfig("target", [("", 4096)], nixl_listen_port=1),
             KVCRBindings(
-                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
+                pinning.request_pin,
+                pinning.poll_pin_results,
+                pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
@@ -573,7 +580,10 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
         runner = KVCR(
             KVCRConfig("target", [("", 4096)], nixl_listen_port=1),
             KVCRBindings(
-                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
+                pinning.request_pin,
+                pinning.poll_pin_results,
+                pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
@@ -623,7 +633,10 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
         KVCR(
             KVCRConfig("target", [("", 4096)], nixl_listen_port=1),
             KVCRBindings(
-                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
+                pinning.request_pin,
+                pinning.poll_pin_results,
+                pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),

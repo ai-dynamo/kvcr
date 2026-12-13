@@ -123,7 +123,7 @@ def test_submit_routes_to_handler_and_rejects_unregistered_types(monkeypatch):
 def test_handlers_close_only_once_the_loop_is_quiescent(monkeypatch):
     kvcr, handler, _ = _stub_kvcr(monkeypatch)
     with monkeypatch.context() as patch:
-        patch.setattr(kvcr._core, "is_quiescent", lambda: False)
+        patch.setattr(kvcr._core._progress, "is_quiescent", lambda: False)
         with pytest.raises(RuntimeError, match="not quiescent"):
             kvcr.close()
     # Native operations may still reference backend state, so handlers (which

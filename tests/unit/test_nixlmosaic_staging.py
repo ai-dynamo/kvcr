@@ -9,7 +9,7 @@ from test_nixlmosaic_local import publish
 
 from kvcr.g3_adapters.nixlmosaic.backend import _StagedDeliveryOp
 from kvcr.g3_adapters.nixlmosaic.staging import _StagingPool
-from kvcr.progress import _MemDescriptor, _TransferRef
+from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import BlockKey, OpEntryStatus, TransferError
 
 
@@ -248,7 +248,7 @@ def test_mixed_cpu_gpu_destinations_join_without_staging_cpu(staged):
     destinations = [obj["buffer"][0] for batch in agent.submitted for obj in batch]
     assert 1048576 in destinations
     assert 1052672 not in destinations and 1056768 not in destinations
-    core._local_dram.retire_sources.assert_not_called()
+    core._local_dram._pools.retire_sources.assert_not_called()
     core._complete_local_dram_fill.assert_not_called()
 
 
@@ -285,7 +285,7 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
     from _kvcr_test_utils import FakeNixlAgent
 
     from kvcr.g3_adapters.nixlmosaic import backend as mosaic
-    from kvcr.progress import _KVCRProgress
+    from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
@@ -319,7 +319,7 @@ def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
     from _kvcr_test_utils import FakeNixlAgent
 
     from kvcr.g3_adapters.nixlmosaic import backend as mosaic
-    from kvcr.progress import _KVCRProgress
+    from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
@@ -358,7 +358,7 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
     from test_nixlmosaic_g3 import AgentDouble
 
     from kvcr.g3_adapters.nixlmosaic import backend as mosaic
-    from kvcr.progress import _KVCRProgress
+    from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()

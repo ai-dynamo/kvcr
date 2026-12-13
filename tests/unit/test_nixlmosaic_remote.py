@@ -12,18 +12,18 @@ from test_nixlmosaic_local import finish, publish
 from test_nixlmosaic_local import local_backend as local_backend
 from test_nixlmosaic_peers import directory
 
-from kvcr.config import NixlMosaicG3Options, RemoteFWDramOptions
-from kvcr.core import _KVCRCore, _RemoteReadContext, _StoppedRemoteRead
-from kvcr.g3_adapters.backend import _OwnershipHint
-from kvcr.g3_adapters.nixlmosaic.backend import _NativeTransferOp
-from kvcr.g3_adapters.nixlmosaic.peers import _Peer
-from kvcr.progress import _MemDescriptor, _TransferRef
-from kvcr.remote_fw_dram import (
+from kvcr.backends.remote_fw_dram import (
     _RemoteFWDram,
     _RequestHint,
     _TargetPullOp,
     _TargetPullState,
 )
+from kvcr.config import NixlMosaicG3Options, RemoteFWDramOptions
+from kvcr.g3_adapters.backend import _OwnershipHint
+from kvcr.g3_adapters.nixlmosaic.backend import _NativeTransferOp
+from kvcr.g3_adapters.nixlmosaic.peers import _Peer
+from kvcr.runtime.core import _KVCRCore, _RemoteReadContext, _StoppedRemoteRead
+from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import BlockKey
 
 
@@ -37,13 +37,18 @@ def remote(local_backend):
     core._query_remote = lambda key, request_id: _KVCRCore._query_remote(
         core, key, request_id
     )
-    core._hint_key_adapter = SimpleNamespace(decode=lambda key: 1)
+    core._hint_key_adapter = SimpleNamespace(encode_to_router=lambda key: 1)
     core._hint_opportunistic = False
     core.config.enable_telemetry = False
     core.framework_control = SimpleNamespace(endpoint="local")
     core._remote_delivery_keys = {}
     core._record_duration = Mock()
-    core._poll_pin_results_callback = lambda: []
+    core._request_pin_callback = None
+    core._poll_pin_results_callback = None
+    core._release_pin_callback = None
+    core._cancel_pin_request_callback = None
+    core._nvtx_operations = {}
+    core._key_adapter = core._hint_key_adapter
     core._discard_local_dram_fill = Mock()
     core._key_history_enabled = False
     core._joined_completions = {}
@@ -53,9 +58,7 @@ def remote(local_backend):
         core, *args, **kwargs
     )
     core._descriptor_bytes = lambda refs: sum(4096 for _ in refs)
-    backend = _RemoteFWDram(
-        core, RemoteFWDramOptions(), SimpleNamespace(decode=lambda key: 1)
-    )
+    backend = _RemoteFWDram(core, RemoteFWDramOptions())
     core._remote_fw_dram = backend
     backend._request_hints["req"] = _RequestHint("source", frozenset((1,)), None)
     clock = [0.0]
@@ -639,7 +642,13 @@ def test_g3_advisory_survives_original_dram_hint_failure(remote):
 def test_independent_g3_hint_preserves_original_single_source_recovery(remote):
     from _kvcr_test_utils import _router_hint
 
+    from kvcr.hints.dispatcher import HintDispatcher
+
     _, _, core, backend, _, _ = remote
+    core._independent_hint_handler = Mock()
+    core._hints_dispatcher = HintDispatcher(core)
+    core._progress.raise_if_failed = Mock()
+    core._record_g3_hint = lambda *args: _KVCRCore._record_g3_hint(core, *args)
     for source, expected_failed in (
         ("source", False),
         ("other", True),

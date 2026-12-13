@@ -1645,6 +1645,8 @@ def test_a_pool_that_cannot_be_opened_is_reported_and_the_grant_aborted(
     server.registry.abort_grant.assert_called_once_with(0, lease)
     with pytest.raises(OSError):
         os.fstat(listener_fd)
+
+
 def test_independent_ssd_grant_round_trip(tmp_path, monkeypatch):
     from types import ModuleType
 
@@ -1812,9 +1814,11 @@ def test_cancelled_ssd_preparation_cannot_complete_new_attempt(tmp_path, monkeyp
             finish_new.set()
             while True:
                 hold._connection.send(guard_protocol._SSDClaim(2, media, "new"))
-                reply, fd = hold._connection.receive_with_fd(
-                    guard_protocol._SSD_RESPONSE_DECODER
+                reply, fds = hold._connection.receive_with_fd(
+                    guard_protocol._SSD_RESPONSE_DECODER,
+                    guard_protocol._ssd_response_fd_counts,
                 )
+                fd = fds[0] if fds else None
                 if not isinstance(reply, guard_protocol._SSDPending):
                     break
                 time.sleep(0.01)
@@ -1862,7 +1866,7 @@ import time
 from types import ModuleType
 import msgspec
 from kvcr import KVCRClient
-from kvcr import guard_protocol
+from kvcr.service import protocol as guard_protocol
 from kvcr.guard_ssd import SSDAssignment
 
 path, port, digest, encoded, role = sys.argv[1:]
@@ -2021,9 +2025,11 @@ def test_unacknowledged_first_ssd_grant_is_retired(tmp_path, monkeypatch):
         try:
             while True:
                 hold._connection.send(guard_protocol._SSDClaim(2, media, "initial"))
-                reply, fd = hold._connection.receive_with_fd(
-                    guard_protocol._SSD_RESPONSE_DECODER
+                reply, fds = hold._connection.receive_with_fd(
+                    guard_protocol._SSD_RESPONSE_DECODER,
+                    guard_protocol._ssd_response_fd_counts,
                 )
+                fd = fds[0] if fds else None
                 if not isinstance(reply, guard_protocol._SSDPending):
                     break
                 assert fd is None
@@ -2055,10 +2061,10 @@ def test_failed_ssd_grant_send_discards_virgin_region(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "nixl.ssd_pooling", native)
     original_send = FramedConnection.send_with_fd
 
-    def fail_ssd_grant(connection, message, fd):
+    def fail_ssd_grant(connection, message, *fds):
         if isinstance(message, guard_protocol._SSDGranted):
             raise OSError("injected SSD send failure")
-        return original_send(connection, message, fd)
+        return original_send(connection, message, *fds)
 
     monkeypatch.setattr(FramedConnection, "send_with_fd", fail_ssd_grant)
     media = SSDAssignment(

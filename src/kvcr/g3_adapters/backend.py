@@ -10,8 +10,8 @@ from ..config import G3Options, NixlMosaicG3Options
 from ..types import BlockKey, BlockMeta, CacheTier, OpHandle, PlacementDecision
 
 if TYPE_CHECKING:
-    from ..core import _BlockRecord, _KVCRCore
-    from ..progress import _KVCRProgress, _TransferRef
+    from kvcr.runtime.core import _BlockRecord, _KVCRCore
+    from kvcr.runtime.progress import _KVCRProgress, _TransferRef
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ class _G3Backend(Protocol):
     def start_fill(
         self,
         op_handle: OpHandle,
-        blocks: dict[BlockKey, "_TransferRef"],
+        blocks: Mapping[BlockKey, list["_TransferRef"]],
         deadline: float,
         *,
         hint: "_OwnershipHint | None" = None,
@@ -73,7 +73,7 @@ class _G3Backend(Protocol):
     def start_deliver(
         self,
         op_handle: OpHandle,
-        blocks: dict[BlockKey, "_TransferRef"],
+        blocks: Mapping[BlockKey, list["_TransferRef"]],
         deadline: float,
         *,
         hint: "_OwnershipHint | None" = None,

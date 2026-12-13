@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from ..backends.local_disk import _G3, _G3Residency
+from kvcr.g3_adapters.file.backend import _G3, _G3Residency
+
 from ..backends.local_dram import _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _layout_indices,
@@ -30,7 +31,11 @@ from ..config import (
     TelemetryStats,
     _validate_pool_layouts,
 )
-from ..g3_adapters.backend import _create_g3_backend, _OwnershipHint, _PeerMetadataRequest
+from ..g3_adapters.backend import (
+    _create_g3_backend,
+    _OwnershipHint,
+    _PeerMetadataRequest,
+)
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
 from ..policy import G3LRUPolicy, LRUPolicy
@@ -68,8 +73,8 @@ from .progress import (
 if TYPE_CHECKING:
     from ..api import KVCRBindings
     from ..backends.remote_sources import _FwMemResidency
-    from ..hints.hint_handler import _HintFetch
     from ..g3_adapters.nixlmosaic.backend import _NativeResidency
+    from ..hints.hint_handler import _HintFetch
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +251,7 @@ class _KVCRCore:
         self._poll_pin_results_callback = bindings.poll_pin_results
         self._release_pin_callback = bindings.release_pin
         self._cancel_pin_request_callback = bindings.cancel_pin_request
-        from .control_dispatch import _ControlDispatcher
+        from ..control_dispatch import _ControlDispatcher
 
         self._control_dispatcher = (
             _ControlDispatcher(bindings.framework_control)
@@ -269,6 +274,8 @@ class _KVCRCore:
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
         g3_config = backend_configs._selected_g3
+        if backend_configs.nixlmosaic_g3 is not None and len(self.pool_layouts) != 1:
+            raise ValueError("NIXL Mosaic G3 requires one pool")
         policy = bindings.policy
         if policy is None:
             policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
@@ -370,7 +377,9 @@ class _KVCRCore:
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
         self._g3 = (
-            None if defer_mosaic else _create_g3_backend(
+            None
+            if defer_mosaic
+            else _create_g3_backend(
                 self, g3_config, gcd(*(size for _, size in self.pool_layouts))
             )
         )
@@ -435,7 +444,7 @@ class _KVCRCore:
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         deferred = self._deferred_mosaic
         return (
@@ -509,7 +518,10 @@ class _KVCRCore:
             ):
                 record.block_hash = block_hash
                 tier = local_dram._pools if record.local_dram is not None else g3
-                tier._residency_observer(key, record)
+                if tier is g3:
+                    g3.notify_residency(key, record)
+                else:
+                    tier._residency_observer(key, record)
             if record.block_hash is not None:
                 self._update_block_hash_index(key, record)
             if key in admitted_before_recovery or (
@@ -520,7 +532,14 @@ class _KVCRCore:
                 source = CacheTier.LOCAL_G2
                 slot_size = local_dram._pools._size_bytes(record.local_dram)
             else:
-                source, slot_size = CacheTier.G3, g3._size_bytes(record.g3)
+                source, slot_size = (
+                    CacheTier.G3,
+                    (
+                        g3._size_bytes(record.g3)
+                        if isinstance(g3, _G3)
+                        else g3.block_size_bytes
+                    ),
+                )
             self._policy.on_ingest(self._block_meta(key, record, slot_size), source)
 
         # After every admission: a block resident in both tiers must not be
@@ -540,6 +559,24 @@ class _KVCRCore:
         request_id: str | None = None,
     ) -> None:
         self._hints_dispatcher.submit(hints, request_id)
+
+    def _record_g3_hint(self, source, hashes, request_id):
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+
+        native = isinstance(self._g3, _NixlMosaicG3)
+        self_source = native and source == getattr(
+            self.framework_control, "endpoint", None
+        )
+        if request_id is not None:
+            previous = self._ownership_hints.get(request_id)
+            self._ownership_hints[request_id] = (
+                replace(previous, failed=True)
+                if previous is not None and previous.source != source
+                else _OwnershipHint(source, hashes)
+            )
+        if native and source is not None and not self_source:
+            self._progress.submit(_PeerMetadataRequest(source, refresh=True))
+        return None if self_source else source
 
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
@@ -704,7 +741,11 @@ class _KVCRCore:
                 size_bytes = (
                     local_dram._pools._size_bytes(record.local_dram)
                     if record.local_dram is not None
-                    else g3._size_bytes(record.g3)
+                    else (
+                        g3._size_bytes(record.g3)
+                        if isinstance(g3, _G3)
+                        else g3.block_size_bytes
+                    )
                 )
                 blocks.append(self._block_meta(key, record, size_bytes))
             self._policy.on_align_sequence(blocks, use_current_time)
@@ -758,7 +799,8 @@ class _KVCRCore:
                     elif self._g3 is not None:
                         membership = self._g3.local_contains(key)
                         if membership is True or (
-                            membership is None and not self._query_remote(key, request_id)
+                            membership is None
+                            and not self._query_remote(key, request_id)
                         ):
                             g3_blocks[key] = destination
                         else:
@@ -774,7 +816,8 @@ class _KVCRCore:
                         g3_blocks=len(g3_blocks),
                     )
                 if (
-                    bool(g3_blocks) + sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
+                    bool(g3_blocks)
+                    + sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
                     > 1
                 ):
                     self._joined_completions[op_handle] = (set(blocks), {})
@@ -784,12 +827,16 @@ class _KVCRCore:
                     local_dram.deliver(op_handle, local_blocks, deadline=deadline)
                 if g3_blocks:
                     admitted = self._g3.start_deliver(
-                        op_handle, {key: refs[0] for key, refs in g3_blocks.items()},
-                        deadline, hint=self._read_hint(request_id),
+                        op_handle,
+                        g3_blocks,
+                        deadline,
+                        hint=self._read_hint(request_id),
                     )
                     rejected_g3 = g3_blocks.keys() - admitted
                     if rejected_g3:
-                        self._complete(op_handle, dict.fromkeys(rejected_g3, _FAILED_RESULT))
+                        self._complete(
+                            op_handle, dict.fromkeys(rejected_g3, _FAILED_RESULT)
+                        )
                 if remote_blocks:
                     self._start_remote_read(
                         op_handle, remote_blocks, request_id, deadline, local_fill=False
@@ -931,6 +978,12 @@ class _KVCRCore:
                 if named_source is not None:
                     sources[key] = CacheTier.REMOTE_G2
                 elif membership is True:
+                    if isinstance(self._g3, _G3) and not self._g3.is_ready(
+                        key, declaration
+                    ):
+                        raise ValueError(
+                            "fetch layout must match existing G3 key layout"
+                        )
                     sources[key] = CacheTier.G3
                 elif request_id is not None and self._query_remote(key, request_id):
                     sources[key] = CacheTier.REMOTE_G2
@@ -1130,7 +1183,7 @@ class _KVCRCore:
         # a stopped thread does not prove they are done with it. The caller
         # unmaps the pool as soon as close() returns, so anything short of a
         # quiescent loop must leave the resources alone and raise.
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         deferred = self._deferred_mosaic
         native_quiescent = (
@@ -1397,12 +1450,11 @@ class _KVCRCore:
             return
         fill_handle = self._next_fill_handle
         self._next_fill_handle -= 1
-        failure: OpEntryResult | None = _FAILED_RESULT
         if source is CacheTier.G3:
             admitted = (
                 self._g3.start_fill(
                     fill_handle,
-                    {key: descriptors[0] for key, descriptors in blocks.items()},
+                    blocks,
                     deadline,
                     hint=self._read_hint(request_id),
                 )
@@ -1411,7 +1463,13 @@ class _KVCRCore:
             )
         elif source is CacheTier.REMOTE_G2:
             self._start_remote_read(
-                fill_handle, blocks, request_id, deadline, local_fill=True
+                fill_handle,
+                blocks,
+                request_id,
+                deadline,
+                local_fill=True,
+                evict_on_finish=evict_on_finish,
+                named_source=named_source,
             )
             admitted = frozenset(blocks)
         else:
@@ -1424,7 +1482,7 @@ class _KVCRCore:
         return self._ownership_hints.get(request_id) if request_id is not None else None
 
     def _query_remote(self, key: BlockKey, request_id: str | None) -> bool:
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         if not isinstance(self._g3, _NixlMosaicG3):
             return self._remote_fw_dram.query(key, request_id)
@@ -1441,7 +1499,7 @@ class _KVCRCore:
             self._hint_key_adapter is not None
             and (
                 self._hint_opportunistic
-                or self._hint_key_adapter.decode(key) in hint.block_hashes
+                or self._hint_key_adapter.encode_to_router(key) in hint.block_hashes
             )
         )
 
@@ -1453,13 +1511,27 @@ class _KVCRCore:
         deadline: float,
         *,
         local_fill: bool,
+        evict_on_finish: bool | None = None,
+        named_source: _NamedSource | None = None,
     ) -> None:
-        if self._g3 is None:
+        if evict_on_finish is None:
+            evict_on_finish = self._remote_fw_dram.evicts_on_finish(
+                request_id, named_source
+            )
+        if self._g3 is None or named_source is not None:
             if local_fill:
-                if not self._remote_fw_dram.fetch(
-                    blocks, request_id, deadline, op_handle=handle
-                ):
-                    self._complete_local_dram_fill(blocks, success=False)
+                failure = self._remote_fw_dram.fetch(
+                    blocks,
+                    request_id,
+                    deadline,
+                    op_handle=handle,
+                    evict_on_finish=evict_on_finish,
+                    named_source=named_source,
+                )
+                if failure is not None:
+                    self._complete_local_dram_fill(
+                        blocks, success=False, failures=dict.fromkeys(blocks, failure)
+                    )
             else:
                 self._remote_fw_dram.deliver(
                     handle, blocks, request_id, deadline=deadline
@@ -1469,15 +1541,24 @@ class _KVCRCore:
             dict(blocks), deadline, self._read_hint(request_id), local_fill
         )
         self._remote_reads[("target", handle)] = context
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         own_source = (
             isinstance(self._g3, _NixlMosaicG3)
             and context.hint is not None
             and context.hint.source == getattr(self.framework_control, "endpoint", None)
         )
-        if not own_source and self._remote_fw_dram._start_target_pull(
-            blocks, request_id, deadline, handle, local_fill=local_fill
+        if (
+            not own_source
+            and self._remote_fw_dram._start_target_pull(
+                blocks,
+                request_id,
+                deadline,
+                handle,
+                local_fill=local_fill,
+                evict_on_finish=evict_on_finish,
+            )
+            is None
         ):
             return
         self._remote_reads.pop(("target", handle), None)
@@ -1492,7 +1573,7 @@ class _KVCRCore:
             self._complete(handle, dict.fromkeys(rejected, _FAILED_RESULT))
 
     def _finish_remote_reads(self, items: list[object]) -> list[object]:
-        from .remote_fw_dram import _TargetPullOp, _TargetPullState
+        from ..backends.remote_ops import _TargetPullOp, _TargetPullState
 
         remaining = []
         for item in items:
@@ -1560,11 +1641,11 @@ class _KVCRCore:
     def _poll_progress(
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
-        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
-        from .remote_fw_dram import _TargetPullOp, _TargetPullState
+        from ..backends.remote_ops import _TargetPullOp, _TargetPullState
+        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
         work = self._control_dispatcher.poll() if self._control_dispatcher else False
-        from .guard_mosaic import _DetachMosaic, _InstallMosaic
+        from ..guard_mosaic import _DetachMosaic, _InstallMosaic
 
         dram_items = []
         for item in submissions:
@@ -1659,7 +1740,7 @@ class _KVCRCore:
         created_join = not local_fill and op_handle not in self._joined_completions
         if created_join:
             self._joined_completions[op_handle] = (set(expected), {})
-        destinations = {key: refs[0] for key, refs in blocks.items() if len(refs) == 1}
+        destinations = blocks
         admitted = (
             self._g3.start_fill(op_handle, destinations, deadline, hint=hint)
             if local_fill

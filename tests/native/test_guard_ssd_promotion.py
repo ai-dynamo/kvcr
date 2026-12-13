@@ -33,9 +33,9 @@ from test_nixlmosaic_migration import (
 )
 
 from kvcr.config import KVCRGuardConfig
-from kvcr.guard_protocol import KVCRPoolHold
 from kvcr.guard_ssd import SSDAssignment
-from kvcr.kvcr_service import _KVCRService
+from kvcr.service.protocol import KVCRPoolHold
+from kvcr.service.server import _KVCRService
 from kvcr.types import BlockKey, CacheTier, QueryStatus
 
 pytestmark = pytest.mark.skipif(

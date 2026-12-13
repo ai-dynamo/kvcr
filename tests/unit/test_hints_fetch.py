@@ -470,7 +470,7 @@ def test_independent_hints_are_rejected_at_the_source_before_resolution(
         (r.action_type, r.status, r.reason, r.request_id, r.message_id) for r in results
     ] == [(action_type, HintStatus.REJECTED, reason, "req", "m1")]
     remote = kvcr._core._remote_fw_dram
-    assert not remote._request_hints and not remote._control.sent
+    assert not remote._request_hints and not kvcr._core.framework_control.sent
     assert kvcr._core._outstanding_operations == 0 and not kvcr.poll_completed()
 
 
@@ -536,7 +536,7 @@ def test_destination_rejects_unusable_requests(pair, changes, reason, monkeypatc
     request = msgspec.structs.replace(request, **(changes or {}))
     fetch = Mock()
     monkeypatch.setattr(kvcr._core, "fetch", fetch)
-    kvcr._core._remote_fw_dram._control.incoming.append(msgspec.msgpack.encode(request))
+    kvcr._core.framework_control.incoming.append(msgspec.msgpack.encode(request))
     _poll_until(kvcr, lambda _: bool(reports))
     [result] = reports
     assert result.status is HintStatus.FAILED

@@ -19,8 +19,14 @@ from typing import Annotated, Literal
 
 import msgspec
 
+from ..config import (
+    G3Options,
+    LocalDramOptions,
+    NixlMosaicG3Options,
+    _validate_pool_layouts,
+)
 from ..g3_adapters.file.backend import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, NixlMosaicG3Options, _validate_pool_layouts
+from ..guard_ssd import SSDAssignment
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -28,7 +34,6 @@ from ..runtime.control_channels import (
     KVCRSocketError,
 )
 from ..types import PoolBlockLayouts
-from ..guard_ssd import SSDAssignment
 from .memory import KVCRPoolAttachment, KVCRPoolSpec, _compute_pool_geometry
 
 logger = logging.getLogger(__name__)
@@ -235,6 +240,12 @@ _HOLD_DECODER = msgspec.msgpack.Decoder(
     _Heartbeat | _Release | _SSDClaim | _SSDRelease | _SSDAck | _SSDCancel
 )
 _CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+
+
+def _ssd_response_fd_counts(response: object) -> tuple[int, ...]:
+    return (1,) if isinstance(response, _SSDGranted) else (0,)
+
+
 _SSD_RESPONSE_DECODER = msgspec.msgpack.Decoder(
     _SSDGranted | _SSDPending | _SSDCancelled | _SSDReleased | _SSDAcked | _Error
 )
@@ -369,7 +380,10 @@ class KVCRPoolHold:
         while True:
             with self._send_lock:
                 self._connection.send(_SSDClaim(2, assignment, nonce))
-            response, fd = self._connection.receive_with_fd(_SSD_RESPONSE_DECODER)
+            response, descriptors = self._connection.receive_with_fd(
+                _SSD_RESPONSE_DECODER, _ssd_response_fd_counts
+            )
+            fd = descriptors[0] if descriptors else None
             if not isinstance(response, _SSDPending):
                 break
             if fd is not None:

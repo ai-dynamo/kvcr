@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ...backends.local_dram_pools import _layout_indices
 from ...config import G3Options
 from ...runtime.policy_runtime import _EvictionQueue
 from ...runtime.progress import (
@@ -34,7 +35,6 @@ from ...types import (
     PlacementFailure,
     TransferError,
 )
-from ...backends.local_dram_pools import _layout_indices
 
 if TYPE_CHECKING:
     from ...runtime.core import _BlockRecord, _KVCRCore
@@ -551,6 +551,10 @@ class _G3:
         blocks: Mapping[BlockKey, list[_TransferRef]],
         deadline: float,
     ) -> bool:
+        blocks = {
+            key: [refs] if isinstance(refs, _TransferRef) else refs
+            for key, refs in blocks.items()
+        }
         claims, rejected = self._claim(tuple(blocks))
         accepted = []
         memory_descriptors = []

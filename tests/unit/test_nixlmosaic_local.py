@@ -6,11 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from _kvcr_test_utils import _PrefixAdapter
 from test_nixlmosaic_g3 import backend, event
 
-from kvcr.core import _KVCRCore
 from kvcr.g3_adapters.nixlmosaic.backend import _CallbackBatch
-from kvcr.progress import _MemDescriptor, _TransferRef
+from kvcr.runtime.core import _KVCRCore
+from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -49,6 +50,7 @@ def local_backend(monkeypatch):
         abandon_capacity_eviction=Mock(),
         source_refs=lambda source, indices: [_TransferRef("target", 0)],
     )
+    core._local_dram = SimpleNamespace(_pools=core._local_dram)
     core._claim_local_dram_sources = lambda op, keys: dict.fromkeys(keys, object())
     core._release_local_dram_sources = Mock()
     submitted = []
@@ -118,23 +120,23 @@ def test_store_completion_and_callback_order(local_backend, callback_first):
     adapter.poll_main([op])
     if not callback_first:
         assert not adapter.is_ready(key)
-        core._local_dram.retire_sources.assert_not_called()
+        core._local_dram._pools.retire_sources.assert_not_called()
         core._release_local_dram_sources.assert_not_called()
         assert core._outstanding_operations == 1
 
         def check_metadata_order(*args, **kwargs):
             # A consumer can drain inventory after each poll. Publish the G3
             # store before G2 drops its last metadata reference.
-            core._local_dram.retire_sources.assert_not_called()
+            core._local_dram._pools.retire_sources.assert_not_called()
 
         core._publish_inventory.side_effect = check_metadata_order
         publish(adapter, key)
 
     if callback_first:
-        core._local_dram.retire_sources.assert_not_called()
-        core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+        core._local_dram._pools.retire_sources.assert_not_called()
+        core._local_dram._pools.abandon_capacity_eviction.assert_called_once_with(key)
     else:
-        core._local_dram.retire_sources.assert_called_once_with(op.keys)
+        core._local_dram._pools.retire_sources.assert_called_once_with(op.keys)
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert adapter.is_ready(key) is not callback_first
     assert core._outstanding_operations == 0
@@ -169,8 +171,8 @@ def test_unobserved_spill_releases_claim_without_removing_g2(
     assert not adapter.is_ready(key)
     core._publish_inventory.assert_not_called()
     core._policy.decide_recovery.assert_not_called()
-    core._local_dram.retire_sources.assert_not_called()
-    core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+    core._local_dram._pools.retire_sources.assert_not_called()
+    core._local_dram._pools.abandon_capacity_eviction.assert_called_once_with(key)
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert core._outstanding_operations == 0
 
@@ -210,8 +212,8 @@ def test_spill_observation_timeout_preserves_other_inventory_and_late_callback(
         (resident,), CacheTier.G3, removed=False
     )
     core._policy.decide_recovery.assert_not_called()
-    core._local_dram.retire_sources.assert_not_called()
-    core._local_dram.abandon_capacity_eviction.assert_called_once_with(key)
+    core._local_dram._pools.retire_sources.assert_not_called()
+    core._local_dram._pools.abandon_capacity_eviction.assert_called_once_with(key)
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert core._outstanding_operations == 0
 
@@ -233,12 +235,12 @@ def test_spill_observation_timeout_preserves_other_inventory_and_late_callback(
     assert adapter.is_ready(resident)
     assert record.local_dram is source
     core._publish_inventory.assert_called_with((key,), CacheTier.G3, removed=False)
-    core._local_dram.retire_sources.assert_not_called()
+    core._local_dram._pools.retire_sources.assert_not_called()
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
 
     publish(adapter, next_key)
     assert adapter.is_ready(next_key)
-    core._local_dram.retire_sources.assert_called_once_with(next_op.keys)
+    core._local_dram._pools.retire_sources.assert_called_once_with(next_op.keys)
     assert core._outstanding_operations == 0
 
 
@@ -268,7 +270,7 @@ def test_failed_spill_applies_recovery_without_waiting_for_callback(local_backen
     assert not adapter.is_ready(key)
     core._publish_inventory.assert_not_called()
     core._policy.decide_recovery.assert_called_once()
-    core._local_dram.retire_sources.assert_called_once_with(op.keys)
+    core._local_dram._pools.retire_sources.assert_called_once_with(op.keys)
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
     assert core._outstanding_operations == 0
 
@@ -358,7 +360,7 @@ def test_gap_withdraws_only_g3_and_stops_unsubmitted_store(local_backend, accept
     assert not op.backend._handles
     adapter.poll_main([op])
     core._policy.decide_recovery.assert_not_called()
-    core._local_dram.retire_sources.assert_not_called()
+    core._local_dram._pools.retire_sources.assert_not_called()
     core._release_local_dram_sources.assert_called_once_with(op.op_id)
 
 
@@ -415,7 +417,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
     with pytest.raises(RuntimeError, match="claim reached"):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
-            None,
+            SimpleNamespace(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(nixlmosaic_g3=options()),
             guard_config=KVCRGuardConfig("/unused.sock", 0, "digest"),
         )
@@ -465,7 +467,7 @@ def test_submission_failure_recovers_placement_and_releases_claim(local_backend)
     )
     assert decision == (PlacementAction.KEEP, None) and not pending
     core._policy.decide_recovery.assert_called_once()
-    core._local_dram.retire_sources.assert_called_once_with((key,))
+    core._local_dram._pools.retire_sources.assert_called_once_with((key,))
     core._release_local_dram_sources.assert_called_once_with(("g3_store", key))
     assert not adapter._active and core._outstanding_operations == 0
 
@@ -555,7 +557,7 @@ def test_pending_store_blocks_drop_until_callback(local_backend):
 def test_live_removal_during_pending_fill_excludes_the_incomplete_g2_copy(
     local_backend, state_name
 ):
-    from kvcr.local_dram import _LocalDramState
+    from kvcr.backends.local_dram_pools import _LocalDramState
 
     adapter, _, core, _ = local_backend
     core._policy.on_ingest = Mock()

@@ -29,9 +29,9 @@ from test_nixlmosaic_migration import (
 )
 
 from kvcr.g3_adapters.nixlmosaic.backend import _encode_key
-from kvcr.guard_protocol import KVCRPoolHold
 from kvcr.guard_ssd import SSDAssignment
-from kvcr.kvcr_service import _KVCRService
+from kvcr.service.protocol import KVCRPoolHold
+from kvcr.service.server import _KVCRService
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KVCR_RUN_SSD_POOLING_NATIVE") != "1",

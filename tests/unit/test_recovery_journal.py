@@ -14,7 +14,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _recovered_record
 
-from kvcr.backends.local_disk import _G3, _G3Residency
+from kvcr.g3_adapters.file.backend import _G3, _G3Residency
 from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service.memory import KVCRPoolAttachment, KVCRPoolSpec, _KVCRPoolOwner

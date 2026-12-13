@@ -16,7 +16,6 @@ from unittest.mock import patch
 import msgspec
 
 from kvcr import KVCR, KVCRBindings
-from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
@@ -25,6 +24,7 @@ from kvcr.config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
+from kvcr.g3_adapters.file.backend import _G3Residency
 from kvcr.hints.hint_types import KvHintsEnvelope as _HintEnvelope
 from kvcr.hints.hint_types import _HintAction
 from kvcr.hints.results import HintResult

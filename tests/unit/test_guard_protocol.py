@@ -574,7 +574,8 @@ def test_ssd_client_discards_invalid_grant_and_closes_received_fd(
     monkeypatch.setattr(protocol_module.uuid, "uuid4", lambda: Mock(hex=nonce))
 
     connection = _RecordingConnection([])
-    fd = connection.received_fd
+    os.close(connection.received_fds.pop())
+    fd = connection.received_fds[0]
     assert fd is not None
     grant = protocol_module._SSDGranted(
         2, "4" * 32, nonce, assignment, assignment.digest(), os.fstat(fd).st_size
@@ -623,8 +624,7 @@ def test_deferred_ssd_claim_cancels_pending_request(monkeypatch):
     connection = _RecordingConnection(
         [protocol_module._SSDPending(2, nonce), protocol_module._SSDCancelled(2, nonce)]
     )
-    os.close(connection.received_fd)
-    connection.received_fd = None
+    connection._close_received()
     hold = KVCRPoolHold(_local_dram(), _WIRE_POOLS, _Attachment(), connection)
     cancel = protocol_module.threading.Event()
     cancel.set()

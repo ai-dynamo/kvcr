@@ -314,7 +314,10 @@ class _KVCRProgress:
             raw_local = isinstance(local_descriptors[0], _MemDescriptor)
             raw_remote = isinstance(remote_descriptors[0], _MemDescriptor)
             if raw_local != raw_remote:
-                raise ValueError("NIXL transfer requires matching descriptor types")
+                raise ValueError(
+                    "NIXL transfer requires two _TransferRef lists "
+                    "or two raw descriptor lists"
+                )
             if raw_local:
                 handle = agent.initialize_xfer(
                     operation,
@@ -648,22 +651,24 @@ class _KVCRProgress:
         )
 
     def close(self) -> None:
-        if not self._thread.is_alive() and self._cleanup_pending:
-            # Cleanup alone may be retried after a failed retirement. Join the
-            # previous owner before giving retained resources to its successor.
+        retry_cleanup = not self._thread.is_alive()
+        if self._thread.is_alive():
+            self._close_requested = True
+            self._activate.set()
+            self._submissions.put(_STOP)
+            self._signal_wake()
+            self._thread.join(timeout=_JOIN_TIMEOUT_SECONDS)
+            if self._thread.is_alive():
+                raise RuntimeError("KVCR progress thread did not stop")
+        if self._cleanup_pending and (retry_cleanup or self._failure is not None):
+            # A startup failure can still be retiring when close begins. Join
+            # that owner before deciding whether a cleanup successor is needed.
             if self._thread.ident is not None:
                 self._thread.join()
             self._thread = threading.Thread(
                 target=self._retry_cleanup, daemon=True, name="kvcr-progress-cleanup"
             )
             self._thread.start()
-        if self._thread.is_alive():
-            self._close_requested = True
-            self._activate.set()
-            self._submissions.put(_STOP)
-            self._signal_wake()
-            # An interrupt can cut join() short, so the recheck below is
-            # what callers rely on, not that join() returned.
             self._thread.join(timeout=_JOIN_TIMEOUT_SECONDS)
             if self._thread.is_alive():
                 raise RuntimeError("KVCR progress thread did not stop")

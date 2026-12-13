@@ -15,16 +15,16 @@ from pathlib import Path
 import pytest
 from test_nixlmosaic_migration import BLOCK, free_port
 
-from kvcr.guard_protocol import KVCRClient
 from kvcr.guard_ssd import SSDAssignment, SSDDevice
-from kvcr.kvcr_service import _KVCRService
+from kvcr.service.protocol import KVCRClient
+from kvcr.service.server import _KVCRService
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KVCR_RUN_SSD_POOLING_NATIVE") != "1",
     reason="requires the live-index NIXL SSD Pooling build",
 )
 
-NAMESPACE = b"kvcr.guard.grant"
+NAMESPACE = b"kvcr.service.guard.grant"
 COMPATIBILITY = hashlib.sha256(b"native-guard-grant-fixture").digest()
 KEY = b"guarded-index-key"
 LIVE_MAGIC = b"G3LIVE01"

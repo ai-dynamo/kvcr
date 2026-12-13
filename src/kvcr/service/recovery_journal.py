@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
 
-from ..g3_adapters.file.backend import _G3Residency
 from ..backends.local_dram_pools import (
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+from ..g3_adapters.file.backend import _G3Residency
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
@@ -396,7 +396,7 @@ class _RecoveryMirror:
                     local_dram.retire_on_release = False
                     local_dram.retention_claims = 0
                     # References name the previous agent, unlike the slot layout.
-                    local_dram.refs.clear()
+                    local_dram.refs = {}
             if isinstance(record.g3, _G3Residency):
                 record.g3.claim_count = 0
             else:
@@ -424,7 +424,9 @@ class _RecoveryMirror:
 
 
 def _attach_journal(
-    local_dram: _LocalDramPools, journal: RecoveryJournal, g3: "_G3Backend | None" = None
+    local_dram: _LocalDramPools,
+    journal: RecoveryJournal,
+    g3: "_G3Backend | None" = None,
 ) -> None:
     """Attach stable G2/G3 residency publication to one journal."""
     enabled = True

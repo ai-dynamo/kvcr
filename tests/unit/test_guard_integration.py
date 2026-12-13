@@ -383,7 +383,7 @@ def test_promoted_guard_serves_real_nixl_transfers(
         pytest.skip("no runnable NIXL agent on this machine")
     sample_path = os.environ.get("KVCR_GUARD_BASELINE_SAMPLES")
     if sample_path:
-        caplog.set_level(logging.DEBUG, logger="kvcr.guard")
+        caplog.set_level(logging.DEBUG, logger="kvcr.service.guard")
     page_size = os.sysconf("SC_PAGE_SIZE")
     layout = _real_nixl_layout(multi_pool)
     second_payload = b"".join(
@@ -508,7 +508,7 @@ def test_promoted_guard_serves_real_nixl_transfers(
             stages = [
                 {"stage": record.args[0], "monotonic_ns": record.args[4]}
                 for record in caplog.records
-                if record.name == "kvcr.guard"
+                if record.name == "kvcr.service.guard"
                 and record.msg.startswith("KVCR_EVENT guard_promotion_stage ")
             ]
             stage_times = {stage["stage"]: stage["monotonic_ns"] for stage in stages}

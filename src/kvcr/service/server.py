@@ -22,6 +22,7 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..guard_ssd import SSDLeaseBusyError, SSDLeaseError, SSDLeaseManager
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -32,7 +33,6 @@ from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
 from .health import _serve_health
-from ..guard_ssd import SSDLeaseBusyError, SSDLeaseError, SSDLeaseManager
 from .memory import (
     _OPEN_FLAGS,
     _POOL_PREFIX,
@@ -43,11 +43,9 @@ from .memory import (
     _unlink_if_identity,
 )
 from .protocol import (
-    _LEGACY_HOLD_DECODER,
-    _SSDAck, _SSDAcked, _SSDCancel, _SSDCancelled, _SSDClaim,
-    _SSDGranted, _SSDPending, _SSDRelease, _SSDReleased,
     _CLAIM_DECODER,
     _HOLD_DECODER,
+    _LEGACY_HOLD_DECODER,
     _MIN_HEARTBEAT_TIMEOUT_SECONDS,
     _PROTOCOL_VERSION,
     PidfdLiveness,
@@ -58,6 +56,15 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _SSDAck,
+    _SSDAcked,
+    _SSDCancel,
+    _SSDCancelled,
+    _SSDClaim,
+    _SSDGranted,
+    _SSDPending,
+    _SSDRelease,
+    _SSDReleased,
     _TierConfig,
 )
 
@@ -399,14 +406,9 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             while True:
                 try:
                     if getattr(lease, "shared_ssd", False):
-                        message, unexpected_fd = self.channel.receive_with_fd(
-                            _HOLD_DECODER
+                        message, _ = self.channel.receive_with_fd(
+                            _HOLD_DECODER, lambda _: (0,)
                         )
-                        if unexpected_fd is not None:
-                            os.close(unexpected_fd)
-                            raise KVCRGuardProtocolError(
-                                "unexpected descriptor on held message"
-                            )
                     else:
                         message = self.channel.receive(_LEGACY_HOLD_DECODER)
                 except (EOFError, OSError):

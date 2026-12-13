@@ -6,7 +6,7 @@ import ctypes
 import mmap
 from collections import deque
 
-from ...progress import _MemDescriptor
+from kvcr.runtime.progress import _MemDescriptor
 
 
 class _StagingPool:

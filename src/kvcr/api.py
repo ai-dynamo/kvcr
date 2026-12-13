@@ -18,6 +18,7 @@ from .config import (
     KVCRGuardConfig,
     TelemetryStats,
 )
+from .g3_adapters.backend import _check_g3_backend
 from .runtime.core import (  # noqa: F401 - public re-exports
     DURATION_METRIC,
     STATE_METRIC,
@@ -26,7 +27,6 @@ from .runtime.core import (  # noqa: F401 - public re-exports
     UNSERVED_BLOCKS_METRIC,
     _KVCRCore,
 )
-from .g3_adapters.backend import _check_g3_backend
 from .service import recovery_journal as _recovery
 from .service.protocol import KVCRPoolHold
 from .types import (

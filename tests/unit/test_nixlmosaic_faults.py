@@ -10,8 +10,8 @@ from test_nixlmosaic_g3 import backend, event, options
 from test_nixlmosaic_local import finish, publish
 from test_nixlmosaic_local import local_backend as local_backend
 
-from kvcr.core import _KVCRCore
 from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+from kvcr.runtime.core import _KVCRCore
 from kvcr.types import BlockKey
 
 

@@ -27,11 +27,11 @@ from ..config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
-from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..g3_adapters.file.backend import _G3Residency
+from ..guard_ssd import SSDAssignment, SSDLeaseBusyError, SSDLeaseManager, SSDRegion
+from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
-from ..guard_ssd import SSDAssignment, SSDLeaseBusyError, SSDLeaseManager, SSDRegion
 from .memory import (
     KVCRPoolAttachment,
     KVCRPoolSpec,
@@ -957,7 +957,7 @@ class _Guard:
             if pidfd is not None:
                 os.close(pidfd)
             return
-        from .guard_mosaic import _DeferredMosaic
+        from ..guard_mosaic import _DeferredMosaic
 
         core = self._core
 
@@ -1270,7 +1270,7 @@ class _Guard:
             and self._configured.mosaic_g3 is not None
             and core._deferred_mosaic is not None
         ):
-            from .guard_mosaic import drain_for_handback
+            from ..guard_mosaic import drain_for_handback
 
             drain_done = drain_for_handback(core)
         core.close()

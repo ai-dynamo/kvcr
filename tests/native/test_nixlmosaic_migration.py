@@ -20,8 +20,8 @@ from kvcr.config import (
     NixlMosaicG3Options,
     RemoteFWDramOptions,
 )
-from kvcr.control_channels import ZmqPeerControlChannel
 from kvcr.policy import G3FIFOPolicy
+from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.types import BlockKey, CacheTier, MemoryRef, QueryStatus, RegionDescriptor
 
 pytestmark = pytest.mark.skipif(
@@ -73,6 +73,12 @@ class Control:
             messages.append(self.input.recv(flags=zmq.DONTWAIT))
         return messages
 
+    def wait_for_input(self, wake_fd, timeout):
+        poller = zmq.Poller()
+        poller.register(self.input, zmq.POLLIN)
+        poller.register(wake_fd, zmq.POLLIN)
+        return bool(poller.poll(timeout * 1000))
+
     def close(self):
         for output in self.outputs.values():
             output.close(linger=0)
@@ -84,7 +90,7 @@ class KeyAdapter:
     def encode(self, key):
         return BlockKey(key)
 
-    def decode(self, key):
+    def encode_to_router(self, key):
         return int.from_bytes(key[:8], "big")
 
 
@@ -149,7 +155,7 @@ class Primary:
                 self.pinning.poll,
                 lambda handle: True,
                 framework_control=self.control,
-                key_adapter=KeyAdapter() if remote else None,
+                key_adapter=KeyAdapter(),
                 inventory_sink=self.events.append,
                 policy=G3FIFOPolicy() if path is not None else None,
             ),

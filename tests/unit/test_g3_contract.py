@@ -14,6 +14,7 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     _buffer_region,
     _poll_until,
+    _PrefixAdapter,
     _use_nixl_agent,
     _wait_until,
 )
@@ -63,6 +64,7 @@ def runner(request, tmp_path, monkeypatch):
                 pinning.release_pin,
                 framework_control=FakeBytesControl(),
                 inventory_sink=inventory,
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 framework_regions=[_buffer_region(primary, 4096)],
@@ -231,6 +233,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
                 pinning.poll_pin_results,
                 pinning.release_pin,
                 framework_control=FakeBytesControl(),
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 framework_regions=[_buffer_region(primary, 4096)],

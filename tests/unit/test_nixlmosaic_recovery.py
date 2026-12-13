@@ -8,15 +8,16 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
+from _kvcr_test_utils import _PrefixAdapter
 from test_nixlmosaic_g3 import pooling_module
 from test_nixlmosaic_local import local_backend as local_backend
 from test_nixlmosaic_local import publish
 
-from kvcr.core import _BlockRecord, _KVCRCore
+from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.g3_adapters.file.backend import _G3Residency
 from kvcr.g3_adapters.nixlmosaic.backend import _NativeResidency
-from kvcr.local_dram import _LocalDramResidency, _LocalDramState
-from kvcr.recovery_journal import (
+from kvcr.runtime.core import _BlockRecord, _KVCRCore
+from kvcr.service.recovery_journal import (
     _attach_journal,
     _project_recovery_record,
     _recovery_frames,
@@ -53,14 +54,19 @@ def test_native_projection_is_shared_by_journal_and_handback(local_backend):
     )
     assert len(frames) == 1
     assert journal.publish.call_args.args == frames[0]
-    assert msgspec.msgpack.decode(frames[0][2]) == [[["", 0]], None, 0]
+    assert msgspec.msgpack.decode(frames[0][2]) == [[["", 0]], None, 0, None]
     # A callback for native-only SSD state does not publish a Guard location.
     publish(adapter, native_only)
     assert journal.publish.call_count == 1
     # Retiring G2 while SSD remains MUST withdraw the old Guard slot.
     record.local_dram = None
     notify(key, record)
-    assert msgspec.msgpack.decode(journal.publish.call_args.args[2]) == [None, None, 0]
+    assert msgspec.msgpack.decode(journal.publish.call_args.args[2]) == [
+        None,
+        None,
+        0,
+        None,
+    ]
     assert list(_recovery_frames({key: record})) == []
     assert mirror.take_records() == {}
     assert core._block_record_map[native_only].g3 is not None
@@ -74,11 +80,12 @@ def test_uncommitted_g2_is_not_recovered_even_with_native_g3(state):
 
 
 def test_original_file_projection_retains_identical_slot_wire():
-    projected = _project_recovery_record(recovered(g3=_G3Residency(19)))
+    projected = _project_recovery_record(recovered(g3=_G3Residency(("",), (19,))))
     assert msgspec.msgpack.decode(msgspec.msgpack.encode(projected)) == [
         [["", 0]],
-        19,
+        [[""], [19]],
         0,
+        None,
     ]
 
 
@@ -93,7 +100,7 @@ def test_mirror_adoption_strips_native_authority_and_preserves_overlap_g2():
     result = mirror.take_records()
     assert result is records and set(result) == {overlap}
     assert result[overlap].g3 is None
-    assert result[overlap].local_dram.slots == [("", 0)]
+    assert result[overlap].local_dram.slots == (("", 0),)
 
 
 @pytest.mark.parametrize("arrival", ["before", "during", "queued", "after"])
@@ -115,6 +122,10 @@ def test_authoritative_callbacks_merge_g2_without_duplicate_policy_admission(
         _size_bytes=lambda r: 4096,
     )
 
+    core._local_dram = SimpleNamespace(
+        _pools=core._local_dram, _get_router_hash=lambda *args: None
+    )
+
     def callbacks():
         publish(adapter, overlap)
         publish(adapter, ssd_only)
@@ -122,7 +133,9 @@ def test_authoritative_callbacks_merge_g2_without_duplicate_policy_admission(
     if arrival == "before":
         callbacks()
     elif arrival == "during":
-        core._local_dram.adopt_recovery_slots.side_effect = lambda records: callbacks()
+        core._local_dram._pools.adopt_recovery_slots.side_effect = lambda records: (
+            callbacks()
+        )
     elif arrival == "queued":
         from test_nixlmosaic_g3 import event
 
@@ -157,11 +170,14 @@ def test_empty_native_index_never_interprets_old_file_slots(local_backend):
     core._local_dram = SimpleNamespace(
         adopt_recovery_slots=Mock(), rank_recovered=Mock(), _size_bytes=lambda r: 4096
     )
+    core._local_dram = SimpleNamespace(
+        _pools=core._local_dram, _get_router_hash=lambda *args: None
+    )
     _KVCRCore.adopt_recovery_records(
         core,
         {
-            overlap: recovered(g3=_G3Residency(2)),
-            stale: _BlockRecord(g3=_G3Residency(3)),
+            overlap: recovered(g3=_G3Residency(("",), (2,))),
+            stale: _BlockRecord(g3=_G3Residency(("",), (3,))),
         },
     )
     assert set(core._block_record_map) == {overlap}
@@ -174,13 +190,13 @@ def test_empty_native_index_never_interprets_old_file_slots(local_backend):
 def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypatch):
     from test_nixlmosaic_g3 import options
 
-    from kvcr import recovery_journal as recovery
     from kvcr.config import (
         KVCRBackendConfigs,
         KVCRConfig,
         KVCRGuardConfig,
         LocalDramOptions,
     )
+    from kvcr.service import recovery_journal as recovery
 
     selected = options()
     config = KVCRConfig("primary", [("", 4096)])
@@ -222,7 +238,6 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
     from test_nixlmosaic_g3 import AgentDouble, options
 
     from kvcr import api
-    from kvcr import recovery_journal as recovery
     from kvcr.api import KVCR, KVCRBindings
     from kvcr.config import (
         KVCRBackendConfigs,
@@ -231,6 +246,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
         LocalDramOptions,
     )
     from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.service import recovery_journal as recovery
     from kvcr.types import KVCRStartupError
 
     backing = ctypes.create_string_buffer(4096)
@@ -306,6 +322,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
                 pinning.poll_pin_results,
                 pinning.release_pin,
                 framework_control=FakeBytesControl(),
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(nixlmosaic_g3=selected),
             KVCRGuardConfig("socket", 0, "digest"),

@@ -10,11 +10,9 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
-from _kvcr_test_utils import FakePrimaryPinning
+from _kvcr_test_utils import FakePrimaryPinning, _PrefixAdapter
 
 from kvcr import KVCR, KVCRBindings, NixlMosaicG3Options
-from kvcr import progress as kvcr_progress
-from kvcr import recovery_journal as recovery
 from kvcr.config import (
     G3Options,
     KVCRBackendConfigs,
@@ -24,6 +22,8 @@ from kvcr.config import (
 )
 from kvcr.g3_adapters.backend import _create_g3_backend
 from kvcr.g3_adapters.file.backend import _G3
+from kvcr.runtime import progress as kvcr_progress
+from kvcr.service import recovery_journal as recovery
 
 
 def test_existing_options_select_the_original_backend_with_identical_defaults(
@@ -118,7 +118,10 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
         KVCR(
             KVCRConfig(nixl_agent_name="worker", pool_layouts=[("", 4096)]),
             KVCRBindings(
-                pinning.request_pin, pinning.poll_pin_results, pinning.release_pin
+                pinning.request_pin,
+                pinning.poll_pin_results,
+                pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
                 nixlmosaic_g3=NixlMosaicG3Options(
