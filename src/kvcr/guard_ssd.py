@@ -173,6 +173,14 @@ class SSDLeaseError(RuntimeError):
     """An SSD grant cannot be safely issued or retired."""
 
 
+class SSDLeaseBusyError(SSDLeaseError):
+    """The assignment is fenced or changed while a candidate was prepared."""
+
+
+class SSDNoRegionError(SSDLeaseBusyError):
+    """No confirmed SSD grant exists to recover."""
+
+
 class SSDLeaseManager:
     """Serialize group assignments and their independently held SSD fences.
 
@@ -273,16 +281,35 @@ class SSDLeaseManager:
                 raise
 
     def grant_guard(
-        self, group: int, guard: object
+        self, group: int, guard: object, candidate: SSDRegion | None = None
     ) -> tuple[str, int, dict[str, object]]:
-        """Reserve an existing region for the Guard after the former owner dies."""
+        """Reserve a retained or fresh region after the former owner dies."""
         import uuid
 
         with self._lock:
+            if self._closed:
+                raise SSDLeaseError("SSD lease manager is closed")
             entry = self._groups.get(group)
             if entry is None:
-                raise SSDLeaseError("SSD group has no retained region")
-            region, owner, old_token, owner_fd = entry
+                if candidate is None:
+                    raise SSDNoRegionError("SSD group has no retained region")
+                identities = {
+                    device.identity for device in candidate.assignment.devices
+                }
+                if any(
+                    identities.intersection(
+                        d.identity for d in existing.assignment.devices
+                    )
+                    for existing, _, _, _ in self._groups.values()
+                ):
+                    raise SSDLeaseError("SSD assignment conflicts with another group")
+                region, owner, old_token, owner_fd = candidate, None, None, None
+            else:
+                region, owner, old_token, owner_fd = entry
+                if candidate is not None:
+                    raise SSDLeaseBusyError(
+                        "SSD region was installed; retry without candidate"
+                    )
             if owner_fd is not None:
                 poller = select.poll()
                 poller.register(owner_fd, select.POLLIN)
@@ -292,11 +319,11 @@ class SSDLeaseManager:
                         self._virgin.remove(old_token)
                         del self._groups[group]
                         region.close()
-                        raise SSDLeaseError("unacknowledged SSD region retired")
+                        raise SSDNoRegionError("unacknowledged SSD region retired")
                     owner = None
                     self._groups[group] = (region, None, None, None)
             if owner is not None:
-                raise SSDLeaseError("SSD assignment is already leased")
+                raise SSDLeaseBusyError("SSD assignment is already leased")
             token = uuid.uuid4().hex
             fd = region.duplicate()
             try:
@@ -378,3 +405,53 @@ class SSDLeaseManager:
                 region.close()
             self._groups.clear()
             self._closed = True
+
+
+def verify_assignment(assignment: SSDAssignment, disks: object) -> None:
+    """Check ordered opened-media identities and v2 geometry under the SSD fence.
+
+    Native Agent independently validates v2 integrity and, for shared mode,
+    validates the same fields against the region descriptor during attachment.
+    """
+    import stat
+    import struct
+
+    if not isinstance(disks, (tuple, list)) or len(disks) != len(assignment.devices):
+        raise ValueError("SSD assignment does not match configured disks")
+    for disk, expected in zip(disks, assignment.devices, strict=True):
+        fd = os.open(
+            os.path.realpath(disk["path"]), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+        try:
+            details = os.fstat(fd)
+            if stat.S_ISREG(details.st_mode):
+                identity = struct.pack(
+                    "<8sB7xQQ", b"G3DVID01", 1, details.st_dev, details.st_ino
+                )
+            elif stat.S_ISBLK(details.st_mode):
+                identity = struct.pack("<8sB7xQQ", b"G3DVID01", 2, details.st_rdev, 0)
+            else:
+                raise ValueError("unsupported SSD device type")
+            header = os.pread(fd, 4096, 0)
+        finally:
+            os.close(fd)
+        if len(header) != 4096 or header[:8] != b"NIXLG3F2":
+            raise ValueError("SSD device is not v2 media")
+        capacity, unit, minimum = struct.unpack_from("<QQQ", header, 40)
+        (maximum_key,) = struct.unpack_from("<I", header, 72)
+        units, snapshot, offset = struct.unpack_from("<QQQ", header, 88)
+        actual = SSDDevice(
+            identity,
+            header[16:32],
+            capacity,
+            unit,
+            minimum,
+            maximum_key,
+            units,
+            offset,
+            snapshot,
+        )
+        if actual != expected:
+            raise ValueError(
+                "SSD device identity or geometry does not match assignment"
+            )

@@ -41,6 +41,7 @@ class _Exchange:
     last_sent_at: float
     peer: _Peer | None = None
     confirmation: dict[str, object] | None = None
+    confirmation_retries: int = 0
 
 
 @dataclass
@@ -275,6 +276,15 @@ class _PeerDirectory:
             if now - exchange.last_sent_at < self.retry_interval:
                 continue
             exchange.last_sent_at = now
+            if exchange.confirmation is not None:
+                exchange.confirmation_retries += 1
+                if exchange.confirmation_retries >= 3:
+                    # The endpoint may have changed owners after its reply.
+                    # Restart the exchange without extending its expiry.
+                    exchange.token = uuid.uuid4().hex
+                    exchange.peer = None
+                    exchange.confirmation = None
+                    exchange.confirmation_retries = 0
             if exchange.confirmation is not None:
                 retry.append((endpoint, exchange.confirmation))
             else:

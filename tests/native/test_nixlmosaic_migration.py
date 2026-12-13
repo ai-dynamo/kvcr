@@ -20,6 +20,7 @@ from kvcr.config import (
     NixlMosaicG3Options,
     RemoteFWDramOptions,
 )
+from kvcr.control_channels import ZmqPeerControlChannel
 from kvcr.policy import G3FIFOPolicy
 from kvcr.types import BlockKey, CacheTier, MemoryRef, QueryStatus, RegionDescriptor
 
@@ -117,6 +118,8 @@ class Primary:
         g2_slots=1,
         block=BLOCK,
         control_port=None,
+        guard_config=None,
+        agent_settings=None,
     ):
         self.block = block
         self.frame = ctypes.create_string_buffer(4 * block)
@@ -124,7 +127,13 @@ class Primary:
         self.local = ctypes.create_string_buffer(g2_slots * block)
         self.events = []
         self.pinning = NoFrameworkPinning()
-        self.control = Control(control_port) if remote else None
+        self.control = None
+        if remote:
+            self.control = (
+                Control(control_port)
+                if guard_config is None
+                else ZmqPeerControlChannel("127.0.0.1", control_port, "127.0.0.1")
+            )
         self.name = name
         self.runner = KVCR(
             KVCRConfig(
@@ -142,14 +151,18 @@ class Primary:
                 framework_control=self.control,
                 key_adapter=KeyAdapter() if remote else None,
                 inventory_sink=self.events.append,
-                policy=G3FIFOPolicy(),
+                policy=G3FIFOPolicy() if path is not None else None,
             ),
             KVCRBackendConfigs(
                 framework_regions=[
                     RegionDescriptor(addr=self.address, size=block, count=4)
                 ],
-                local_dram=LocalDramOptions(
-                    [("", ctypes.addressof(self.local), g2_slots * block)]
+                local_dram=(
+                    LocalDramOptions(
+                        [("", ctypes.addressof(self.local), g2_slots * block)]
+                    )
+                    if guard_config is None
+                    else None
                 ),
                 remote_fw_dram=RemoteFWDramOptions(),
                 nixlmosaic_g3=NixlMosaicG3Options(
@@ -160,6 +173,7 @@ class Primary:
                         "disk_snapshot_interval_ms": 3_600_000,
                         "staging_slot_bytes": 2 * block,
                         "eviction_policy": {"type": "LRU", "low_watermark": 1.0},
+                        **(agent_settings or {}),
                         "disks": [
                             {
                                 "path": str(path),
@@ -170,8 +184,11 @@ class Primary:
                             }
                         ],
                     },
-                ),
+                )
+                if path is not None
+                else None,
             ),
+            guard_config,
         )
 
     def ref(self, slot):

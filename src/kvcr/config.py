@@ -4,10 +4,11 @@
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import msgspec
 
+from .guard_ssd import SSDAssignment
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -182,3 +183,11 @@ class KVCRGuardConfig(msgspec.Struct, frozen=True):
     kvcr_service_socket_path: str
     guard_index: int
     compatibility_digest: str
+    ssd_mode: Literal["disk", "shared"] | None = None
+    ssd_assignment: SSDAssignment | None = None
+
+    def __post_init__(self) -> None:
+        if self.ssd_mode not in (None, "disk", "shared"):
+            raise ValueError("invalid Guard SSD mode")
+        if (self.ssd_mode is None) != (self.ssd_assignment is None):
+            raise ValueError("Guard SSD mode requires an explicit SSD assignment")

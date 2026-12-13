@@ -192,6 +192,8 @@ class _KVCRCore:
         config: KVCRConfig,
         bindings: "KVCRBindings",
         backend_configs: KVCRBackendConfigs,
+        *,
+        defer_mosaic: bool = False,
     ) -> None:
         self.config = config
         self.pool_layouts = list(config.pool_layouts)
@@ -367,14 +369,17 @@ class _KVCRCore:
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
-        self._g3 = _create_g3_backend(
-            self, g3_config, gcd(*(size for _, size in self.pool_layouts))
+        self._g3 = (
+            None if defer_mosaic else _create_g3_backend(
+                self, g3_config, gcd(*(size for _, size in self.pool_layouts))
+            )
         )
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
         if self._control_dispatcher is not None:
             self._remote_fw_dram._control = self._control_dispatcher.dram
+        self._deferred_mosaic = None
         kvcr_regions = (
             {region.label: region for region in self._local_dram._pools.memory_regions}
             if self._local_dram is not None
@@ -432,8 +437,18 @@ class _KVCRCore:
         """Report whether native progress can still access backend resources."""
         from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-        return self._progress.is_quiescent() and (
-            not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent()
+        deferred = self._deferred_mosaic
+        return (
+            self._progress.is_quiescent()
+            and (not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent())
+            and (
+                deferred is None
+                or (
+                    not deferred.thread.is_alive()
+                    and deferred.token is None
+                    and (deferred.backend is None or deferred.backend.is_quiescent())
+                )
+            )
         )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
@@ -1095,6 +1110,9 @@ class _KVCRCore:
             return
         with self._poll_schedule_lock:
             self._poll_schedule_enabled = False
+        # Keep the SSD grant until startup has stopped and the Agent closes.
+        if self._deferred_mosaic is not None:
+            self._deferred_mosaic.stop()
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1112,7 +1130,21 @@ class _KVCRCore:
         # a stopped thread does not prove they are done with it. The caller
         # unmaps the pool as soon as close() returns, so anything short of a
         # quiescent loop must leave the resources alone and raise.
-        if not self.is_quiescent():
+        from .g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+
+        deferred = self._deferred_mosaic
+        native_quiescent = (
+            self._progress.is_quiescent()
+            and (not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent())
+            and (
+                deferred is None
+                or (
+                    not deferred.thread.is_alive()
+                    and (deferred.backend is None or deferred.backend.is_quiescent())
+                )
+            )
+        )
+        if not native_quiescent:
             logger.error(
                 "KVCR progress loop is not quiescent after close; leaving "
                 "backend resources in place to avoid racing native transfers, "
@@ -1122,7 +1154,6 @@ class _KVCRCore:
                 "KVCR progress loop is not quiescent after close"
             )
 
-        self._closed = True
         for trace in self._nvtx_operations.values():
             trace.shutdown_unresolved("op.shutdown_unreturned")
         self._nvtx_operations.clear()
@@ -1131,6 +1162,10 @@ class _KVCRCore:
         except BaseException as error:
             # The progress failure came first and explains this one.
             raise error from progress_error
+        if self._deferred_mosaic is not None:
+            self._deferred_mosaic.finish()
+            self._deferred_mosaic = None
+        self._closed = True
         if progress_error is not None:
             raise progress_error
 
@@ -1529,8 +1564,13 @@ class _KVCRCore:
         from .remote_fw_dram import _TargetPullOp, _TargetPullState
 
         work = self._control_dispatcher.poll() if self._control_dispatcher else False
+        from .guard_mosaic import _InstallMosaic
+
         dram_items = []
         for item in submissions:
+            if isinstance(item, _InstallMosaic):
+                item.install(progress)
+                continue
             if isinstance(item, _PeerMetadataRequest):
                 if isinstance(self._g3, _NixlMosaicG3):
                     self._g3.request_peer(item.endpoint, refresh=item.refresh)
@@ -1551,15 +1591,23 @@ class _KVCRCore:
                         continue
                     request = payload.get("g3_request")
                     endpoint = payload.get("sender_control_endpoint")
+                    local_endpoint = payload.get("source_control_endpoint")
+                    if local_endpoint is not None and (
+                        not isinstance(local_endpoint, str)
+                        or not 1 <= len(local_endpoint) <= 2048
+                    ):
+                        continue
                     if isinstance(request, dict) and isinstance(endpoint, str):
                         self._g3_control.send(
                             endpoint,
                             msgspec.msgpack.encode(
                                 {
                                     "type": "kvcr_g3",
-                                    "sender_control_endpoint": getattr(
+                                    "sender_control_endpoint": local_endpoint
+                                    or getattr(
                                         self.framework_control, "endpoint", None
                                     ),
+                                    "source_control_endpoint": endpoint,
                                     "sender_incarnation": "0" * 32,
                                     "g3_reply": {
                                         "token": request.get("token"),

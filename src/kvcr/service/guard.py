@@ -18,8 +18,9 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
+import msgspec
+
 from ..api import KVCRBindings
-from ..backends.local_disk import _G3Residency
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
@@ -30,7 +31,7 @@ from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..g3_adapters.file.backend import _G3Residency
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
-from ..guard_ssd import SSDAssignment, SSDLeaseManager, SSDRegion
+from ..guard_ssd import SSDAssignment, SSDLeaseBusyError, SSDLeaseManager, SSDRegion
 from .memory import (
     KVCRPoolAttachment,
     KVCRPoolSpec,
@@ -379,6 +380,7 @@ class _Guard:
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        ssd_manager: SSDLeaseManager | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -392,6 +394,8 @@ class _Guard:
         self._refusing = refusing
         self._pool_lease = _PoolLease(guard_index)
         self._ssd_shared = False
+        self._ssd_manager = ssd_manager
+        self._ssd_candidate = None
         self._dead_incarnations: set[str] = set()
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
@@ -487,6 +491,12 @@ class _Guard:
                 raise KVCRServiceError("SSD claimant has exited")
             if not lease.shared_ssd:
                 raise KVCRServiceError("SSD claimant did not opt into shared SSD")
+            if (
+                self._configured is not None
+                and self._configured.ssd_assignment is not None
+                and self._configured.ssd_assignment != assignment
+            ):
+                raise KVCRServiceError("SSD assignment differs from Guard claim")
             result = manager.grant(self._guard_index, assignment, lease, candidate)
             return result
 
@@ -501,7 +511,9 @@ class _Guard:
                 or self._reserved is not None
             ):
                 raise KVCRServiceError("Guard is not ready for SSD promotion")
-            return manager.grant_guard(self._guard_index, self)
+            if self._ssd_candidate is None:
+                return manager.grant_guard(self._guard_index, self)
+            return manager.grant_guard(self._guard_index, self, self._ssd_candidate)
 
     def release_ssd(self, manager: SSDLeaseManager, token: str) -> None:
         """Release the Guard fence after the native Agent has fully closed."""
@@ -912,15 +924,92 @@ class _Guard:
 
     def _promote_for(self, lease: "_Lease") -> None:
         """Take the pool over from the primary that just died."""
+        pidfd = None
+        if self._configured is not None and self._configured.mosaic_g3 is not None:
+            try:
+                pidfd = os.dup(lease.fileno())
+            except (OSError, ValueError):
+                logger.exception("Guard SSD unavailable: cannot retain claimant pidfd")
         try:
             if not self._serving:
                 self._promote()
+        except BaseException:
+            if pidfd is not None:
+                os.close(pidfd)
+            raise
         finally:
             lease.close()
             with self._phase_lock:
                 self._pool_lease.clear_if_current(lease)
         with self._phase_lock:
             self._phase = _Phase.STANDBY
+        self._start_promoted_mosaic(pidfd)
+
+    def _start_promoted_mosaic(self, pidfd: int | None) -> None:
+        if (
+            pidfd is None
+            or self._ssd_manager is None
+            or self._configured is None
+            or self._configured.mosaic_g3 is None
+            or self._core is None
+        ):
+            if pidfd is not None:
+                os.close(pidfd)
+            return
+        from .guard_mosaic import _DeferredMosaic
+
+        core = self._core
+
+        def acquire():
+            try:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                while True:
+                    events = poller.poll(10)
+                    if events:
+                        if any(flags & select.POLLIN for _, flags in events):
+                            break
+                        raise RuntimeError("Guard SSD claimant pidfd failed")
+                    with core._deferred_mosaic.lock:
+                        if core._deferred_mosaic.stopping:
+                            raise RuntimeError("Guard Mosaic startup cancelled")
+                return acquire_after_death()
+            finally:
+                os.close(pidfd)
+
+        def acquire_after_death():
+            while True:
+                with core._deferred_mosaic.lock:
+                    if core._deferred_mosaic.stopping:
+                        raise RuntimeError("Guard Mosaic startup cancelled")
+                candidate = self._ssd_manager.prepare(
+                    self._guard_index, self._configured.ssd_assignment
+                )
+                self._ssd_candidate = candidate
+                try:
+                    result = self.take_ssd(self._ssd_manager)
+                    candidate = (
+                        None  # Manager owns a new region after a successful grant.
+                    )
+                    return result
+                except (KVCRServiceError, SSDLeaseBusyError):
+                    time.sleep(0.01)
+                finally:
+                    self._ssd_candidate = None
+                    if candidate is not None:
+                        candidate.close()
+
+        core._deferred_mosaic = _DeferredMosaic(
+            core,
+            self._configured.mosaic_g3,
+            self._configured.ssd_assignment,
+            self._configured.ssd_mode,
+            acquire,
+            lambda token: self.release_ssd(self._ssd_manager, token),
+            source_only=True,
+            on_start_failure=lambda: os.close(pidfd),
+        )
+        core._deferred_mosaic.start()
 
     def _escalate(self, error: BaseException) -> None:
         logger.critical("KVCR Guard %d failed", self._guard_index)
@@ -1006,7 +1095,16 @@ class _Guard:
         The first claim fixes configuration for the service's lifetime: the
         bytes stay, and a changed block size or G3 path order misnames every slot.
         """
-        if self._configured is not None and self._configured != tier_config:
+
+        def comparable(config):
+            value = msgspec.to_builtins(config)
+            if value.get("ssd") is not None:
+                value["ssd"]["mosaic_g3"]["agent_config"].pop("name", None)
+            return value
+
+        if self._configured is not None and comparable(self._configured) != comparable(
+            tier_config
+        ):
             raise RecoveryMirrorError(
                 "KVCR pool was claimed with another tier configuration"
             )
@@ -1140,10 +1238,12 @@ class _Guard:
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,
+                nixlmosaic_g3=self._configured.mosaic_g3,
                 remote_fw_dram=RemoteFWDramOptions(
                     backend=self._configured.remote_fw_dram_backend
                 ),
             ),
+            defer_mosaic=self._configured.mosaic_g3 is not None,
         )
         self._core = core
         self._log_promotion_stage("core_init_done")

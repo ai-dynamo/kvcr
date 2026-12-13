@@ -324,3 +324,70 @@ def test_failed_retired_peer_removal_preserves_last_lease_for_retry():
     with pytest.raises(RuntimeError, match="more than once"):
         left.release(snapshot)
     assert snapshot.users == 0
+
+
+def test_restarts_confirmation_after_endpoint_changes_owner():
+    left, old, new = directory(1), directory(2), directory(3)
+    now = [0.0]
+    left.clock = lambda: now[0]
+    request = left.begin("right")
+    response = old.reply("left", left.capability["lifetime"], request)
+    left.receive("right", old.capability["lifetime"], {"g3_reply": response})
+    for tick in (0.2, 0.4, 0.6):
+        now[0] = tick
+        retries = left.poll()
+    renewed = retries[0][1]["g3_request"]
+    assert renewed["token"] != request["token"]
+    assert left.outgoing["right"].created_at == 0.0
+    response = new.reply("left", left.capability["lifetime"], renewed)
+    confirmation = left.receive(
+        "right", new.capability["lifetime"], {"g3_reply": response}
+    ).response
+    ready = new.receive("left", left.capability["lifetime"], confirmation).response
+    left.receive("right", new.capability["lifetime"], ready)
+    resolved, peer = left.acquire("right")
+    assert resolved and peer.owner == new.capability["owner"]
+    left.release(peer)
+
+
+def test_handshake_reflects_inherited_endpoint_through_all_four_messages():
+    from types import SimpleNamespace
+
+    import msgspec
+
+    from kvcr.g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+
+    messages = []
+
+    def adapter(number, endpoint):
+        instance = _NixlMosaicG3.__new__(_NixlMosaicG3)
+        instance._peers = directory(number)
+        instance.lifetime = instance._peers.capability["lifetime"]
+        control = SimpleNamespace(
+            endpoint=endpoint,
+            send=lambda target, raw: messages.append((target, raw)),
+        )
+        instance._kvcr = SimpleNamespace(_g3_control=control)
+        return instance
+
+    reader = adapter(1, "reader")
+    guard = adapter(2, None)
+    reader.request_peer("guard-alias", refresh=True)
+    for receiver, expected_target, expected_sender in (
+        (guard, "guard-alias", "reader"),
+        (reader, "reader", "guard-alias"),
+        (guard, "guard-alias", "reader"),
+        (reader, "reader", "guard-alias"),
+    ):
+        target, raw = messages.pop(0)
+        envelope = msgspec.msgpack.decode(raw)
+        assert target == expected_target
+        assert envelope["sender_control_endpoint"] == expected_sender
+        assert envelope["source_control_endpoint"] == expected_target
+        receiver.poll_peer_control([raw])
+    assert not messages
+    resolved, peer = reader._peers.acquire("guard-alias")
+    assert resolved and peer.owner == guard._peers.capability["owner"]
+    reader._peers.release(peer)
+    assert reader._peers.current["guard-alias"].ready
+    assert guard._peers.current["reader"].ready

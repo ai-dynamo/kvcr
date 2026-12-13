@@ -19,8 +19,8 @@ from typing import Annotated, Literal
 
 import msgspec
 
-from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
+from ..g3_adapters.file.backend import _normalize_g3_backend_options
+from ..config import G3Options, LocalDramOptions, NixlMosaicG3Options, _validate_pool_layouts
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -72,13 +72,36 @@ class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         _compute_pool_geometry(self.size_bytes, self.block_size_bytes)
 
 
+class _SSDConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    mosaic_g3: NixlMosaicG3Options
+    ssd_mode: Literal["disk", "shared"]
+    ssd_assignment: SSDAssignment
+
+
 class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
+    ssd: _SSDConfig | msgspec.UnsetType = msgspec.UNSET
+
+    @property
+    def mosaic_g3(self) -> NixlMosaicG3Options | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.mosaic_g3
+
+    @property
+    def ssd_mode(self) -> Literal["disk", "shared"] | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.ssd_mode
+
+    @property
+    def ssd_assignment(self) -> SSDAssignment | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.ssd_assignment
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
+        if self.mosaic_g3 is not None and (
+            self.g3 is not None or len(self.pool_layouts) != 1
+        ):
+            raise ValueError("Guard Mosaic requires one pool and no file G3")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -491,8 +514,23 @@ class KVCRClient:
         remote_fw_dram_backend: str = "UCX",
         *,
         shared_ssd: bool = False,
+        mosaic_g3: NixlMosaicG3Options | None = None,
+        ssd_mode: Literal["disk", "shared"] | None = None,
+        ssd_assignment: SSDAssignment | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
+        if not (
+            (mosaic_g3 is None and ssd_mode is None and ssd_assignment is None)
+            or (
+                mosaic_g3 is not None
+                and ssd_mode is not None
+                and ssd_assignment is not None
+                and shared_ssd
+            )
+        ):
+            raise ValueError(
+                "Guard Mosaic requires configuration, mode, assignment and fence"
+            )
         g3_config = g3 and {
             "paths": [str(path.expanduser().resolve()) for path in g3.paths],
             "capacity_bytes_per_file": g3.capacity_bytes_per_file,
@@ -509,6 +547,17 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
+                    **(
+                        {
+                            "ssd": {
+                                "mosaic_g3": mosaic_g3,
+                                "ssd_mode": ssd_mode,
+                                "ssd_assignment": ssd_assignment,
+                            }
+                        }
+                        if mosaic_g3 is not None
+                        else {}
+                    ),
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

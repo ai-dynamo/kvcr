@@ -125,6 +125,7 @@ class _PoolRegistry:
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
+                        ssd_manager=self.ssd_leases,
                     )
                 except BaseException:
                     # Nothing has recorded this pool group yet, so the sweep
@@ -662,6 +663,26 @@ class _ThreadingUnixServer(
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
+        if request.tier_config.mosaic_g3 is not None:
+            assignment = request.tier_config.ssd_assignment
+            options = request.tier_config.mosaic_g3
+            try:
+                digest = bytes.fromhex(request.compatibility_digest)
+            except ValueError as error:
+                raise KVCRServiceError("invalid SSD compatibility digest") from error
+            if (
+                assignment.group != f"pool_{request.guard_index}".encode()
+                or assignment.namespace != options.namespace.encode()
+                or assignment.compatibility_digest != digest
+            ):
+                raise KVCRServiceError("SSD assignment does not match Guard claim")
+            if any(
+                disk.get("create", False)
+                for disk in options.agent_config.get("disks", ())
+            ):
+                raise KVCRServiceError("Guard SSD must reopen existing v2 media")
+        if request.tier_config.mosaic_g3 is not None and not request.shared_ssd:
+            raise KVCRServiceError("Guard Mosaic requires an SSD fence")
         if request.shared_ssd and request.tier_config.g3 is not None:
             raise KVCRServiceError("shared SSD cannot be combined with file G3")
         liveness.incarnation = request.incarnation

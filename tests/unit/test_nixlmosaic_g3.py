@@ -929,3 +929,46 @@ def test_successful_agent_close_is_not_repeated_after_storage_cleanup_failure(
     assert agent.lifecycle.count("close") == 1
     assert adapter.is_quiescent()
     adapter.close_main()
+
+
+def test_source_only_agent_registers_no_kvcr_memory(monkeypatch):
+    created = []
+    descriptor = {"fd": 42, "offset": 0, "length": 4096}
+
+    def create(config, *, index_region):
+        assert index_region is descriptor
+        agent = AgentDouble(config)
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    core = SimpleNamespace(
+        config=SimpleNamespace(startup_timeout_seconds=1),
+        _memory_regions=({"region": object()},),
+        _block_record_map={},
+    )
+    config = options()
+    disk = config.agent_config["disks"][0]
+    Path(disk["path"]).touch()
+    disk["create"] = False
+    adapter = mosaic._NixlMosaicG3(
+        core, config, 4096, source_only=True, index_region=descriptor
+    )
+    adapter.initialize_progress(None)
+    assert created[0].register_calls == 1
+    assert created[0].registrations == []
+    assert adapter._staging is None
+    assert adapter.telemetry_state()["g3_staging_bytes"] == 0
+    assert adapter._peers.capability is not None
+    from kvcr.types import CacheTier, PlacementAction
+
+    assert adapter.resolve_eviction(
+        None, CacheTier.LOCAL_G2, (PlacementAction.MOVE_TO, CacheTier.G3), 0
+    ) == ((PlacementAction.KEEP, None), False)
+    assert adapter.resolve_eviction(
+        None, CacheTier.LOCAL_G2, (PlacementAction.DROP, None), 0
+    ) == ((PlacementAction.DROP, None), False)
+    assert adapter._start_read("deliver", 1, {}, 0) == frozenset()
+    assert created[0].submitted == []
+    adapter.close_progress()
+    adapter.close_main()

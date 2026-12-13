@@ -167,3 +167,31 @@ def test_guard_fence_blocks_replacement_until_close(monkeypatch):
     for claimant in (primary, replacement):
         os.close(claimant.read_fd)
         os.close(claimant.write_fd)
+
+
+def test_guard_fresh_region_holds_fence_and_rejects_overlapping_group(monkeypatch):
+    from kvcr.guard_ssd import SSDLeaseBusyError, SSDLeaseError, SSDLeaseManager
+
+    native = ModuleType("nixl.ssd_pooling")
+    native.live_index_region_bytes = lambda units: 4096 * sum(units)
+    nixl = ModuleType("nixl")
+    nixl.ssd_pooling = native
+    monkeypatch.setitem(sys.modules, "nixl", nixl)
+    monkeypatch.setitem(sys.modules, "nixl.ssd_pooling", native)
+    manager = SSDLeaseManager()
+    media = assignment(device(b"a"))
+    guard = object()
+    candidate = manager.prepare(0, media)
+    token, fd, _ = manager.grant_guard(0, guard, candidate)
+    os.close(fd)
+    other = manager.prepare(1, media)
+    try:
+        with pytest.raises(SSDLeaseError, match="conflicts") as error:
+            manager.grant_guard(1, object(), other)
+        assert not isinstance(error.value, SSDLeaseBusyError)
+    finally:
+        other.close()
+    with pytest.raises(SSDLeaseError, match="already leased"):
+        manager.grant_guard(0, object())
+    manager.release(0, guard, token)
+    manager.close()

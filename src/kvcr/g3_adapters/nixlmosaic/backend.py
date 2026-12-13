@@ -668,15 +668,31 @@ class _StagedDeliveryOp(_NativeTransferOp):
 
 class _NixlMosaicG3:
     def __init__(
-        self, kvcr: "_KVCRCore", config: NixlMosaicG3Options, block_size: int
+        self,
+        kvcr: "_KVCRCore",
+        config: NixlMosaicG3Options,
+        block_size: int,
+        *,
+        source_only: bool = False,
+        index_region: dict[str, object] | None = None,
+        assignment: object | None = None,
     ) -> None:
         self._kvcr = kvcr
         self._config = config
         self._native_config = _validate_options(config, block_size)
+        if source_only and any(
+            disk.get("create", False) for disk in self._native_config["disks"]
+        ):
+            raise ValueError("source-only NIXL Mosaic G3 must reopen existing media")
         self.block_size_bytes = block_size
         # Allocate before either Agent can register caller memory. This is
         # deliberately absent from cache catalogs and peer metadata.
-        self._staging = _StagingPool(block_size, config.gpu_staging_slots)
+        self._source_only = source_only
+        self._index_region = index_region
+        self._assignment = assignment
+        self._staging = (
+            None if source_only else _StagingPool(block_size, config.gpu_staging_slots)
+        )
         self.lifetime = uuid.uuid4().hex
         self.owner = str(self._native_config["name"]) + ":" + self.lifetime
         if len(self.owner.encode()) > 512:
@@ -742,10 +758,19 @@ class _NixlMosaicG3:
         )
         try:
             self._storage_ownership.acquire(config["disks"])
-            self._agent = import_module("nixl.ssd_pooling").Agent(config)
+            if self._assignment is not None:
+                from ...guard_ssd import verify_assignment
+
+                verify_assignment(self._assignment, config["disks"])
+            agent_class = import_module("nixl.ssd_pooling").Agent
+            self._agent = (
+                agent_class(config, index_region=self._index_region)
+                if self._index_region is not None
+                else agent_class(config)
+            )
             self._storage_ownership.attach_created_media()
             seen: set[tuple[int, int]] = set()
-            for regions in self._kvcr._memory_regions:
+            for regions in () if self._source_only else self._kvcr._memory_regions:
                 for region in regions.values():
                     if region.mem_type != "DRAM":
                         continue
@@ -759,29 +784,21 @@ class _NixlMosaicG3:
                         (region.addr, extent, 0, self._native_config.get("numa_node"))
                     )
                     seen.add(identity)
-            self._registrations.append(
-                (
-                    self._staging.address,
-                    self._staging.size,
-                    0,
-                    self._native_config.get("numa_node"),
+            if self._staging is not None:
+                self._registrations.append(
+                    (
+                        self._staging.address,
+                        self._staging.size,
+                        0,
+                        self._native_config.get("numa_node"),
+                    )
                 )
-            )
             # Even failure may leave native registrations after uncertain rollback.
             # Retain all possible extents until Agent.close succeeds.
             self._registration_pending = True
             self.agent.register_memory(list(self._registrations))
             if progress is not None:
-                # Keep the registration in common progress cleanup, independently
-                # of NIXL Mosaic's bulk registration of the same host allocation.
-                registration = progress.nixl_agent.get_reg_descs(
-                    [(self._staging.address, self._staging.size, 0, "")],
-                    mem_type="DRAM",
-                )
-                # Record the intended extent before native registration: a
-                # raised registerMem may leave a partially registered region.
-                progress._memory_registrations.append(registration)
-                progress.nixl_agent.register_memory(registration)
+                self.register_staging_progress(progress)
             # Transfer metadata is exported only after registration.
             info = dict(self.agent.info())
             self.endpoint = {name: info[name] for name in ("transfer",) if name in info}
@@ -802,6 +819,15 @@ class _NixlMosaicG3:
             raise RuntimeError(
                 "NIXL Mosaic G3 Agent startup/registration failed"
             ) from exc
+
+    def register_staging_progress(self, progress: _KVCRProgress) -> None:
+        if self._staging is None:
+            return
+        registration = progress.nixl_agent.get_reg_descs(
+            [(self._staging.address, self._staging.size, 0, "")], mem_type="DRAM"
+        )
+        progress._memory_registrations.append(registration)
+        progress.nixl_agent.register_memory(registration)
 
     def is_quiescent(self) -> bool:
         return (
@@ -852,7 +878,8 @@ class _NixlMosaicG3:
             except queue.Empty:
                 break
         self._peers.clear()
-        self._staging.close()
+        if self._staging is not None:
+            self._staging.close()
 
     def observe_residency(
         self, observer: Callable[[BlockKey, "_BlockRecord"], None]
@@ -908,6 +935,8 @@ class _NixlMosaicG3:
             CacheTier.G3,
         ):
             return decision, False
+        if self._source_only:
+            return (PlacementAction.KEEP, None), False
         key = meta.block_key
         if (
             not self._initialized
@@ -987,15 +1016,25 @@ class _NixlMosaicG3:
             endpoint = payload.get("sender_control_endpoint")
             if not isinstance(endpoint, str) or not endpoint:
                 continue
+            local_endpoint = payload.get("source_control_endpoint")
+            if local_endpoint is not None and (
+                not isinstance(local_endpoint, str)
+                or not 1 <= len(local_endpoint) <= 2048
+            ):
+                continue
             incarnation = payload.get("sender_incarnation")
             if "g3_request" in payload:
                 reply = self._peers.reply(endpoint, incarnation, payload["g3_request"])
                 if reply is not None:
-                    self._send_peer_control(endpoint, {"g3_reply": reply})
+                    self._send_peer_control(
+                        endpoint, {"g3_reply": reply}, local_endpoint=local_endpoint
+                    )
             else:
                 result = self._peers.receive(endpoint, incarnation, payload)
                 if result.response is not None:
-                    self._send_peer_control(endpoint, result.response)
+                    self._send_peer_control(
+                        endpoint, result.response, local_endpoint=local_endpoint
+                    )
         for endpoint, payload in self._peers.poll():
             self._send_peer_control(endpoint, payload)
             work = True
@@ -1010,7 +1049,13 @@ class _NixlMosaicG3:
         if request is not None:
             self._send_peer_control(endpoint, {"g3_request": request})
 
-    def _send_peer_control(self, endpoint: str, payload: dict[str, object]) -> None:
+    def _send_peer_control(
+        self,
+        endpoint: str,
+        payload: dict[str, object],
+        *,
+        local_endpoint: str | None = None,
+    ) -> None:
         import msgspec
 
         control = self._kvcr._g3_control
@@ -1018,7 +1063,8 @@ class _NixlMosaicG3:
             return
         envelope = {
             "type": "kvcr_g3",
-            "sender_control_endpoint": control.endpoint,
+            "sender_control_endpoint": local_endpoint or control.endpoint,
+            "source_control_endpoint": endpoint,
             "sender_incarnation": self.lifetime,
             **payload,
         }
@@ -1036,6 +1082,8 @@ class _NixlMosaicG3:
         *,
         hint: "_OwnershipHint | None" = None,
     ) -> frozenset[BlockKey]:
+        if self._source_only:
+            return frozenset()
         remote_endpoint = self._hint_endpoint(hint)
         local: dict[BlockKey, _TransferRef] = {}
         remote: dict[BlockKey, _TransferRef] = {}
@@ -1426,8 +1474,8 @@ class _NixlMosaicG3:
         return {
             "g3_callback_batches": self._handoff.queue.qsize(),
             "g3_native_handles": len(self._handles),
-            "g3_staging_leased": self._staging.leased,
-            "g3_staging_bytes": self._staging.size,
+            "g3_staging_leased": self._staging.leased if self._staging else 0,
+            "g3_staging_bytes": self._staging.size if self._staging else 0,
             "g3_remote_peers": len(self._peers.current) + len(self._peers.retired),
         }
 

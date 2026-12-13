@@ -97,8 +97,19 @@ class KVCR:
             raise ValueError(
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
-        _check_g3_backend(backend_configs._selected_g3)
+        if guard_config is None or guard_config.ssd_mode is None:
+            _check_g3_backend(backend_configs._selected_g3)
         g3 = backend_configs._selected_g3
+        if (
+            guard_config is not None
+            and guard_config.ssd_mode is not None
+            and g3 is not None
+            and g3.placement is not None
+        ):
+            raise ValueError(
+                "Guard SSD requires explicit resolved disk paths; "
+                "placement is unsupported"
+            )
         if g3 is not None and g3.placement is not None:
             from .g3_adapters.placement import resolve_g3_placement
 
@@ -122,6 +133,18 @@ class KVCR:
                 _recovery.adopt_claimed_pool(core, claimed)
             core.start()
             _recovery.commit_claimed_pool(claimed)
+            if guard_config is not None and guard_config.ssd_mode is not None:
+                from .guard_mosaic import _DeferredMosaic
+
+                core._deferred_mosaic = _DeferredMosaic(
+                    core,
+                    backend_configs.nixlmosaic_g3,
+                    guard_config.ssd_assignment,
+                    guard_config.ssd_mode,
+                    lambda: pool_hold.claim_ssd(guard_config.ssd_assignment),
+                    pool_hold.release_ssd,
+                )
+                core._deferred_mosaic.start()
         except BaseException as exc:
             close_failed = False
             if core is not None:
