@@ -207,6 +207,7 @@ def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
 
 
 _CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
+_LEGACY_HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
 _HOLD_DECODER = msgspec.msgpack.Decoder(
     _Heartbeat | _Release | _SSDClaim | _SSDRelease | _SSDAck | _SSDCancel
 )

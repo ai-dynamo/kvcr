@@ -43,6 +43,7 @@ from .memory import (
     _unlink_if_identity,
 )
 from .protocol import (
+    _LEGACY_HOLD_DECODER,
     _SSDAck, _SSDAcked, _SSDCancel, _SSDCancelled, _SSDClaim,
     _SSDGranted, _SSDPending, _SSDRelease, _SSDReleased,
     _CLAIM_DECODER,
@@ -396,12 +397,17 @@ class _RequestHandler(socketserver.BaseRequestHandler):
         try:
             while True:
                 try:
-                    message, unexpected_fd = self.channel.receive_with_fd(_HOLD_DECODER)
-                    if unexpected_fd is not None:
-                        os.close(unexpected_fd)
-                        raise KVCRGuardProtocolError(
-                            "unexpected descriptor on held message"
+                    if getattr(lease, "shared_ssd", False):
+                        message, unexpected_fd = self.channel.receive_with_fd(
+                            _HOLD_DECODER
                         )
+                        if unexpected_fd is not None:
+                            os.close(unexpected_fd)
+                            raise KVCRGuardProtocolError(
+                                "unexpected descriptor on held message"
+                            )
+                    else:
+                        message = self.channel.receive(_LEGACY_HOLD_DECODER)
                 except (EOFError, OSError):
                     return
                 except (KVCRGuardProtocolError, KVCRMsgFramingError) as error:
