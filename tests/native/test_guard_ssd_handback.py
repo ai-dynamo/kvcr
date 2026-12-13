@@ -39,6 +39,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def native_read_gate():
+    path = os.environ.get("KVCR_TEST_GUARD_HANDBACK")
+    if not path:
+        yield None
+        return
+    gate = Path(path)
+    gate.mkdir(exist_ok=True)
+    markers = [
+        gate / name for name in ("armed", "entered", "stopped", "release", "timed_out")
+    ]
+    assert not any(marker.exists() for marker in markers), (
+        "native gate has stale markers"
+    )
+    try:
+        yield gate
+    finally:
+        for marker in markers:
+            marker.unlink(missing_ok=True)
+
+
 def mark(directory, stage):
     stamp = time.monotonic_ns()
     pending = directory / f".{stage}"
@@ -162,15 +183,13 @@ def retire_failed_load(agent, handle, address):
 
 
 @pytest.mark.parametrize("barrier_kind", ["close", "accepted_read"])
-def test_native_guard_handback(tmp_path, monkeypatch, barrier_kind):
+def test_native_guard_handback(tmp_path, monkeypatch, barrier_kind, native_read_gate):
     from nixl.ssd_pooling import Agent
 
     if barrier_kind == "accepted_read":
-        path = os.environ.get("KVCR_TEST_GUARD_HANDBACK")
-        if not path:
+        if native_read_gate is None:
             pytest.skip("requires the feature-enabled native read barrier")
-        gate = Path(path)
-        gate.mkdir()
+        gate = native_read_gate
     else:
         gate = tmp_path
     disk = tmp_path / "handback.v2"
@@ -380,7 +399,9 @@ def storage_descriptors(disk):
     }
 
 
-def test_native_guard_handback_after_replacement_exit(tmp_path, monkeypatch):
+def test_native_guard_handback_after_replacement_exit(
+    tmp_path, monkeypatch, native_read_gate
+):
     """Cycle a single Guard through real PID loss after grant and native open."""
     disk = tmp_path / "cycles.v2"
     formatted = Primary(
@@ -405,10 +426,7 @@ def test_native_guard_handback_after_replacement_exit(tmp_path, monkeypatch):
     args = (str(disk), str(service.socket_path), free_port())
     processes = []
     release_barriers = []
-    path = os.environ.get("KVCR_TEST_GUARD_HANDBACK")
-    gate = Path(path) if path else None
-    if gate is not None:
-        gate.mkdir()
+    gate = native_read_gate
 
     def spawn(target, arguments):
         parent, child = context.Pipe()
