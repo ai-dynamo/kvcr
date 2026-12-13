@@ -100,6 +100,15 @@ class Context:
         # models; hybrid models (Qwen3.5) raise the attention block to 576 so
         # cached_tokens is a multiple of that.
         self.hit_block_tokens = hit_block_tokens
+        # Result of the case that is running; see open_case.
+        self.current: CaseResult | None = None
+
+    def open_case(self, case: str, title: str, requirement: str) -> CaseResult:
+        """Create the result of a case and keep it here, so that run_case can
+        still report its checks, evidence and measurements when the case stops
+        on an exception."""
+        self.current = CaseResult(case, title, requirement)
+        return self.current
 
     # -- request helpers ---------------------------------------------------
 
@@ -249,7 +258,7 @@ def hit_verdict(
 
 
 def tc01(ctx: Context) -> CaseResult:
-    result = CaseResult("TC-01", "Integration generation correctness", "R1")
+    result = ctx.open_case("TC-01", "Integration generation correctness", "R1")
     prompt = ctx.prompts.tc01
     cold = ctx.request("tc01-cold-w0", prompt, 0)
     result.evidence += [cold.request_file, cold.response_file]
@@ -310,18 +319,33 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         responses = list(pool.map(one, fillers))
-    prompt_tokens = sum(
+    filler_tokens = [
         ((r.body or {}).get("usage") or {}).get("prompt_tokens") or 0 for r in responses
-    )
+    ]
+    prompt_tokens = sum(filler_tokens)
     result.check(
         "tc01 evict: every filler request succeeded on worker 0",
         all(r.ok for r in responses),
         f"{sum(r.ok for r in responses)} of {len(responses)} ok, "
         f"{prompt_tokens} prompt tokens",
     )
-    # The fillers commit their own blocks; wait for that sample so the
-    # read-back window below is not confused with it.
-    ctx.wait_window(0, evict_start, lambda w: w.blocks(LOCAL_FILL) > 0)
+    # The fillers commit their own blocks. Wait until all of them are in the
+    # pool, so that no filler commit is still in flight when the read-back
+    # request starts. A dense model stores every complete block of a prompt;
+    # for other block geometries only a positive count is known.
+    expected = 1
+    if ctx.hit_block_tokens == BLOCK_SIZE:
+        expected = max(
+            1, sum(max(0, tokens - 1) // BLOCK_SIZE for tokens in filler_tokens)
+        )
+    committed = ctx.wait_window(
+        0, evict_start, lambda w: w.blocks(LOCAL_FILL) >= expected
+    ).blocks(LOCAL_FILL)
+    result.check(
+        "tc01 evict: the filler blocks were committed into the KVCR pool",
+        committed >= expected,
+        f"local_fill blocks={committed}, expected at least {expected}",
+    )
     time.sleep(ctx.index_wait)
     again = ctx.request("tc01-dram-w0", prompt, 0)
     result.evidence += [again.request_file, again.response_file]
@@ -359,6 +383,7 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
     result.measurements["dram_eviction"] = {
         "filler_prompts": len(fillers),
         "filler_prompt_tokens": prompt_tokens,
+        "filler_local_fill_blocks": committed,
     }
 
 
@@ -367,18 +392,20 @@ CASES = {"TC-01": tc01}
 
 def run_case(name: str, ctx: Context) -> CaseResult:
     started = utc_now()
+    ctx.current = None
     try:
-        result = CASES[name](ctx)
+        return CASES[name](ctx)
     except BlockedError as blocked:
+        status, error = "BLOCKED", str(blocked)
+    except Exception as failure:  # noqa: BLE001 - every failure becomes evidence
+        status, error = "FAIL", f"{type(failure).__name__}: {failure}"
+    # Keep what the case recorded before it stopped: those checks, evidence
+    # files and measurements belong to the failure.
+    result = ctx.current
+    if result is None:
         result = CaseResult(name, name, "")
-        result.status = "BLOCKED"
-        result.error = str(blocked)
         result.started_at = started
-        result.finish()
-    except Exception as error:  # noqa: BLE001 - every failure becomes evidence
-        result = CaseResult(name, name, "")
-        result.status = "FAIL"
-        result.error = f"{type(error).__name__}: {error}"
-        result.started_at = started
-        result.finish()
+    result.status = status
+    result.error = error
+    result.finish()
     return result

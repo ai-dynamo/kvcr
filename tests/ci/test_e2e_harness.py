@@ -5,6 +5,7 @@
 import importlib.util
 import json
 import sys
+import types
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,13 +57,44 @@ def vllm_sample(metrics, stamp):
     )
 
 
-def test_window_same_second_sample_counts_only_when_flushed_after_the_request():
+# vLLM's stamps carry no year: line_timestamp takes the current one, or the
+# previous one when the stamp would lie more than a day ahead. The tests below
+# use 2026-09-25 stamps and must read them as that day whenever they run, so
+# they freeze the clock: once later in the same year, once early in the next.
+TODAY = pytest.mark.parametrize("today", ["2026-09-26", "2027-03-01"])
+
+
+def freeze_clock(monkeypatch, today):
+    now = datetime.fromisoformat(today).replace(tzinfo=timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(telemetry, "datetime", Frozen)
+
+
+@TODAY
+def test_vllm_stamp_without_a_year_reads_as_the_most_recent_such_day(
+    monkeypatch, today
+):
+    freeze_clock(monkeypatch, today)
+    stamp = telemetry.line_timestamp(vllm_sample({"vllm:x": 1}, "09-25 10:00:10"))
+    assert stamp == datetime(2026, 9, 25, 10, 0, 10, tzinfo=timezone.utc)
+
+
+@TODAY
+def test_window_same_second_sample_counts_only_when_flushed_after_the_request(
+    monkeypatch, today
+):
     # vLLM's logger stamps to the second. A request started at 10:00:10.415;
     # a sample flushed at 10:00:10.9 (after Dynamo logged the request at
     # 10:00:10.43) carries its delivery and must count; a sample flushed at
     # 10:00:10.1, before any request line, belongs to the previous request.
+    freeze_clock(monkeypatch, today)
     blocks = telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.REMOTE_DELIVER)
-    year = datetime.now(timezone.utc).year
+    year = 2026
     stamp = "09-25 10:00:10"
     start = datetime(year, 9, 25, 10, 0, 10, 415000, tzinfo=timezone.utc)
     end = start.replace(second=14)
@@ -90,12 +122,14 @@ def test_window_same_second_sample_counts_only_when_flushed_after_the_request():
     )
 
 
-def test_parse_log_ignores_naive_or_partial_leading_timestamps():
+@TODAY
+def test_parse_log_ignores_naive_or_partial_leading_timestamps(monkeypatch, today):
     # Lines that start with a bare date or a zone-less time must not be taken as
     # request stamps: they are naive datetimes and cannot be compared with the
     # aware request start (this crashed TC-01 in CI).
+    freeze_clock(monkeypatch, today)
     blocks = telemetry.metric(telemetry.TRANSFER_BLOCKS, telemetry.REMOTE_DELIVER)
-    year = datetime.now(timezone.utc).year
+    year = 2026
     text = (
         f"{year}-09-25 some tool banner\n"
         f"{year}-09-25T10:00:09 naive stamp without zone\n"
@@ -246,8 +280,9 @@ def test_run_case_maps_blocked_and_exceptions_to_statuses(monkeypatch):
 
     monkeypatch.setitem(cases.CASES, "TC-B", blocked)
     monkeypatch.setitem(cases.CASES, "TC-X", broken)
-    assert cases.run_case("TC-B", None).status == common.BLOCKED
-    failed = cases.run_case("TC-X", None)
+    ctx = types.SimpleNamespace(current=None)
+    assert cases.run_case("TC-B", ctx).status == common.BLOCKED
+    failed = cases.run_case("TC-X", ctx)
     assert failed.status == common.FAIL and "boom" in failed.error
 
 
