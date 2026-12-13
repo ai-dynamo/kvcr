@@ -1243,7 +1243,9 @@ class _Guard:
                     backend=self._configured.remote_fw_dram_backend
                 ),
             ),
-            defer_mosaic=self._configured.mosaic_g3 is not None,
+            **(
+                {"defer_mosaic": True} if self._configured.mosaic_g3 is not None else {}
+            ),
         )
         self._core = core
         self._log_promotion_stage("core_init_done")

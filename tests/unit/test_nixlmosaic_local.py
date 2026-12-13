@@ -407,7 +407,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
 
     from kvcr import api
     from kvcr.api import KVCR
-    from kvcr.config import KVCRBackendConfigs, KVCRConfig
+    from kvcr.config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 
     claim = Mock(side_effect=RuntimeError("claim reached"))
     monkeypatch.setattr(api._recovery, "claim_guarded_pool", claim)
@@ -417,7 +417,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
             None,
             KVCRBackendConfigs(nixlmosaic_g3=options()),
-            guard_config=object(),
+            guard_config=KVCRGuardConfig("/unused.sock", 0, "digest"),
         )
     claim.assert_called_once()
 

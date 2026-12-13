@@ -481,6 +481,7 @@ class ClaimedPool:
     hold: KVCRPoolHold
     recovered: _RecoveryMirror
     adopt_listener: Callable[[int], None]
+    defer_mosaic: bool = False
 
 
 def claim_guarded_pool(
@@ -509,8 +510,6 @@ def claim_guarded_pool(
         )
     if guard_config.ssd_mode is not None and backend_configs.nixlmosaic_g3 is None:
         raise ValueError("Guard SSD mode requires NIXL Mosaic G3")
-    if guard_config.ssd_mode is None and backend_configs.nixlmosaic_g3 is not None:
-        raise ValueError("Guarded NIXL Mosaic G3 requires an SSD mode and assignment")
     if guard_config.ssd_mode is not None:
         assignment = guard_config.ssd_assignment
         options = backend_configs.nixlmosaic_g3
@@ -537,10 +536,16 @@ def claim_guarded_pool(
         bind_address(),
         backend_configs.g3,
         backend_configs.remote_fw_dram.backend,
-        shared_ssd=guard_config.ssd_mode is not None,
-        mosaic_g3=backend_configs.nixlmosaic_g3,
-        ssd_mode=guard_config.ssd_mode,
-        ssd_assignment=guard_config.ssd_assignment,
+        **(
+            {
+                "shared_ssd": True,
+                "mosaic_g3": backend_configs.nixlmosaic_g3,
+                "ssd_mode": guard_config.ssd_mode,
+                "ssd_assignment": guard_config.ssd_assignment,
+            }
+            if guard_config.ssd_mode is not None
+            else {}
+        ),
     )
     # The lease is live from here, and the caller cannot release what it has not
     # been handed yet: anything that fails before this returns has to give the pool
@@ -556,7 +561,9 @@ def claim_guarded_pool(
         with suppress(BaseException):
             hold.release(activated=False)
         raise
-    return ClaimedPool(hold, recovered, adopt_listener)
+    return ClaimedPool(
+        hold, recovered, adopt_listener, guard_config.ssd_mode is not None
+    )
 
 
 def claimed_core(
@@ -575,7 +582,7 @@ def claimed_core(
         config,
         bindings,
         msgspec.structs.replace(backend_configs, local_dram=claimed.hold.local_dram),
-        defer_mosaic=backend_configs.nixlmosaic_g3 is not None,
+        **({"defer_mosaic": True} if claimed.defer_mosaic else {}),
     )
 
 
