@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / ".ci" / "k8s" / "e2e-pod.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "k8s" / "e2e-pod.py"
 TEAM = [
     *("--image", "registry.example/kvcr-ci:abc", "--tests-sha", "abc"),
     *("--namespace", "team-ns", "--pvc", "team-pvc", "--work-dir", "/cache/team/kvcr"),
