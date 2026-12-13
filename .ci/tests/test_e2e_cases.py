@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-E2E = Path(__file__).parents[1] / "e2e"
+E2E = Path(__file__).parents[2] / "tests" / "e2e"
 sys.path.insert(0, str(E2E))
 
 from kvcr_e2e import cases, common, telemetry  # noqa: E402
