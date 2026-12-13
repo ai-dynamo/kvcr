@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-ARG VLLM_IMAGE=vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+ARG VLLM_IMAGE=vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
 
 FROM ${VLLM_IMAGE}
 USER root
-ARG DYNAMO_VERSION=1.7.0.dev20261110
+ARG DYNAMO_VERSION=1.8.0.dev20261203
 
 # KVCR's recovery journal requires libatomic at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
@@ -31,6 +31,13 @@ RUN NCCL_VERSION="$(python3 -c 'from importlib.metadata import version; print(ve
       --constraint /tmp/base-constraints.txt \
       "ai-dynamo==${DYNAMO_VERSION}" /opt/kvcr-src \
  && python3 -m pip install --no-cache-dir --no-deps "nvidia-nccl-cu13==${NCCL_VERSION}"
+
+# Dynamo sends KVCR fetch hints only under its kvcr router policy.
+COPY <<'EOF' /opt/kvcr-router-policy.yaml
+worker_selection:
+  aggregated:
+    type: kvcr
+EOF
 
 ENV DYN_REQUEST_PLANE=tcp \
     DYN_EVENT_PLANE=zmq \
@@ -60,13 +67,16 @@ from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.kvcr import manager
 
-assert metadata.version("vllm") == "0.34.0"
+assert metadata.version("vllm") == "0.35.0"
 assert metadata.version("nixl") == "1.5.2"
 assert metadata.version("numpy").startswith("2.")
 assert int(metadata.version("protobuf").split(".", 1)[0]) < 7
 assert "abandon_timeout_ms" in inspect.signature(
     manager.KVCRSecondaryTierManager.__init__
 ).parameters
+assert "vllm:kvcr_unserved_blocks" in manager.KVCRSecondaryTierManager.build_metric_definitions(
+    {"enable_telemetry": True}
+)
 assert "chunk_ids" in TransferJob.__dataclass_fields__
 assert OffloadPolicy.CHUNK_LEVEL.value == "chunk_level"
 assert KV_HINT_TRANSFER_CAPABILITY_KEY == "router_hint"

@@ -190,10 +190,20 @@ def run(args):
             resources.callback(stop_process, process)
             print(f"Started {name} (PID {process.pid})", flush=True)
 
+        # Dynamo sends KVCR fetch hints only under its kvcr router policy.
+        policy = output / "router-policy.yaml"
+        policy.write_text("worker_selection:\n  aggregated:\n    type: kvcr\n")
         start(
             "frontend",
             "dynamo.frontend",
-            ["--router-mode", "kv", "--http-port", str(args.port)],
+            [
+                "--router-mode",
+                "kv",
+                "--router-policy-config",
+                str(policy),
+                "--http-port",
+                str(args.port),
+            ],
         )
         start(
             "worker",

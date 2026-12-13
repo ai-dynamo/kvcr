@@ -3,7 +3,7 @@
 This guide builds and runs a container containing KV Cache Runner (KVCR), Dynamo, vLLM, and NIXL. It is for users who want to try the integrated stack without editing source code in any of those projects.
 
 > [!NOTE]
-> This guide uses the KVCR secondary-tier adapter included in vLLM 0.34.0. The container recipe pins the vLLM image and Dynamo nightly used for this guide.
+> This guide uses the KVCR secondary-tier adapter included in vLLM 0.35.0. The container recipe pins the vLLM image and Dynamo nightly used for this guide.
 
 For source builds, editable installs, API development, or test workflows, use the [developer guide](dev-guide.md).
 
@@ -79,10 +79,11 @@ Then start the OpenAI-compatible endpoint on port 8000:
 ```bash
 env -u NATS_SERVER python3 -m dynamo.frontend \
   --router-mode kv \
+  --router-policy-config /opt/kvcr-router-policy.yaml \
   --http-port 8000
 ```
 
-This quick-start integration requires Dynamo's KV-aware router because it supplies the request-scoped source hints used for remote reuse. A round-robin router or vLLM's `consistent_hash` router does not produce those hints.
+This quick-start integration requires Dynamo's KV-aware router with its `kvcr` policy because it supplies the request-scoped source hints used for remote reuse. A round-robin router or vLLM's `consistent_hash` router does not produce those hints.
 
 ---
 
@@ -238,7 +239,7 @@ The explicit rank selection is only for this deterministic mechanism test. In a 
 
 - **Build failure:** Check access to the public package indexes and inspect the final compatibility-check output. Keep the vLLM image and Dynamo version together.
 - **Tier initialization failure:** Check that the `kvcr` tier is registered, NIXL satisfies KVCR's supported range, and shared memory covers both host allocations and vLLM IPC. The pinned vLLM image supplies NIXL 1.5.2.
-- **No router hint or cache hit:** Use `--router-mode kv`, enable self-describing KV events, and confirm the worker advertises `router_hint` and its control endpoints. Use a fresh prefix longer than one block.
+- **No router hint or cache hit:** Use `--router-mode kv` with the `kvcr` router policy (`--router-policy-config`), enable self-describing KV events, and confirm the worker advertises `router_hint` and its control endpoints. Use a fresh prefix longer than one block.
 - **Peer connection or transfer failure:** Ensure control and event ports are unique, with one control port per DP rank, and `control_advertise_host` is reachable by peers. Check terminal transfer status and destination data; a control acknowledgement alone does not prove delivery.
 
 For more checks, see the [developer guide](dev-guide.md#troubleshooting).

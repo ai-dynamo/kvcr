@@ -311,7 +311,7 @@ Validate that counters increase on both success and failure paths, byte counts a
 
 Complete standalone setup and validation first. Use a separate shared environment for Dynamo, vLLM, and KVCR to keep integration dependencies out of the standalone development loop.
 
-Select a vLLM revision that includes the merged KVCR 0.2.0 secondary-tier adapter (`"type": "kvcr"`), starting with [`a5db4c9`](https://github.com/vllm-project/vllm/commit/a5db4c9ff58a0ec4dc20594ba5cea9f776dcd693) on `main` (the first revision implementing the `KeyAdapter` API of KVCR #161). Pair it with a landed Dynamo revision such as [`318ab03`](https://github.com/ai-dynamo/dynamo/commit/318ab0390d8e3e1fa7517ea6a1ebf46a7854c236), which supports the versioned KV hint contract and one KVCR control port per local data-parallel rank. The [vLLM quick start](quick-start-vllm.md) records a pinned combination for its container.
+Use vLLM 0.35.0 or later, which includes the KVCR secondary-tier adapter (`"type": "kvcr"`). Pair it with a Dynamo revision that supports vLLM 0.35, such as [`a65403d`](https://github.com/ai-dynamo/dynamo/commit/a65403d1133e02a2bb9415fab0ff8a35dc94568b), and start the frontend with the `kvcr` router policy so it sends KVCR fetch hints. The [vLLM quick start](quick-start-vllm.md) records a pinned combination for its container.
 
 ### Build the integration environment
 
