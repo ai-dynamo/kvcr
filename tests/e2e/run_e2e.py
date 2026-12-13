@@ -529,7 +529,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "two-node disagg: 0,0,1 = P0 on GPU0 of node a, P1 on GPU0 of node b, D0 "
         "on GPU1 of node a)",
     )
-    parser.add_argument("--cases", default="TC-01,TC-02,TC-03,TC-04")
+    parser.add_argument(
+        "--cases",
+        default="TC-01,TC-02,TC-03,TC-04",
+        help="comma-separated cases. TC-04 needs --mode guard and the state agent; "
+        "elsewhere it is reported BLOCKED, which fails the run unless "
+        "--allow-blocked is given",
+    )
     parser.add_argument("--http-port", type=int, default=8000)
     parser.add_argument("--reference-http-port", type=int, default=8001)
     parser.add_argument(
