@@ -9,7 +9,6 @@ KVCR_GUARD_PROMOTION_SAMPLES to append one JSON row per recovery scenario.
 
 import hashlib
 import json
-import logging
 import multiprocessing as mp
 import os
 import signal
@@ -195,7 +194,7 @@ def observe_guard_agent(monkeypatch, calls):
 @pytest.mark.parametrize(
     "scenario", ["disk", "clean", "dirty", "invalid", "pressure", "first-grant"]
 )
-def test_native_guard_promotion(tmp_path, monkeypatch, caplog, scenario):
+def test_native_guard_promotion(tmp_path, monkeypatch, scenario):
     disk = tmp_path / f"{scenario}.v2"
     seed = Primary(
         disk, create=True, name="promotion-format", remote=False, capacity_blocks=8
@@ -221,9 +220,14 @@ def test_native_guard_promotion(tmp_path, monkeypatch, caplog, scenario):
     guard = service._registry._guards[0]
     calls = {"stores": 0, "deletes": 0}
     observe_guard_agent(monkeypatch, calls)
-    caplog.set_level(logging.DEBUG, logger="kvcr.guard")
-    caplog.set_level(logging.INFO, logger="kvcr.guard_mosaic")
+    stages = []
+    log_stage = guard._log_promotion_stage
 
+    def record_stage(stage):
+        stages.append({"stage": stage, "monotonic_ns": time.monotonic_ns()})
+        log_stage(stage)
+
+    monkeypatch.setattr(guard, "_log_promotion_stage", record_stage)
     take_ssd = guard.take_ssd
 
     def take_region(*args, **kwargs):
@@ -300,7 +304,7 @@ def test_native_guard_promotion(tmp_path, monkeypatch, caplog, scenario):
         exited_ns = time.monotonic_ns()
         assert process.exitcode == -signal.SIGKILL
 
-        wait(lambda: guard._serving, reader)
+        wait(lambda: any(entry["stage"] == "serving" for entry in stages), reader)
         g2_reader.runner.submit_hint(
             hint(endpoint, "promotion-g2", ["D"]), request_id="promotion-g2"
         )
@@ -332,12 +336,8 @@ def test_native_guard_promotion(tmp_path, monkeypatch, caplog, scenario):
         else:
             assert "registered_regions" not in calls
             assert not owners
-        stages = [
-            {"stage": record.args[0], "monotonic_ns": record.args[4]}
-            for record in caplog.records
-            if record.name == "kvcr.guard"
-            and record.msg.startswith("KVCR_EVENT guard_promotion_stage ")
-        ]
+        stage_times = {entry["stage"]: entry["monotonic_ns"] for entry in stages}
+        assert stage_times["death_observed"] <= stage_times["serving"] <= g2["start_ns"]
         sample = {
             "scenario": scenario,
             "group": 0,
