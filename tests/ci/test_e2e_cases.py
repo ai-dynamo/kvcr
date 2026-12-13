@@ -215,12 +215,15 @@ READ_BACK = (
 )
 
 
+FILLERS_COMMITTED = "tc01 evict: the filler blocks were committed into the KVCR pool"
+
+
 def tc01_script(**changes):
     script = {
         "tc01-cold-w0": Step(0, {0: fill(BLOCKS)}),
         "tc01-reuse-w0": Step(BLOCKS * BLOCK, {0: {blocks(telemetry.LOCAL_FILL): 0}}),
         "tc01-dram-w0": Step(BLOCKS * BLOCK, {0: deliver(BLOCKS)}),
-        "*": Step(0, {0: fill(20)}),  # eviction fillers
+        "*": Step(0, {0: fill(BLOCKS)}),  # eviction fillers
     }
     script.update(changes)
     return script
@@ -323,8 +326,13 @@ def test_tc01_without_fillers_skips_the_read_back(tmp_path, monkeypatch):
         ),
         (
             {"*": Step(status=500)},
-            ["tc01 evict: every filler request succeeded on worker 0"],
+            [
+                "tc01 evict: every filler request succeeded on worker 0",
+                FILLERS_COMMITTED,
+            ],
         ),
+        # One block of every filler is still missing when the wait gives up.
+        ({"*": Step(0, {0: fill(BLOCKS - 1)})}, [FILLERS_COMMITTED]),
     ],
 )
 def test_tc01_fails_on_the_check_that_names_the_defect(
@@ -334,6 +342,77 @@ def test_tc01_fails_on_the_check_that_names_the_defect(
     result = cases.tc01(ctx)
     assert result.status == common.FAIL
     assert failed_checks(result) == failed
+
+
+def test_tc01_waits_for_every_filler_commit_before_the_read_back(tmp_path, monkeypatch):
+    ctx = context(tmp_path, monkeypatch, tc01_script(), tc01_evict_filler=3)
+    waits = []
+    wait_window = ctx.wait_window
+
+    def spy(worker, start, predicate, **options):
+        window = wait_window(worker, start, predicate, **options)
+        waits.append((window.blocks(telemetry.LOCAL_FILL), predicate(window)))
+        return window
+
+    monkeypatch.setattr(ctx, "wait_window", spy)
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    # The second wait is the eviction step: it is satisfied by the commits of
+    # all three fillers together, not by the first one.
+    assert waits[1] == (3 * BLOCKS, True)
+    assert (
+        result.measurements["dram_eviction"]["filler_local_fill_blocks"] == 3 * BLOCKS
+    )
+
+
+def test_tc01_block_count_of_the_fillers_is_not_assumed_for_other_block_sizes(
+    tmp_path, monkeypatch
+):
+    script = tc01_script(**{"*": Step(0, {0: fill(2)})})
+    script["tc01-reuse-w0"] = Step(576, {0: {blocks(telemetry.LOCAL_FILL): 0}})
+    script["tc01-dram-w0"] = Step(576, {0: deliver(1)})
+    ctx = context(
+        tmp_path, monkeypatch, script, tc01_evict_filler=3, hit_block_tokens=576
+    )
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [(RuntimeError("boom"), common.FAIL), (common.BlockedError("no"), common.BLOCKED)],
+)
+def test_run_case_keeps_what_the_case_recorded_before_it_stopped(
+    tmp_path, monkeypatch, error, status
+):
+    def stops(ctx):
+        result = ctx.open_case("TC-S", "stops half way", "R0")
+        result.check("first step", True, "seen")
+        result.evidence.append("first.response.json")
+        result.measurements["window"] = {"blocks": 3}
+        raise error
+
+    monkeypatch.setitem(cases.CASES, "TC-S", stops)
+    ctx = context(tmp_path, monkeypatch, {})
+    result = cases.run_case("TC-S", ctx)
+    assert (result.status, result.title) == (status, "stops half way")
+    assert str(error) in result.error and result.finished_at is not None
+    assert [(check.name, check.passed) for check in result.checks] == [
+        ("first step", True)
+    ]
+    assert result.evidence == ["first.response.json"]
+    assert result.measurements == {"window": {"blocks": 3}}
+
+
+def test_run_case_does_not_reuse_the_result_of_the_previous_case(tmp_path, monkeypatch):
+    def before_any_result(_ctx):
+        raise RuntimeError("early")
+
+    monkeypatch.setitem(cases.CASES, "TC-E", before_any_result)
+    ctx = context(tmp_path, monkeypatch, tc01_script())
+    assert cases.run_case("TC-01", ctx).status == common.PASS
+    result = cases.run_case("TC-E", ctx)
+    assert (result.case, result.status, result.checks) == ("TC-E", common.FAIL, [])
 
 
 def test_tc01_stops_when_the_request_reaches_the_wrong_worker(tmp_path, monkeypatch):
