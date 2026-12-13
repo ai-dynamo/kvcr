@@ -91,21 +91,27 @@ class _Agent(Protocol):
 
 def _check_available() -> None:
     try:
-        module = import_module("nixlmosaic")
+        module = import_module("nixl.ssd_pooling")
     except ModuleNotFoundError as exc:
-        if exc.name != "nixlmosaic":
+        if exc.name not in ("nixl", "nixl.ssd_pooling"):
             raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
         raise RuntimeError(
-            "NIXL Mosaic G3 requires the optional nixlmosaic dependency; "
-            "install a compatible completed NIXL Mosaic package"
+            "NIXL Mosaic G3 requires the SSD Pooling dependency; "
+            "install the matching nixl.ssd_pooling wheel"
         ) from exc
     except ImportError as exc:
         raise RuntimeError("NIXL Mosaic G3 dependency failed to import") from exc
 
     if not callable(getattr(getattr(module, "Agent", None), "local_contains", None)):
         raise RuntimeError(
-            "NIXL Mosaic G3 requires a nixlmosaic package with Agent.local_contains; "
-            "install a compatible newer NIXL Mosaic package"
+            "NIXL Mosaic G3 requires nixl.ssd_pooling.Agent.local_contains; "
+            "install the matching SSD Pooling wheel"
+        )
+
+    config_fields = getattr(getattr(module, "AgentConfig", None), "__annotations__", {})
+    if not {"require_existing_v2", "require_new_media"} <= config_fields.keys():
+        raise RuntimeError(
+            "NIXL SSD Pooling requires a wheel with strict media opening modes"
         )
 
 
@@ -139,7 +145,14 @@ def _normalize_results(
             or not isinstance(identity[0], str)
             or not isinstance(identity[1], bytes)
             or not isinstance(value, dict)
-            or value.get("status") not in ("SUCCESS", "NOT_FOUND", "ERROR")
+            or value.get("status")
+            not in (
+                "SUCCESS",
+                "NOT_FOUND",
+                "ERROR",
+                "FRAGMENTATION_FULL",
+                "CAPACITY_FULL",
+            )
         ):
             raise RuntimeError("NIXL Mosaic G3 returned invalid object identity/result")
         if identity in normalized:
@@ -178,6 +191,8 @@ def _validate_options(
         "replay_existing_keys",
         "migration_policy",
         "placement_policy",
+        "require_existing_v2",
+        "require_new_media",
     }
     if reserved.intersection(native):
         raise ValueError(
@@ -197,6 +212,20 @@ def _validate_options(
     disks = native.get("disks")
     if not isinstance(disks, (list, tuple)) or not 1 <= len(disks) <= 128:
         raise ValueError("NIXL Mosaic G3 requires 1-128 explicitly assigned disks")
+    if any(
+        not isinstance(disk, Mapping) or type(disk.get("create", False)) is not bool
+        for disk in disks
+    ):
+        raise ValueError("NIXL SSD Pooling disk create must be a boolean")
+    creation_modes = {disk.get("create", False) for disk in disks}
+    if len(creation_modes) > 1:
+        raise ValueError("NIXL SSD Pooling provisioning and reopen cannot be mixed")
+    if creation_modes == {False} and (
+        native.get("clean_start", False) or native.get("ephemeral_index", False)
+    ):
+        raise ValueError(
+            "NIXL SSD Pooling reopen cannot reset or use an ephemeral index"
+        )
     paths = []
     for disk in disks:
         if (
@@ -264,7 +293,6 @@ class _NativeBatchOp(_ProgressOp):
     canceled: bool = False
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     native_statuses: dict[BlockKey, str] = field(default_factory=dict)
-    native_owners: dict[BlockKey, str | None] = field(default_factory=dict)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -296,10 +324,11 @@ class _NativeBatchOp(_ProgressOp):
                 for identity, native_result in objects.items():
                     key = _decode_key(identity[1])
                     self.native_statuses[key] = native_result["status"]
-                    self.native_owners[key] = native_result.get("owner")
                     joined[key] = OpEntryResult(
                         OpEntryStatus.SUCCESS
                         if native_result["status"] == "SUCCESS"
+                        and not self.canceled
+                        and self.clock() < self.deadline
                         else OpEntryStatus.FAILED
                     )
             finally:
@@ -349,7 +378,7 @@ class _NativeBatchOp(_ProgressOp):
 
 @dataclass(slots=True)
 class _NativeResidency:
-    """Logical local readability, never a KVCR-owned SSD allocation."""
+    """Policy and notification metadata for a native SSD copy."""
 
     sequence: int
 
@@ -432,7 +461,6 @@ class _NativeTransferOp(_NativeBatchOp):
                     self,
                     results=dict(self.results),
                     native_statuses=dict(self.native_statuses),
-                    native_owners=dict(self.native_owners),
                     completion_snapshot=True,
                 )
             )
@@ -513,7 +541,6 @@ class _StagedDeliveryOp(_NativeTransferOp):
             if done:
                 self.results.update(self.host_read.results)
                 self.native_statuses.update(self.host_read.native_statuses)
-                self.native_owners.update(self.host_read.native_owners)
                 self.host_read = None
         for key, block in tuple(self.gpu_blocks.items()):
             done, block_work = self._progress_block(progress, block)
@@ -534,7 +561,6 @@ class _StagedDeliveryOp(_NativeTransferOp):
                     self,
                     results=dict(self.results),
                     native_statuses=dict(self.native_statuses),
-                    native_owners=dict(self.native_owners),
                     completion_snapshot=True,
                 )
             )
@@ -592,7 +618,6 @@ class _StagedDeliveryOp(_NativeTransferOp):
         if not done:
             return False, work
         self.native_statuses.update(block.read.native_statuses)
-        self.native_owners.update(block.read.native_owners)
         result = block.read.results[block.key]
         if (
             result.status is not OpEntryStatus.SUCCESS
@@ -681,10 +706,8 @@ class _NixlMosaicG3:
         self._handles: set[int] = set()
         self._max_inflight = int(self._native_config.get("max_inflight", 64))
         self._initialized = False
-        self._lazy_residency: set[BlockKey] = set()
         self._stream_invalidated = False
         self._unobserved_stores: set[BlockKey] = set()
-        self._observations: dict[BlockKey, _Event] = {}
         self._active: dict[_OpId, _NativeTransferOp] = {}
         self._completed_stores: list[_NativeTransferOp] = []
         self._next_read_id = 0
@@ -709,11 +732,17 @@ class _NixlMosaicG3:
             name=self.owner,
             key_change_callback=self._handoff,
             placement_policy={"type": "ALWAYS_LOCAL"},
-            migration_policy={"type": None},
+            replay_existing_keys=False,
+            require_existing_v2=not any(
+                disk.get("create", False) for disk in self._native_config["disks"]
+            ),
+            require_new_media=all(
+                disk.get("create", False) for disk in self._native_config["disks"]
+            ),
         )
         try:
             self._storage_ownership.acquire(config["disks"])
-            self._agent = import_module("nixlmosaic").Agent(config)
+            self._agent = import_module("nixl.ssd_pooling").Agent(config)
             self._storage_ownership.attach_created_media()
             seen: set[tuple[int, int]] = set()
             for regions in self._kvcr._memory_regions:
@@ -814,8 +843,6 @@ class _NixlMosaicG3:
             self._kvcr._remove_block_dependencies(op)
         self._active.clear()
         self._completed_stores.clear()
-        self._observations.clear()
-        self._lazy_residency.clear()
         self._unobserved_stores.clear()
         # Agent.close has joined callback delivery. Discard its final queued
         # observations rather than advertising residency during shutdown.
@@ -846,13 +873,27 @@ class _NixlMosaicG3:
         agent = self._agent
         if self._closing or agent is None or not self._initialized:
             return None
-        return agent.local_contains(self._config.namespace, encoded)
+        try:
+            return agent.local_contains(self._config.namespace, encoded)
+        except RuntimeError:
+            if self._closing:
+                return None
+            raise
+
+    def _residency(self, key: BlockKey) -> _NativeResidency | None:
+        record = self._kvcr._block_record_map.get(key)
+        if record is not None and isinstance(record.g3, _NativeResidency):
+            return record.g3
+        return None
 
     def is_ready(self, key: BlockKey) -> bool:
+        residency = self._residency(key)
         return (
             self._initialized
+            and not self._closing
             and not self._handoff.incomplete.is_set()
-            and key in self._observations
+            and residency is not None
+            and residency.sequence > 0
         )
 
     def resolve_eviction(
@@ -880,10 +921,7 @@ class _NixlMosaicG3:
         if key in self._unobserved_stores:
             return (PlacementAction.KEEP, None), False
         if membership:
-            self._install_lazy(key)
             return (PlacementAction.DROP, None), False
-        if key in self._lazy_residency:
-            self._remove_observation(key)
         op_id = ("g3_store", key)
         sources = self._kvcr._claim_local_dram_sources(op_id, (key,))
         if key not in sources:
@@ -1107,11 +1145,9 @@ class _NixlMosaicG3:
             remote_endpoint=remote_endpoint,
             known_local=known_local,
             source_sequences={
-                key: self._observations[key]["sequence"]
-                if key in self._observations
-                else 0
+                key: residency.sequence
                 for key in blocks
-                if key in self._observations or key in self._lazy_residency
+                if (residency := self._residency(key)) is not None
             },
         )
         if isinstance(op, _StagedDeliveryOp):
@@ -1189,7 +1225,7 @@ class _NixlMosaicG3:
                 self._kvcr._release_local_dram_sources(op.op_id)
                 return
             if any(
-                key not in self._observations or self.local_contains(key) is not True
+                not self.is_ready(key) or self.local_contains(key) is not True
                 for key in successful
             ):
                 for key in op.keys:
@@ -1209,25 +1245,10 @@ class _NixlMosaicG3:
                 if (
                     status == "NOT_FOUND"
                     and key not in op.removed_keys
-                    and key in op.source_sequences
-                    and (
-                        self._observations.get(key, {}).get("sequence")
-                        == op.source_sequences[key]
-                        or (
-                            op.source_sequences[key] == 0
-                            and key in self._lazy_residency
-                        )
-                    )
+                    and (residency := self._residency(key)) is not None
+                    and residency.sequence == op.source_sequences.get(key)
                 ):
                     self._remove_observation(key)
-        for key in successful:
-            if (
-                not self._handoff.incomplete.is_set()
-                and key not in op.removed_keys
-                and op.native_owners.get(key) == self.owner
-                and self.local_contains(key) is True
-            ):
-                self._install_lazy(key)
         if op.transfer_kind == "fill":
             for key in op.keys:
                 self._kvcr._complete_local_dram_fill((key,), success=key in successful)
@@ -1240,15 +1261,6 @@ class _NixlMosaicG3:
                         "NIXL Mosaic delivery lost its completion handle"
                     )
                 self._kvcr._complete(op.completion_handle, op.results)
-
-    def _install_lazy(self, key: BlockKey) -> None:
-        if key in self._observations or key in self._lazy_residency:
-            return
-        self._lazy_residency.add(key)
-        record = self._kvcr._block_record(key)
-        record.g3 = _NativeResidency(0)
-        self.notify_residency(key, record)
-        self._admit_g3(key, record)
 
     def _admit_g3(self, key: BlockKey, record: "_BlockRecord") -> None:
         from ...local_dram import _LocalDramState
@@ -1269,48 +1281,41 @@ class _NixlMosaicG3:
 
     def _install_observation(self, key: BlockKey, event: _Event) -> None:
         self._unobserved_stores.discard(key)
-        self._observations[key] = event
-        was_lazy = key in self._lazy_residency
-        self._lazy_residency.discard(key)
         record = self._kvcr._block_record(key)
-        existed = record.g3 is not None
+        previous = self._residency(key)
         record.g3 = _NativeResidency(event["sequence"])
         self.notify_residency(key, record)
-        if not existed:
+        if previous is None:
             self._admit_g3(key, record)
-        if not existed or was_lazy:
             self._kvcr._publish_inventory((key,), CacheTier.G3, removed=False)
         if store := self._active.get(("g3_store", key)):
             store.store_observed = True
 
     def _remove_observation(self, key: BlockKey) -> None:
-        advertised = self._observations.pop(key, None) is not None
-        lazy = key in self._lazy_residency
-        self._lazy_residency.discard(key)
-        if not advertised and not lazy:
-            return
         record = self._kvcr._block_record_map.get(key)
-        if record is not None:
-            record.g3 = None
-            self.notify_residency(key, record)
-            from ...local_dram import _LocalDramState
+        if record is None or not isinstance(record.g3, _NativeResidency):
+            return
+        advertised = record.g3.sequence > 0
+        record.g3 = None
+        self.notify_residency(key, record)
+        from ...local_dram import _LocalDramState
 
-            meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
-            if record.local_dram is not None and record.local_dram.state in (
-                _LocalDramState.FILLING,
-                _LocalDramState.DISCARDING,
-            ):
-                import msgspec
+        meta = self._kvcr._block_meta(key, record, self.block_size_bytes)
+        if record.local_dram is not None and record.local_dram.state in (
+            _LocalDramState.FILLING,
+            _LocalDramState.DISCARDING,
+        ):
+            import msgspec
 
-                meta = msgspec.structs.replace(
-                    meta, resident_tiers=meta.resident_tiers - {CacheTier.LOCAL_G2}
-                )
-                self._kvcr._policy.on_remove(meta)
-            else:
-                self._kvcr._on_remove(meta)
-            if advertised:
-                self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
-            self._kvcr._prune_block_record(key)
+            meta = msgspec.structs.replace(
+                meta, resident_tiers=meta.resident_tiers - {CacheTier.LOCAL_G2}
+            )
+            self._kvcr._policy.on_remove(meta)
+        else:
+            self._kvcr._on_remove(meta)
+        if advertised:
+            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
+        self._kvcr._prune_block_record(key)
 
     def _complete_transfer(self, op: _NativeTransferOp) -> None:
         if self._active.pop(op.op_id, None) is not op:
@@ -1360,12 +1365,17 @@ class _NixlMosaicG3:
         if self._handoff.incomplete.is_set() and not self._stream_invalidated:
             self._stream_invalidated = True
             self._unobserved_stores.clear()
-            if self._observations or self._lazy_residency:
+            observed = tuple(
+                key
+                for key, record in self._kvcr._block_record_map.items()
+                if isinstance(record.g3, _NativeResidency)
+            )
+            if observed:
                 logger.error(
                     "NIXL Mosaic G3 callback stream incomplete; "
                     "invalidating local observations"
                 )
-            for key in set(self._observations) | self._lazy_residency:
+            for key in observed:
                 self._remove_observation(key)
         if self._completed_stores:
             completed_stores = self._completed_stores
@@ -1425,12 +1435,12 @@ class _NixlMosaicG3:
         self, records: Mapping[BlockKey, "_BlockRecord"]
     ) -> None:
         for key, record in records.items():
-            observation = self._observations.get(key)
-            # Retain only live callback authority, including callbacks consumed
-            # before G2 adoption. A recovered file slot is never a native location.
+            observation = self._residency(key)
+            # Carry live callback metadata across G2 adoption. Only native
+            # membership can establish SSD readability after restart.
             record.g3 = (
-                _NativeResidency(observation["sequence"])
-                if observation is not None
+                observation
+                if observation is not None and observation.sequence > 0
                 else None
             )
 

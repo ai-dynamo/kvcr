@@ -82,18 +82,20 @@ def test_nixlmosaic_options_have_bounded_defaults() -> None:
 
 
 @pytest.mark.parametrize("guarded", [False, True])
-@pytest.mark.parametrize("dependency", ["missing", "broken", "old"])
+@pytest.mark.parametrize("dependency", ["missing", "broken", "old", "unsafe_media"])
 def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch, guarded, dependency
 ) -> None:
     from kvcr.g3_adapters.nixlmosaic import backend as nixlmosaic_g3
 
     def import_dependency(name):
-        assert name == "nixlmosaic"
+        assert name == "nixl.ssd_pooling"
         if dependency == "missing":
-            raise ModuleNotFoundError("nixlmosaic is absent", name="nixlmosaic")
+            raise ModuleNotFoundError("SSD Pooling is absent", name="nixl.ssd_pooling")
         if dependency == "broken":
-            raise ModuleNotFoundError("native binding is absent", name="_nixlmosaic")
+            raise ModuleNotFoundError("native binding is absent", name="_native")
+        if dependency == "unsafe_media":
+            native_work.local_contains = native_work
         return SimpleNamespace(Agent=native_work)
 
     def native_work(*args, **kwargs):
@@ -104,11 +106,13 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch.setattr(recovery, "claim_guarded_pool", native_work)
     pinning = FakePrimaryPinning()
     error, message = (
-        (RuntimeError, "optional nixlmosaic dependency")
+        (RuntimeError, "requires the SSD Pooling dependency")
         if dependency == "missing"
         else (RuntimeError, "dependency failed to import")
         if dependency == "broken"
         else (RuntimeError, "Agent.local_contains")
+        if dependency == "old"
+        else (RuntimeError, "strict media opening modes")
     )
     with pytest.raises(error, match=message):
         KVCR(
@@ -125,7 +129,7 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
         )
 
 
-def test_original_backend_and_import_work_when_nixlmosaic_is_unavailable() -> None:
+def test_original_backend_and_import_work_when_ssd_pooling_is_unavailable() -> None:
     # A fresh interpreter catches accidental eager imports, even on developer
     # machines where the optional dependency happens to be installed.
     script = r"""
@@ -136,12 +140,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-class RejectNixlMosaic(importlib.abc.MetaPathFinder):
+class RejectSsdPooling(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "nixlmosaic" or fullname.startswith("nixlmosaic."):
-            raise AssertionError("default backend attempted a nixlmosaic import")
+        if fullname == "nixl.ssd_pooling" or fullname.startswith("nixl.ssd_pooling."):
+            raise AssertionError("default backend attempted an SSD Pooling import")
 
-sys.meta_path.insert(0, RejectNixlMosaic())
+sys.meta_path.insert(0, RejectSsdPooling())
 import kvcr
 from _kvcr_test_utils import FakeBytesControl, FakeNixlAgent, FakePrimaryPinning
 from _kvcr_test_utils import _buffer_region, _new_kvcr
@@ -165,7 +169,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert runner.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
     finally:
         runner.close()
-assert "nixlmosaic" not in sys.modules
+assert "nixl.ssd_pooling" not in sys.modules
 """
     result = subprocess.run(
         [sys.executable, "-c", script],

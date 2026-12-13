@@ -339,10 +339,11 @@ rounded down to whole blocks and must fit at least one block.
 
 `KVCRBackendConfigs.nixlmosaic_g3` accepts `NixlMosaicG3Options` (exported
 from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
-The selected backend creates one embedded Agent on KVCR's progress thread,
-with a unique lifetime owner name and a NIXL notification channel. KVCR owns
-explicit-hint metadata mode, local placement, disabled migration, callbacks,
-and the replay setting. KVCR does not request startup key replay; Agent settings cannot override these fields.
+The backend creates a `nixl.ssd_pooling.Agent` on KVCR's progress thread with
+a unique owner name for that lifetime. KVCR supplies explicit peer hints,
+`ALWAYS_LOCAL` placement, and live callbacks with startup replay disabled.
+Stores omit location hints. SSD Pooling owns local eviction and sends live
+removal notifications to KVCR.
 
 ```python
 from kvcr import NixlMosaicG3Options
@@ -372,8 +373,12 @@ Use one pool with whole contiguous blocks and a namespace that identifies the
 model/layout, ends in `.hex-v1`, and fits 256 ASCII bytes using letters,
 digits and `,.:_-`. Full binary keys of 1 through 128 bytes encode reversibly
 as lowercase hex; empty or longer keys remain valid for G2 but cannot use G3.
-Each assigned disk must support 256-byte keys and the entire configured block;
-Agent staging slots must fit that block. KVCR takes nonblocking ownership
+Each assigned disk must support 256-byte keys and the entire configured block.
+Agent staging slots must fit that block. Set `create: true` on every assigned
+disk for first-time provisioning of new files. Set `create: false` or omit it
+on every disk for restart and takeover. Reopen requires existing v2 media
+with `clean_start` and `ephemeral_index` off. Provisioning requires unused
+paths. Allocate new cache files when moving from legacy media. KVCR takes nonblocking ownership
 locks before native construction: existing media is fenced by inode/device,
 and new debug files use a persistent sidecar in their shared parent directory
 until native creation and inode attachment finish. The sidecar name depends
@@ -383,12 +388,12 @@ shared metadata; failure refuses startup. Symlink and existing hardlink aliases
 cannot bypass the fence. Filesystem rename/relink during initialization is not
 supported. Standalone native Agents do not participate in this cooperative
 selected-KVCR-primary fence. Native allocation, format and index remain owned
-by NIXL Mosaic. KVCR never creates, truncates or allocates the media itself.
+by NIXL SSD Pooling. KVCR never creates, truncates or allocates the media itself.
 KVCR registers actual
 host extents separately with both Agents and uses the Agent `numa_node` hint;
-it does not pass GPU pointers or KVCR registration handles to NIXL Mosaic.
+it does not pass GPU pointers or KVCR registration handles to NIXL SSD Pooling.
 
-Under the agreed integration lifecycle, the NIXL Mosaic registration phase runs
+Under the agreed integration lifecycle, the NIXL SSD Pooling registration phase runs
 once per Agent lifetime: `register_memory(regions)` receives every eligible
 host extent in one list, including an empty list when there are none. Each
 tuple is `(address, extent_bytes, 0, numa_node_or_none)`; duplicate extents are
@@ -396,7 +401,7 @@ removed and GPU regions are excluded. A successful registration is never
 repeated on that Agent. All host allocations, including the private GPU staging pool, exist before
 this call.
 
-After all accepted handles are terminal and released, call NIXL Mosaic
+After all accepted handles are terminal and released, call NIXL SSD Pooling
 `Agent.close()`. Close releases its DRAM registrations and internal staging;
 there is no separate native `deregister_memory()` call. Failed registration
 may leave partial ownership, so candidate extents and storage fences remain
@@ -410,8 +415,7 @@ Agents are quiescent. Repeated successful KVCR close is a no-op.
 The native Agent opens its disk index during initialization. KVCR becomes ready
 after Agent initialization and memory registration, without enumerating recovered
 keys through callbacks. The binding must provide `Agent.local_contains(namespace,
-key)`; older packages without this API are rejected even if their version satisfies
-the optional dependency range. Native membership is advisory and a load remains
+key)` and the v2 media protections described above. Native membership is advisory and a load remains
 authoritative. Live callbacks publish inventory in sequence. Overflow or sequence
 gaps invalidate observations and stop spills until restart. Failed native shutdown
 keeps the backend nonquiescent so KVCR retains pool ownership.
@@ -433,7 +437,7 @@ STORED observation. Native ERROR remains distinct in diagnostics.
 
 GPU delivery uses a bounded private host pool controlled by
 `gpu_staging_slots` (default two). Each delivery leases one slot, reads the SSD
-block into it through NIXL Mosaic, then uses KVCR's existing NIXL transfer to copy
+block into it through NIXL SSD Pooling, then uses KVCR's existing NIXL transfer to copy
 that block into the framework GPU destination. Public success waits for both
 stages. A failed read never starts a GPU copy. Waiting requests retain their
 original deadlines; accepted reads/copies retain the slot until access stops.
@@ -457,7 +461,7 @@ membership retains an old generation only while an accepted operation uses it.
 `remote_peer_capacity` bounds the directory and native membership (default 64).
 The directory contains endpoints, never an inventory of remote block keys.
 
-NIXL Mosaic's ordered key-change callbacks drive local G3 residency and existing
+NIXL SSD Pooling's ordered key-change callbacks drive local G3 residency and existing
 inventory publication. Store completion releases the source buffer; the callback
 publishes the readable key. Existing inventory/router hints identify remote
 source KVCR instances. The requester resolves those hints to native owners
@@ -468,11 +472,11 @@ request hint. A hinted remote key does not need a local G3 residency record.
 The ordinary fill/delivery methods admit eligible keys from either location;
 there is no separate adapter fallback read method. The file adapter retains
 its existing local-file behavior.
-NIXL Mosaic resolves the hinted owner, calls `batch_load` with `location_hints`,
+NIXL SSD Pooling resolves the hinted owner, calls `batch_load` with `location_hints`,
 and chooses local storage or the hinted peer through its own native transport.
 The native hints name the local Agent first and the resolved peer second, so both
 locations remain eligible. A remote-only native hint would exclude local storage.
-If the hint has no usable NIXL Mosaic capability, locally stored data remains
+If the hint has no usable NIXL SSD Pooling capability, locally stored data remains
 readable without a guessed remote connection.
 
 The remote DRAM backend remains byte-identical to its original implementation
@@ -485,17 +489,19 @@ retirement and cannot authorize fallback. The admitted operation retains its
 source hint after discard/replacement. There is no separate DRAM/SSD coordinator
 or configurable SSD-first mode. Public `abort()` continues to return `False`.
 
-`query()` stays advisory and nonblocking: it reads local residency and the
-request hint, without a synchronous native existence check or peer lookup.
+`query()` checks native local membership and the request hint. The membership
+call returns immediately with present, absent, or temporarily unknown. KVCR
+reports temporary uncertainty as `FETCHING` at G3 when no higher-priority path
+answers the query. Asynchronous native load results determine delivery.
 Unknown, incompatible or original-backend peers remain eligible for existing
 DRAM transfers and supply no SSD capability. A self hint reuses local storage
 without a self peer connection. Remote GPU loads use the same bounded private
 host staging and existing GPU copy as local SSD delivery. A successful remote
 read does not advertise a local SSD copy.
 
-Guarded primaries can select NIXL Mosaic while the Guard retains its existing
+Guarded primaries can select NIXL SSD Pooling while the Guard retains its existing
 G2-only configuration. The primary keeps its native configuration locally; the
-Guard neither opens SSD storage nor creates a NIXL Mosaic Agent or advertises a
+Guard neither opens SSD storage nor creates a NIXL SSD Pooling Agent or advertises a
 usable G3 capability. Shared-pool journal updates and handback snapshots use the
 same projection: complete G2 survives, and native G3 observations have no file-slot
 representation. Retiring G2 still writes a tombstone so the Guard cannot serve a
@@ -503,12 +509,11 @@ slot that has been reused. Original file-G3 recovery records are unchanged.
 
 A replacement adopts recovered G2 and takes exclusive ownership of its assigned
 SSD paths. A clean native index reopen permits local lookups and loads without
-startup inventory replay. Recovered SSD-only keys enter policy lazily on a
-successful local access; an overlapping G2 copy avoids a redundant spill when
-the native index confirms the SSD copy. These discoveries do not publish SSD
-inventory. Live stores and removals continue to publish ordered changes. A fresh
-router therefore does not automatically learn recovered keys from startup;
-retained hints can still reach a replacement after a fresh peer handshake. The
+startup inventory replay. A recovered SSD-only key can be queried and loaded
+without adding a KVCR residency record. KVCR skips a redundant G2 spill when
+native membership confirms the SSD copy. Live stores and removals continue to
+publish ordered changes. A fresh router learns recovered keys through later
+live events, and retained hints can still reach a replacement after a fresh peer handshake. The
 Phase 1 restart fixture observed no fresh hint from replay because its placeholder
 lacked block geometry. Native crash recovery depends on the installed build; an
 empty index after an unclean restart leaves recovered G2 usable. During primary
@@ -518,33 +523,31 @@ until the request deadline. Startup or cleanup failure retains the Guard pool
 hold and backing memory whenever native access has not been proven stopped for
 both Agents.
 
-NIXL Mosaic is an optional dependency: `kvcr[nixlmosaic]` declares
-`nixlmosaic>=0.0.4,<0.1` without changing existing dependency pins. For a local
-compatible wheel provider use `pip install 'kvcr[nixlmosaic]' --find-links WHEELS`.
-KVCR's source lock resolves Mosaic from the sibling checkout `../nixlshard`
-(the directory retains its old name). Use `uv sync --extra nixlmosaic` to build
-that branch, or install a compatible wheel with pip. Published package metadata
-contains the version requirement without a private source URL.
-Native runtime libraries and SDK configuration
-remain required for the optional build.
+Install the matched NIXL meta and CUDA backend wheels built from the SSD
+Pooling migration revision. The standard KVCR lock supports G2 and file G3.
+For SSD Pooling, build NIXL with `-Dbuild_ssd_pooling=true` and follow the
+[SSD Pooling wheel build guide](../../nixlshard/runtime/ssd_pooling/README.md).
+Install the two wheel files into the same Python environment as KVCR after
+synchronizing the locked dependencies.
 
-The native integration suite exercises registration, stores, loads, callbacks,
-restart recovery, and peer reads. Earlier native integration tests also exercised
-startup replay in the then-current adapter. GPU tests verify actual SSD-to-GPU
-payloads, five concurrent deliveries with two
-private slots, and 4100-byte logical blocks with an 8192-byte physical stride
-and unaligned framework GPU pointers.
-See [native test instructions](../tests/integration/README.md).
+```bash
+uv pip install --python .venv/bin/python --no-deps WHEELS/nixl-*.whl WHEELS/nixl_cu13-*.whl
+.venv/bin/python -c 'from nixl.ssd_pooling import Agent; print(Agent.local_contains)'
+```
 
-Current native tests explicitly close both Agents, verify registration
-ownership is cleared and private staging is unmapped, and reopen assigned
-storage in the same process. Process exit is not used as proof of shutdown.
-The older separate deregistration requirement was from an obsolete API.
-The current native store path also has no SSD eviction; optional SSD LRU,
-`REMOVED` eviction notifications and pressure-driven eviction remain unproven.
-Do not interpret accepted native policy dictionaries as proof that this build
-implements those policies. Local stores and disabled migration match its
-current behavior.
+Use both wheels from the same build. SSD Pooling validates its linked libnixl
+build ID on import. On hosts with another libnixl installation, set
+`LD_LIBRARY_PATH` to the matching wheel library directory. Run the native smoke
+from the KVCR checkout with the matching wheel and its required runtime
+libraries available.
+
+```bash
+KVCR_RUN_SSD_POOLING_NATIVE=1 PYTHONPATH=src .venv/bin/python -m pytest -q tests/native/test_nixlmosaic_migration.py
+```
+
+The smoke tests exercise real local spills, SSD LRU eviction with live
+removal notifications, v2 reopen without startup replay, and a hinted byte-exact
+peer read.
 
 ### Automatic G3 placement
 

@@ -21,6 +21,15 @@ from kvcr.types import BlockKey, RegionDescriptor
 _DISK_IDENTITIES = itertools.count()
 
 
+def pooling_module(agent):
+    return SimpleNamespace(
+        Agent=agent,
+        AgentConfig=SimpleNamespace(
+            __annotations__={"require_existing_v2": bool, "require_new_media": bool},
+        ),
+    )
+
+
 class AgentDouble:
     def __init__(self, config):
         self.config = config
@@ -144,9 +153,7 @@ def backend(monkeypatch, config=None, regions=None):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=regions or ({}, {}),
@@ -195,6 +202,18 @@ def test_noncanonical_callback_key_is_rejected(encoded):
         {"agent_config": {"metadata_provider": None}},
         {"agent_config": {"staging_slot_bytes": 1024}},
         {"agent_config": {"disks": []}},
+        {
+            "agent_config": {
+                "disks": [{"path": "/cache", "create": False}],
+                "clean_start": True,
+            }
+        },
+        {
+            "agent_config": {
+                "disks": [{"path": "/cache", "create": True}, {"path": "/cache2"}]
+            }
+        },
+        {"agent_config": {"require_existing_v2": False}},
         {"agent_config": {"disks": [{"path": "/cache", "key_bytes": 128}]}},
         {"agent_config": {"disks": [{"path": "/cache", "max_object_bytes": 512}]}},
     ],
@@ -202,6 +221,21 @@ def test_noncanonical_callback_key_is_rejected(encoded):
 def test_configuration_validation(kwargs):
     with pytest.raises(ValueError):
         mosaic._validate_options(options(**kwargs), 4096)
+
+
+def test_query_close_race_returns_unknown(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+
+    def closing(*_args):
+        adapter._closing = True
+        raise RuntimeError("Agent is closed")
+
+    agent.local_contains = closing
+    try:
+        assert adapter.local_contains(BlockKey(b"a")) is None
+    finally:
+        adapter._closing = False
+        adapter.close_progress()
 
 
 def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
@@ -218,8 +252,9 @@ def test_live_lifecycle_configuration_and_actual_extents(monkeypatch):
         assert first.owner != second.owner
         assert first.endpoint == {"transfer": agent.info()["transfer"]}
         assert "metadata_provider" not in agent.config
-        assert "replay_existing_keys" not in agent.config
-        assert agent.config["migration_policy"] == {"type": None}
+        assert agent.config["replay_existing_keys"] is False
+        assert agent.config["require_existing_v2"] is False
+        assert "migration_policy" not in agent.config
         assert agent.config["placement_policy"] == {"type": "ALWAYS_LOCAL"}
         assert agent.registrations == [(8192, 640, 0, 3), staging_region(first)]
         assert agent.released == []
@@ -252,9 +287,9 @@ def test_callbacks_only_enqueue_and_owner_consumes(monkeypatch):
         )
         thread.start()
         thread.join()
-        assert adapter._observations == {}
+        assert not adapter._kvcr._block_record_map
         adapter.poll_main(())
-        assert BlockKey(b"\x00\xff") in adapter._observations
+        assert adapter.is_ready(BlockKey(b"\x00\xff"))
         adapter._handoff.queue.put(
             mosaic._CallbackBatch("old-lifetime", (event(adapter, 2),))
         )
@@ -263,7 +298,7 @@ def test_callbacks_only_enqueue_and_owner_consumes(monkeypatch):
         agent.config["key_change_callback"]([event(adapter, 3)])
         adapter.poll_main(())
         assert adapter._handoff.incomplete.is_set()
-        assert not adapter._observations
+        assert not adapter._kvcr._block_record_map
     finally:
         adapter.close_progress()
 
@@ -278,7 +313,7 @@ def test_callback_overflow_is_bounded(monkeypatch):
         callback([event(adapter, 2)])
         assert adapter._handoff.incomplete.is_set()
         adapter.poll_main(())
-        assert not adapter._observations
+        assert not adapter._kvcr._block_record_map
     finally:
         adapter.close_progress()
 
@@ -335,7 +370,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         agent.pending = False
         assert first.progress(None, None)[0]
         assert first.failed
-        assert first.results[BlockKey(b"\x01")].success
+        assert not first.results[BlockKey(b"\x01")].success
         assert not adapter._handles
     finally:
         adapter.close_progress()
@@ -389,7 +424,8 @@ def test_startup_pump_runs_while_progress_initializes():
 
 
 @pytest.mark.parametrize("kind", ["store", "load", "exists"])
-def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
+@pytest.mark.parametrize("expired", [False, True])
+def test_partial_success_and_deadline_preserve_results(monkeypatch, kind, expired):
     adapter, agent = backend(monkeypatch)
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
     operation = mosaic._NativeBatchOp(
@@ -406,11 +442,12 @@ def test_partial_success_and_deadline_preserve_results(monkeypatch, kind):
     agent.get_results = partial
     try:
         operation.progress(None, None)
-        operation.deadline = 0
+        if expired:
+            operation.deadline = 0
         done, _ = operation.progress(None, None)
         assert done
         assert len(operation.results) == 129
-        assert operation.results[BlockKey(bytes.fromhex("0000"))].success
+        assert operation.results[BlockKey(bytes.fromhex("0000"))].success is not expired
         assert not operation.results[BlockKey(bytes.fromhex("0001"))].success
         assert not operation.results[BlockKey(bytes.fromhex("0080"))].success
         assert not agent.handles and not adapter._handles
@@ -494,9 +531,7 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     if failure_stage == "kvcr_register":
         native.register_memory = lambda *args, **kwargs: (_ for _ in ()).throw(
             RuntimeError("register failed")
@@ -531,9 +566,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     allocation = ctypes.create_string_buffer(4096)
     pinning = FakePrimaryPinning()
     with _use_nixl_agent(FakeNixlAgent()):
@@ -576,9 +609,7 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     allocation = ctypes.create_string_buffer(4096)
     native = FakeNixlAgent()
 
@@ -643,9 +674,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
     )
@@ -799,9 +828,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=(

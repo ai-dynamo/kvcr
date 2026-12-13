@@ -481,7 +481,7 @@ def test_native_lookup_is_independent_of_observations_and_transient_retry(
     core._g3 = adapter
     core._remote_delivery_keys = {}
     core._query_diagnostics = None
-    assert key not in adapter._observations
+    assert adapter._residency(key) is None
     assert _KVCRCore.query(core, [key, absent]) == [
         (QueryStatus.FETCHABLE, CacheTier.G3),
         (QueryStatus.MISS, None),
@@ -505,8 +505,6 @@ def test_spill_rechecks_native_membership_for_stale_residency(
     if advertised:
         publish(adapter, key)
         agent.local_keys.clear()
-    else:
-        adapter._install_lazy(key)
     decision = (PlacementAction.MOVE_TO, CacheTier.G3)
     result = adapter.resolve_eviction(
         core._block_meta(key, record, 4096), CacheTier.LOCAL_G2, decision, 10
@@ -554,7 +552,7 @@ def test_pending_store_blocks_drop_until_callback(local_backend):
 
 
 @pytest.mark.parametrize("state_name", ["FILLING", "DISCARDING"])
-def test_lazy_removal_during_pending_fill_removes_policy_without_inventory(
+def test_live_removal_during_pending_fill_excludes_the_incomplete_g2_copy(
     local_backend, state_name
 ):
     from kvcr.local_dram import _LocalDramState
@@ -562,8 +560,9 @@ def test_lazy_removal_during_pending_fill_removes_policy_without_inventory(
     adapter, _, core, _ = local_backend
     core._policy.on_ingest = Mock()
     core._policy.on_remove = Mock()
-    key = BlockKey(b"lazy-fill")
-    adapter._install_lazy(key)
+    key = BlockKey(b"live-fill")
+    publish(adapter, key)
+    core._publish_inventory.reset_mock()
     core._block_record(key).local_dram = SimpleNamespace(
         state=getattr(_LocalDramState, state_name)
     )
@@ -573,11 +572,11 @@ def test_lazy_removal_during_pending_fill_removes_policy_without_inventory(
         CacheTier.LOCAL_G2
         not in core._policy.on_remove.call_args.args[0].resident_tiers
     )
-    core._publish_inventory.assert_not_called()
+    core._publish_inventory.assert_called_once_with((key,), CacheTier.G3, removed=True)
 
 
 @pytest.mark.parametrize("owner", ["local", "remote"])
-def test_successful_read_only_admits_current_local_owner(local_backend, owner):
+def test_successful_read_does_not_index_native_residency(local_backend, owner):
     adapter, agent, core, submitted = local_backend
     key = BlockKey(b"recovered")
     agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
@@ -596,8 +595,8 @@ def test_successful_read_only_admits_current_local_owner(local_backend, owner):
     op = submitted[-1]
     finish(op)
     adapter.poll_main([op])
-    assert (key in adapter._lazy_residency) == (owner == "local")
-    assert core._on_ingest.call_count == (owner == "local")
+    assert adapter._residency(key) is None
+    core._on_ingest.assert_not_called()
     core._publish_inventory.assert_not_called()
 
 
@@ -612,5 +611,5 @@ def test_removed_callback_prevents_old_success_resurrection(local_backend):
     # Simulate a newer native copy whose callback has not yet been delivered.
     agent.local_keys.add((adapter._config.namespace, key.hex().encode()))
     adapter.poll_main([op])
-    assert key not in adapter._lazy_residency
+    assert adapter._residency(key) is None
     core._publish_inventory.assert_not_called()

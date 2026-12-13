@@ -86,7 +86,7 @@ def test_poll_and_cancel_faults_keep_accepted_handle_until_terminal(monkeypatch)
         assert not adapter._handles and not agent.handles
         assert len(agent.submitted) == 1  # Complete request.
         assert agent.submitted[-1] == list(objects)
-        assert op.failed and all(result.success for result in op.results.values())
+        assert op.failed and all(not result.success for result in op.results.values())
     finally:
         agent.poll, agent.cancel = poll, cancel
         adapter.close_progress()

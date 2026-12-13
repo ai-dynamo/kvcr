@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_nixlmosaic_g3 import pooling_module
 from test_nixlmosaic_local import finish, publish
 from test_nixlmosaic_local import local_backend as local_backend
 from test_nixlmosaic_peers import directory
@@ -334,7 +335,7 @@ def test_actual_local_dram_quarantine_retains_slot_until_terminal(monkeypatch):
     from kvcr.types import MemoryRef, RegionDescriptor
 
     monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=AgentDouble)
+        mosaic, "import_module", lambda name: pooling_module(AgentDouble)
     )
     primary, local = (
         ctypes.create_string_buffer(4096),
@@ -670,7 +671,7 @@ def test_unobserved_local_and_transient_reads_preserve_peer_routing(remote):
     ) == frozenset((local, transient))
     local_op = next(op for op in adapter._active.values() if local in op.keys)
     transient_op = next(op for op in adapter._active.values() if transient in op.keys)
-    assert local not in adapter._observations and local_op.known_local
+    assert adapter._residency(local) is None and local_op.known_local
     assert not transient_op.known_local
     assert not transient_op.progress(None, None)[0]
     native_done(remote, operation=local_op)

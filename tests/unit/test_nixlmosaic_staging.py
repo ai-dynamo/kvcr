@@ -3,7 +3,7 @@
 """Controlled stage completion proves scratch ownership and per-key joining."""
 
 import pytest
-from test_nixlmosaic_g3 import backend, options
+from test_nixlmosaic_g3 import backend, options, pooling_module
 from test_nixlmosaic_local import local_backend as local_backend
 from test_nixlmosaic_local import publish
 
@@ -353,7 +353,6 @@ def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
 
 @pytest.mark.parametrize("cleanup_owner", ["native", "common"])
 def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner):
-    from types import SimpleNamespace
 
     from _kvcr_test_utils import FakeNixlAgent
     from test_nixlmosaic_g3 import AgentDouble
@@ -373,9 +372,7 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
         return native
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
     common = FakeNixlAgent()
 

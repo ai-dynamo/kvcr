@@ -18,7 +18,7 @@ from _kvcr_test_utils import (
     _wait_until,
 )
 from test_g3 import _FakeG3Agent
-from test_nixlmosaic_g3 import AgentDouble, options
+from test_nixlmosaic_g3 import AgentDouble, options, pooling_module
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import G3Options, KVCRBackendConfigs, KVCRConfig, LocalDramOptions
@@ -45,9 +45,7 @@ def runner(request, tmp_path, monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     events, sink_failure = [], [False]
 
     def inventory(event):
@@ -218,9 +216,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=create)
-    )
+    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
     primary, local = (
         ctypes.create_string_buffer(4096 * 129),
         ctypes.create_string_buffer(4096),

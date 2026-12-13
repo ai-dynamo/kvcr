@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
+from test_nixlmosaic_g3 import pooling_module
 from test_nixlmosaic_local import local_backend as local_backend
 from test_nixlmosaic_local import publish
 
@@ -279,7 +280,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
             return result
 
     monkeypatch.setattr(
-        mosaic, "import_module", lambda name: SimpleNamespace(Agent=FailingAgent)
+        mosaic, "import_module", lambda name: pooling_module(FailingAgent)
     )
     common = FakeNixlAgent()
     original_register = common.register_memory

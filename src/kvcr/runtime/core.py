@@ -451,7 +451,10 @@ class _KVCRCore:
             raise RecoveryMirrorError("recovered G3 residency has no configured G3")
         from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
 
-        recovered_keys = set(records) if isinstance(g3, _NixlMosaicG3) else None
+        native_g3 = isinstance(g3, _NixlMosaicG3)
+        recovered_keys = set(records) if native_g3 else None
+        if isinstance(g3, _NixlMosaicG3):
+            g3.adopt_recovery_records(records)
         admitted_before_recovery: set[BlockKey] = set()
         if self._block_record_map:
             if not isinstance(g3, _NixlMosaicG3):
@@ -472,9 +475,9 @@ class _KVCRCore:
             self._block_record_map = records
 
         local_dram._pools.adopt_recovery_slots(records)
-        if g3 is not None:
+        if g3 is not None and not native_g3:
             g3.adopt_recovery_records(records)
-        if isinstance(g3, _NixlMosaicG3):
+        if native_g3:
             for key in tuple(records):
                 # A stale file slot is not proof of native SSD readability.
                 self._prune_block_record(key)

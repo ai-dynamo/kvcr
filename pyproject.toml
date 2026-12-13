@@ -33,7 +33,6 @@ kvcr-service = "kvcr.service.server:main"
 
 [project.optional-dependencies]
 profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
-nixlmosaic = ["nixlmosaic>=0.0.4,<0.1"]
 
 [dependency-groups]
 dev = [
@@ -58,7 +57,3 @@ select = ["E", "F", "I"]
 [tool.uv]
 # nSpect reads uv.lock only when the project is marked uv-managed.
 managed = true
-
-[tool.uv.sources]
-# Local Mosaic branch; published metadata retains the optional version requirement.
-nixlmosaic = { path = "../nixlshard" }
