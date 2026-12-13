@@ -44,10 +44,17 @@ def free_port():
 
 
 class Control:
+    def __init__(self, port=None):
+        self.port = port
+
     def initialize(self):
         self.context = zmq.Context()
         self.input = self.context.socket(zmq.PULL)
-        port = self.input.bind_to_random_port("tcp://127.0.0.1")
+        if self.port is None:
+            port = self.input.bind_to_random_port("tcp://127.0.0.1")
+        else:
+            port = self.port
+            self.input.bind(f"tcp://127.0.0.1:{port}")
         self.endpoint = f"tcp://127.0.0.1:{port}"
         self.outputs = {}
 
@@ -80,26 +87,57 @@ class KeyAdapter:
         return int.from_bytes(key[:8], "big")
 
 
+class NoFrameworkPinning:
+    """Complete framework lookups as explicit misses; never supply data."""
+
+    def __init__(self):
+        self.requests = []
+        self.completed = []
+
+    def request(self, keys):
+        request = len(self.requests)
+        self.requests.append(tuple(keys))
+        self.completed.append((request, None))
+        return request
+
+    def poll(self):
+        completed, self.completed = self.completed, []
+        return completed
+
+
 class Primary:
-    def __init__(self, path, *, create, name, remote):
-        self.frame = ctypes.create_string_buffer(4 * BLOCK)
+    def __init__(
+        self,
+        path,
+        *,
+        create,
+        name,
+        remote,
+        capacity_blocks=2,
+        g2_slots=1,
+        block=BLOCK,
+        control_port=None,
+    ):
+        self.block = block
+        self.frame = ctypes.create_string_buffer(4 * block)
         self.address = ctypes.addressof(self.frame)
-        self.local = ctypes.create_string_buffer(BLOCK)
+        self.local = ctypes.create_string_buffer(g2_slots * block)
         self.events = []
-        self.control = Control() if remote else None
+        self.pinning = NoFrameworkPinning()
+        self.control = Control(control_port) if remote else None
         self.name = name
         self.runner = KVCR(
             KVCRConfig(
                 name,
-                [("", BLOCK)],
+                [("", block)],
                 operation_timeout_ms=8000,
                 abandon_timeout_ms=24000,
                 startup_timeout_seconds=20,
                 nixl_listen_port=free_port(),
             ),
             KVCRBindings(
-                lambda keys: None,
-                lambda: [],
+                self.pinning.request,
+                self.pinning.poll,
                 lambda handle: True,
                 framework_control=self.control,
                 key_adapter=KeyAdapter() if remote else None,
@@ -108,10 +146,10 @@ class Primary:
             ),
             KVCRBackendConfigs(
                 framework_regions=[
-                    RegionDescriptor(addr=self.address, size=BLOCK, count=4)
+                    RegionDescriptor(addr=self.address, size=block, count=4)
                 ],
                 local_dram=LocalDramOptions(
-                    [("", ctypes.addressof(self.local), BLOCK)]
+                    [("", ctypes.addressof(self.local), g2_slots * block)]
                 ),
                 remote_fw_dram=RemoteFWDramOptions(),
                 nixlmosaic_g3=NixlMosaicG3Options(
@@ -119,14 +157,16 @@ class Primary:
                     agent_config={
                         "name": name,
                         "direct_io": False,
-                        "staging_slot_bytes": 2 * BLOCK,
+                        "disk_snapshot_interval_ms": 3_600_000,
+                        "staging_slot_bytes": 2 * block,
                         "eviction_policy": {"type": "LRU", "low_watermark": 1.0},
                         "disks": [
                             {
                                 "path": str(path),
                                 "create": create,
-                                "capacity_bytes": (2 + METADATA_BLOCKS) * BLOCK,
-                                "unit_bytes": BLOCK,
+                                "capacity_bytes": (capacity_blocks + METADATA_BLOCKS)
+                                * block,
+                                "unit_bytes": block,
                             }
                         ],
                     },
@@ -138,10 +178,10 @@ class Primary:
         return MemoryRef(end_point_name=self.name, element_index=slot)
 
     def write(self, slot, payload):
-        ctypes.memmove(self.address + slot * BLOCK, payload, BLOCK)
+        ctypes.memmove(self.address + slot * self.block, payload, self.block)
 
     def read(self, slot):
-        return ctypes.string_at(self.address + slot * BLOCK, BLOCK)
+        return ctypes.string_at(self.address + slot * self.block, self.block)
 
     def saw(self, key, *, removed=False):
         return any(
