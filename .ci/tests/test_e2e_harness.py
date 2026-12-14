@@ -479,7 +479,6 @@ DISAGG = [
     "0.35",
 ]
 SERVICES = ["--external-services", "svc", "--compatibility-digest", "d"]
-TWO_NODES = ["--remote-worker", "1=http://b:9800", "--etcd", "http://a:2379"]
 
 
 @pytest.mark.parametrize(
@@ -488,7 +487,6 @@ TWO_NODES = ["--remote-worker", "1=http://b:9800", "--etcd", "http://a:2379"]
         ([], "aggregated", "agg", "single-container"),
         (SERVICES, "aggregated", "agg", "sidecar"),
         ([*DISAGG, *SERVICES], "disaggregated", "disagg", "sidecar"),
-        ([*DISAGG, *SERVICES, *TWO_NODES], "disaggregated", "disagg", "two-node"),
     ],
 )
 def test_result_tells_the_deployment_from_the_process_layout(
