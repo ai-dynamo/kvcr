@@ -27,21 +27,6 @@ python3 tests/e2e/run_e2e.py --output-dir artifacts/e2e/run --mode guard \
   --cases TC-01,TC-02,TC-03,TC-04
 ```
 
-`.ci/docker/run_e2e.sh` wraps the same run in a container with the
-shared-memory and GPU settings the harness needs. It does not add the flags
-above, so pass each one with `--harness-arg`:
-
-```bash
-.ci/docker/run_e2e.sh --gpus 0,1 --image <ref> \
-  --harness-arg=--batch-invariant --harness-arg=--max-model-len=4096 \
-  --harness-arg=--cpu-bytes-to-use=1000000000 \
-  --harness-arg=--worker-arg=--num-gpu-blocks-override=128 \
-  --harness-arg=--tc01-evict-filler=10
-```
-
-`.ci/k8s/e2e-pod.py` renders the same run as Kubernetes objects. It adds
-`--batch-invariant` and takes the other flags with `--harness-arg` in the same way.
-
 ## Evidence
 
 `artifacts/e2e/run/` holds `result.json` (per-case checks, measurements,
