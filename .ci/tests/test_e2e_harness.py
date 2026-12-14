@@ -15,7 +15,7 @@ import pytest
 E2E = Path(__file__).parents[2] / "tests" / "e2e"
 sys.path.insert(0, str(E2E))
 
-from kvcr_e2e import cases, common, stack, telemetry  # noqa: E402
+from harness import cases, common, stack, telemetry  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location("kvcr_e2e_runner", E2E / "run_e2e.py")
 assert _SPEC is not None and _SPEC.loader is not None
