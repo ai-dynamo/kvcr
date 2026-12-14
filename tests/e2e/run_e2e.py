@@ -33,9 +33,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from kvcr_e2e.cases import CASES, Context, Prompts, run_case  # noqa: E402
-from kvcr_e2e.client import Client  # noqa: E402
-from kvcr_e2e.common import (  # noqa: E402
+from harness.cases import CASES, Context, Prompts, run_case  # noqa: E402
+from harness.client import Client  # noqa: E402
+from harness.common import (  # noqa: E402
     BLOCKED,
     FAIL,
     PASS,
@@ -48,7 +48,7 @@ from kvcr_e2e.common import (  # noqa: E402
     utc_now,
     write_junit,
 )
-from kvcr_e2e.stack import GUARD, MODES, Settings, Stack  # noqa: E402
+from harness.stack import GUARD, MODES, Settings, Stack  # noqa: E402
 
 
 def provenance(args: argparse.Namespace) -> dict[str, Any]:
@@ -66,7 +66,7 @@ def provenance(args: argparse.Namespace) -> dict[str, Any]:
         except importlib.metadata.PackageNotFoundError:
             versions[distribution] = None
     manifest = Path("/opt/kvcr-build/source-revisions.json")
-    package = Path(__file__).resolve().parent / "kvcr_e2e"
+    package = Path(__file__).resolve().parent / "harness"
     digest = hashlib.sha256()
     for path in sorted(package.glob("*.py")) + [Path(__file__).resolve()]:
         digest.update(path.name.encode())

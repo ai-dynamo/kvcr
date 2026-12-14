@@ -22,9 +22,9 @@ import pytest
 E2E = Path(__file__).parents[2] / "tests" / "e2e"
 sys.path.insert(0, str(E2E))
 
-from kvcr_e2e import cases, common, telemetry  # noqa: E402
-from kvcr_e2e.client import Response  # noqa: E402
-from kvcr_e2e.stack import (  # noqa: E402
+from harness import cases, common, telemetry  # noqa: E402
+from harness.client import Response  # noqa: E402
+from harness.stack import (  # noqa: E402
     GUARD,
     NON_GUARD,
     RECOVERY_DISABLED,
