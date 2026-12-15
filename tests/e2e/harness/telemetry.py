@@ -46,6 +46,9 @@ TIER_WRITE_BYTES = metric("kv_offload_tiering_write_bytes", "1:kvcr")
 # vLLM counts a failed store job on the KVCR tier here (a deposit into the pool
 # or a source pin for a peer); no vllm:kvcr_ metric reports it.
 STORE_FAILURES = metric("kv_offload_tiering_cascade_job_failures", "1:kvcr")
+# vLLM counts a store that found no free space in its host tier here; the
+# chunks of that store never reach the KVCR tier.
+ALLOCATION_FAILURES = "vllm:kv_offload_allocation_failure"
 STATE = "kvcr_state"
 
 SOURCE_WRITE = "source_write"
