@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Deploy Access Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TEST_NAMESPACE: gh-kvcr-deploy-${{ github.run_id }}
+
+jobs:
+  deploy:
+    if: github.repository == 'ai-dynamo/kvcr' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cluster: [dynamo-aks-ci, dynamo-aws-gb300]
+    steps:
+      - name: Connect to ${{ matrix.cluster }}
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: ${{ matrix.cluster }}
+      - name: Deploy an access marker
+        id: deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reruns keep the same run ID and may inherit their test namespace.
+          kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
+          echo 'namespace_cleanup_required=true' >> "$GITHUB_OUTPUT"
+          kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
+            jq '.metadata.labels = {"nscleanup/enabled":"true","nscleanup/ttl":"7200"}' |
+            kubectl create -f - --request-timeout=30s
+
+          uid=$(kubectl -n "$TEST_NAMESPACE" create configmap kvcr-deploy-access-test \
+            --from-literal="run_id=$GITHUB_RUN_ID" --request-timeout=30s -o json |
+            jq -er --arg namespace "$TEST_NAMESPACE" --arg run_id "$GITHUB_RUN_ID" '
+              select(.metadata.namespace == $namespace and .metadata.name == "kvcr-deploy-access-test"
+                     and .data.run_id == $run_id)
+              | .metadata.uid | select(type == "string" and length > 0)')
+          printf 'Deployed ConfigMap %s/kvcr-deploy-access-test (UID %s)\n' "$TEST_NAMESPACE" "$uid"
+      - name: Verify access restrictions
+        shell: bash
+        run: |
+          set -euo pipefail
+          expect_forbidden() {
+            local description=$1 output
+            shift
+            if output=$("$@" 2>&1); then
+              printf '::error::%s unexpectedly succeeded\n' "$description"
+              return 1
+            fi
+            if [[ "$output" != *'(Forbidden)'* ]]; then
+              printf '::error::%s failed without a Forbidden response\n%s\n' "$description" "$output"
+              return 1
+            fi
+            printf '%s denied\n' "$description"
+          }
+          expect_forbidden 'Out-of-scope namespace creation' \
+            kubectl create namespace "kvcr-outside-scope-$GITHUB_RUN_ID" --dry-run=server --request-timeout=30s
+          expect_forbidden 'Secret read' \
+            kubectl -n "$TEST_NAMESPACE" get secret kvcr-deploy-access-test -o name --request-timeout=30s
+      - name: Delete the access test namespace
+        if: always() && steps.deploy.outputs.namespace_cleanup_required == 'true'
+        run: kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --timeout=2m
