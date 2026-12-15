@@ -50,11 +50,17 @@ MIN_GUARD_KERNEL = (6, 5)
 GUARD_PROMOTED = "KVCR_EVENT guard_promoted"
 STATE_AGENT_READY = "KV state-agent host started"
 # Dynamo 1.8 sends KVCR fetch hints only under its kvcr router policy.
-ROUTER_POLICY = "worker_selection:\n  aggregated:\n    type: kvcr\n"
+ROUTER_POLICY = "worker_selection:\n  {role}:\n    type: kvcr\n"
 CACHE_OWNER_DOMAIN = (
     "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303"
 )
 RECOVERY_DISABLED = "KVCR pool recovery disabled"
+# The call an engine makes for its model at startup, run on its own.
+MODEL_FETCH = (
+    "import asyncio, sys; "
+    "from dynamo.common.model_fetch import fetch_model; "
+    "asyncio.run(fetch_model(sys.argv[1]))"
+)
 
 
 def kernel_release() -> tuple[int, int]:
@@ -104,13 +110,18 @@ class Settings:
     model: str
     output: Path
     mode: str = GUARD
-    # Two decode workers: worker 0 is the KVCR source, worker 1 the target.
+    # "agg": two decode workers, worker 0 KVCR source, worker 1 target.
+    # "disagg": 2P+1D on three GPUs: workers 0/1 are prefill workers (KVCR
+    # source/target, the P->D hop uses NixlConnector), worker 2 is the single
+    # decode worker. Requests pin the prefill worker; the decode is shared.
+    topology: str = "agg"
     gpus: tuple[int, ...] = (0, 1)
     http_port: int = 8000
     reference_http_port: int = 8001
-    control_ports: tuple[int, ...] = (17771, 17772)
-    event_ports: tuple[int, ...] = (20081, 20082)
-    system_ports: tuple[int, ...] = (9091, 9092)
+    control_ports: tuple[int, ...] = (17771, 17772, 17773)
+    event_ports: tuple[int, ...] = (20081, 20082, 20083)
+    system_ports: tuple[int, ...] = (9091, 9092, 9093)
+    nixl_side_channel_ports: tuple[int, ...] = (5601, 5602, 5603)
     pool_gb: int = 2
     g2_slots: int = 256
     cpu_bytes_to_use: int = 2_000_000_000
@@ -126,6 +137,10 @@ class Settings:
     # Eager mode keeps the stack simple, but GDN/Mamba layers without CUDA
     # graphs decode very slowly (Qwen3.5 reference phase took ~40 min).
     enforce_eager: bool = True
+    # Sidecar topology: kvcr_service instances run in their own containers and
+    # share this directory (sockets + logs) with the vLLM container. None means
+    # the harness launches the services itself in-process.
+    external_services: Path | None = None
     readiness_timeout: float = 600
     request_timeout: float = 120
     extra_worker_args: list[str] = field(default_factory=list)
@@ -196,6 +211,41 @@ class Managed:
         return self.log_path.read_text(errors="replace")
 
 
+class ExternalService:
+    """A kvcr_service that lives in another container; observed, not owned.
+
+    Liveness is a connect() to its Unix socket; its log is a file the sidecar
+    writes into the shared directory. stop() is a no-op: the sidecar's lifetime
+    belongs to the orchestrator, which is exactly what TC-04 relies on.
+    """
+
+    def __init__(self, name: str, socket_path: Path, log_path: Path) -> None:
+        self.name = name
+        self.socket_path = socket_path
+        self.log_path = log_path
+        self.stopped = False
+        self.started_at = utc_now()
+
+    def alive(self) -> bool:
+        try:
+            probe = socket.socket(socket.AF_UNIX)
+            probe.settimeout(1)
+            probe.connect(str(self.socket_path))
+            probe.close()
+            return True
+        except OSError:
+            return False
+
+    def log_text(self) -> str:
+        try:
+            return self.log_path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def stop(self, grace: float = 0) -> dict[str, Any]:
+        return {"name": self.name, "external": True}
+
+
 class Stack:
     def __init__(self, settings: Settings, evidence: Path) -> None:
         self.settings = settings
@@ -253,7 +303,10 @@ class Stack:
             if data["libatomic"] is None:
                 raise BlockedError("Guard mode needs the system libatomic runtime")
             needed = 2 * (self.settings.pool_gb * 1024**3 + 128 * 1024**2)
-            if data["shm_available_bytes"] < needed:
+            if (
+                self.settings.external_services is None
+                and data["shm_available_bytes"] < needed
+            ):
                 raise BlockedError(
                     f"/dev/shm has {data['shm_available_bytes']} bytes free; two Guard "
                     f"pools need at least {needed}"
@@ -349,20 +402,60 @@ class Stack:
             "kv_connector_extra_config": extra,
         }
 
+    # -- topology helpers --------------------------------------------------
+
+    @property
+    def disagg(self) -> bool:
+        return self.settings.topology == "disagg"
+
+    @property
+    def decode_index(self) -> int | None:
+        return 2 if self.disagg else None
+
     @property
     def served_role(self) -> str:
         """Which worker id identifies the KVCR-relevant worker of a response."""
-        return "decode"
+        return "prefill" if self.disagg else "decode"
 
     def identity(self, body: dict[str, Any]) -> str | None:
         return worker_identity(body, self.served_role)[0]
 
-    def served(self, stream: Any) -> str | None:
-        return stream.worker
-
     def pin(self, index: int) -> dict[str, str | None]:
         """Request kwargs that route a request through worker[index]."""
-        return {"worker": self.worker_ids.get(index)}
+        if not self.disagg:
+            return {"worker": self.worker_ids.get(index)}
+        return {
+            "prefill": self.worker_ids.get(index),
+            "worker": self.worker_ids.get(2),
+        }
+
+    def disaggregation_mode(self, index: int) -> str | None:
+        if not self.disagg:
+            return None
+        return "decode" if index == 2 else "prefill"
+
+    def kv_transfer_config(self, index: int, *, kvcr: bool) -> dict[str, Any] | None:
+        mode = self.disaggregation_mode(index)
+        if mode is None:
+            return self.transfer_config(index) if kvcr else None
+        if mode == "decode":
+            return {"kv_connector": "NixlConnector", "kv_role": "kv_consumer"}
+        nixl = {"kv_connector": "NixlConnector", "kv_role": "kv_producer"}
+        if not kvcr:
+            return nixl
+        kvcr_cfg = self.transfer_config(index)
+        extra: dict[str, Any] = {"connectors": [kvcr_cfg, nixl]}
+        # Dynamo reads dynamo_state_agent only from the top-level extra config;
+        # nested in MultiConnector the state agent never attaches to a prefill
+        # worker. vLLM's MultiConnector ignores keys other than "connectors".
+        state_agent = kvcr_cfg["kv_connector_extra_config"].get("dynamo_state_agent")
+        if state_agent is not None:
+            extra["dynamo_state_agent"] = state_agent
+        return {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": extra,
+        }
 
     def events_config(self, index: int) -> dict[str, Any]:
         return {
@@ -398,17 +491,47 @@ class Stack:
             str(self.settings.gpu_memory_utilization),
             *self.settings.extra_worker_args,
         ]
-        if kvcr:
-            command += [
-                "--kv-transfer-config",
-                json.dumps(self.transfer_config(index)),
-                "--kv-events-config",
-                json.dumps(self.events_config(index)),
-            ]
+        mode = self.disaggregation_mode(index)
+        if mode is not None:
+            command += ["--disaggregation-mode", mode]
+        transfer = self.kv_transfer_config(index, kvcr=kvcr)
+        if transfer is not None:
+            command += ["--kv-transfer-config", json.dumps(transfer)]
+        if kvcr or (mode is not None):
+            command += ["--kv-events-config", json.dumps(self.events_config(index))]
         return command
 
     def service_socket(self, index: int) -> Path:
+        if self.settings.external_services is not None:
+            return self.settings.external_services / f"memory-{index}.sock"
         return self.kvcr_run_dir / f"memory-{index}.sock"
+
+    def attach_service(self, index: int) -> ExternalService:
+        """Sidecar topology: wait for the shared socket instead of launching."""
+        assert self.settings.external_services is not None
+        service = ExternalService(
+            f"kvcr-service-{index}",
+            self.service_socket(index),
+            self.settings.external_services / f"kvcr-service-{index}.log",
+        )
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if service.alive():
+                self.services[index] = service  # type: ignore[assignment]
+                save_json(
+                    self.evidence / f"{service.name}.launch.json",
+                    {
+                        "external": True,
+                        "socket": str(service.socket_path),
+                        "log": str(service.log_path),
+                        "attached_at": utc_now(),
+                    },
+                )
+                return service
+            time.sleep(1)
+        raise ValidationError(
+            f"external kvcr_service {index} socket {service.socket_path} not reachable"
+        )
 
     # -- launching ---------------------------------------------------------
 
@@ -435,7 +558,9 @@ class Stack:
 
     def frontend_command(self, port: int) -> list[str]:
         policy = self.evidence / "router-policy.yaml"
-        policy.write_text(ROUTER_POLICY)
+        # In 2P+1D the KVCR tiers, and so the fetch hints, sit on the prefill workers.
+        role = "prefill" if self.disagg else "aggregated"
+        policy.write_text(ROUTER_POLICY.format(role=role))
         return [
             sys.executable,
             "-m",
@@ -478,6 +603,8 @@ class Stack:
     def start_service(self, index: int) -> Managed:
         if self.settings.mode != GUARD:
             raise ValidationError("KVCR services are only launched in Guard mode")
+        if self.settings.external_services is not None:
+            return self.attach_service(index)  # type: ignore[return-value]
         pool_dir = self.pool_dir / str(index)
         pool_dir.mkdir(parents=True, exist_ok=True)
         command = [
@@ -513,11 +640,41 @@ class Stack:
                 time.sleep(0.5)
         raise ValidationError(f"kvcr_service {index} socket did not become ready")
 
+    def fetch_model(self) -> None:
+        """Fill the model cache before two engines start at the same time.
+
+        Two engines that fetch one model into an empty cache fail on its blob
+        lock: hf-hub gives up after about 5 s.
+        """
+        log = self.evidence / "model-fetch.log"
+        command = [sys.executable, "-c", MODEL_FETCH, self.settings.model]
+        try:
+            with log.open("w") as output:
+                status = subprocess.run(
+                    command,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    timeout=self.settings.readiness_timeout,
+                ).returncode
+        except subprocess.TimeoutExpired as error:
+            raise ValidationError(f"model fetch timed out; see {log.name}") from error
+        if status != 0:
+            raise ValidationError(
+                f"model fetch exited with status {status}; see {log.name}"
+            )
+
     def start_worker(self, index: int, *, kvcr: bool = True, tag: str = "") -> Managed:
         env = self.base_env()
         env["CUDA_VISIBLE_DEVICES"] = str(self.settings.gpus[index])
         env["VLLM_LOGGING_LEVEL"] = "DEBUG"
         env["DYN_SYSTEM_PORT"] = str(self.settings.system_ports[index])
+        if self.disagg:
+            # Three NIXL side channels on one host; Dynamo only sets the host
+            # when it recognises a top-level NixlConnector.
+            env.setdefault("VLLM_NIXL_SIDE_CHANNEL_HOST", "127.0.0.1")
+            env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(
+                self.settings.nixl_side_channel_ports[index]
+            )
         name = f"worker-{index}{tag}"
         save_json(
             self.evidence / f"{name}.kv-transfer-config.json",
@@ -615,15 +772,25 @@ class Stack:
                 wid for wid in self.discovery_instance_ids() if wid not in known
             ]
             pinned = candidates[0] if attempt % 2 and len(candidates) == 1 else None
+            role = "decode" if (not self.disagg or index == 2) else "prefill"
+            pin: dict[str, str | None] = {"worker": pinned}
+            if self.disagg and index != 2:
+                # The prefill router rejects a request that pins only the decode
+                # worker, so pin both or neither.
+                pin = (
+                    {"prefill": pinned, "worker": self.worker_ids.get(2)}
+                    if pinned is not None
+                    else {}
+                )
             probe = client.completion(
                 f"probe-w{index}-{attempt:02d}",
                 f"identity probe {uuid.uuid4().hex}",
                 max_tokens=1,
                 extra_fields=["worker_id"],
-                worker=pinned,
+                **pin,
             )
             if probe.ok and probe.body is not None:
-                worker, _ = worker_identity(probe.body, "decode")
+                worker, _ = worker_identity(probe.body, role)
                 if worker is not None and worker not in known:
                     self.worker_ids[index] = worker
                     return worker
@@ -635,6 +802,8 @@ class Stack:
             f"({errors} probe errors; discovery candidates "
             f"{sorted(self.discovery_instance_ids() - known)})"
         )
+
+    # -- failure injection -------------------------------------------------
 
     def kill_worker(self, index: int) -> dict[str, Any]:
         worker = self.workers.pop(index)
