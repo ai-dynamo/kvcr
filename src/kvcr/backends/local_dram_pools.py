@@ -761,6 +761,17 @@ class _LocalDramPools:
                 if len(self._free_slots[name]) + freed[name] < count
             )
 
+        def still_evictable(
+            victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
+        ) -> bool:
+            key, record, residency, _ = victim
+            return (
+                self._kvcr._block_record_map.get(key) is record
+                and record.local_dram is residency
+                and self._queueable(residency)
+                and self._evictable.score(key) is not None
+            )
+
         def take(
             victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
         ) -> None:
@@ -769,18 +780,22 @@ class _LocalDramPools:
                 freed[pool] += count
             refresh_deficient()
 
+        def drop_stale_victims() -> None:
+            # A policy callback can claim, replace or drop a victim taken
+            # earlier in the scan; its slots must not be freed under it.
+            if all(map(still_evictable, victims)):
+                return
+            victims[:] = [victim for victim in victims if still_evictable(victim)]
+            freed.clear()
+            for _, _, residency, _ in victims:
+                for pool, count in residency.pool_counts:
+                    freed[pool] += count
+
         def take_approved() -> None:
             kept = []
             for victim in approved:
-                key, record, residency, _ = victim
-                if (
-                    self._kvcr._block_record_map.get(key) is record
-                    and record.local_dram is residency
-                    and self._queueable(residency)
-                    and self._evictable.score(key) is not None
-                    and not deficient.isdisjoint(
-                        pool for pool, _ in residency.pool_counts
-                    )
+                if still_evictable(victim) and not deficient.isdisjoint(
+                    pool for pool, _ in victim[2].pool_counts
                 ):
                     take(victim)
                 else:
@@ -812,6 +827,7 @@ class _LocalDramPools:
                     CacheTier.LOCAL_G2,
                     deadline,
                 )
+                drop_stale_victims()
                 refresh_deficient()
                 # Approved victims first: if they cover the shortage, the deposit
                 # need not wait for a G3 spill this decision started.
@@ -824,12 +840,16 @@ class _LocalDramPools:
                     return None, [], True
                 if decision[0] is PlacementAction.KEEP:
                     continue
+                victim = (key, record, residency, size_bytes)
+                if not still_evictable(victim):
+                    # The decision's own callback claimed or replaced this copy.
+                    continue
                 # The scan offered this block for a short pool, but the policy
                 # callback may have given that pool room since.
                 if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
-                    approved.append((key, record, residency, size_bytes))
+                    approved.append(victim)
                     continue
-                take((key, record, residency, size_bytes))
+                take(victim)
 
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.

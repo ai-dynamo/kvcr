@@ -51,6 +51,7 @@ from kvcr.types import (
     BlockMeta,
     CacheTier,
     InventoryEvent,
+    MemoryRef,
     OpEntryStatus,
     PlacementAction,
     QueryStatus,
@@ -799,6 +800,69 @@ def test_group_allocation_follows_pools_a_callback_changes(
     full_held = sum(key not in evicted for key in (f1, grouped))
     assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
     assert dram._capacity_eviction_key is None
+    assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
+
+
+@pytest.mark.parametrize("claimed", ["earlier_victim", "current_candidate"])
+def test_group_allocation_keeps_a_victim_a_callback_claims(
+    monkeypatch, claimed
+) -> None:
+    """An eviction decision can claim a copy the scan already chose to evict.
+
+    grouped needs a full and a swa slot, and only swa is short at first. The
+    decision on s1 takes full's last free slot, so the scan goes on to f1. If
+    the decision on f1 claims s1, or the decision on s1 claims s1 itself, s1
+    must stay resident: the claim's descriptors name its slot. s2 is evicted
+    instead.
+    """
+    pools = [ctypes.create_string_buffer(16), ctypes.create_string_buffer(24)]
+    source = ctypes.create_string_buffer(16)
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    kvcr = _two_pool_kvcr(agent, pools, source)
+    dram = kvcr._core._local_dram._pools
+    f1, s1, s2, grouped = (BlockKey(name) for name in (b"f1", b"s1", b"s2", b"grouped"))
+    full, swa = _mem_descriptor(label="full"), _mem_descriptor(label="swa")
+    for key, layout in ((f1, [full]), (s1, [swa]), (s2, [swa])):
+        operation = kvcr.deposit({key: layout})
+        _poll_until(kvcr, lambda done: operation in dict(done))
+    dram._free_slots["swa"].popleft()  # Leave swa with no room.
+    decide = kvcr._core._decide_eviction
+    visited, claims = [], []
+
+    def claim_s1() -> None:
+        fetch = kvcr.fetch([s1], expected_layout=["swa"])
+        done = dict(_poll_until(kvcr, lambda done: fetch in dict(done)))
+        claims.append(done[fetch][s1])
+
+    def decide_and_claim(meta, source, deadline):
+        if meta.block_key == s1:
+            dram._free_slots["full"].popleft()  # full is short too.
+            if claimed == "current_candidate":
+                claim_s1()
+        elif meta.block_key == f1 and claimed == "earlier_victim":
+            claim_s1()
+        visited.append(meta.block_key)
+        return decide(meta, source, deadline)
+
+    monkeypatch.setattr(kvcr._core, "_decide_eviction", decide_and_claim)
+    operation = kvcr.deposit({grouped: [full, swa]})
+    result = dict(_poll_until(kvcr, lambda done: operation in dict(done)))[operation]
+
+    assert result[grouped].success
+    assert visited == [s1, f1, s2]
+    hit, miss = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
+    assert kvcr.query((f1, s1, s2, grouped)) == [miss, hit, miss, hit]
+    (claim,) = claims
+    s1_slots = kvcr._core._block_record_map[s1].local_dram.slots
+    grouped_slots = kvcr._core._block_record_map[grouped].local_dram.slots
+    assert claim.descriptors == [
+        MemoryRef(end_point_name="target", label=label, element_index=slot)
+        for label, slot in s1_slots
+    ]
+    assert set(s1_slots).isdisjoint(grouped_slots)
+    assert kvcr.release([claim.release_handle]) == [(claim.release_handle, True)]
+    assert dict(+dram._evictable_slots) == {"full": 1, "swa": 2}
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
