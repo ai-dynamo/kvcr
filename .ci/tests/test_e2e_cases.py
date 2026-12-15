@@ -215,7 +215,7 @@ READ_BACK = (
 )
 
 
-FILLERS_COMMITTED = "tc01 evict: the filler blocks were committed into the KVCR pool"
+FILLERS_COMMITTED = "tc01 evict: filler blocks were committed into the KVCR pool"
 
 
 def tc01_script(**changes):
@@ -331,8 +331,8 @@ def test_tc01_without_fillers_skips_the_read_back(tmp_path, monkeypatch):
                 FILLERS_COMMITTED,
             ],
         ),
-        # One block of every filler is still missing when the wait gives up.
-        ({"*": Step(0, {0: fill(BLOCKS - 1)})}, [FILLERS_COMMITTED]),
+        # No filler block reached the pool.
+        ({"*": Step(0, {0: fill(0)})}, [FILLERS_COMMITTED]),
     ],
 )
 def test_tc01_fails_on_the_check_that_names_the_defect(
@@ -347,22 +347,70 @@ def test_tc01_fails_on_the_check_that_names_the_defect(
 def test_tc01_waits_for_every_filler_commit_before_the_read_back(tmp_path, monkeypatch):
     ctx = context(tmp_path, monkeypatch, tc01_script(), tc01_evict_filler=3)
     waits = []
-    wait_window = ctx.wait_window
+    wait_settled = ctx.wait_settled
 
-    def spy(worker, start, predicate, **options):
-        window = wait_window(worker, start, predicate, **options)
-        waits.append((window.blocks(telemetry.LOCAL_FILL), predicate(window)))
+    def spy(worker, start, scope, enough):
+        window = wait_settled(worker, start, scope, enough)
+        waits.append((scope, enough, window.blocks(scope)))
         return window
 
-    monkeypatch.setattr(ctx, "wait_window", spy)
+    monkeypatch.setattr(ctx, "wait_settled", spy)
     result = cases.tc01(ctx)
     assert result.status == common.PASS, failed_checks(result)
-    # The second wait is the eviction step: it is satisfied by the commits of
-    # all three fillers together, not by the first one.
-    assert waits[1] == (3 * BLOCKS, True)
+    # The eviction step waits for the complete blocks of all three fillers
+    # together, not for the first commit.
+    assert waits == [(telemetry.LOCAL_FILL, 3 * BLOCKS, 3 * BLOCKS)]
     assert (
         result.measurements["dram_eviction"]["filler_local_fill_blocks"] == 3 * BLOCKS
     )
+
+
+def test_tc01_accepts_fillers_the_engine_stored_only_in_part(tmp_path, monkeypatch):
+    """vLLM skips chunks when its host tier has no room; the pool gets the rest."""
+    partial = {**fill(BLOCKS - 5), telemetry.ALLOCATION_FAILURES: 1}
+    script = tc01_script(**{"*": Step(0, {0: partial})})
+    ctx = context(tmp_path, monkeypatch, script, tc01_evict_filler=3)
+    result = cases.tc01(ctx)
+    assert result.status == common.PASS, failed_checks(result)
+    eviction = result.measurements["dram_eviction"]
+    assert eviction["filler_local_fill_blocks"] == 3 * (BLOCKS - 5)
+    assert eviction["filler_allocation_failures"] == 3
+
+
+@pytest.mark.parametrize(
+    "samples, total, sleeps",
+    [
+        ([10], 10, 0),  # every block is in: no later sample is needed
+        ([4, 6], 10, 1),  # still growing
+        ([4, 0], 4, 1),  # a later sample added nothing: settled below `enough`
+        ([0, 4, 0], 4, 2),  # nothing yet is not settled
+    ],
+)
+def test_wait_settled_ends_when_the_count_is_reached_or_stops_growing(
+    tmp_path, monkeypatch, samples, total, sleeps
+):
+    ctx = context(tmp_path, monkeypatch, {})
+    ctx.telemetry_timeout = 30
+    clock = ctx.client.clock
+    start = clock.stamp()
+    pending = list(samples)
+    slept = []
+
+    def log_next(seconds=None):
+        # Fails the test instead of spinning when the wait outlasts the script.
+        count = pending.pop(0)
+        slept.append(seconds)
+        with ctx.stack.workers[0].log_path.open("a") as log:
+            log.write(
+                f"{clock.tick().isoformat()} INFO metrics.log: KV Transfer metrics: "
+                f"{blocks(telemetry.LOCAL_FILL)}={count}\n"
+            )
+
+    log_next()
+    monkeypatch.setattr(cases.time, "sleep", log_next)
+    window = ctx.wait_settled(0, start, telemetry.LOCAL_FILL, 10)
+    assert window.blocks(telemetry.LOCAL_FILL) == total
+    assert len(slept) - 1 == sleeps and not pending
 
 
 def test_tc01_block_count_of_the_fillers_is_not_assumed_for_other_block_sizes(

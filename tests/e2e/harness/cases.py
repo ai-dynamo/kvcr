@@ -29,6 +29,7 @@ from .common import (
 )
 from .stack import Stack
 from .telemetry import (
+    ALLOCATION_FAILURES,
     LOCAL_DELIVER,
     LOCAL_FILL,
     REMOTE_DELIVER,
@@ -366,6 +367,31 @@ class Context:
             time.sleep(1)
         return result
 
+    def wait_settled(
+        self, worker_index: int, start: str, scope: str, enough: int
+    ) -> Window:
+        """Poll a worker's log until the scope's blocks reach `enough` or settle.
+
+        Settled: a later interval sample left a positive block count unchanged,
+        so no transfer of that scope is still in flight.
+        """
+        started = parse_iso(start)
+        deadline = time.monotonic() + self.telemetry_timeout
+        log = self.stack.workers[worker_index].log_path
+        result = read_window(log, started)
+        grown = (0, 0)  # the block count and the samples when it last grew
+        while time.monotonic() < deadline:
+            result = read_window(log, started)
+            blocks = result.blocks(scope)
+            if blocks >= enough:
+                break
+            if blocks > grown[0]:
+                grown = (blocks, result.samples)
+            elif blocks > 0 and result.samples > grown[1]:
+                break
+            time.sleep(1)
+        return result
+
     def settle(self, worker_index: int, start: str) -> Window:
         """Wait one extra interval so the window includes the request's sample."""
         started = parse_iso(start)
@@ -599,22 +625,26 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
         f"{sum(r.ok for r in responses)} of {len(responses)} ok, "
         f"{prompt_tokens} prompt tokens",
     )
-    # The fillers commit their own blocks. Wait until all of them are in the
-    # pool, so that no filler commit is still in flight when the read-back
-    # request starts. A dense model stores every complete block of a prompt;
-    # for other block geometries only a positive count is known.
+    # The fillers commit their own blocks. Wait until those commits are over,
+    # so that none is still in flight when the read-back request starts. A
+    # dense model has `expected` complete blocks in the filler prompts; for
+    # other block geometries only a positive count is known. The engine stores
+    # best-effort: with no free space in its host tier it skips chunks
+    # (ALLOCATION_FAILURES) and they never reach the pool. So the wait also
+    # ends when the count stops growing, and the check asks for a positive one.
     expected = 1
     if ctx.hit_block_tokens == BLOCK_SIZE:
         expected = max(
             1, sum(max(0, tokens - 1) // BLOCK_SIZE for tokens in filler_tokens)
         )
-    committed = ctx.wait_window(
-        0, evict_start, lambda w: w.blocks(LOCAL_FILL) >= expected
-    ).blocks(LOCAL_FILL)
+    evicted = ctx.wait_settled(0, evict_start, LOCAL_FILL, expected)
+    committed = evicted.blocks(LOCAL_FILL)
+    skipped = evicted.get(ALLOCATION_FAILURES)
     result.check(
-        "tc01 evict: the filler blocks were committed into the KVCR pool",
-        committed >= expected,
-        f"local_fill blocks={committed}, expected at least {expected}",
+        "tc01 evict: filler blocks were committed into the KVCR pool",
+        committed > 0,
+        f"local_fill blocks={committed}, waited for {expected}, "
+        f"host tier allocation failures={skipped}",
     )
     time.sleep(ctx.index_wait)
     again = ctx.request("tc01-dram-w0", prompt, 0)
@@ -654,6 +684,7 @@ def tc01_read_back(ctx: Context, result: CaseResult, prompt: str) -> None:
         "filler_prompts": len(fillers),
         "filler_prompt_tokens": prompt_tokens,
         "filler_local_fill_blocks": committed,
+        "filler_allocation_failures": skipped,
     }
 
 
