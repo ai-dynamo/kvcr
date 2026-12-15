@@ -739,23 +739,21 @@ def test_progress_does_not_deregister_memory_with_an_active_transfer() -> None:
     assert progress._nixl_agent is None
 
 
-@pytest.mark.parametrize(
-    ("batch_size", "first_count"),
-    [(2, 2), (0, 3)],
-    ids=["bounded", "unlimited"],
-)
-def test_iteration_batching(batch_size: int, first_count: int) -> None:
+@pytest.mark.parametrize("batch_size", [2, 0], ids=["bounded", "unlimited"])
+def test_iteration_batching(batch_size: int) -> None:
     submitted = [object() for _ in range(3)]
-    published = [object() for _ in range(3)]
+    published = [object() for _ in range(6)]
     seen: list[object] = []
     outbound: list[object] = []
+    classified: list[object] = []
 
     def poll(
         _progress: _KVCRProgress,
         items: list[object],
     ) -> tuple[dict[object, object], bool]:
         if not seen:
-            outbound.extend(published)
+            _progress._completed_backlog.append(published[0])
+            outbound.extend(published[1:])
         seen.extend(items)
         return {}, bool(items)
 
@@ -764,20 +762,32 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
         outbound.clear()
         return items
 
+    backlog = False
+
+    def consume(items: list[object]) -> tuple[list[object], bool]:
+        classified.extend(items)
+        return items, backlog
+
     progress = _KVCRProgress(
-        lambda _: None, poll, flush, lambda: None, batch_size=batch_size
+        lambda _: None,
+        poll,
+        flush,
+        lambda: None,
+        batch_size=batch_size,
+        consume_completed=consume,
     )
     for item in submitted:
         progress.submit(item)
 
+    size = batch_size or len(published)
+    for start in range(0, len(published), size):
+        assert progress._run_one_iteration()
+        assert seen == submitted[: start + size]
+        assert progress.take_completed() == published[start : start + size]
+    assert not progress._run_one_iteration()
+    assert classified == published
+    backlog = True  # The run loop sleeps after an idle turn; this is not one.
     assert progress._run_one_iteration()
-    assert seen == submitted[:first_count]
-    assert progress.take_completed() == published[:first_count]
-
-    assert progress._run_one_iteration() is (first_count < len(submitted))
-    assert seen == submitted
-    assert progress.take_completed() == published[first_count:]
-    assert progress.take_completed() == []
 
 
 def test_real_thread_owns_lifecycle_and_transfers_same_object() -> None:

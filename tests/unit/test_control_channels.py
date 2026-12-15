@@ -249,15 +249,17 @@ def test_invalid_payload_is_refused_by_typed_decoder(
         FramedConnection(receiver).receive(_MESSAGE_DECODER)
 
 
-def test_recv_is_bounded_per_progress_turn(channel: ZmqPeerControlChannel) -> None:
+@pytest.mark.parametrize(("budget", "first_count"), [(1 << 20, 64), (1, 1)])
+def test_recv_is_bounded_per_progress_turn(channel, monkeypatch, budget, first_count):
+    monkeypatch.setattr("kvcr.runtime.control_channels._CONTROL_POLL_BYTES", budget)
     _push_messages(channel.endpoint, 65)
     time.sleep(0.02)
 
     first = [message for message, _ in channel.recv()]
-    second = _recv_until(channel, 1)
+    second = _recv_until(channel, 65 - first_count)
 
-    assert len(first) == 64
-    assert len(second) == 1
+    assert len(first) == first_count
+    assert len(second) == 65 - first_count
     assert {
         msgspec.msgpack.decode(message)["seq"] for message in first + second
     } == set(range(65))

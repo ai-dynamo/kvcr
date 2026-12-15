@@ -161,7 +161,7 @@ For `on_resilience_event` and optional framework-memory quarantine, see the [res
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
 
-For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread.
+[`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) run on the progress thread and complete without calls to `poll_completed()`. See [asynchronous execution](design_overview.md#asynchronous-execution) for the callbacks that may run on that thread as a result; `inventory_sink` is not one of them, and receives their inventory events at the next `poll_completed()`. A router can also send independent hints to the control endpoint over ZMQ PUSH, as a single-frame MessagePack envelope without the top-level `type` field that marks peer messages; envelopes larger than 16 MiB or beyond a 256 MiB backlog are dropped.
 
 ### Development loop
 
