@@ -101,7 +101,7 @@ jobs:
       # 1 GB (~136 blocks); TC-01's 10 filler prompts (~210-260 blocks) evict
       # both while the 2 GiB KVCR pool (292 slots) keeps the blocks, so the
       # re-request has to read them back through KVCR (local_deliver).
-      - name: Run the correctness cases (TC-01) in Guard mode
+      - name: Run the correctness cases (TC-01,TC-02,TC-03) in Guard mode
         shell: bash
         env:
           MODEL: ${{ inputs.model }}
@@ -111,7 +111,7 @@ jobs:
             --model "$MODEL" --mode guard --batch-invariant --timeout 2400 \
             --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
             --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
-            --cases TC-01
+            --cases TC-01,TC-02,TC-03
       - name: Save the correctness evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
