@@ -3,6 +3,7 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
+import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -133,6 +134,7 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
 
     @cached_property
     def full_layout(self) -> tuple[str, ...]:
@@ -172,6 +174,8 @@ class _LocalCopyOp(_ProgressOp):
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
     compact: _CompactCopy | None = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
+    transfer_done_at: float | None = field(default=None, repr=False, compare=False)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -237,6 +241,8 @@ class _LocalCopyOp(_ProgressOp):
                 progress._completed_backlog.append(replace(self))
             return False, observed_work
         self.transfer_id = None
+        if self.started_at is not None:
+            self.transfer_done_at = time.monotonic()
         self.success = result[0] and not self.failure_latched
         if self.uncertain:
             self._report_memory(progress, "quiesced")
@@ -338,6 +344,7 @@ class _LocalDram:
             hints=hints,
             key_layout=key_layout,
             requested_layout=local_layout,
+            requested_at=self._kvcr._timer(),
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -575,6 +582,7 @@ class _LocalDram:
                 clock=self._kvcr._clock,
                 started_at=self._kvcr._timer(),
                 deposit_op=op if is_deposit else None,
+                requested_at=op.requested_at if is_deposit else None,
                 compact=compact,
             )
         )
@@ -897,6 +905,7 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                 self._finish_deliver_if_ready(op)
             return
+        handled_at = self._kvcr._timer()
         if copy.started_at is not None:
             if copy.success:
                 if copy.compact is not None:
@@ -919,6 +928,11 @@ class _LocalDram:
         if copy.deliver_op_id is not None:
             self._finish_delivery_copy(copy)
             return
+        result = "success" if copy.success else "failed"
+        record = self._kvcr._record_interval
+        record("local_fill_wait", copy.requested_at, copy.started_at, result)
+        record("local_fill_copy", copy.started_at, copy.transfer_done_at, result)
+        record("local_fill_handoff", copy.transfer_done_at, handled_at, result)
 
         self._apply_fill_result(
             copy.ordered_keys,
