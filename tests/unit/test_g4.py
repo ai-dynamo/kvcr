@@ -12,6 +12,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -930,7 +931,9 @@ def test_g4_direct_deposit_requires_both_targets(monkeypatch, failed_target):
     monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
     calls = []
 
-    def write_target(self, agent, batch, backend, prefix, memory_type, *, memos=False):
+    def write_target(
+        self, agent, batch, backend, prefix, memory_type, *, memos=False, phases=None
+    ):
         calls.append(backend)
         return set() if backend == failed_target else {item.key for item in batch}
 
@@ -2613,3 +2616,228 @@ def test_g4_times_the_wait_for_a_lane_apart_from_the_write(tmp_path, succeeds) -
             [(elapsed, result)] = _g4_durations(kvcr, "g4_write")
             assert elapsed >= 0
             assert result == ("success" if succeeds else "failed")
+
+
+_WRITE_PHASE_SCOPES = (
+    "g4_write_open",
+    "g4_write_post",
+    "g4_write_wait",
+    "g4_write_release",
+    "g4_write_publish",
+)
+
+
+def _telemetry_kvcr(primary, framework, local, tmp_path):
+    """Return a telemetry-enabled runner with one G2 slot that spills to G4."""
+    return _new_kvcr(
+        primary,
+        FakePrimaryPinning(),
+        FakeBytesControl(),
+        config=KVCRConfig(
+            nixl_agent_name="target",
+            pool_layouts=[("", 16)],
+            enable_telemetry=True,
+        ),
+        framework_regions=[_buffer_region(framework, 16)],
+        local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
+        g4=G4Options(root=tmp_path),
+    )
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_g4_splits_a_spill_write_into_timed_phases(tmp_path, succeeds) -> None:
+    def finish(handle):
+        if not succeeds:
+            return "ERR"
+        for name, payload in handle:
+            Path(name.partition(":")[2]).write_bytes(payload)
+        return "DONE"
+
+    def create(name, config):
+        return _WriteAgent(
+            name, on_write=lambda handle: None, finish=finish, plugin="POSIX"
+        )
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+            assert _complete(kvcr, kvcr.deposit({second: [_mem_descriptor(1)]}))[
+                second
+            ].success
+            outcome = "success" if succeeds else "failed"
+            [(write, _)] = _g4_durations(kvcr, "g4_write")
+            # Each phase is timed once per batch, carries the batch outcome,
+            # and the phases fit inside the batch write.
+            phases = 0.0
+            for scope in _WRITE_PHASE_SCOPES:
+                [(elapsed, result)] = _g4_durations(kvcr, scope)
+                assert elapsed >= 0
+                assert result == outcome
+                phases += elapsed
+            assert phases <= write
+            # One hand-off per spilled block.
+            assert [r for _, r in _g4_durations(kvcr, "g4_spill_handoff")] == [outcome]
+            assert not kvcr._core._g4._store_resolved_at
+
+
+def test_g4_failed_registration_times_no_write_phases(tmp_path) -> None:
+    refuse = threading.Event()
+
+    class RefusingAgent(_WriteAgent):
+        def register_memory(self, descs, kind=None, **kwargs):
+            if kind == "FILE" and refuse.is_set():
+                return None
+            return super().register_memory(descs, kind, **kwargs)
+
+    def create(name, config):
+        return RefusingAgent(
+            name, on_write=lambda handle: None, finish=lambda h: "DONE", plugin="POSIX"
+        )
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
+            refuse.set()
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+            assert _complete(kvcr, kvcr.deposit({second: [_mem_descriptor(1)]}))[
+                second
+            ].success
+            # The batch is timed as failed, but no phase ran, so none is timed.
+            assert [r for _, r in _g4_durations(kvcr, "g4_write")] == ["failed"]
+            for scope in _WRITE_PHASE_SCOPES:
+                assert _g4_durations(kvcr, scope) == []
+            assert not list(tmp_path.rglob(".*"))
+
+
+def test_write_phases_skip_phases_that_did_not_run() -> None:
+    # Finishing a transfer raised: no wait or release phase, the others stay.
+    marks = {"started": 1.0, "placed": 2.0, "submitted": 3.0, "released": 5.0}
+    assert unmanaged_storage._write_phases(marks) == [
+        ("g4_write_open", 1.0, 2.0),
+        ("g4_write_post", 2.0, 3.0),
+    ]
+    assert unmanaged_storage._write_phases({}) == []
+
+
+def test_g4_times_each_write_phase_once_across_both_targets(monkeypatch) -> None:
+    def create(name, config):
+        return _Agent(name, config, plugins=["OBJ", "DOCA_MEMOS"])
+
+    def write_target(
+        self, agent, batch, backend, prefix, memory_type, *, memos=False, phases=None
+    ):
+        phases["g4_write_wait"] += 1.0
+        return set() if memos else {item.key for item in batch}
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
+    monkeypatch.setattr(_G4, "_write_target", write_target)
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    with closing(
+        _new_kvcr(
+            FakeNixlAgent(),
+            FakePrimaryPinning(),
+            FakeBytesControl(),
+            config=KVCRConfig(
+                nixl_agent_name="target",
+                pool_layouts=[("", 16)],
+                enable_telemetry=True,
+            ),
+            framework_regions=[_buffer_region(framework, 16)],
+            g4=G4Options(
+                obj=_s3_options(),
+                memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr"),
+            ),
+        )
+    ) as kvcr:
+        key = BlockKey(b"key")
+        assert not _complete(kvcr, kvcr.deposit({key: [_mem_descriptor()]}))[
+            key
+        ].success
+        # One sample summed over OBJ and MEMOS, with the batch outcome.
+        assert _g4_durations(kvcr, "g4_write_wait") == [(2.0, "failed")]
+
+
+@pytest.mark.parametrize("head_fails", [False, True])
+def test_g4_times_each_write_phase_once_for_a_block_of_two_slots(
+    tmp_path, monkeypatch, head_fails
+) -> None:
+    calls = []
+    original = _G4._write_target
+
+    def write_target(self, agent, batch, *args, **kwargs):
+        calls.append(len(batch))
+        if head_fails and len(calls) == 2:
+            return set()
+        return original(self, agent, batch, *args, **kwargs)
+
+    monkeypatch.setattr(_G4, "_write_target", write_target)
+    key = BlockKey(b"two-slot-block")
+    filler = BlockKey(b"two-slot-filler")
+    layout = [label for label, _size in _SLOTS]
+    buffers = {
+        label: ctypes.create_string_buffer(b"\x5a" * 2 * size, 2 * size)
+        for label, size in _SLOTS
+    }
+    runner, name, _g2 = _pools_runner(tmp_path, buffers, pools=_SLOTS)
+    with closing(runner):
+        for block, index in ((key, 0), (filler, 1)):
+            refs = [
+                MemoryRef(end_point_name=name, label=label, element_index=index)
+                for label in layout
+            ]
+            handle = runner.deposit({block: refs}, expected_layout=layout)
+            _poll_until(runner, lambda done: handle in dict(done), timeout=30)
+        assert calls == [1, 1]
+        # The tail slot and slot 0 are written in turn, but timed as one batch.
+        outcome = "failed" if head_fails else "success"
+        for scope in _WRITE_PHASE_SCOPES:
+            assert [r for _, r in _g4_durations(runner, scope)] == [outcome], scope
+
+
+def test_g4_write_phases_count_an_expired_spill_like_g4_write(
+    tmp_path, monkeypatch
+) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    slot = ctypes.create_string_buffer(16)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        source = _MemDescriptor("DRAM", ctypes.addressof(slot), 16, 0)
+        stale = _Write(BlockKey(b"late"), source, time.monotonic() - 1, 1.0)
+        fresh = _Write(BlockKey(b"fresh"), source, time.monotonic() + 60, 1.0)
+
+        def write_pieces(agent, live, phases):
+            phases["g4_write_wait"] += 1.0
+            return {item.key for item in live}
+
+        monkeypatch.setattr(g4, "_write_pieces", write_pieces)
+        assert g4._write_batch(g4._lanes[0].agent, (stale, fresh)) == {fresh.key}
+        # One of the two spills landed, so the phase is partial, as g4_write is.
+        assert [
+            (scope, result) for scope, _, result in g4._timings if scope != "g4_check"
+        ] == [("g4_write_wait", "partial")]
+
+
+@pytest.mark.parametrize("started", [1.0, None])
+def test_g4_stamps_the_spill_handoff_only_with_telemetry(started) -> None:
+    g4 = object.__new__(_G4)
+    g4._telemetry_lock = threading.Lock()
+    g4._store_resolved_at = {}
+    g4._write_batch = lambda agent, batch: set()
+    item = SimpleNamespace(key=BlockKey(b"key"), started=started)
+    assert g4._write_batch_stamped(object(), (item,)) == set()
+    assert set(g4._store_resolved_at) == (set() if started is None else {item.key})
