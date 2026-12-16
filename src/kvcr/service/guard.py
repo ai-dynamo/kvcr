@@ -433,8 +433,8 @@ class _FirstWriterGate:
             if not request.pool_layouts:
                 self._drop("no_layout", peer)
                 continue
-            # As the core's hint handler: a request it would refuse as
-            # invalid_request must not fix the layout or the digest.
+            # Like the core's hint handler, drop requests without a sender
+            # endpoint or incarnation before they can pin the layout or digest.
             if not request.sender_control_endpoint or not request.sender_incarnation:
                 self._drop("invalid_sender", peer)
                 continue
