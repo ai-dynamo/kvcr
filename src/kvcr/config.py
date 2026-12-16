@@ -47,6 +47,7 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     eager_ctrl_connect: bool = True
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
+    source_quiet_interval_ms: int = 5000
     backend: str = "UCX"
 
 

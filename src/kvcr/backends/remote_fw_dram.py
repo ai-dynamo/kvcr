@@ -111,6 +111,8 @@ class _RemoteFWDram:
     ) -> None:
         if options.metadata_retry_interval_ms <= 0:
             raise ValueError("metadata_retry_interval_ms must be positive")
+        if options.source_quiet_interval_ms <= 0:
+            raise ValueError("source_quiet_interval_ms must be positive")
         if not options.backend:
             raise ValueError("remote framework DRAM NIXL backend must be non-empty")
         self._framework_pinning = kvcr._request_pin_callback is not None
@@ -835,11 +837,9 @@ class _RemoteFWDram:
         if self._control is None or self._control.endpoint is None:
             # Without a return address of our own, no answer can arrive.
             return False
-        # A metadata exchange counts as current for as long as it would go
-        # without a resend.
         return (
             now - self._source_answered_at.get(endpoint, -math.inf)
-            >= self._options.metadata_retry_interval_ms / 1000
+            >= self._options.source_quiet_interval_ms / 1000
         )
 
     def _prune_source_answers(self) -> None:
@@ -848,7 +848,7 @@ class _RemoteFWDram:
         # Past the window an entry no longer skips the handshake, so dropping it
         # changes nothing and keeps departed endpoints from accumulating.
         now = self._kvcr._clock()
-        window = self._options.metadata_retry_interval_ms / 1000
+        window = self._options.source_quiet_interval_ms / 1000
         if 0 <= now - self._source_answers_pruned_at < window:
             return
         self._source_answers_pruned_at = now
@@ -1385,16 +1385,6 @@ class _RemoteFWDram:
             regions = payload.target_regions
             if regions is msgspec.UNSET:
                 regions = ({}, {})
-        if regions is not None:
-            if any(
-                name != region.label
-                for catalog in regions
-                for name, region in catalog.items()
-            ):
-                raise ValueError(
-                    "registration dictionary names must match region label"
-                )
-            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None and cached[1] in progress._disconnected_remote_agents:
             # A disconnect may drop NIXL's native metadata; reload only if it did.
@@ -1414,6 +1404,16 @@ class _RemoteFWDram:
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
+            if regions is not None:
+                if any(
+                    name != region.label
+                    for catalog in regions
+                    for name, region in catalog.items()
+                ):
+                    raise ValueError(
+                        "registration dictionary names must match region label"
+                    )
+                _validate_memory_regions([*regions[0].values(), *regions[1].values()])
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.
@@ -1424,6 +1424,16 @@ class _RemoteFWDram:
             self._route_generation[target_agent] = (
                 self._route_generation.get(target_agent, 0) + 1
             )
+        elif regions is not None:
+            if any(
+                name != region.label
+                for catalog in regions
+                for name, region in catalog.items()
+            ):
+                raise ValueError(
+                    "registration dictionary names must match region label"
+                )
+            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         started_at = kvcr._timer()
         try:
             if target_metadata is None:

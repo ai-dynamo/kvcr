@@ -1541,6 +1541,7 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
             operation_timeout_ms=1000,
             abandon_timeout_ms=7000,
         ),
+        remote_options=RemoteFWDramOptions(source_quiet_interval_ms=100),
         on_resilience_event=errors.append,
     )
     kvcr._core._clock = lambda: now[0]
@@ -1640,7 +1641,7 @@ def test_source_answer_times_are_pruned_once_stale():
     for port in range(4):
         kvcr.submit_hint(_router_hint(f"tcp://source:{port}"), request_id=str(port))
     _wait_until(lambda: len(backend._source_answered_at) == 4)
-    now[0] = 1.0
+    now[0] = 6.0
     _wait_until(lambda: not backend._source_answered_at)
 
 
