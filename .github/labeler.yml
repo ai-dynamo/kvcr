@@ -30,16 +30,14 @@ Observability:
           - examples/nvtx_*.py
           - docs/{nvtx-*,otlp-*,profiling}.md
 
-# Shared runtime changes accompany most features. Use Core only when no
-# specialized source area above matches.
+# Apply exclusions per file so a PR can touch both Core and a specialized area.
 KVCR Core:
-  - all:
-      - changed-files:
-          - any-glob-to-any-file: src/kvcr/**
-          - all-globs-to-all-files:
-              - '!src/kvcr/{hints,service,_nvtx}/**'
-              - '!src/kvcr/{identity,policy,runtime/policy_runtime}.py'
-              - '!src/kvcr/backends/{local_disk,unmanaged_storage}.py'
+  - changed-files:
+      - all-globs-to-any-file:
+          - src/kvcr/**
+          - '!src/kvcr/{hints,service,_nvtx}/**'
+          - '!src/kvcr/{identity,policy,runtime/policy_runtime}.py'
+          - '!src/kvcr/backends/{local_disk,unmanaged_storage}.py'
 
 Framework:
   - changed-files:
@@ -65,6 +63,7 @@ CI:
           - tests/e2e/dgd/**
           - tests/unit/test_ci_*.py
           - docs/ci*.md
+      - any-glob-to-all-files: '{pyproject.toml,uv.lock}'
 
 # Routine unit tests accompanying a feature should not add Test.
 Test:
