@@ -85,8 +85,11 @@ class _DanglingOps:
             self.source_writes.pop(write_id, None)
         elif status is not None:
             status.submitted = False  # Native access ended; probes can confirm it.
+        local = self._backend._kvcr._local_dram
+        if local is not None:
+            local._pools.finish_partial_reads(op.op_id, success=op.success)
         if status is not None and op.local_sources:
-            self._backend._kvcr._local_dram._pools.release_readers(
+            local._pools.release_readers(
                 op.source_keys, op.local_sources, success=op.success
             )
             op.local_sources = ()
