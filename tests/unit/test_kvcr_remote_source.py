@@ -689,7 +689,7 @@ def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
                 waits.clear()
                 retried = len(attempts)
                 _wait_until(lambda: len(attempts) >= retried + 3)
-                assert waits == []
+                assert all(wait <= 0.001 for wait in waits)
             assert len(agent.xfers) == 1
             assert source._core._block_record_map[key].local_dram.claim_count == 0
             if outcome == "deadline":

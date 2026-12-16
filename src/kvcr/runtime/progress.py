@@ -697,9 +697,10 @@ class _KVCRProgress:
                     or self._active_transfers
                     or (self._needs_poll is not None and self._needs_poll())
                 ):
-                    # Keep polling when work cannot signal its completion.
+                    # Keep polling when work cannot signal its completion, while
+                    # still waking immediately for new submissions or peer messages.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    time.sleep(_IDLE_WAIT_SECONDS)
+                    self._wait_for_work(_IDLE_WAIT_SECONDS)
                     continue
                 self._wait_for_work(idle_wait)
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)
