@@ -2237,7 +2237,7 @@ def _unserved_counts(records) -> dict[tuple[str, ...], int]:
 
 
 class _Peer:
-    def __init__(self, name, slots=2, key_adapter=None):
+    def __init__(self, name, slots=2, key_adapter=None, config=None):
         self.name = name
         self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
         self.local = ctypes.create_string_buffer(16 * slots)
@@ -2248,6 +2248,7 @@ class _Peer:
             self.agent,
             FakePrimaryPinning(),
             self.control,
+            config=config,
             name=name,
             key_adapter=key_adapter,
             framework_regions=[
@@ -2277,8 +2278,9 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self):
-        self.source, self.target = _Peer("source"), _Peer("target")
+    def __init__(self, source_config=None):
+        self.source = _Peer("source", config=source_config)
+        self.target = _Peer("target")
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
 

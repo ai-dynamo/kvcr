@@ -265,7 +265,9 @@ def test_evict_on_fetch_filters_hashes_and_handles_transfer_failure(
 def test_evict_on_fetch_delivery_removes_only_complete_keys(
     source_pieces, pieces, monkeypatch
 ):
-    pair = _Pair()
+    pair = _Pair(
+        source_config=KVCRConfig("source", [("", 16)], partial_delivery_grace_ms=10)
+    )
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
     layout = ["", ":tail"]

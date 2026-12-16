@@ -157,7 +157,7 @@ The callback names above represent services implemented by the framework adapter
 
 `KVCRConfig.startup_timeout_seconds` accepts a positive integer to allow longer initialization waits. Omitting it or setting it to `None` uses 60 seconds. The timeout applies separately to the local preparation and startup waits; transfer deadlines are unchanged. A Guard core uses the service's `--startup-timeout-seconds`.
 
-`KVCRConfig.partial_delivery_grace_ms` sets how long the source protects a key in KVCR-owned DRAM after a successful partial delivery to a peer. Set it to zero to disable partial-delivery protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
+Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds on the source to protect a key in KVCR-owned DRAM during a partial peer delivery and for that interval after each successful partial delivery. The default is `0`, which disables this protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 

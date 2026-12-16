@@ -217,6 +217,7 @@ def _multi_pool_g3(
     policy=None,
     file_count=1,
     deposits=2,
+    **config_options,
 ):
     page = os.sysconf("SC_PAGE_SIZE")
     primary = {name: ctypes.create_string_buffer(6 * page) for name in ("full", "swa")}
@@ -230,6 +231,7 @@ def _multi_pool_g3(
         config=KVCRConfig(
             nixl_agent_name="target",
             pool_layouts=[("full", 2 * page), ("swa", page)],
+            **config_options,
         ),
         policy=policy,
         framework_regions=[
@@ -1189,7 +1191,7 @@ def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_he
 def test_partial_peer_read_racing_g3_retirement(tmp_path, retire_first) -> None:
     agent = _FakeG3Agent()
     kvcr, primary, local, (first, second, _) = _multi_pool_g3(
-        tmp_path, agent=agent, deposits=1
+        tmp_path, agent=agent, deposits=1, partial_delivery_grace_ms=10
     )
     now = 0.0
     kvcr._core._clock = lambda: now

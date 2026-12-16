@@ -216,7 +216,7 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 To serve from framework-owned memory, the KVCR acquires a pin asynchronously through `request_pin` and `poll_pin_results`, reusing covered keys and requesting only the remainder; the framework keeps it valid until `release_pin` accepts release. `release_pin` must be safely retryable: `False` or an exception leaves release pending; `True` means the framework accepts responsibility for completing release, including retaining uncertain allocations until the matching `quiesced` event.
 
-When a peer requests part of a key with `deliver`, the source keeps its KVCR-owned DRAM copy readable for the transfer and a grace period after each successful partial delivery. A router move can copy the key during this interval and leaves the source copy available for the next layer. Once readers finish and the grace period expires, ordinary eviction resumes.
+When a peer reads a key one layer at a time, the source can briefly keep its KVCR-owned DRAM copy readable between deliveries. A router move that starts during this grace period leaves the source copy available for the next layer. Once readers finish and the grace period expires, ordinary eviction resumes.
 
 If framework pinning is not needed, for example when framework DRAM is used only for staging, omit the pin callbacks from `KVCRBindings`.
 
@@ -286,7 +286,7 @@ KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when
 
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
-`kv.invalidate` lets the router request removal of complete blocks from local DRAM. Protected copies stay available, and active reads can finish.
+`kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and the grace period for partial peer deliveries, and waits for existing readers to drain.
 
 ### Peer control and liveness
 

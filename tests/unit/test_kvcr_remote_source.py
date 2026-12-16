@@ -375,7 +375,6 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             nixl_agent_name="source",
             pool_layouts=[("", 16)],
             capacity_low_watermark_percent=100,
-            partial_delivery_grace_ms=0,
         ),
         name="source",
         framework_regions=[
@@ -1198,7 +1197,10 @@ def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
         pinning,
         control,
         KVCRConfig(
-            nixl_agent_name="source", pool_layouts=[("", 16)], enable_telemetry=True
+            nixl_agent_name="source",
+            pool_layouts=[("", 16)],
+            enable_telemetry=True,
+            partial_delivery_grace_ms=10,
         ),
         name="source",
         local_dram=(
