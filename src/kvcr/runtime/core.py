@@ -83,6 +83,7 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_RecordInterval = Callable[[str, float | None, float | None, str], None]
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -123,6 +124,12 @@ def _noop_timer() -> None:
 
 
 def _noop_record_duration(scope: str, started_at: float | None, result: str) -> None:
+    return None
+
+
+def _noop_record_interval(
+    scope: str, started_at: float | None, ended_at: float | None, result: str
+) -> None:
     return None
 
 
@@ -315,6 +322,11 @@ class _KVCRCore:
             self._record_transfer_enabled
             if telemetry_enabled
             else _noop_record_transfer
+        )
+        self._record_interval: _RecordInterval = (
+            self._record_interval_enabled
+            if telemetry_enabled
+            else _noop_record_interval
         )
 
         # Import lazily to keep the concrete backend private to KVCR setup.
@@ -1700,6 +1712,19 @@ class _KVCRCore:
                 DURATION_METRIC,
                 time.monotonic() - started_at,
                 (scope, result),
+            )
+
+    def _record_interval_enabled(
+        self,
+        scope: str,
+        started_at: float | None,
+        ended_at: float | None,
+        result: str,
+    ) -> None:
+        """Record a duration whose end was stamped earlier than now."""
+        if self._stats is not None and started_at is not None and ended_at is not None:
+            self._stats.observe_histogram(
+                DURATION_METRIC, ended_at - started_at, (scope, result)
             )
 
     def _record_transfer_enabled(

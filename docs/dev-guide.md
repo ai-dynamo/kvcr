@@ -452,6 +452,17 @@ Enable telemetry in `KVCRConfig` and provide a framework-specific `stats_factory
 
 The package exports metric definitions including `DURATION_METRIC`, `TRANSFER_BLOCKS_METRIC`, `TRANSFER_BYTES_METRIC`, `UNSERVED_BLOCKS_METRIC`, and `STATE_METRIC`. Framework wrappers decide how those snapshots are mapped into their metrics system.
 
+A deposit's copy into G2 records the `local_fill` duration, from the copy
+starting until the deposit is completed. Next to each `local_fill` sample, with
+the same result label, KVCR records `local_fill_wait`, from the deposit call
+until the copy starts, which is near zero unless the block waited for a free G2
+slot. When the copy was started it also records `local_fill_copy`, until the
+transfer is seen done (so it includes up to one polling interval), and
+`local_fill_handoff`, from there until `poll_completed` handles the deposit. The
+two add up to `local_fill`, short of one clock read. A deposit that expires
+while waiting for a slot records none of these; with G4 enabled,
+`deposit_capacity_expired` counts it.
+
 Validate that counters increase on both success and failure paths, byte counts agree with block geometry, timers use seconds consistently, and disabling telemetry leaves the runtime behavior unchanged.
 
 ---

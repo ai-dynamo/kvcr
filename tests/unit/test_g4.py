@@ -26,6 +26,7 @@ from _kvcr_test_utils import (
     _new_kvcr,
     _poll_until,
     _PrefixAdapter,
+    _wait_until,
 )
 from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
@@ -2395,15 +2396,20 @@ def _g4_event_count(kvcr, reason: str) -> int:
     return 0
 
 
+def _durations(kvcr, scope: str) -> list[tuple[float, str]]:
+    """Duration observations already recorded for one scope."""
+    return [
+        (record[2], record[3][1])
+        for record in kvcr._core._stats.records
+        if record[:2] == ("histogram", "kvcr_duration_seconds")
+        and record[3][0] == scope
+    ]
+
+
 def _g4_durations(kvcr, scope: str) -> list[tuple[float, str]]:
     """Flushed G4 duration observations for one scope, newest poll included."""
     for _ in range(20):
-        found = [
-            (record[2], record[3][1])
-            for record in kvcr._core._stats.records
-            if record[:2] == ("histogram", "kvcr_duration_seconds")
-            and record[3][0] == scope
-        ]
+        found = _durations(kvcr, scope)
         if found:
             return found
         list(kvcr.poll_completed())
@@ -2841,3 +2847,124 @@ def test_g4_stamps_the_spill_handoff_only_with_telemetry(started) -> None:
     item = SimpleNamespace(key=BlockKey(b"key"), started=started)
     assert g4._write_batch_stamped(object(), (item,)) == set()
     assert set(g4._store_resolved_at) == (set() if started is None else {item.key})
+
+
+_DEPOSIT_SCOPES = (
+    "local_fill",
+    "local_fill_wait",
+    "local_fill_copy",
+    "local_fill_handoff",
+)
+
+
+def _deposit_durations(kvcr) -> dict[str, list[tuple[float, str]]]:
+    """Duration observations for each deposit scope, by scope."""
+    return {scope: _durations(kvcr, scope) for scope in _DEPOSIT_SCOPES}
+
+
+def test_deposit_copy_is_timed_in_and_after_the_copy(tmp_path) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "PROC"
+    hold = 0.05
+    with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
+        key = BlockKey(b"key")
+        handle = kvcr.deposit({key: [_mem_descriptor(0)]})
+        completed = kvcr._core._progress._completed
+        try:
+            _wait_until(lambda: bool(primary.transfers))
+            time.sleep(hold)
+        finally:
+            primary.state = "DONE"
+        _wait_until(lambda: completed.qsize() > 0)
+        # Done but not yet collected: the main loop has not polled.
+        time.sleep(hold)
+        assert _complete(kvcr, handle)[key].success
+
+        durations = _deposit_durations(kvcr)
+        # One sample per scope, all with the copy's outcome.
+        for scope in _DEPOSIT_SCOPES:
+            assert [r for _, r in durations[scope]] == ["success"], scope
+        [(fill, _)] = durations["local_fill"]
+        [(wait, _)] = durations["local_fill_wait"]
+        [(copy, _)] = durations["local_fill_copy"]
+        [(handoff, _)] = durations["local_fill_handoff"]
+        assert copy >= hold
+        assert handoff >= hold
+        assert 0 <= wait < copy
+        # Copy and hand-off split local_fill, short of the clock read after them.
+        assert copy + handoff <= fill + 1e-9
+
+
+def test_deposit_that_waited_for_a_g2_slot_times_the_wait(tmp_path) -> None:
+    held = threading.Event()
+    original = unmanaged_storage._G4._write_batch
+
+    def blocking(self, agent, batch):
+        assert held.wait(5)
+        return original(self, agent, batch)
+
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    hold = 0.1
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unmanaged_storage._G4, "_write_batch", blocking)
+        with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
+            first, second = BlockKey(b"old"), BlockKey(b"new")
+            assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
+                first
+            ].success
+            # The only slot stays taken until its spill to G4 lands.
+            handle = kvcr.deposit({second: [_mem_descriptor(1)]})
+            try:
+                assert kvcr._core._local_dram._capacity_waiters
+                time.sleep(hold)
+            finally:
+                held.set()
+            assert _complete(kvcr, handle)[second].success
+
+            durations = _deposit_durations(kvcr)
+            # One sample of each per copied deposit, in the same order.
+            for scope in _DEPOSIT_SCOPES:
+                assert [r for _, r in durations[scope]] == ["success"] * 2, scope
+            [(no_wait, _), (waited, _)] = durations["local_fill_wait"]
+            assert no_wait < hold <= waited
+            # Copy and hand-off still split local_fill for both copies.
+            for (fill, _), (copy, _), (handoff, _) in zip(
+                durations["local_fill"],
+                durations["local_fill_copy"],
+                durations["local_fill_handoff"],
+            ):
+                assert copy + handoff <= fill + 1e-9
+
+
+def test_deposit_phase_timers_are_off_without_telemetry(tmp_path) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    local = ctypes.create_string_buffer(16)
+    primary = FakeNixlAgent()
+    primary.state = "DONE"
+    with closing(
+        _new_kvcr(
+            primary,
+            FakePrimaryPinning(),
+            FakeBytesControl(),
+            config=KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 16)]),
+            framework_regions=[_buffer_region(framework, 16)],
+            local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
+        )
+    ) as kvcr:
+        key = BlockKey(b"key")
+        copies = []
+        original = kvcr._core._local_dram._finish_copy
+
+        def finish(copy):
+            copies.append(copy)
+            return original(copy)
+
+        kvcr._core._local_dram._finish_copy = finish
+        assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
+        [copy] = copies
+        assert copy.requested_at is copy.started_at is copy.transfer_done_at is None

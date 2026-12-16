@@ -3,6 +3,7 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
+import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
@@ -108,6 +109,7 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -142,6 +144,8 @@ class _LocalCopyOp(_ProgressOp):
     failure_latched: bool = False
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
+    transfer_done_at: float | None = field(default=None, repr=False, compare=False)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -202,6 +206,8 @@ class _LocalCopyOp(_ProgressOp):
                 progress._completed_backlog.append(replace(self))
             return False, observed_work
         self.transfer_id = None
+        if self.started_at is not None:
+            self.transfer_done_at = time.monotonic()
         self.success = result[0] and not self.failure_latched
         if self.uncertain:
             self._report_memory(progress, "quiesced")
@@ -297,6 +303,7 @@ class _LocalDram:
             sources=blocks,
             hints=hints,
             key_layout=key_layout,
+            requested_at=self._kvcr._timer(),
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -480,6 +487,7 @@ class _LocalDram:
                     clock=self._kvcr._clock,
                     started_at=self._kvcr._timer(),
                     deposit_op=op,
+                    requested_at=op.requested_at,
                 )
             )
             self._kvcr._next_fill_handle -= 1
@@ -761,6 +769,8 @@ class _LocalDram:
                 self._finish_deliver_if_ready(op)
             return
         byte_count = self._kvcr._descriptor_bytes(copy.src_descriptors)
+        # Stamped before local_fill is recorded, so the split never exceeds it.
+        handled_at = self._kvcr._timer()
         self._kvcr._record_transfer(
             "local_deliver" if copy.deliver_op_id is not None else "local_fill",
             copy.started_at,
@@ -771,6 +781,11 @@ class _LocalDram:
         if copy.deliver_op_id is not None:
             self._finish_delivery_copy(copy)
             return
+        result = "success" if copy.success else "failed"
+        record = self._kvcr._record_interval
+        record("local_fill_wait", copy.requested_at, copy.started_at, result)
+        record("local_fill_copy", copy.started_at, copy.transfer_done_at, result)
+        record("local_fill_handoff", copy.transfer_done_at, handled_at, result)
 
         self._apply_fill_result(
             copy.ordered_keys,
