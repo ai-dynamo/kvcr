@@ -595,7 +595,8 @@ class _KVCRCore:
                     for key in keys
                     if not self._is_local_resident(key)
                     and not (self._g3 is not None and self._g3.is_ready(key))
-                )
+                ),
+                request_id,
             )
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())

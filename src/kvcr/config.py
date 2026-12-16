@@ -185,6 +185,9 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # First wait before a probe check; each failed probe doubles it up to the max.
     breaker_min_backoff_seconds: float = 1.0
     breaker_max_backoff_seconds: float = 30.0
+    # With telemetry enabled, log a key whose presence check has waited this
+    # long, queued or running, at most once per this interval.
+    slow_query_log_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         _prefix(self.prefix)
@@ -221,7 +224,11 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
         failures = self.breaker_failures
         if type(failures) is not int or failures < 0:
             raise ValueError("G4 breaker_failures must be a non-negative integer")
-        for name in ("breaker_min_backoff_seconds", "breaker_max_backoff_seconds"):
+        for name in (
+            "breaker_min_backoff_seconds",
+            "breaker_max_backoff_seconds",
+            "slow_query_log_seconds",
+        ):
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
