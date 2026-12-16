@@ -1,6 +1,100 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Any workflow can bind the release environments, and pyproject.toml drives the staged build, so release ops own both, as in Dynamo.
-/.github/ @ai-dynamo/dynamo-ops-codeowners
-/pyproject.toml @ai-dynamo/dynamo-ops-codeowners
+# The last matching rule wins. List the lead first by convention.
+# GitHub requests reviews from all owners on the matching line.
+
+# Default for new and otherwise unowned paths
+*                                        @ai-dynamo/dynamo-kvcr-codeowners
+
+# General documentation and contributor guidance
+/docs/                                   @mkhazraee @ziqifan617
+/README.md                               @mkhazraee @ziqifan617
+/CONTRIBUTING.md                         @mkhazraee @ziqifan617
+/.agents/skills/                         @mkhazraee @ziqifan617
+/.claude/skills/                         @mkhazraee @ziqifan617
+/AGENTS.md                               @mkhazraee @ziqifan617
+/CLAUDE.md                               @mkhazraee @ziqifan617
+
+# Core runtime and shared unit tests
+/src/kvcr/                               @mkhazraee @aranadive
+/tests/unit/                             @mkhazraee @aranadive
+
+# G3 and G4 storage
+/src/kvcr/backends/local_disk.py         @vvenkates27 @cheese-head
+/src/kvcr/backends/unmanaged_storage.py  @vvenkates27 @cheese-head
+/src/kvcr/identity.py                    @vvenkates27 @cheese-head
+/tests/unit/test_g3*.py                  @vvenkates27 @cheese-head
+/tests/unit/test_g4*.py                  @vvenkates27 @cheese-head
+/tests/unit/test_identity.py             @vvenkates27 @cheese-head
+
+# Router hints
+/src/kvcr/hints/                         @Flasew @oandreeva-nv
+/tests/unit/test_hints*.py               @Flasew @oandreeva-nv
+
+# Placement and eviction policy
+/src/kvcr/policy.py                      @oandreeva-nv @mkhazraee
+/src/kvcr/runtime/policy_runtime.py      @oandreeva-nv @mkhazraee
+/tests/unit/test_policy*.py              @oandreeva-nv @mkhazraee
+
+# Observability
+/src/kvcr/_nvtx/                         @hxieustc @aknvda
+/tests/unit/nvtx/                        @hxieustc @aknvda
+/examples/nvtx_*.py                      @hxieustc @aknvda
+/docs/nvtx-*.md                          @hxieustc @aknvda
+/docs/otlp-*.md                          @hxieustc @aknvda
+/docs/profiling.md                       @hxieustc @aknvda
+
+# CI infrastructure and runner tests
+/.ci/                                    @NivMaman @YatirGross
+/tests/ci/                               @NivMaman @YatirGross
+/scripts/dlcluster/                      @NivMaman @YatirGross
+/scripts/docker/                         @NivMaman @YatirGross
+/scripts/k8s/                            @NivMaman @YatirGross
+/docs/ci-matrix.md                       @NivMaman @YatirGross
+
+# Shared end-to-end harness, scenarios and their CPU tests
+/.ci/tests/test_e2e*.py                  @luckyq @hxieustc
+/tests/ci/test_e2e*.py                   @luckyq @hxieustc
+/tests/e2e/                              @luckyq @hxieustc
+/scripts/probes/                         @luckyq @hxieustc
+/docs/ci.md                              @luckyq @hxieustc
+
+# CI profiles, coverage matrix and nightly jobs live alongside the tests.
+/tests/e2e/ci_*                          @NivMaman @YatirGross
+/tests/e2e/run_ci_profile.py             @NivMaman @YatirGross
+/tests/e2e/dgd/                          @NivMaman @YatirGross
+/tests/unit/test_ci_matrix.py            @NivMaman @YatirGross
+
+# Guard, service and recovery
+/src/kvcr/service/                       @karya0 @aranadive
+/tests/**/*guard*.py                     @karya0 @aranadive
+/tests/unit/test_*service*.py            @karya0 @aranadive
+/tests/unit/test_recovery*.py            @karya0 @aranadive
+/tests/unit/test_memory.py               @karya0 @aranadive
+/tests/unit/test_memmap.py               @karya0 @aranadive
+/tests/unit/test_hugetlb_pools.py        @karya0 @aranadive
+
+# SGLang
+/Dockerfile.*sglang*                     @ziqifan617 @linhu-nv
+/docs/*sglang*                           @ziqifan617 @linhu-nv
+/tests/**/*sglang*                       @ziqifan617 @linhu-nv
+
+# vLLM
+/Dockerfile.ci                           @hxieustc @mkhazraee
+/Dockerfile.*vllm*                       @hxieustc @mkhazraee
+/docs/*vllm*                             @hxieustc @mkhazraee
+/tests/**/*vllm*                         @hxieustc @mkhazraee
+/tests/unit/test_ci_pins.py              @hxieustc @mkhazraee
+
+# Any workflow can bind release environments. Keep Release Ops on every
+# workflow and on both the dependency manifest and its lockfile.
+/.github/                                @ai-dynamo/dynamo-ops-codeowners
+/pyproject.toml                          @ai-dynamo/dynamo-ops-codeowners
+/uv.lock                                 @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/ci.yml                @NivMaman @YatirGross @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/docker-build.yml      @NivMaman @YatirGross @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/dgd-benchmark.yml     @NivMaman @YatirGross @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/*sglang*              @ziqifan617 @linhu-nv @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/*vllm*                @hxieustc @mkhazraee @ai-dynamo/dynamo-ops-codeowners
+/.github/workflows/vllm-e2e.yml          @luckyq @hxieustc @ai-dynamo/dynamo-ops-codeowners
