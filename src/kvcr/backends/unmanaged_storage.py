@@ -1672,6 +1672,9 @@ class _G4:
         self._queries: dict[Future, list[BlockKey]] = {}
         self._querying: set[BlockKey] = set()
         self._query_started: dict[BlockKey, float] = {}
+        kvcr = self._kvcr
+        self._telemetry_enabled = kvcr is not None and kvcr._stats is not None
+        self._slow_query_logged_at = float("-inf")
         # The batch whose storage call has not started. Later keys join it.
         self._open_query: list[BlockKey] | None = None
         self._query_lock = threading.Lock()
@@ -1826,7 +1829,7 @@ class _G4:
         return self.query_state(keys)[0]
 
     def query_state(
-        self, keys: tuple[BlockKey, ...]
+        self, keys: tuple[BlockKey, ...], request_id: str | None = None
     ) -> tuple[set[BlockKey], set[BlockKey]]:
         """Enqueue unknown presence checks without blocking the framework.
 
@@ -1836,6 +1839,8 @@ class _G4:
         if not self._query_readers or self._stopping.is_set():
             return set(), set()
         now = time.monotonic()
+        if self._telemetry_enabled:
+            self._log_slow_checks(keys, now, request_id)
         mode = self._breaker.state(now)
         if mode == "open":
             # Storage keeps failing or hanging: report a miss, call nothing.
@@ -1918,6 +1923,55 @@ class _G4:
                     self._query_started.update((key, now) for key in take)
                     index += len(take)
         return found, unknown
+
+    def _log_slow_checks(
+        self, keys: tuple[BlockKey, ...], now: float, request_id: str | None
+    ) -> None:
+        """Log the oldest pending check among ``keys``, once per interval."""
+        slow_after = self._config.slow_query_log_seconds
+        # A key joins _query_started only when absent, so the first entry is
+        # the oldest pending check.
+        oldest = next(iter(self._query_started.values()), None)
+        if (
+            oldest is None
+            or now - oldest < slow_after
+            or now - self._slow_query_logged_at < slow_after
+        ):
+            return
+        slow_keys = 0
+        first: tuple[float, BlockKey] | None = None
+        for key in dict.fromkeys(keys):
+            started = self._query_started.get(key)
+            if started is not None and now - started >= slow_after:
+                slow_keys += 1
+                if first is None or started < first[0]:
+                    first = (started, key)
+        if first is None:
+            return
+        with self._telemetry_lock:
+            if now - self._slow_query_logged_at < slow_after:
+                return
+            self._slow_query_logged_at = now
+        logger.warning(
+            "G4 presence check pending: key_sha256=%s age_seconds=%.1f "
+            "request_id=%s slow_keys=%d",
+            hashlib.sha256(bytes(first[1])).hexdigest(),
+            now - first[0],
+            request_id,
+            slow_keys,
+        )
+
+    def _count_expired_answers(self, results: list[G4QueryResult]) -> None:
+        """Count results that replace a cached answer already past its TTL."""
+        now = time.monotonic()
+        self._event(
+            "query_answer_expired",
+            sum(
+                (previous := self._available.get(result.key)) is not None
+                and previous[1] <= now
+                for result in results
+            ),
+        )
 
     def _run_query(self, batch: list[BlockKey]) -> list[G4QueryResult]:
         readers = self._query_readers
@@ -2396,6 +2450,8 @@ class _G4:
             except Exception:
                 logger.warning("G4 presence check failed", exc_info=True)
                 results = []
+            if self._telemetry_enabled:
+                self._count_expired_answers(results)
             for result in results:
                 if result.status is G4Availability.CHECK_FAILED:
                     self._event("check_failed")
@@ -2406,6 +2462,11 @@ class _G4:
                     time.monotonic() + _QUERY_TTL_SECONDS,
                 )
                 self._available.move_to_end(result.key)
+        if self._telemetry_enabled:
+            self._event(
+                "query_key_evicted",
+                max(0, len(self._available) - self._config.max_cached_keys),
+            )
         while len(self._available) > self._config.max_cached_keys:
             self._available.popitem(last=False)
         self._reap_fills()
