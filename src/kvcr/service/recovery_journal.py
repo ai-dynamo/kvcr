@@ -101,12 +101,17 @@ class _RecoveryBlock(msgspec.Struct, frozen=True, array_like=True):
     ) = None
     position: Annotated[int, msgspec.Meta(ge=-1)] = -1
     block_hash: int | bytes | None = None
-    # Last so a frame written without it still decodes, as never accessed.
+
+
+# A handback frame may append the block's last access. Journal frames keep the
+# encoding above byte for byte, so they never grow; a frame written without it
+# decodes as never accessed.
+class _HandbackRecoveryBlock(_RecoveryBlock, frozen=True, array_like=True):
     last_access: float | None = None
 
 
 _RECOVERY_ENCODER = msgspec.msgpack.Encoder()
-_RECOVERY_DECODER = msgspec.msgpack.Decoder(_RecoveryBlock)
+_RECOVERY_DECODER = msgspec.msgpack.Decoder(_HandbackRecoveryBlock)
 
 
 # Only a handback record carries the block's last access. The handback snapshot
@@ -117,6 +122,9 @@ _RECOVERY_DECODER = msgspec.msgpack.Decoder(_RecoveryBlock)
 # stale time ranks worse than none (a hot prefix would go before its newer
 # suffix). So journal frames, and the records a Guard keeps after a handback,
 # leave it unset and a promoted Guard ranks by position until first access.
+# A handback frame that would exceed _MAX_FRAME_SIZE with the time drops it and
+# is written in the journal form, so the time never decides whether a block
+# that fits the journal can be handed back.
 # Times come from time.monotonic(); processes that map one pool share a host
 # and so its CLOCK_MONOTONIC, which lets recovered times rank against fresh
 # accesses.
@@ -135,10 +143,8 @@ def _is_recoverable(record: _BlockRecord) -> bool:
     )
 
 
-def _project_recovery_record(
-    record: _BlockRecord, *, last_access: bool = False
-) -> _RecoveryBlock:
-    """The persistent part of a record; last_access only for a handback."""
+def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
+    """The persistent part of a record, as a journal frame carries it."""
     disk = record.g3
     local_dram = record.local_dram
     complete = (
@@ -151,12 +157,23 @@ def _project_recovery_record(
         g3=(disk.layout, disk.slots) if disk is not None else None,
         position=record.position,
         block_hash=record.block_hash if complete or disk is not None else None,
-        last_access=(
-            record.last_access
-            if last_access and (complete or disk is not None)
-            else None
-        ),
     )
+
+
+def _handback_payload(key: bytes, record: _BlockRecord) -> bytes:
+    """A handback frame's payload: the journal form plus last access, if it fits."""
+    projected = _project_recovery_record(record)
+    payload = _RECOVERY_ENCODER.encode(projected)
+    if record.last_access is None or (projected.g2 is None and projected.g3 is None):
+        return payload
+    timed = _RECOVERY_ENCODER.encode(
+        _HandbackRecoveryBlock(
+            **msgspec.structs.asdict(projected), last_access=record.last_access
+        )
+    )
+    if _FRAME_HEADER.size + len(key) + len(timed) > _MAX_FRAME_SIZE:
+        return payload
+    return timed
 
 
 def _decode_recovery_record(
@@ -472,10 +489,7 @@ def _attach_journal(
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)
-            # Sized as its larger handback frame, which also carries last_access.
-            payload = _RECOVERY_ENCODER.encode(
-                _project_recovery_record(candidate, last_access=True)
-            )
+            payload = _RECOVERY_ENCODER.encode(_project_recovery_record(candidate))
             size = _FRAME_HEADER.size + len(key) + len(payload)
             return (
                 size <= _MAX_FRAME_SIZE
@@ -629,10 +643,7 @@ def _recovery_frames(
     for key, record in records.items():
         if not _is_recoverable(record):
             continue
-        payload = _RECOVERY_ENCODER.encode(
-            _project_recovery_record(record, last_access=True)
-        )
-        yield _RECORD_BLOCK, bytes(key), payload
+        yield _RECORD_BLOCK, bytes(key), _handback_payload(bytes(key), record)
 
 
 # Bound to the pool and to the geometry: a slot index only means the same

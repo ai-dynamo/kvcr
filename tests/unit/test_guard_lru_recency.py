@@ -203,28 +203,24 @@ def _run(tmp_path: Path, shape: str, handback: bool) -> tuple[list, list, dict]:
         owner.close()
 
 
-@pytest.mark.parametrize("handback", [False, True], ids=["kept", "handback"])
 @pytest.mark.parametrize("shape", list(_SHAPES))
-def test_lru_evicts_older_blocks_before_a_recently_served_prompt(
-    tmp_path: Path, shape: str, handback: bool
-) -> None:
-    evicted, served_keys, trace = _run(tmp_path, shape, handback)
-    lost = [bytes(key).decode() for key in evicted if key in served_keys]
-    assert lost == [], f"served blocks evicted before older ones: {lost}"
-
-
-@pytest.mark.parametrize("shape", list(_SHAPES))
-def test_handback_carries_last_access_and_promotion_does_not(
+def test_handback_keeps_served_recency_and_promotion_does_not(
     tmp_path: Path, shape: str
 ) -> None:
-    """A promoted Guard ranks by position; a replacement, by what the Guard served."""
+    """A promoted Guard ranks by position; a replacement, by what the Guard served.
+
+    Either way the served prompt outlives every older block, as on one core.
+    """
     (tmp_path / "kept").mkdir()
     (tmp_path / "handback").mkdir()
-    kept, _, kept_trace = _run(tmp_path / "kept", shape, handback=False)
-    evicted, served_keys, trace = _run(tmp_path / "handback", shape, handback=True)
+    kept, served_keys, kept_trace = _run(tmp_path / "kept", shape, handback=False)
+    evicted, _, trace = _run(tmp_path / "handback", shape, handback=True)
 
-    stored = trace["primary, before serve"]
-    assert None not in stored
+    for arm, lost_keys in (("kept", kept), ("handback", evicted)):
+        lost = [bytes(key).decode() for key in lost_keys if key in served_keys]
+        assert lost == [], f"{arm}: served blocks evicted before older ones: {lost}"
+
+    assert None not in trace["primary, before serve"]
     # Journal frames would only carry stale store times, so none survive.
     assert trace["guard, after promotion"] == {None}
     served_at = len(_SHAPES[shape][0]) + 10.0
@@ -233,4 +229,3 @@ def test_handback_carries_last_access_and_promotion_does_not(
     # Blocks nobody served carry no recency past the Guard, so they go by
     # position rather than store time; the served ones outlive all of them.
     assert len(evicted) == len(kept)
-    assert not set(evicted) & set(served_keys)

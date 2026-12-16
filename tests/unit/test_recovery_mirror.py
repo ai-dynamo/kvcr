@@ -11,13 +11,16 @@ from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service.recovery_journal import (
+    _FRAME_HEADER,
+    _MAX_FRAME_SIZE,
     _RECORD_BLOCK,
     _RECOVERY_ENCODER,
     RecoveryMirrorError,
     _decode_recovery_record,
+    _handback_payload,
+    _HandbackRecoveryBlock,
     _project_recovery_record,
     _recovery_frames,
-    _RecoveryBlock,
     _RecoveryMirror,
 )
 from kvcr.types import BlockKey
@@ -26,10 +29,8 @@ _ONE_POOL = ("",)
 _TWO_POOLS = ("full", "swa")
 
 
-def _payload(record: _BlockRecord, *, last_access: bool = False) -> bytes:
-    return _RECOVERY_ENCODER.encode(
-        _project_recovery_record(record, last_access=last_access)
-    )
+def _payload(record: _BlockRecord) -> bytes:
+    return _RECOVERY_ENCODER.encode(_project_recovery_record(record))
 
 
 # Live-only fields are stripped; complete residencies and position survive, and a
@@ -133,27 +134,51 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     recovered: _BlockRecord,
 ) -> None:
     """Complete residencies survive; decode rebuilds the rest."""
-    encoded = _payload(record, last_access=True)
+    journal = _payload(record)
 
     # The outer record stays positional; G2 locations carry their pool names.
-    assert msgspec.msgpack.decode(encoded) == [
+    # A journal frame is encoded as before last access was carried: it would be
+    # stale by promotion, and an extra field would grow every frame.
+    assert msgspec.msgpack.decode(journal) == [*legacy_wire, recovered.block_hash]
+    assert _decode_recovery_record(journal, pool_names) == replace(
+        recovered, last_access=None
+    )
+    # A handback frame appends last access when the block has one.
+    handback = _handback_payload(b"key", record)
+    timed = [] if recovered.last_access is None else [recovered.last_access]
+    assert msgspec.msgpack.decode(handback) == [
         *legacy_wire,
         recovered.block_hash,
-        recovered.last_access,
+        *timed,
     ]
-    assert _decode_recovery_record(encoded, pool_names) == recovered
-    # A journal frame leaves last access unset: it would be stale by promotion.
-    journal = _decode_recovery_record(_payload(record), pool_names)
-    assert journal == replace(recovered, last_access=None)
+    assert _decode_recovery_record(handback, pool_names) == recovered
     # A frame written before last_access was carried decodes as never accessed.
     old = _decode_recovery_record(msgspec.msgpack.encode(legacy_wire), pool_names)
     assert old == replace(recovered, block_hash=None, last_access=None)
 
 
+def test_handback_frame_drops_last_access_where_it_would_overflow() -> None:
+    """A block that fits the journal is still handed back, without its time."""
+    record = replace(_recovered_record(g2=[("", 3)], g3=5), last_access=9.0)
+    journal = _payload(record)
+    # The largest key whose journal frame still fits.
+    key = b"k" * (_MAX_FRAME_SIZE - _FRAME_HEADER.size - len(journal))
+    ((_, framed_key, payload),) = _recovery_frames({BlockKey(key): record})
+    assert framed_key == key
+    assert payload == journal
+    assert _FRAME_HEADER.size + len(key) + len(payload) == _MAX_FRAME_SIZE
+    assert _decode_recovery_record(payload, _ONE_POOL).last_access is None
+    # A key with room for the time keeps it.
+    shorter = key[: -len(_handback_payload(b"", record)) + len(journal)]
+    payload = _handback_payload(shorter, record)
+    assert _FRAME_HEADER.size + len(shorter) + len(payload) == _MAX_FRAME_SIZE
+    assert _decode_recovery_record(payload, _ONE_POOL).last_access == 9.0
+
+
 def test_recovery_encoding_accepts_a_field_appended_later() -> None:
     """Appending is the one change this format allows, and it has to work."""
 
-    class _RecoveryBlockV2(_RecoveryBlock):
+    class _RecoveryBlockV2(_HandbackRecoveryBlock):
         appended: int = 0
 
     legacy = msgspec.msgpack.encode([[["", 3]], 5])

@@ -281,7 +281,7 @@ Registering a large host pool can take tens of seconds, so a Guard prepares its 
 
 Both are off by default and uncapped in volume. Fingerprints are unsalted and request IDs are logged in clear, so restrict access to these logs.
 
-Recovered blocks have no claims or old access timestamps and enter the eviction list. Reuse gives them a new timestamp under the configured policy. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
+Recovered blocks have no claims and enter the eviction list. Promotion and handback differ in what recency they carry. A promoted Guard rebuilds its blocks from the journal, which is written only on residency changes and so carries no access timestamps; until a block is reused, the policy ranks it by its position in the prompt. A handback snapshot is written once from the Guard's closed table, so it carries the last access of every block, including the ones the Guard served, and the replacement ranks them against its own new accesses. A handback frame that would exceed the frame size limit with its timestamp is written without it, as a journal frame. Reuse gives a block a new timestamp under the configured policy. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
 
 - Any Guard failure stops the service.
 - Journal overflow disables warm recovery for that group. Watch for `KVCR pool recovery disabled`. The primary stops publishing and the Guard drops its mirrored state; the service continues. The journal is fixed at 100 MiB, so larger blocks, shorter pool names, or fewer pool locations per key can reduce pressure.
