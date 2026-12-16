@@ -241,6 +241,16 @@ While storage keeps failing or a check hangs past `operation_timeout_ms`, the br
 
 KVCR exports the `kvcr_g4_events` counter (`G4_EVENTS_METRIC`), labelled by reason, for check, read and write outcomes such as `check_failed`, `check_missing`, `breaker_opened`, `read_stalled`, `read_failed_skipped`, `write_failed`, `write_queue_expired`, `write_rejected` and `deposit_capacity_expired`. A spill that waits out its deadline counts under both `write_queue_expired` and `write_failed`. Reads record `g4_check`, `g4_read` and `g4_deliver` durations and the `g4_deliver` block and byte counters; spills record the `g4_spill` duration and counters, plus `g4_spill_queue` for the wait before a write lane picks the spill up and `g4_write` for the native write itself, which separates a starved lane from slow storage. The `kvcr_state` gauge reports `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` next to the read gauges.
 
+To see where a slow `g4_write` spends its time, each lane batch whose files or
+objects were registered also records `g4_write_open` (preparing and
+registering the files or objects), `g4_write_post` (starting the transfers),
+`g4_write_wait` (waiting for storage to finish), `g4_write_release`
+(deregistering) and `g4_write_publish` (making the written blocks visible),
+once per batch with the batch result; with both `obj` and `memos` set, or for
+a block whose later pool slots are written before slot 0, each phase is the
+sum over those writes. `g4_spill_handoff` is the time from the batch finishing
+until this block's spill is handled by `poll_completed`.
+
 Writes use the same counter: `write_rejected` for a spill this runner refused before posting a transfer, `write_queue_expired` for one that waited out its deadline in the queue, and `write_failed` for one that ended without publishing. An expired spill counts under both, since it also ends failed. `deposit_capacity_expired` counts deposited blocks dropped while waiting for a G2 slot. Spills record the `g4_spill` duration and transfer counters, and the `kvcr_state` gauges report `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` alongside the read depths.
 
 ### Configure G4 object storage
