@@ -464,8 +464,9 @@ class FakeBytesControl:
         return self.send_result
 
     def recv(self) -> list[tuple[bytes, float]]:
-        incoming = self.incoming
-        self.incoming = []
+        # Producers may already hold a reference to the list. Drain only this batch.
+        incoming = self.incoming.copy()
+        del self.incoming[: len(incoming)]
         return [(message, self._clock()) for message in incoming]
 
     def wait_for_input(self, wake_fd: int, timeout: float) -> bool:

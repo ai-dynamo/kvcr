@@ -235,17 +235,14 @@ class _RemoteSources:
                 record.discard_in_flight_op(op_id)
                 kvcr._prune_block_record(key)
                 continue
-            if residency is not None:
-                if residency.is_partial_delivery(source_pin.key_layout, len(indices)):
-                    if (
-                        kvcr.config.partial_delivery_grace_ms
-                        and kvcr._block_record_map[key].pending_invalidation
-                    ):
-                        # Removal closed admission before this read claimed the source.
-                        unserved.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
-                        continue
-                elif source_pin.evict_on_finish:
-                    evictions.setdefault(layout, []).append(key)
+            if (
+                source_pin.evict_on_finish
+                and residency is not None
+                and not residency.is_partial_delivery(
+                    source_pin.key_layout, len(indices)
+                )
+            ):
+                evictions.setdefault(layout, []).append(key)
             completed_indices.append(index)
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)
@@ -519,34 +516,44 @@ class _RemoteSources:
         sources = kvcr._claim_local_dram_sources(
             op.op_id, op.keys, allow_filling=allow_filling
         )
-        if not sources or op.key_layout or not kvcr.config.partial_delivery_grace_ms:
-            return sources
+        if sources:
+            if not op.key_layout and kvcr.config.partial_delivery_grace_ms:
+                self._protect_partial_reads(op, sources)
+            # The capacity callback can request invalidation of a claimed key.
+            kvcr._local_dram._pools._update_capacity_pressure()
+        return sources
+
+    def _protect_partial_reads(
+        self, op: _SourcePinOp, sources: Mapping[BlockKey, _LocalDramResidency]
+    ) -> None:
+        kvcr = self._kvcr
         # Only the owner can change this operation's claims until it submits the
         # write. Validate new partials before waiting for other keys in the batch.
         state = kvcr._local_dram._pools._source_state
         claimed = state.partials_by_op.get(op.op_id, ())
         partials = {}
-        retiring = []
+        unavailable = []
         for key, dst in zip(op.ordered_keys, op.dst_descriptors):
             residency = sources.get(key)
             if (
                 key in claimed
                 or residency is None
                 or not residency.is_partial_delivery(op.key_layout, len(dst))
-                or kvcr._block_record_map[key].pending_invalidation
             ):
                 continue
-            if residency.retire_on_release:
-                retiring.append(key)
+            if (
+                residency.retire_on_release
+                or kvcr._block_record_map[key].pending_invalidation
+            ):
+                unavailable.append(key)
             elif residency.can_wait_for_pieces([ref.label for ref in dst]):
                 partials[key] = None
         if partials:
             with state.lock:
                 state.add_partial_readers(op.op_id, partials)
-        if retiring:
+        if unavailable:
             # Remove these claims from sources so the framework can supply the layer.
-            kvcr._release_local_dram_sources(op.op_id, retiring)
-        return sources
+            kvcr._release_local_dram_sources(op.op_id, unavailable)
 
     def _remove_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
         self._cancel_pending_pin_for_op(op_id, op)

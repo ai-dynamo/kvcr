@@ -114,9 +114,9 @@ Framework-owned memory and KVCR-owned memory use different residency types. Fram
 
 Residency state and operation state are deliberately disjoint. A `BlockRecord` does not embed or own operation lifecycle state; it only keeps references to related operation IDs when needed. The progress thread's polymorphic `in_flight_ops` collection owns the operations it advances and their progress-side lifecycle; each operation type defines how completion affects its resources. This lets block lookup remain stable while operations are created, coalesced, completed, cancelled, or removed independently.
 
-Complete, unclaimed KVCR-owned residencies are tracked by a policy-scored eviction queue, while available pool slots are tracked separately for allocation. Auxiliary structures may support completion polling, pins that cover multiple keys, and reuse of established peer connections.
+Evictable KVCR-owned residencies are tracked by a policy-scored eviction queue, while available pool slots are tracked separately for allocation. Auxiliary structures may support completion polling, pins that cover multiple keys, and reuse of established peer connections.
 
-Claims are attached to concrete residencies. They prevent KVCR-owned memory from being evicted while in use and keep framework-owned memory pinned until all dependent operations finish. Concurrent operations may share existing residencies, pins, or in-flight work; cancellation of one caller must not invalidate resources still needed by another. When an operation needs a KVCR residency that is currently evictable, the KVCR removes it from the evictable queue and acquires a claim before using it, making it non-evictable. After the last claim is released, complete retained residencies become evictable; incomplete retained residencies stay allocated and non-evictable. Discarded or wholly uncommitted residencies are freed.
+Claims are attached to concrete residencies. They prevent KVCR-owned memory from being evicted while in use and keep framework-owned memory pinned until all dependent operations finish. Concurrent operations may share existing residencies, pins, or in-flight work; cancellation of one caller must not invalidate resources still needed by another. When an operation needs a KVCR residency that is currently evictable, the KVCR removes it from the evictable queue and acquires a claim before using it, making it non-evictable. Complete retained residencies become evictable after the last claim is released and any grace period for partial deliveries expires. Incomplete retained residencies stay allocated and non-evictable. Discarded or wholly uncommitted residencies are freed.
 
 ### Asynchronous Execution
 
@@ -216,7 +216,7 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 To serve from framework-owned memory, the KVCR acquires a pin asynchronously through `request_pin` and `poll_pin_results`, reusing covered keys and requesting only the remainder; the framework keeps it valid until `release_pin` accepts release. `release_pin` must be safely retryable: `False` or an exception leaves release pending; `True` means the framework accepts responsibility for completing release, including retaining uncertain allocations until the matching `quiesced` event.
 
-When a peer reads a key one layer at a time, the source can briefly keep its KVCR-owned DRAM copy readable between deliveries. A router move that starts during this grace period leaves the source copy available for the next layer. Once readers finish and the grace period expires, ordinary eviction resumes.
+When a peer reads a key one layer at a time, the source can briefly keep its KVCR-owned DRAM copy readable between deliveries. If the source processes a move's removal request during this grace period, the move leaves the source copy in place even if the transfer finishes later. Once readers finish and the grace period expires, ordinary eviction resumes.
 
 If framework pinning is not needed, for example when framework DRAM is used only for staging, omit the pin callbacks from `KVCRBindings`.
 

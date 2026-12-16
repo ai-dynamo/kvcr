@@ -79,10 +79,7 @@ class KVCachePolicy:
         failure: PlacementFailure,
     ) -> PlacementDecision:
         """Choose recovery after a policy-requested placement fails."""
-        logger.warning(
-            "KVCR placement failed (%s); dropping the source residency",
-            failure.reason,
-        )
+        logger.warning("KVCR placement failed (%s)", failure.reason)
         return (PlacementAction.DROP, None)
 
 

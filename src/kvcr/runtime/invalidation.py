@@ -95,6 +95,11 @@ class _InvalidationHandler:
                     record.pending_invalidation = True
                     state.withdraw(key)
                     marked.append(key)
+            # A batch can keep an unclaimed copy pending across allocations.
+            for key in marked:
+                local = candidates[key].local_dram
+                if local is not None:
+                    pools._remove_evictable(key, local)
             core._outstanding_operations += len(marked)
         return tuple(marked)
 

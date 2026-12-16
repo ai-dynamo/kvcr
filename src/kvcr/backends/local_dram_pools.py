@@ -465,18 +465,9 @@ class _LocalDramPools:
                     self._next_grace_check = deadline
                     break
                 key, _ = state.read_grace.popitem(last=False)
-                residency = self._kvcr._block_record_map[key].local_dram
-                if residency is not None and not residency.source_readers:
-                    expired.append((key, residency))
-        # Recheck the saved residency after any preceding scoring callbacks.
-        for key, residency in expired:
-            record = self._kvcr._block_record_map.get(key)
-            if (
-                record is not None
-                and record.local_dram is residency
-                and not record.pending_invalidation
-            ):
-                self._make_evictable(key)
+                expired.append(key)
+        for key in expired:
+            self._make_evictable(key)
 
     def _drain_source_completions(self) -> None:
         if self._draining_source_completions:
@@ -657,7 +648,6 @@ class _LocalDramPools:
                 continue
             self._acquire_claim(key, residency)
             sources[key] = residency
-        self._update_capacity_pressure()
         return sources
 
     def source_refs(
@@ -894,7 +884,7 @@ class _LocalDramPools:
                 if (
                     self._kvcr._block_record_map.get(key) is record
                     and record.local_dram is residency
-                    and self._queueable(key, residency)
+                    and self._queueable(key, record)
                     and self._evictable.score(key) is not None
                     and not deficient.isdisjoint(
                         pool for pool, _ in residency.pool_counts
@@ -957,9 +947,7 @@ class _LocalDramPools:
         with state.lock:
             # Policy runs unlocked; a source can claim a selected victim meanwhile.
             if any(
-                record.local_dram is not residency
-                or record.pending_invalidation
-                or not self._queueable(key, residency)
+                record.local_dram is not residency or not self._queueable(key, record)
                 for key, record, residency, _ in victims
             ):
                 # Accept transient admission failure to avoid another policy scan.
@@ -986,10 +974,12 @@ class _LocalDramPools:
             False,
         )
 
-    def _queueable(self, key: BlockKey, residency: _LocalDramResidency | None) -> bool:
-        """Whether a copy may wait in the eviction queue: ready and unclaimed."""
+    def _queueable(self, key: BlockKey, record: "_BlockRecord") -> bool:
+        """Whether this copy is eligible for capacity eviction."""
+        residency = record.local_dram
         return not (
-            residency is None
+            record.pending_invalidation
+            or residency is None
             or residency.state is not _LocalDramState.READY
             or residency.claim_count
             or residency.source_readers
@@ -1002,9 +992,9 @@ class _LocalDramPools:
         record = self._kvcr._block_record_map.get(key)
         if record is None:
             raise RuntimeError(f"missing block record for {key!r}")
-        residency = record.local_dram
-        if not self._queueable(key, residency):
+        if not self._queueable(key, record):
             return
+        residency = record.local_dram
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
             CacheTier.LOCAL_G2,
@@ -1015,7 +1005,7 @@ class _LocalDramPools:
         if (
             current is None
             or current.local_dram is not residency
-            or not self._queueable(key, residency)
+            or not self._queueable(key, current)
         ):
             return
         if score is None:

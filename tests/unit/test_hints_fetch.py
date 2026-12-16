@@ -286,13 +286,12 @@ def test_evict_on_fetch_delivery_removes_only_complete_keys(
         return
 
     # Another layer remains. Admit the move now and finish it after grace expires.
-    core = source.kvcr._core
     reports = _record_hint_results(monkeypatch, target.kvcr)
     source.agent.state = "PROC"
     before = len(source.agent.transfers)
     _submit(pair, "kv.move")
     pair.until(lambda: len(source.agent.transfers) > before)
-    core._clock = lambda: 2 * core.config.partial_delivery_grace_ms / 1000
+    source.now = 0.020
     source.agent.state = "DONE"
     pair.until(lambda: reports and pair.idle())
     assert reports[-1].status is HintStatus.COMPLETED

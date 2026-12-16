@@ -406,11 +406,11 @@ class _G3:
         sources = self._kvcr._claim_local_dram_sources(op_id, (key,))
         if key not in sources:
             return (PlacementAction.KEEP, None), False
+        pools = self._kvcr._local_dram._pools
+        pools._update_capacity_pressure()
         try:
             source = list(
-                self._kvcr._local_dram._pools.source_refs(
-                    sources[key], list(range(len(sources[key].slots)))
-                )
+                pools.source_refs(sources[key], range(len(sources[key].slots)))
             )
             if not self._start_store(op_id, {key: source}, deadline):
                 self._recover_store_failure(key, "G3 destination unavailable")

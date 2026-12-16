@@ -53,6 +53,7 @@ from kvcr.types import (
     OpEntryStatus,
     PinHandle,
     PinRequestId,
+    QueryStatus,
     RegionDescriptor,
 )
 
@@ -516,14 +517,58 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
         source.close()
 
 
+def test_pending_invalidation_allows_other_evictions_and_framework_fallback():
+    primary, local = ctypes.create_string_buffer(32), ctypes.create_string_buffer(48)
+    agent, control = FakeNixlAgent(), FakeBytesControl()
+    pinning = PendingPrimaryPinning()
+    source = _new_kvcr(
+        agent,
+        pinning,
+        control,
+        KVCRConfig("target", [("", 16)], partial_delivery_grace_ms=10),
+        framework_regions=[_buffer_region(primary, 16, label) for label in ("", ":*")],
+        local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
+    )
+    agent.state = "DONE"
+    key = BlockKey(b"layers")
+    control.incoming.append(_start_write_message(1, key, target_agent="peer"))
+    _poll_until(source, lambda _: bool(pinning.pending))
+
+    # Fill all three slots while the framework pin is pending.
+    deposit = source.deposit({key: [_mem_descriptor(), _mem_descriptor(1, ":tail")]})
+    assert dict(_poll_until(source, bool))[deposit][key].success
+    other = source.deposit({b"other": [_mem_descriptor()]})
+    assert dict(_poll_until(source, bool))[other][b"other"].success
+    assert _invalidate(source, (key,)) == (key,)
+
+    # Rescoring must leave only the other key eligible for eviction.
+    source.align_sequence([key])
+    extra = source.deposit({b"new": [_mem_descriptor(1)]})
+    assert dict(_poll_until(source, bool))[extra][b"new"].success
+    assert source.query((b"other",)) == [(QueryStatus.MISS, None)]
+
+    pinning.complete(0)
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert agent.xfers[-1][1] == [(ctypes.addressof(primary), 16, 0)]
+    assert pinning.unpins == ["pin"]
+
+
 def test_partial_delivery_grace_is_shared_across_overlapping_reads():
     pinning = PendingPrimaryPinning()
+    key = BlockKey(b"layers")
+    removals = []
     source, agent, control, _memory = _dram_source(
         32,
         pinning=pinning,
-        config=KVCRConfig("source", [("", 16)], partial_delivery_grace_ms=20),
+        config=KVCRConfig(
+            "source",
+            [("", 16)],
+            partial_delivery_grace_ms=20,
+            capacity_low_watermark_percent=50,
+        ),
+        capacity_needed_callback=lambda _: removals.append(_invalidate(source, (key,))),
     )
-    key = BlockKey(b"layers")
+    pools = source._core._local_dram._pools
     install_recovery_records(
         source._core, {key: _recovered_record(g2=[("", 0), (":tail", 1)])}
     )
@@ -534,10 +579,13 @@ def test_partial_delivery_grace_is_shared_across_overlapping_reads():
         _start_write_message(1, key, b"missing", target_agent="peer")
     )
     _poll_until(source, lambda _: bool(pinning.pending))
+    assert removals == [()]  # Already protected when the capacity callback ran.
 
     # One read finishes while the other waits for a framework pin on a different key.
     control.incoming.append(_start_write_message(2, key, target_agent="peer"))
-    _poll_until(source, lambda _: len(agent.released_xfers) == 1)
+    _poll_until(
+        source, lambda _: len(agent.transfers) == 1 and not pools.source_operations
+    )
     now = 0.030
     assert not _invalidate(source, (key,))
     agent.state = "PROC"
@@ -547,7 +595,6 @@ def test_partial_delivery_grace_is_shared_across_overlapping_reads():
     agent.state = "DONE"
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
     now = 0.075
-    pools = source._core._local_dram._pools
     assert pools._evictable.score(key) is None
     assert pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert not _invalidate(source, (key,))
