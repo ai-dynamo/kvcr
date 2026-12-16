@@ -292,6 +292,34 @@ class _LocalDramPools:
                 residency.refs = refs
             state.index[key] = residency
 
+    def has_complete_layouts(
+        self,
+        keys: tuple[BlockKey, ...],
+        expected_layout: tuple[str, ...],
+    ) -> tuple[BlockKey, ...]:
+        """Return keys resident in local G2 that hold complete ``expected_layout``."""
+        requested = list(expected_layout)
+        state = self._source_state
+        with state.lock:
+            present = []
+            for key in keys:
+                residency = state.index.get(key)
+                if residency is None:
+                    continue
+                if (
+                    expected_layout
+                    and residency.layout != expected_layout
+                    and _layout_indices(
+                        residency.layout,
+                        requested,
+                        indices_by_label=residency.indices_by_label,
+                    )
+                    is None
+                ):
+                    continue
+                present.append(key)
+            return tuple(present)
+
     def acquire_readers(
         self,
         keys: tuple[BlockKey, ...],

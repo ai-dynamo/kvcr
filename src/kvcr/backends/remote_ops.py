@@ -105,6 +105,38 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
     dead_incarnation: str | None = None
 
 
+class _LayoutProbe(_PeerMessage, tag="layout_probe"):
+    """Metadata-only check whether the source holds complete layouts for keys."""
+
+    op_handle: OpHandle
+    keys: tuple[BlockKey, ...]
+    key_layout: tuple[str, ...] = ()
+
+
+class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
+    """Reply naming which probed keys hold the complete requested layout."""
+
+    op_handle: OpHandle
+    present_keys: tuple[BlockKey, ...] = ()
+
+
+@dataclass
+class _TargetLayoutProbeOp:
+    """In-flight metadata-only remote layout probe owned by target progress."""
+
+    op_handle: OpHandle
+    request_id: str | None
+    remote_ctrl_ep: str
+    ordered_keys: tuple[BlockKey, ...]
+    probe_keys: tuple[BlockKey, ...]
+    key_layout: tuple[str, ...]
+    initial_results: dict[BlockKey, OpEntryResult]
+    deadline: float
+    started_at: float | None = None
+    present_keys: frozenset[BlockKey] = frozenset()
+    failure_reason: Reason | None = None
+
+
 _ControlMessage = (
     _StartWrite
     | _Invalidate
@@ -115,6 +147,8 @@ _ControlMessage = (
     | _WriteAccepted
     | _WriteProbe
     | _WriteProbeAck
+    | _LayoutProbe
+    | _LayoutProbeAck
 )
 _CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
 
