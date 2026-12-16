@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A feature often updates other components' unit tests. Use source paths to
+# identify components. Leave bug, enhancement, performance and On hold manual.
+Hints:
+  - changed-files:
+      - any-glob-to-any-file: src/kvcr/hints/**
+
+Guard:
+  - changed-files:
+      - any-glob-to-any-file: src/kvcr/service/**
+
+Policy:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/kvcr/policy.py
+          - src/kvcr/runtime/policy_runtime.py
+
+Storage:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/kvcr/backends/{local_disk,unmanaged_storage}.py
+          - src/kvcr/identity.py
+
+Observability:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/kvcr/_nvtx/**
+          - examples/nvtx_*.py
+          - docs/{nvtx-*,otlp-*,profiling}.md
+
+# Apply exclusions per file so a PR can touch both Core and a specialized area.
+KVCR Core:
+  - changed-files:
+      - all-globs-to-any-file:
+          - src/kvcr/**
+          - '!src/kvcr/{hints,service,_nvtx}/**'
+          - '!src/kvcr/{identity,policy,runtime/policy_runtime}.py'
+          - '!src/kvcr/backends/{local_disk,unmanaged_storage}.py'
+
+Framework:
+  - changed-files:
+      - any-glob-to-any-file:
+          - Dockerfile.ci
+          - Dockerfile.*{sglang,vllm}*
+          - .github/workflows/*{sglang,vllm}*
+          - docs/*{sglang,vllm}*
+          - tests/e2e/**/*{sglang,vllm}*
+          - tests/unit/test_ci_pins.py
+
+CI:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/{workflows,actions,scripts}/**
+          - .github/{actionlint.yaml,build-constraints.txt,copy-pr-bot.yaml,labeler.yml}
+          - Dockerfile.ci*
+          - .ci/**
+          - scripts/{dlcluster,docker,k8s}/**
+          - tests/ci/**
+          - tests/e2e/ci_*
+          - tests/e2e/run_ci_profile.py
+          - tests/e2e/dgd/**
+          - tests/unit/test_ci_*.py
+          - docs/ci*.md
+      - any-glob-to-all-files: '{pyproject.toml,uv.lock}'
+
+# Routine unit tests accompanying a feature should not add Test.
+Test:
+  - changed-files:
+      - any-glob-to-any-file:
+          - tests/e2e/**
+          - .ci/tests/test_e2e*.py
+          - tests/ci/test_e2e*.py
+          - scripts/probes/**
+          - benchmarks/**
+          - tests/clusterbench/**
+      - any-glob-to-all-files: tests/unit/**
+
+# A single glob must cover the whole PR, including mixed Markdown and figures.
+documentation:
+  - changed-files:
+      - any-glob-to-all-files: '{docs/**,**/*.md,.claude/skills/*}'
