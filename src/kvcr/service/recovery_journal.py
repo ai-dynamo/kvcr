@@ -109,13 +109,17 @@ _RECOVERY_ENCODER = msgspec.msgpack.Encoder()
 _RECOVERY_DECODER = msgspec.msgpack.Decoder(_RecoveryBlock)
 
 
-# A record carries the block's last access as of the moment it is written. The
-# handback snapshot is written once from the closed core's table, so it carries
-# the Guard's own serves. A journal frame is written only when a residency
-# changes, so a promoted Guard sees the access of that write, not of any cache
-# hit since: journaling every hit would cost a write per access. Times come
-# from time.monotonic(); processes that map one pool share a host and so its
-# CLOCK_MONOTONIC, which lets recovered times rank against fresh accesses.
+# Only a handback record carries the block's last access. The handback snapshot
+# is written once from the closed core's table, so it carries the Guard's own
+# serves at no extra cost. A journal frame is written only when a residency
+# changes, so the access it could carry is the one of that write, not of any
+# cache hit since; journaling every hit would cost a write per access, and a
+# stale time ranks worse than none (a hot prefix would go before its newer
+# suffix). So journal frames, and the records a Guard keeps after a handback,
+# leave it unset and a promoted Guard ranks by position until first access.
+# Times come from time.monotonic(); processes that map one pool share a host
+# and so its CLOCK_MONOTONIC, which lets recovered times rank against fresh
+# accesses.
 def _is_recoverable(record: _BlockRecord) -> bool:
     """Whether this record still names bytes a later holder of the pool can use.
 
@@ -131,7 +135,10 @@ def _is_recoverable(record: _BlockRecord) -> bool:
     )
 
 
-def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
+def _project_recovery_record(
+    record: _BlockRecord, *, last_access: bool = False
+) -> _RecoveryBlock:
+    """The persistent part of a record; last_access only for a handback."""
     disk = record.g3
     local_dram = record.local_dram
     complete = (
@@ -144,7 +151,11 @@ def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
         g3=(disk.layout, disk.slots) if disk is not None else None,
         position=record.position,
         block_hash=record.block_hash if complete or disk is not None else None,
-        last_access=record.last_access if complete or disk is not None else None,
+        last_access=(
+            record.last_access
+            if last_access and (complete or disk is not None)
+            else None
+        ),
     )
 
 
@@ -413,8 +424,10 @@ class _RecoveryMirror:
             record.fw_mem = None
             record.in_flight_ops = None
             record.access_count = 0
-            # Kept: the handback snapshot carries it too, and a later promotion
-            # must rank these records as the replacement does.
+            # A later promotion would rank by a time the replacement's own
+            # hits never refresh here, so it starts from position, as for
+            # every journal frame.
+            record.last_access = None
             if not _is_recoverable(record):
                 stale.append(key)
         for key in stale:
@@ -459,7 +472,10 @@ def _attach_journal(
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)
-            payload = _RECOVERY_ENCODER.encode(_project_recovery_record(candidate))
+            # Sized as its larger handback frame, which also carries last_access.
+            payload = _RECOVERY_ENCODER.encode(
+                _project_recovery_record(candidate, last_access=True)
+            )
             size = _FRAME_HEADER.size + len(key) + len(payload)
             return (
                 size <= _MAX_FRAME_SIZE
@@ -613,7 +629,9 @@ def _recovery_frames(
     for key, record in records.items():
         if not _is_recoverable(record):
             continue
-        payload = _RECOVERY_ENCODER.encode(_project_recovery_record(record))
+        payload = _RECOVERY_ENCODER.encode(
+            _project_recovery_record(record, last_access=True)
+        )
         yield _RECORD_BLOCK, bytes(key), payload
 
 

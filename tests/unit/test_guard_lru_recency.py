@@ -6,8 +6,9 @@ Each case fills a pool with prompts stored one second apart, serves some of
 them later, then stores a new prompt into the full pool and records which
 blocks were evicted. The "kept" arm does everything on one core. The
 "handback" arm runs the real recovery path in between: the primary's journal,
-the Guard's promotion take, a Guard core that serves the prompts, the
-handback snapshot, and the replacement's replay of it.
+the Guard's promotion take (no recency; the journal carries none), a Guard core
+that serves the prompts, the handback snapshot, and the replacement's replay of
+it.
 """
 
 import ctypes
@@ -213,17 +214,23 @@ def test_lru_evicts_older_blocks_before_a_recently_served_prompt(
 
 
 @pytest.mark.parametrize("shape", list(_SHAPES))
-def test_promotion_and_handback_carry_last_access(tmp_path: Path, shape: str) -> None:
-    """A Guard ranks what the primary stored; a replacement, what the Guard served."""
+def test_handback_carries_last_access_and_promotion_does_not(
+    tmp_path: Path, shape: str
+) -> None:
+    """A promoted Guard ranks by position; a replacement, by what the Guard served."""
     (tmp_path / "kept").mkdir()
     (tmp_path / "handback").mkdir()
     kept, _, kept_trace = _run(tmp_path / "kept", shape, handback=False)
-    evicted, _, trace = _run(tmp_path / "handback", shape, handback=True)
+    evicted, served_keys, trace = _run(tmp_path / "handback", shape, handback=True)
 
     stored = trace["primary, before serve"]
     assert None not in stored
-    assert trace["guard, after promotion"] == stored
+    # Journal frames would only carry stale store times, so none survive.
+    assert trace["guard, after promotion"] == {None}
     served_at = len(_SHAPES[shape][0]) + 10.0
     assert trace["replacement, after handback"] == {served_at}
     assert kept_trace["serving core, after serve"] == {served_at}
-    assert evicted == kept
+    # Blocks nobody served carry no recency past the Guard, so they go by
+    # position rather than store time; the served ones outlive all of them.
+    assert len(evicted) == len(kept)
+    assert not set(evicted) & set(served_keys)

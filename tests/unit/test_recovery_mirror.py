@@ -26,11 +26,14 @@ _ONE_POOL = ("",)
 _TWO_POOLS = ("full", "swa")
 
 
-def _payload(record: _BlockRecord) -> bytes:
-    return _RECOVERY_ENCODER.encode(_project_recovery_record(record))
+def _payload(record: _BlockRecord, *, last_access: bool = False) -> bytes:
+    return _RECOVERY_ENCODER.encode(
+        _project_recovery_record(record, last_access=last_access)
+    )
 
 
-# Live-only fields are stripped; complete residencies, position and last access survive.
+# Live-only fields are stripped; complete residencies and position survive, and a
+# handback frame also keeps last access.
 _FULLY_LOADED_RECORD = _BlockRecord(
     fw_mem=object(),
     local_dram=_LocalDramResidency(
@@ -129,8 +132,8 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     legacy_wire: list[object],
     recovered: _BlockRecord,
 ) -> None:
-    """Complete residencies and their last access survive; decode rebuilds the rest."""
-    encoded = _payload(record)
+    """Complete residencies survive; decode rebuilds the rest."""
+    encoded = _payload(record, last_access=True)
 
     # The outer record stays positional; G2 locations carry their pool names.
     assert msgspec.msgpack.decode(encoded) == [
@@ -139,6 +142,9 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
         recovered.last_access,
     ]
     assert _decode_recovery_record(encoded, pool_names) == recovered
+    # A journal frame leaves last access unset: it would be stale by promotion.
+    journal = _decode_recovery_record(_payload(record), pool_names)
+    assert journal == replace(recovered, last_access=None)
     # A frame written before last_access was carried decodes as never accessed.
     old = _decode_recovery_record(msgspec.msgpack.encode(legacy_wire), pool_names)
     assert old == replace(recovered, block_hash=None, last_access=None)
@@ -287,7 +293,8 @@ def test_mirror_adopts_exactly_what_a_handback_region_would_carry() -> None:
             g3=_G3Residency(("full",), (6,)),
         ),
     }
-    # A kept mirror must match exactly what the handback frames carry.
+    # A kept mirror must match what the handback frames carry, without the
+    # last access a later promotion would find stale.
     residency = served[ready].local_dram
     residency.refs = (
         _TransferRef("old-agent", 0, "full", framework=False),
@@ -305,13 +312,12 @@ def test_mirror_adopts_exactly_what_a_handback_region_would_carry() -> None:
     assert residency.source_readers == 0
     assert not residency.refs  # A new agent must regenerate its own references.
     assert partially_ready not in mirror._records
-    assert mirror._records == framed
+    assert framed[ready].last_access == 99.5
     assert mirror._records == {
-        ready: replace(
-            _recovered_record(g2=[("full", 0), ("swa", 10)]),
-            position=7,
-            last_access=99.5,
-        ),
+        key: replace(record, last_access=None) for key, record in framed.items()
+    }
+    assert mirror._records == {
+        ready: replace(_recovered_record(g2=[("full", 0), ("swa", 10)]), position=7),
         spilled: _recovered_record(g3=3, g3_pool="full"),
         filling_spill: _recovered_record(g3=4, g3_pool="full"),
         discarding_spill: _recovered_record(g3=5, g3_pool="full"),
