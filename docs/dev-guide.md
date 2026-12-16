@@ -233,11 +233,11 @@ The five flags above are required in claim mode. A capacity-only Guard (below) r
 
 With `--control-port` the service runs one Guard (`--guard-count 1`) that no worker claims. It binds `--control-host:--control-port` itself (default host `0.0.0.0`) and advertises `tcp://<--control-advertise-host>:<port>`; without an advertise host it replies on the routes its requests carry. It holds blocks copied or moved to it (router `kv.prefetch`/`kv.move` with the Guard as destination) and serves fetches, with no lease, heartbeat, promotion or recovery. Claims are refused.
 
-There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` request whose pool layouts fit the Guard's pools fixes the layout (and the digest, if it carries one), and the Guard then sets up its core. Workers always send their layouts; they send a digest when `RemoteFWDramOptions.compatibility_digest` is set. Every later request is checked once per (endpoint, incarnation): the layout must match, and the digest too when both sides have one. An incompatible peer is dropped alone and the Guard keeps serving. Before the first writer, every other message is dropped.
+There is no start-time layout or digest: the first `kv.prefetch`/`kv.move` request that names its sender (control endpoint and incarnation) and whose pool layouts fit the Guard's pools fixes the layout (and the digest, if it carries one), and the Guard then sets up its core. Workers always send their layouts; they send a digest when `RemoteFWDramOptions.compatibility_digest` is set. Every later request is checked once per (endpoint, incarnation): the layout must match, and the digest too when both sides have one. An incompatible peer is dropped alone and the Guard keeps serving. Before the first writer, every other message is dropped. Each drop is counted by reason in `_FirstWriterGate.dropped` (`before_first_writer`, `no_layout`, `invalid_sender`, `unusable_layout`, `incompatible_layout`, `incompatible_digest`, `refused_peer`) and logged as a warning naming the peer and, for a mismatch, the field, at most once per reason every 10 s.
 
 With `--inventory-sink-path`, each such request that lands blocks on the Guard also writes one `{"kind": "hint_completed", "action_type", "action_id", "message_id", "block_hashes"}` line (the completion ack), for a registrar that publishes the Guard's holdings.
 
-Limitations (not handled):
+Known limitations (not handled):
 
 - A first writer that is wrong but fits the pools still wins; only a restart re-chooses the layout.
 - The remote backend is always UCX and G3 is off.
@@ -248,11 +248,15 @@ Limitations (not handled):
 - A removed inventory event keeps a key's hash while any KVCR tier holds the key and carries none once the key has left every tier. A capacity-only Guard has no G3, so its removed events carry no hash, and a router cannot drop an entry from a hashless removal unless it kept the key-to-hash mapping.
 - Aggregated workers only: a disaggregated decode worker receives no hints.
 - Digest-less writers are checked by layout only (vLLM does not pass a digest outside claim mode). The skip is logged once per worker. If the first writer has no digest, no later digest is compared.
-- `/ready` can return 503 while the first writer's NIXL registration blocks the Guard thread.
+- `/ready` can return 503 while the first writer's NIXL registration blocks the Guard thread (up to `--startup-timeout-seconds`). A SIGTERM in that window goes unserved: the registry marks the Guard wedged and keeps its pool file, and the inventory sink is not closed.
+- A dropped request gets no `HintResult`: the gate only counts and logs it, so the sender sees no failure report for it.
+- Logging gaps: the `guard_serving_capacity` event always logs `control=unbound` (it reports the claim listener, which a capacity-only Guard does not use), and without `--control-advertise-host` the `guard_capacity_configured` event logs `control=None`; after an inventory sink open failure, later events are counted in `failed` without a further log line; no sink or gate totals are logged at close.
+- `control_advertise_host` on the claim request has no caller yet. A non-None value gives the worker a return address, so it waits for the peer's answer before each `start_write`; an unroutable host stalls every pull to its deadline.
 - End-to-end preconditions: set `--startup-timeout-seconds` above the NIXL registration time of the pools, and set `--control-advertise-host` so peers get a reachable `tcp://` address instead of the request's route.
 - Readers bypass the first-writer gate: the Guard does not check a peer fetching from it, and no digest is compared; only the reader's own per-group size check applies (`_IndependentHintHandler.submit`).
 - A restarted Guard comes back empty and unconfigured, and nothing tells the registrar.
-- Test coverage: the capacity-only mode is unit-tested with a mocked core or a pre-set first-writer gate; `tests/e2e/dram_guard_proof.py` covers claim-and-promote only. A Guard core with no key adapter is untested.
+- Test coverage: the capacity-only mode is unit-tested with a mocked core or a pre-set first-writer gate, so the hand-off of the control channel from the Guard actor to a real core's progress thread is untested; `tests/e2e/dram_guard_proof.py` covers claim-and-promote only.
+- `tests/e2e/dram_guard_proof.py` row 3 sleeps 2 s after the move outcome and reads the last residency sample once, so a successful move whose zero residency shows later fails rows 3 and 4 (a false negative of the proof, not of the Guard). It also imports `datetime.UTC`, which needs Python 3.11; the package floor is 3.10.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 

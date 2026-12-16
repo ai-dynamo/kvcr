@@ -194,6 +194,52 @@ def test_l4_pre_init_messages_are_dropped(capacity):
     assert len(_read(capacity)) == 1
 
 
+@pytest.mark.parametrize(
+    "endpoint,incarnation",
+    [(None, "i0"), ("tcp://w0:1", None)],
+    ids=["no-endpoint", "no-incarnation"],
+)
+def test_l5_first_write_without_a_sender_does_not_pin_the_layout(
+    capacity, endpoint, incarnation
+):
+    # The core would refuse it as invalid_request: it must not fix the layout
+    # or digest, so a later valid writer with another digest still wins.
+    anonymous = _request(endpoint, incarnation, digest="model-b")
+    _deliver(capacity, anonymous)
+    assert capacity._gate.pool_layouts is None and not capacity._serving
+    assert capacity._gate.dropped == {"invalid_sender": 1}
+    _deliver(capacity, _request())
+    assert capacity._serving
+    assert capacity._recovery._compatibility_digest == _DIGEST
+    assert _read(capacity) == [_request()]
+
+
+def test_gate_drops_are_counted_and_warned_once_per_interval(capacity, caplog):
+    caplog.set_level("WARNING", logger="kvcr.service.guard")
+    _deliver(capacity, _START_WRITE, _START_WRITE)
+    _deliver(capacity, _request())
+    _read(capacity)
+    wrong = _request("tcp://w2:1", digest="model-b")
+    capacity.channel.incoming.extend([wrong, wrong, wrong])
+    assert _read(capacity) == []
+    gate = capacity._gate
+    assert gate.dropped == {
+        "before_first_writer": 2,
+        "incompatible_digest": 1,
+        "refused_peer": 2,
+    }
+    # One warning per reason within the interval, naming the peer and field.
+    assert caplog.text.count("reason=before_first_writer") == 1
+    assert caplog.text.count("reason=refused_peer") == 1
+    assert "'tcp://w2:1', 'i1'" in caplog.text and "digest='model-b'" in caplog.text
+    # Once the interval has passed, the next drop warns again with its total.
+    gate._last_log["refused_peer"] -= guard_module._GATE_LOG_INTERVAL_SECONDS
+    capacity.channel.incoming.append(wrong)
+    assert _read(capacity) == []
+    assert caplog.text.count("reason=refused_peer") == 2
+    assert "(3 dropped for this reason so far)" in caplog.text
+
+
 def test_d1_wrong_digest_is_refused_once_and_the_guard_lives(capacity):
     _deliver(capacity, _request())
     _read(capacity)

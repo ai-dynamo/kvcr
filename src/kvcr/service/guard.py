@@ -74,6 +74,8 @@ _SINK_QUEUE_MAX = 4096
 _SINK_LOG_INTERVAL_SECONDS = 10.0
 # Checked (endpoint, incarnation) peers a capacity-only Guard remembers.
 _GATE_PEERS_MAX = 1024
+# At most one gate drop warning per reason in this many seconds.
+_GATE_LOG_INTERVAL_SECONDS = 10.0
 
 
 class _HintAck(NamedTuple):
@@ -368,13 +370,15 @@ class _FirstWriterGate:
     """Control channel of a capacity-only Guard, checking kv.prefetch/kv.move
     requests (_KeysToFetch) only.
 
-    The first request carrying pool layouts and a compatibility digest that
-    the Guard can hold fixes both. Later requests are checked once per
-    (endpoint, incarnation) peer; a peer that has not been checked and sends
-    no layout is dropped without being remembered, so it can still pass once
-    it does. Before the first writer every other message is dropped; after
-    it they pass untouched. One reader at a time: the Guard actor until the
-    first writer, then the core's progress thread.
+    The first request with a sender endpoint and incarnation whose pool
+    layouts (and compatibility digest, if any) the Guard can hold fixes both.
+    Later requests are checked once per (endpoint, incarnation) peer; a peer
+    that has not been checked and sends no layout is dropped without being
+    remembered, so it can still pass once it does. Before the first writer
+    every other message is dropped; after it they pass untouched. Each drop
+    is counted in ``dropped`` by reason and logged at most once per reason
+    every 10 s. One reader at a time: the Guard actor until the first writer,
+    then the core's progress thread.
     """
 
     def __init__(self, channel: ZmqPeerControlChannel) -> None:
@@ -384,6 +388,9 @@ class _FirstWriterGate:
         self._peers: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
         self.pool_layouts: list[tuple[str, int]] | None = None
         self.compatibility_digest: str | None = None
+        # Dropped messages by reason; one reader at a time, so no lock.
+        self.dropped: dict[str, int] = {}
+        self._last_log: dict[str, float] = {}
 
     @property
     def endpoint(self) -> str | None:
@@ -419,11 +426,21 @@ class _FirstWriterGate:
                     self._held.append((message, received_at))
                 continue
             request = self._request(message)
-            if request is None or not request.pool_layouts:
-                continue  # nothing to configure from: dropped
+            if request is None:
+                self._drop("before_first_writer", None)
+                continue
+            peer = (request.sender_control_endpoint, request.sender_incarnation)
+            if not request.pool_layouts:
+                self._drop("no_layout", peer)
+                continue
+            # As the core's hint handler: a request it would refuse as
+            # invalid_request must not fix the layout or the digest.
+            if not request.sender_control_endpoint or not request.sender_incarnation:
+                self._drop("invalid_sender", peer)
+                continue
             layouts = [(str(name), int(size)) for name, size in request.pool_layouts]
             if not fits(layouts):
-                logger.warning("KVCR capacity Guard dropped an unusable first layout")
+                self._drop("unusable_layout", peer, f"layouts={layouts}")
                 continue
             self.pool_layouts = layouts
             self.compatibility_digest = request.compatibility_digest
@@ -457,23 +474,59 @@ class _FirstWriterGate:
         peer = (request.sender_control_endpoint, request.sender_incarnation)
         known = self._peers.get(peer)
         if known is not None:
+            if not known:
+                self._drop("refused_peer", peer)
             return known
         if request.pool_layouts is None:
+            self._drop("no_layout", peer)
             return False
         layouts = [(name, size) for name, size in request.pool_layouts]
         # vLLM passes no digest outside claim mode: a digest is compared only
         # when both sides have one; the layout always is.
-        compatible = layouts == self.pool_layouts and (
-            request.compatibility_digest is None
-            or self.compatibility_digest is None
-            or request.compatibility_digest == self.compatibility_digest
-        )
-        if not compatible:
-            logger.warning("KVCR capacity Guard refuses incompatible peer %s", peer)
+        if layouts != self.pool_layouts:
+            self._drop(
+                "incompatible_layout",
+                peer,
+                f"layouts={layouts} expected={self.pool_layouts}",
+            )
+            compatible = False
+        elif (
+            request.compatibility_digest is not None
+            and self.compatibility_digest is not None
+            and request.compatibility_digest != self.compatibility_digest
+        ):
+            self._drop(
+                "incompatible_digest",
+                peer,
+                f"digest={request.compatibility_digest!r} "
+                f"expected={self.compatibility_digest!r}",
+            )
+            compatible = False
         else:
             self._log_digest_skipped(request)
+            compatible = True
         self._remember(request, compatible)
         return compatible
+
+    def _drop(
+        self, reason: str, peer: tuple[str | None, str | None] | None, detail: str = ""
+    ) -> None:
+        """Count a dropped message and warn at most once per reason per interval."""
+        count = self.dropped.get(reason, 0) + 1
+        self.dropped[reason] = count
+        now = time.monotonic()
+        last = self._last_log.get(reason, float("-inf"))
+        if now - last < _GATE_LOG_INTERVAL_SECONDS:
+            return
+        self._last_log[reason] = now
+        logger.warning(
+            "KVCR capacity Guard dropped a message: reason=%s peer=%s %s"
+            "(%d dropped for this reason so far)",
+            reason,
+            peer,
+            f"{detail} " if detail else "",
+            count,
+        )
 
     def _remember(self, request: _KeysToFetch, compatible: bool) -> None:
         peer = (request.sender_control_endpoint, request.sender_incarnation)
