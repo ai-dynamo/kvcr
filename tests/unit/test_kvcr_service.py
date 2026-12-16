@@ -211,7 +211,7 @@ def _channels_are_taken():
     # A promoted Guard's progress loop drains recv() and idles in wait_for_input().
     channel = Mock(recv=Mock(return_value=[]), wait_for_input=_wait_for_wake)
 
-    def _take(duplicate: socket.socket):
+    def _take(duplicate: socket.socket, advertise_host: str | None = None):
         duplicate.close()
         return channel
 
@@ -612,7 +612,7 @@ def test_a_grant_tells_the_pools_guard_and_a_clean_release_stands_it_down(
     control = Mock()
     taken: list[tuple[int, object]] = []
 
-    def _take_and_record(duplicate: socket.socket):
+    def _take_and_record(duplicate: socket.socket, advertise_host: str | None = None):
         # Recorded before it is closed, as the real one closes it too.
         taken.append((duplicate.fileno(), duplicate.getsockname()))
         duplicate.close()

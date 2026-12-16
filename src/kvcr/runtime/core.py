@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from itertools import islice
 from math import ceil, gcd
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -228,6 +228,9 @@ class _KVCRCore:
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
         self._inventory_sink_callback = bindings.inventory_sink
+        # Set by a Guard: called with (receipt, completed hashes) when a
+        # kv.prefetch/kv.move with this node as destination settles.
+        self._hint_ack_sink: Callable[[Any, tuple[int, ...]], None] | None = None
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
@@ -1112,12 +1115,21 @@ class _KVCRCore:
         if not keys:
             return True
         callback = self._inventory_sink_callback
+        hashes = None
+        if callback is not None:
+            records = self._block_record_map
+            hashes = tuple(
+                None if (record := records.get(key)) is None else record.block_hash
+                for key in keys
+            )
+            if all(block_hash is None for block_hash in hashes):
+                hashes = None
         kind = "removed" if removed else "stored"
         if callback is None:
             if self._key_history_enabled:
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
-        event = InventoryEvent(tuple(keys), tier, removed)
+        event = InventoryEvent(tuple(keys), tier, removed, hashes)
         try:
             callback(event)
         except Exception:

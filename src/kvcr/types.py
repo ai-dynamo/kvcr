@@ -178,6 +178,10 @@ class InventoryEvent(msgspec.Struct, frozen=True):
     keys: tuple[BlockKey, ...]
     tier: CacheTier
     removed: bool
+    # Router hashes aligned with keys, None where unknown; None when no key has
+    # one. A removed event keeps a key's hash while any KVCR tier (a G3 copy or
+    # a retained G3 key) still holds the key, and carries None once it left all.
+    block_hashes: tuple[int | bytes | None, ...] | None = None
 
 
 class BlockMeta(msgspec.Struct, frozen=True):

@@ -95,6 +95,9 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     control_port: Annotated[int, msgspec.Meta(ge=1, le=65535)]
     version: ProtocolVersion
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
+    # The host peers reach the control port at (e.g. the pod IP); the Guard
+    # advertises it once it serves. None leaves the Guard without an endpoint.
+    control_advertise_host: Annotated[str, msgspec.Meta(min_length=1)] | None = None
 
     def __post_init__(self) -> None:
         # A literal address, because the service binds this holding the lock
@@ -314,6 +317,7 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        control_advertise_host: str | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -337,6 +341,7 @@ class KVCRClient:
                 "control_port": control_bind[1],
                 "version": _PROTOCOL_VERSION,
                 "incarnation": uuid.uuid4().hex,
+                "control_advertise_host": control_advertise_host,
             },
             type=_Claim,
         )

@@ -11,6 +11,7 @@ import select
 import signal
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
@@ -27,7 +28,7 @@ from kvcr.backends.local_dram_pools import _LocalDramState
 from kvcr.backends.remote_ops import _WriteProbe
 from kvcr.config import LocalDramOptions
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
-from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.core import _BlockRecord, _KVCRCore
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.service import guard as guard_module
 from kvcr.service.guard import (
@@ -47,7 +48,7 @@ from kvcr.service.recovery_journal import (
     _RecoveryBlock,
     _RecoveryMirror,
 )
-from kvcr.types import BlockKey, RegionDescriptor
+from kvcr.types import BlockKey, CacheTier, InventoryEvent, RegionDescriptor
 
 _TEST_SPEC = KVCRPoolSpec(
     pool_id="pool_0",
@@ -725,6 +726,169 @@ def test_claim_preparation_failure_closes_transport(monkeypatch) -> None:
     assert guard_module._KVCRCore.call_args.args[0].startup_timeout_seconds == 600
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_configured_inventory_sink_appends_json_lines(
+    monkeypatch, tmp_path, configured
+) -> None:
+    core = Mock(_block_record_map={})
+    monkeypatch.setattr("kvcr.service.guard._KVCRCore", Mock(return_value=core))
+    path = tmp_path / "inventory.jsonl"
+    guard = _configurable_guard(inventory_sink_path=str(path) if configured else None)
+    guard._recovery.attachment = _fake_attachment()
+    guard._recovery._journal = _Journal()
+    core._progress.prepare.side_effect = RuntimeError("stop after core init")
+    with pytest.raises(RuntimeError, match="stop after core init"):
+        guard._adopt(Mock(), _tier(16))
+    sink = guard_module._KVCRCore.call_args.args[1].inventory_sink
+    if not configured:
+        assert sink is None
+        return
+    keys = (BlockKey(b"\x01"), BlockKey(b"\x02"), BlockKey(b"\x03"))
+    sink(InventoryEvent(keys, CacheTier.LOCAL_G2, False, (7, b"\xab", None)))
+    sink(InventoryEvent(keys[:1], CacheTier.LOCAL_G2, True))
+    guard._close_inventory_sink()
+    lines = [msgspec.json.decode(line) for line in path.read_text().splitlines()]
+    assert lines == [
+        {
+            "guard_index": 0,
+            "keys": ["01", "02", "03"],
+            "tier": "DRAM",
+            "removed": False,
+            "block_hashes": [7, "ab", None],
+        },
+        {
+            "guard_index": 0,
+            "keys": ["01"],
+            "tier": "DRAM",
+            "removed": True,
+            "block_hashes": None,
+        },
+    ]
+
+
+def test_inventory_sink_open_failure_is_logged_not_raised(tmp_path, caplog) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    path = tmp_path / "dir"
+    path.mkdir()
+    sink = guard_module._JsonlInventorySink(str(path), 3)
+    sink(InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False))
+    sink.close()
+    assert sink.failed == 1
+    assert any("cannot open" in message for message in caplog.messages)
+
+
+def test_unavailable_inventory_writer_cannot_stall_the_caller(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    release = threading.Event()
+    real_open = os.open
+    path = tmp_path / "inventory.jsonl"
+
+    def blocking_open(file, *args, **kwargs):
+        # The writer opens the sink with os.open; stall only that call.
+        if file == str(path):
+            release.wait(10)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", blocking_open)
+    monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 4)
+    sink = guard_module._JsonlInventorySink(str(path), 0)
+    callers: list[int] = []
+    caller_records = []
+
+    class _CallerLogs(logging.Handler):
+        def emit(self, record):
+            if record.thread in callers:
+                caller_records.append(record)
+
+    handler = _CallerLogs()
+    core = SimpleNamespace(
+        _state_lock=threading.RLock(),
+        _inventory_sink_callback=sink,
+        _block_record_map={},
+        _key_history_enabled=False,
+    )
+
+    def publish_under_lock():
+        callers.append(threading.get_ident())
+        with core._state_lock:
+            for _ in range(10):
+                assert _KVCRCore._publish_inventory(
+                    core, (BlockKey(b"\x01"),), CacheTier.LOCAL_G2, removed=False
+                )
+
+    publisher = threading.Thread(target=publish_under_lock)
+    guard_module.logger.addHandler(handler)
+    try:
+        publisher.start()
+        # The writer is stalled in open(); the lock holder must still finish.
+        publisher.join(timeout=10)
+    finally:
+        guard_module.logger.removeHandler(handler)
+    assert not publisher.is_alive()
+    assert core._state_lock.acquire(blocking=False)
+    core._state_lock.release()
+    assert sink.dropped == 6
+    assert caller_records == []
+    release.set()
+    _wait_until(lambda: any("queue full" in m for m in caplog.messages))
+    sink.close()
+    assert sink.lost_at_close == 0
+    assert len(path.read_text().splitlines()) == 4
+
+
+def test_inventory_sink_counts_the_in_flight_event_as_lost(tmp_path) -> None:
+    entered = threading.Event()
+    dequeued = threading.Event()
+    release = threading.Event()
+    sink = guard_module._JsonlInventorySink(str(tmp_path / "inventory.jsonl"), 0)
+    real_get = sink._queue.get
+
+    def stalled_get(*args, **kwargs):
+        entered.set()
+        item = real_get(*args, **kwargs)
+        dequeued.set()
+        # No timeout: only the test releases the writer, which holds the
+        # event between dequeue and handling, where a qsize() sample misses it.
+        release.wait()
+        return item
+
+    sink._queue.get = stalled_get
+    event = InventoryEvent((BlockKey(b"\x01"),), CacheTier.LOCAL_G2, False)
+    try:
+        assert entered.wait(10)
+        sink(event)
+        assert dequeued.wait(10)
+        sink(event)
+        sink.close()
+        assert sink.lost_at_close == 2
+    finally:
+        release.set()
+        sink._thread.join(timeout=10)
+    assert not sink._thread.is_alive()
+
+
+def test_inventory_sink_suppressed_drop_report_is_logged_at_next_emit(
+    monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kvcr.service.guard")
+    monkeypatch.setattr(guard_module, "_SINK_QUEUE_MAX", 1)
+    sink = guard_module._JsonlInventorySink("/nonexistent/dir/inventory.jsonl", 0)
+    sink._stop.set()
+    sink._thread.join(timeout=10)
+    # Writer thread has exited; drive the reporter directly.
+    sink._last_log = time.monotonic()
+    sink.dropped = 3
+    sink._report_drops()
+    assert sink._reported_dropped == 0
+    assert not any("queue full" in m for m in caplog.messages)
+    sink._last_log = float("-inf")
+    sink._report_drops()
+    assert sink._reported_dropped == 3
+    assert any("dropped 3 events" in m for m in caplog.messages)
+
+
 @pytest.mark.parametrize(
     ("reader", "malformed_record"),
     [
@@ -1137,3 +1301,25 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
     elif mode == "serving":
         assert guard._serving is False
         assert guard._core is None
+
+
+@pytest.mark.parametrize("advertise", [None, "10.1.2.3"])
+def test_claim_passes_the_advertise_host_to_the_guard_endpoint(advertise) -> None:
+    """The claim's advertise host becomes the Guard's control endpoint; absent,
+    the endpoint stays None as before."""
+    guard = _configurable_guard()
+    guard._adopt = Mock(side_effect=RuntimeError("stop after adopt"))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with pytest.raises(RuntimeError, match="stop after adopt"):
+        guard._claim(Mock(), _tier(16), ("127.0.0.1", port), advertise)
+    control = guard._adopt.call_args.args[0]
+    try:
+        assert control.endpoint == (
+            None if advertise is None else f"tcp://{advertise}:{port}"
+        )
+    finally:
+        control.close()
+    # The failed claim gave its listener back.
+    assert guard._pool_lease.listener is None

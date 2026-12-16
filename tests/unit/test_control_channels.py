@@ -333,3 +333,18 @@ def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
                 time.sleep(0.01)
                 received.extend(message for message, _ in guard.recv())
             assert b"guard" in received
+
+
+@pytest.mark.parametrize("advertise", [None, "10.1.2.3"])
+def test_shared_listener_advertises_only_a_given_host(advertise) -> None:
+    """A Guard's endpoint stays None unless the claim named an advertise host."""
+    with listening_socket() as owner:
+        port = int(owner.getsockname()[1])
+        channel = ZmqPeerControlChannel.from_shared_listener(
+            socket.socket(fileno=os.dup(owner.fileno())), advertise
+        )
+        with closing(channel):
+            assert channel.endpoint == (
+                None if advertise is None else f"tcp://{advertise}:{port}"
+            )
+            assert channel.control_bind_address() == ("127.0.0.1", port)

@@ -210,8 +210,13 @@ class ZmqPeerControlChannel:
         self._input_wake_fd = None
 
     @classmethod
-    def from_shared_listener(cls, listener: socket.socket) -> "ZmqPeerControlChannel":
-        """Take ownership of a pre-bound TCP listener received by the service."""
+    def from_shared_listener(
+        cls, listener: socket.socket, advertise_host: str | None = None
+    ) -> "ZmqPeerControlChannel":
+        """Take ownership of a pre-bound TCP listener received by the service.
+
+        With ``advertise_host`` the endpoint is ``tcp://<advertise_host>:<port>``.
+        """
         if listener.family != socket.AF_INET:
             raise ValueError("KVCR control listener must use TCP")
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
@@ -219,11 +224,12 @@ class ZmqPeerControlChannel:
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
             raise ValueError("KVCR control listener must already be listening")
         host, port = listener.getsockname()[:2]
-        channel = cls(host, int(port), host)
+        channel = cls(host, int(port), advertise_host or host)
         channel.adopt_listener(listener.detach())
-        # The service cannot reconstruct the primary's advertised host; the
-        # Guard replies using routes reflected in incoming requests.
-        channel.endpoint = None
+        if advertise_host is None:
+            # Without one the service cannot reconstruct the primary's advertised
+            # host; the Guard replies using routes reflected in incoming requests.
+            channel.endpoint = None
         return channel
 
     def control_bind_address(self) -> tuple[str, int]:

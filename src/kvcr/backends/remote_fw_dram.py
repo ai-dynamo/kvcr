@@ -783,6 +783,10 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, _TargetMetadataAck):
             payload.source_control_endpoint = endpoint
+        if isinstance(payload, _KeysToFetch):
+            # A capacity-only Guard checks the layout, and the digest if set.
+            payload.pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
+            payload.compatibility_digest = self._options.compatibility_digest
         includes_metadata = (
             not isinstance(
                 payload,
