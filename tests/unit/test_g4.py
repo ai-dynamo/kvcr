@@ -3,6 +3,7 @@
 
 import ctypes
 import hashlib
+import linecache
 import logging
 import os
 import re
@@ -3247,7 +3248,13 @@ def test_g4_times_only_the_check_of_a_read_whose_block_is_missing(
 
 
 def test_g4_times_a_read_whose_transfer_ends_in_error(tmp_path, monkeypatch) -> None:
+    hold = 0.1
+
     class FailingAgent(nixl_agent):
+        def query_memory(self, *args, **kwargs):
+            time.sleep(hold)
+            return super().query_memory(*args, **kwargs)
+
         def check_xfer_state(self, handle):
             return "ERR"
 
@@ -3258,10 +3265,13 @@ def test_g4_times_a_read_whose_transfer_ends_in_error(tmp_path, monkeypatch) -> 
     with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
         assert not _deliver_one(kvcr, key)
         assert [r for _, r in _g4_durations(kvcr, "g4_read")] == ["failed"]
-        # The re-check after the failed transfer adds to the same check sample.
-        assert {s: [r for _, r in v] for s, v in _read_phases(kvcr).items()} == {
+        phases = _read_phases(kvcr)
+        assert {s: [r for _, r in v] for s, v in phases.items()} == {
             scope: ["failed"] for scope in _READ_PHASE_SCOPES
         }
+        # The re-check after the failed transfer adds to the same check sample.
+        [(check, _)] = phases["g4_read_check"]
+        assert check >= 2 * hold
 
 
 def test_g4_times_open_and_release_of_a_read_that_could_not_be_posted(
@@ -3291,7 +3301,7 @@ class _RecordingDeque(deque):
 
     def __init__(self) -> None:
         super().__init__()
-        self.added: list = []
+        self.added: list[tuple[str, float, str]] = []
 
     def append(self, item) -> None:
         self.added.append(item)
@@ -3319,7 +3329,10 @@ def test_g4_read_phases_are_off_without_telemetry(
         return load_into(self, *args)
 
     def monotonic():
-        clock_readers[sys._getframe(1).f_code.co_name] += 1
+        lane = threading.current_thread() is not threading.main_thread()
+        caller = sys._getframe(1)
+        line = linecache.getline(caller.f_code.co_filename, caller.f_lineno).strip()
+        clock_readers[lane, caller.f_code.co_name, line] += 1
         return time.monotonic()
 
     monkeypatch.setattr(unmanaged_storage, "_mark", spy_mark)
@@ -3360,8 +3373,38 @@ def test_g4_read_phases_are_off_without_telemetry(
         "g4_read",
         "g4_read_queue",
     }
-    # _timed reads the clock twice per job whatever telemetry says; the phase
-    # helpers never do.
-    assert clock_readers["_timed"] == 2
-    for helper in ("_mark", "_check", "_add_phases", "_handled_at", "_record_deliver"):
-        assert clock_readers[helper] == 0, helper
+    # The lane reads the clock only at call sites it has without phases. Which
+    # of them run depends on timing (polling, deadlines, failed transfers), so
+    # only _timed's start and end are required.
+    deadline_check = "if time.monotonic() >= deadline:"
+    required = {
+        ("_timed", "started = time.monotonic()"),
+        ("_timed", "self._timings.append((scope, time.monotonic() - started, result))"),
+    }
+    allowed = required | {
+        ("query", "if deadline is not None and time.monotonic() >= deadline:"),
+        ("_operation_deadline", "own = time.monotonic() + self._timeout"),
+        ("_mark_read_progress", "self._read_progress = time.monotonic()"),
+        ("_read_groups", "elif time.monotonic() >= deadline:"),
+        ("_finish_read_batch", "remaining = deadline - time.monotonic()"),
+        ("_query_chunk", "started = time.monotonic()"),
+        ("_note_query_call", "now = time.monotonic()"),
+    }
+    allowed |= {
+        (name, deadline_check)
+        for name in (
+            "_read_group_again",
+            "_failed_read",
+            "_post_read_batch",
+            "_query_chunk",
+            "_split_query",
+        )
+    }
+    lane_sites = {(name, line) for lane, name, line in clock_readers if lane}
+    assert required <= lane_sites <= allowed, lane_sites - allowed
+    # The main loop's hand-off helpers never read it.
+    assert not {
+        name
+        for lane, name, _ in clock_readers
+        if not lane and name in ("_handled_at", "_record_deliver")
+    }
