@@ -406,6 +406,35 @@ def test_disagg_prefill_worker_attaches_the_state_agent(tmp_path, monkeypatch):
     assert set(transfer["kv_connector_extra_config"]) == {"connectors"}
 
 
+def test_worker_evidence_saves_the_launched_transfer_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(stack.Stack, "advertise_host", staticmethod(lambda: "10.0.0.5"))
+    launched = {}
+
+    def spawn(self, name, command, env):
+        launched[name] = command
+        return types.SimpleNamespace(name=name)
+
+    monkeypatch.setattr(stack.Stack, "_spawn", spawn)
+    flag = "--kv-transfer-config"
+    for topology, gpus in (("agg", (0, 1)), ("disagg", (0, 0, 1))):
+        settings = stack.Settings(
+            model="m", output=tmp_path, mode=stack.GUARD, topology=topology, gpus=gpus
+        )
+        run = stack.Stack(settings, tmp_path / topology)
+        for index in range(len(gpus)):
+            for kvcr in (True, False):
+                run.start_worker(index, kvcr=kvcr)
+                command = launched[f"worker-{index}"]
+                evidence = run.evidence / f"worker-{index}.kv-transfer-config.json"
+                expected = (
+                    json.loads(command[command.index(flag) + 1])
+                    if flag in command
+                    else None
+                )
+                assert json.loads(evidence.read_text()) == expected, (topology, index)
+        run.reset_discovery()
+
+
 # -- model fetch -------------------------------------------------------------
 
 

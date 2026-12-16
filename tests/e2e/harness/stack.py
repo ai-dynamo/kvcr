@@ -681,7 +681,7 @@ class Stack:
         name = f"worker-{index}{tag}"
         save_json(
             self.evidence / f"{name}.kv-transfer-config.json",
-            self.transfer_config(index) if kvcr else None,
+            self.kv_transfer_config(index, kvcr=kvcr),
         )
         worker = self._spawn(name, self.worker_command(index, kvcr=kvcr), env)
         self.workers[index] = worker
