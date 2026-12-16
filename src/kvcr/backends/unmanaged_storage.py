@@ -407,10 +407,21 @@ class _Fill:
     heads: dict[BlockKey, int] = field(default_factory=dict)
     started_at: float | None = None
     abandoned: bool = False
+    job: "_ReadJob | None" = None
 
     @property
     def bytes(self) -> int:
         return sum(self.sizes.values())
+
+
+@dataclass(eq=False, slots=True)
+class _ReadJob:
+    """Phase times of one lane load job, when telemetry is on."""
+
+    # The lane fills and records ``phases`` and stamps ``finished_at`` before
+    # the job's future resolves; the main loop reads ``finished_at`` only after.
+    phases: Counter[str] = field(default_factory=Counter)
+    finished_at: float | None = None
 
 
 @dataclass(eq=False)
@@ -469,6 +480,8 @@ class _G4Reader:
         self._pinned: list[tuple[int, int, tuple[int, ...], list[Any]]] = []
         self._destinations: list[tuple[int, int, Any]] = []
         self._closed = False
+        # Set by the lane thread for the length of one load_into call.
+        self._phases: Counter[str] | None = None
         if isinstance(locator, _FileLocator):
             # Opening the root mounts an automounted one first.
             locator.note_mount()
@@ -657,16 +670,20 @@ class _G4Reader:
         deadline: float | None = None,
         *,
         known_keys: frozenset[BlockKey] = frozenset(),
+        phases: Counter[str] | None = None,
     ) -> G4Load:
         """Load each payload straight into its ``(key, address, length)`` slot.
 
         ``data`` stays empty. ``LOADED`` means the slot already holds the payload.
         Slots are read in transfers of up to ``max_read_batch`` blocks.
+        ``phases``, when given, sums the time spent in each read phase.
         """
         self._mark_read_progress()
+        self._phases = phases
         try:
             return self._load_into(slots, deadline, known_keys)
         finally:
+            self._phases = None
             self._read_progress = None
 
     def _mark_read_progress(self) -> None:
@@ -680,9 +697,9 @@ class _G4Reader:
     ) -> G4Load:
         deadline = self._operation_deadline(deadline)
         checked = iter(
-            self.query(
+            self._check(
                 tuple(key for key, _address, _length in slots if key not in known_keys),
-                deadline=deadline,
+                deadline,
             )
         )
         queried = [
@@ -817,8 +834,23 @@ class _G4Reader:
             else None
         )
 
+    def _check(self, keys: Sequence[BlockKey], deadline: float) -> list[G4QueryResult]:
+        """Run ``query`` as the check phase of a load."""
+        marks = {} if self._phases is not None and keys else None
+        _mark(marks, "checking")
+        try:
+            return self.query(keys, deadline=deadline)
+        finally:
+            _mark(marks, "checked")
+            self._add_phases(marks)
+
+    def _add_phases(self, marks: dict[str, float] | None) -> None:
+        if marks is not None and self._phases is not None:
+            for scope, start, end in _phase_spans(_READ_PHASES, marks):
+                self._phases[scope] += end - start
+
     def _failed_read(self, key: BlockKey, deadline: float) -> G4LoadedBlock:
-        again = self.query((key,), deadline=deadline)[0]
+        again = self._check((key,), deadline)[0]
         if time.monotonic() >= deadline:
             return G4LoadedBlock(key, G4LoadStatus.FAILED, reason="deadline")
         if again.status is G4Availability.MISSING:
@@ -858,6 +890,8 @@ class _G4Reader:
             self._covers(address, length, 0) for _key, address, _offset, length in items
         ):
             return None
+        marks = {} if self._phases is not None else None
+        _mark(marks, "opened")
         devices = list(range(self._next_dev, self._next_dev + len(items)))
         self._next_dev += len(items)
         resources = _ReadResources(
@@ -916,7 +950,9 @@ class _G4Reader:
                 backends=[self._backend],
             )
             resources.quiesced = False
+            _mark(marks, "posting")
             state = self._agent.transfer(resources.handle)
+            _mark(marks, "posted")
             handed_off = True
             return resources, state
         except TimeoutError:
@@ -926,7 +962,16 @@ class _G4Reader:
             return None
         finally:
             if not handed_off:
+                _mark(marks, "releasing")
+                if marks is not None:
+                    # A failed submission ends its open or post phase here.
+                    marks.setdefault(
+                        "posted" if "posting" in marks else "posting",
+                        marks["releasing"],
+                    )
                 self._cleanup_read(resources, scratch is None)
+                _mark(marks, "released")
+            self._add_phases(marks)
 
     def _require_alignment(self, address: int, offset: int, length: int) -> None:
         alignment = os.sysconf("SC_PAGE_SIZE")
@@ -949,6 +994,8 @@ class _G4Reader:
         deadline: float,
         scratch: tuple[memoryview, Any] | None = None,
     ) -> bool:
+        marks = {} if self._phases is not None else None
+        _mark(marks, "waiting")
         try:
             while state in ("PROC", "PEND"):
                 remaining = deadline - time.monotonic()
@@ -973,7 +1020,10 @@ class _G4Reader:
             logger.warning("G4 read into local DRAM failed", exc_info=True)
             return False
         finally:
+            _mark(marks, "releasing")
             self._cleanup_read(resources, scratch is None)
+            _mark(marks, "released")
+            self._add_phases(marks)
 
     def _read_batch(
         self,
@@ -1237,6 +1287,10 @@ def _failed_block(key: BlockKey, part: G4LoadedBlock | None) -> G4LoadedBlock:
     return G4LoadedBlock(key, part.status, reason=part.reason)
 
 
+def _handled_at(fill: _Fill) -> float | None:
+    return time.monotonic() if fill.job is not None else None
+
+
 def _finish_load(blocks: list[G4LoadedBlock]) -> G4Load:
     prefix = next(
         (
@@ -1338,13 +1392,31 @@ _WRITE_PHASES = (
 )
 
 
-def _write_phases(marks: dict[str, float]) -> list[tuple[str, float, float]]:
-    """Return (scope, start, end) for each write phase that has both marks."""
+# Each read phase is the lane thread's own time, summed over the checks and
+# transfers of one load job, so the phases never overlap.
+_READ_PHASES = (
+    ("g4_read_check", "checking", "checked"),
+    ("g4_read_open", "opened", "posting"),
+    ("g4_read_post", "posting", "posted"),
+    ("g4_read_wait", "waiting", "releasing"),
+    ("g4_read_release", "releasing", "released"),
+)
+
+
+def _phase_spans(
+    table: tuple[tuple[str, str, str], ...], marks: dict[str, float]
+) -> list[tuple[str, float, float]]:
+    """Return (scope, start, end) for each phase of ``table`` with both marks."""
     return [
         (scope, marks[start], marks[end])
-        for scope, start, end in _WRITE_PHASES
+        for scope, start, end in table
         if start in marks and end in marks
     ]
+
+
+def _write_phases(marks: dict[str, float]) -> list[tuple[str, float, float]]:
+    """Return (scope, start, end) for each write phase that has both marks."""
+    return _phase_spans(_WRITE_PHASES, marks)
 
 
 def _write_result(served: int, total: int) -> str:
@@ -2114,7 +2186,13 @@ class _G4:
             self._events[reason] += count
 
     def _timed(
-        self, scope: str, function, *args, queued_at: float | None = None, **kwargs
+        self,
+        scope: str,
+        function,
+        *args,
+        queued_at: float | None = None,
+        job: _ReadJob | None = None,
+        **kwargs,
     ):
         started = time.monotonic()
         result = "failed"
@@ -2146,6 +2224,12 @@ class _G4:
                         (scope + "_queue", started - queued_at, "started")
                     )
                 self._timings.append((scope, time.monotonic() - started, result))
+                if job is not None:
+                    self._timings.extend(
+                        (phase, elapsed, result)
+                        for phase, elapsed in job.phases.items()
+                    )
+                    job.finished_at = time.monotonic()
 
     def _admit_read(self, size: int) -> bool:
         if len(self._fills) + len(self._deliveries) >= self._config.max_pending_fills:
@@ -2156,8 +2240,10 @@ class _G4:
             return False
         return True
 
-    def _submit_read(self, slots, deadline: float) -> Future[G4Load]:
-        kwargs = {}
+    def _submit_read(
+        self, slots, deadline: float
+    ) -> tuple[Future[G4Load], _ReadJob | None]:
+        kwargs: dict[str, Any] = {}
         if self._config.trust_own_writes:
             kwargs["known_keys"] = frozenset(
                 key for key, _address, _length in slots if key in self._persisted
@@ -2171,6 +2257,9 @@ class _G4:
             (self._read_lanes[(start + step) % count] for step in range(count)),
             key=lambda candidate: candidate.pending_bytes,
         )
+        job = _ReadJob() if self._telemetry_enabled else None
+        if job is not None:
+            kwargs["phases"] = job.phases
         with lane.lock:
             lane.pending_bytes += size
         try:
@@ -2182,6 +2271,7 @@ class _G4:
                 slots,
                 deadline,
                 queued_at=time.monotonic(),
+                job=job,
                 **kwargs,
             )
         except BaseException:
@@ -2195,7 +2285,7 @@ class _G4:
 
         future.add_done_callback(release)
         self._pending_read_bytes += size
-        return future
+        return future, job
 
     @staticmethod
     def _load_slots(
@@ -2256,7 +2346,7 @@ class _G4:
         core._add_block_dependencies(op, new_operation=True)
         try:
             remaining = max(0.0, deadline - core._clock())
-            future = self._submit_read(tuple(slots), time.monotonic() + remaining)
+            future, job = self._submit_read(tuple(slots), time.monotonic() + remaining)
         except BaseException:
             core._remove_block_dependencies(op)
             raise
@@ -2268,6 +2358,7 @@ class _G4:
                     deadline,
                     sizes={key: length for key, _address, length in slots},
                     started_at=core._timer(),
+                    job=job,
                 ),
                 op,
             )
@@ -2280,6 +2371,7 @@ class _G4:
         for fill, op in tuple(self._deliveries):
             if not fill.future.done():
                 continue
+            handled_at = _handled_at(fill)
             self._deliveries.remove((fill, op))
             self._pending_read_bytes -= fill.bytes
             loaded = {}
@@ -2312,7 +2404,7 @@ class _G4:
                     )
                 results[key] = _load_result(block, expired)
             try:
-                self._record_deliver(fill, loaded, expired)
+                self._record_deliver(fill, loaded, expired, handled_at)
                 core._complete(op.op_id[1], results)
             finally:
                 core._remove_block_dependencies(op)
@@ -2356,7 +2448,7 @@ class _G4:
         # slot stays reserved until that read returns, so a deadline cannot
         # reuse it underneath the transfer.
         remaining = max(0.0, deadline - core._clock())
-        future = self._submit_read(slots, time.monotonic() + remaining)
+        future, job = self._submit_read(slots, time.monotonic() + remaining)
         self._fills.append(
             _Fill(
                 future,
@@ -2366,6 +2458,7 @@ class _G4:
                 pieces=pieces,
                 heads=heads,
                 started_at=core._timer(),
+                job=job,
             )
         )
         return True
@@ -2503,6 +2596,7 @@ class _G4:
     def _finish_fill(self, fill: _Fill) -> None:
         core = self._kvcr
         assert core is not None
+        handled_at = _handled_at(fill)
         self._fills.remove(fill)
         self._pending_read_bytes -= fill.bytes
         loaded: dict[BlockKey, G4LoadedBlock] = {}
@@ -2534,13 +2628,14 @@ class _G4:
             self._finish_key(
                 key, loaded.get(key), expired, fill.heads.get(key, fill.sizes[key])
             )
-        self._record_deliver(fill, loaded, expired)
+        self._record_deliver(fill, loaded, expired, handled_at)
 
     def _record_deliver(
         self,
         fill: _Fill,
         loaded: dict[BlockKey, G4LoadedBlock],
         expired: bool,
+        handled_at: float | None,
     ) -> None:
         """Count blocks read from G4 into G2 or framework memory."""
         core = self._kvcr
@@ -2558,6 +2653,11 @@ class _G4:
         else:
             result = "failed"
         core._record_duration(_DELIVER_SCOPE, fill.started_at, result)
+        if fill.job is not None:
+            # Lane job end to this poll: the wait for the main loop.
+            core._record_interval(
+                "g4_read_handoff", fill.job.finished_at, handled_at, result
+            )
         self._count_blocks(
             _DELIVER_SCOPE, served, sum(fill.sizes.get(key, 0) for key in served_keys)
         )
