@@ -388,7 +388,12 @@ def test_disagg_prefill_worker_attaches_the_state_agent(tmp_path, monkeypatch):
     assert transfer["kv_connector"] == "MultiConnector"
     extra = transfer["kv_connector_extra_config"]
     kvcr = extra["connectors"][0]["kv_connector_extra_config"]
-    assert extra["dynamo_state_agent"] == kvcr["dynamo_state_agent"]
+    assert extra["dynamo_state_agent"] == {
+        "raw_advertise_host": "10.0.0.5",
+        "cache_owner_ids": {"0": stack.Stack.cache_owner_id(0)},
+    }
+    # vLLM's OffloadingConnector rejects keys that it does not declare.
+    assert "dynamo_state_agent" not in kvcr
     off = stack.Settings(
         model="m",
         output=tmp_path,
