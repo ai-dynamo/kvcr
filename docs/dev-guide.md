@@ -248,6 +248,20 @@ a block whose later pool slots are written before slot 0, each phase is the
 sum over those writes. `g4_spill_handoff` is the time from the batch finishing
 until this block's spill is handled by `poll_completed`.
 
+With telemetry enabled, each read lane job (one `g4_read` sample) also records
+`g4_read_check` (presence and size checks, including the re-check after a failed
+transfer), `g4_read_open` (registering the files or objects and setting up the
+transfer), `g4_read_post` (starting the transfer), `g4_read_wait` (waiting for
+storage to finish) and `g4_read_release` (releasing the transfer and its
+registrations), once per job with the `g4_read` result. Each phase is the lane's
+own time summed over the job's checks and transfers (OBJ tail-byte probes
+included), so the phases do not overlap and add up to at most `g4_read`; a phase
+that did not run, such as the transfer phases of a job whose blocks were all
+missing, records nothing. When a transfer into framework or G2 memory fails
+while storage may still be writing, the wait for it to stop counts as
+`g4_read_release`. `g4_read_handoff` is the time from the lane finishing the job
+until `poll_completed` handles it, with the `g4_deliver` result.
+
 Writes use the same counter: `write_rejected` for a spill this runner refused before posting a transfer, `write_queue_expired` for one that waited out its deadline in the queue, and `write_failed` for one that ended without publishing. An expired spill counts under both, since it also ends failed. `deposit_capacity_expired` counts deposited blocks dropped while waiting for a G2 slot. Spills record the `g4_spill` duration and transfer counters, and the `kvcr_state` gauges report `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` alongside the read depths.
 
 ### Configure G4 object storage

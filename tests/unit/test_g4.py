@@ -7,11 +7,12 @@ import logging
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import uuid
 import weakref
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -35,7 +36,7 @@ from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.backends import unmanaged_storage
-from kvcr.backends.unmanaged_storage import _G4, _piece_key, _Write
+from kvcr.backends.unmanaged_storage import _G4, _G4Reader, _piece_key, _Write
 from kvcr.config import (
     G4DocaMemosOptions,
     G4ObjectOptions,
@@ -3134,3 +3135,233 @@ def test_deposit_phase_timers_are_off_without_telemetry(tmp_path) -> None:
         assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
         [copy] = copies
         assert copy.requested_at is copy.started_at is copy.transfer_done_at is None
+
+
+_READ_PHASE_SCOPES = (
+    "g4_read_check",
+    "g4_read_open",
+    "g4_read_post",
+    "g4_read_wait",
+    "g4_read_release",
+)
+
+
+def _read_phases(kvcr) -> dict[str, list[tuple[float, str]]]:
+    """Duration observations of each read phase that recorded one, by scope."""
+    found = {scope: _durations(kvcr, scope) for scope in _READ_PHASE_SCOPES}
+    return {scope: samples for scope, samples in found.items() if samples}
+
+
+def _deliver_one(kvcr, key):
+    """Deliver ``key`` into framework slot 0 and return whether it loaded."""
+    return _complete(kvcr, kvcr.deliver({key: [_mem_descriptor(0)]}))[key].success
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_g4_splits_a_read_into_timed_phases_and_a_handoff(tmp_path, direct) -> None:
+    key = BlockKey(b"phased")
+    _put_file(tmp_path, key, b"p" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    # Without direct delivery the read fills a G2 slot first.
+    pool = None if direct else ctypes.create_string_buffer(_SIZE)
+    hold = 0.05
+    with closing(
+        _reader_runner(
+            tmp_path, destination, local=pool, direct_delivery=direct, telemetry=True
+        )
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        [fill] = g4._fills + [fill for fill, _op in g4._deliveries]
+        _wait_until(fill.future.done)
+        # Done on the lane but not yet handled: the main loop has not polled.
+        time.sleep(hold)
+        assert _complete(kvcr, handle)[key].success
+        [(read, read_result)] = _g4_durations(kvcr, "g4_read")
+        assert read_result == "success"
+        phases = _read_phases(kvcr)
+        # One sample per phase per load job, with the job's result.
+        assert set(phases) == set(_READ_PHASE_SCOPES)
+        for scope, samples in phases.items():
+            [(elapsed, result)] = samples
+            assert elapsed >= 0, scope
+            assert result == "success", scope
+        # The phases are the lane's own time, so they fit inside g4_read.
+        assert sum(elapsed for [(elapsed, _)] in phases.values()) <= read
+        [(handoff, handoff_result)] = _durations(kvcr, "g4_read_handoff")
+        assert handoff >= hold
+        assert handoff_result == "success"
+
+
+@pytest.mark.parametrize(
+    ("scope", "method"),
+    [
+        ("g4_read_check", "query_memory"),
+        ("g4_read_open", "initialize_xfer"),
+        ("g4_read_post", "transfer"),
+        ("g4_read_wait", "check_xfer_state"),
+        ("g4_read_release", "release_xfer_handle"),
+    ],
+)
+def test_g4_charges_a_slow_read_step_to_its_own_phase(
+    tmp_path, monkeypatch, scope, method
+) -> None:
+    hold = 0.2
+    armed, stalled = threading.Event(), threading.Event()
+    original = getattr(nixl_agent, method)
+
+    def slow(self, *args, **kwargs):
+        # Only the read lane's first call of this step during the read is slow.
+        if armed.is_set() and self.name.endswith("-read0") and not stalled.is_set():
+            stalled.set()
+            time.sleep(hold)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(nixl_agent, method, slow)
+    key = BlockKey(b"slow-step")
+    _put_file(tmp_path, key, b"s" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        armed.set()
+        assert _deliver_one(kvcr, key)
+        assert [r for _, r in _g4_durations(kvcr, "g4_read")] == ["success"]
+        assert stalled.is_set()
+        phases = {s: elapsed for s, [(elapsed, _)] in _read_phases(kvcr).items()}
+        assert set(phases) == set(_READ_PHASE_SCOPES)
+        assert phases.pop(scope) >= hold
+        assert all(elapsed < hold for elapsed in phases.values()), phases
+
+
+def test_g4_times_only_the_check_of_a_read_whose_block_is_missing(
+    tmp_path,
+) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        assert not _deliver_one(kvcr, BlockKey(b"absent"))
+        assert [r for _, r in _g4_durations(kvcr, "g4_read")] == ["failed"]
+        # No transfer was posted, so only the check ran.
+        assert {s: [r for _, r in v] for s, v in _read_phases(kvcr).items()} == {
+            "g4_read_check": ["failed"]
+        }
+        assert [r for _, r in _durations(kvcr, "g4_read_handoff")] == ["failed"]
+
+
+def test_g4_times_a_read_whose_transfer_ends_in_error(tmp_path, monkeypatch) -> None:
+    class FailingAgent(nixl_agent):
+        def check_xfer_state(self, handle):
+            return "ERR"
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", FailingAgent)
+    key = BlockKey(b"broken")
+    _put_file(tmp_path, key, b"b" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        assert not _deliver_one(kvcr, key)
+        assert [r for _, r in _g4_durations(kvcr, "g4_read")] == ["failed"]
+        # The re-check after the failed transfer adds to the same check sample.
+        assert {s: [r for _, r in v] for s, v in _read_phases(kvcr).items()} == {
+            scope: ["failed"] for scope in _READ_PHASE_SCOPES
+        }
+
+
+def test_g4_times_open_and_release_of_a_read_that_could_not_be_posted(
+    tmp_path, monkeypatch
+) -> None:
+    class RefusingAgent(nixl_agent):
+        def initialize_xfer(self, *args, **kwargs):
+            raise RuntimeError("no transfer")
+
+    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RefusingAgent)
+    key = BlockKey(b"unposted")
+    _put_file(tmp_path, key, b"u" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        assert not _deliver_one(kvcr, key)
+        assert [r for _, r in _g4_durations(kvcr, "g4_read")] == ["failed"]
+        # Nothing was posted, so there is no post or wait phase.
+        assert {s: [r for _, r in v] for s, v in _read_phases(kvcr).items()} == {
+            "g4_read_check": ["failed"],
+            "g4_read_open": ["failed"],
+            "g4_read_release": ["failed"],
+        }
+
+
+class _RecordingDeque(deque):
+    """A deque that keeps every item ever added, for asserting on queued work."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.added: list = []
+
+    def append(self, item) -> None:
+        self.added.append(item)
+        super().append(item)
+
+    def extend(self, items) -> None:
+        items = list(items)
+        self.added.extend(items)
+        super().extend(items)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_g4_read_phases_are_off_without_telemetry(
+    tmp_path, monkeypatch, direct
+) -> None:
+    marks, phases, clock_readers = [], [], Counter()
+    mark, load_into = unmanaged_storage._mark, _G4Reader._load_into
+
+    def spy_mark(target, name):
+        marks.append(target)
+        mark(target, name)
+
+    def spy_load_into(self, *args):
+        phases.append(self._phases)
+        return load_into(self, *args)
+
+    def monotonic():
+        clock_readers[sys._getframe(1).f_code.co_name] += 1
+        return time.monotonic()
+
+    monkeypatch.setattr(unmanaged_storage, "_mark", spy_mark)
+    monkeypatch.setattr(_G4Reader, "_load_into", spy_load_into)
+    clock = SimpleNamespace(**{name: getattr(time, name) for name in dir(time)})
+    clock.monotonic = monotonic
+    monkeypatch.setattr(unmanaged_storage, "time", clock)
+    key = BlockKey(b"quiet")
+    _put_file(tmp_path, key, b"q" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = None if direct else ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, local=pool, direct_delivery=direct)
+    ) as kvcr:
+        core, g4 = kvcr._core, kvcr._core._g4
+        intervals = []
+        record_interval = core._record_interval
+
+        def spy_interval(scope, *args):
+            intervals.append(scope)
+            record_interval(scope, *args)
+
+        monkeypatch.setattr(core, "_record_interval", spy_interval)
+        g4._timings = _RecordingDeque()
+        clock_readers.clear()
+        handle = kvcr.deliver({key: [_mem_descriptor(0)]})
+        [fill] = g4._fills + [fill for fill, _op in g4._deliveries]
+        assert _complete(kvcr, handle)[key].success
+    assert core._stats is None
+    # No job object, so no Counter, no hand-off stamp and no hand-off record.
+    assert fill.job is None
+    assert not any(scope.startswith("g4_read") for scope in intervals)
+    assert phases == [None]
+    assert marks
+    assert all(target is None for target in marks)
+    # The lane queued only what it queues without phases.
+    assert {scope for scope, _, _ in g4._timings.added} == {
+        "g4_read",
+        "g4_read_queue",
+    }
+    # _timed reads the clock twice per job whatever telemetry says; the phase
+    # helpers never do.
+    assert clock_readers["_timed"] == 2
+    for helper in ("_mark", "_check", "_add_phases", "_handled_at", "_record_deliver"):
+        assert clock_readers[helper] == 0, helper
