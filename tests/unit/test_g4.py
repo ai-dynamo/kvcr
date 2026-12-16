@@ -3,12 +3,15 @@
 
 import ctypes
 import hashlib
+import logging
 import os
+import re
 import socket
 import threading
 import time
 import uuid
 import weakref
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -1729,7 +1732,7 @@ def _put_file(root: Path, key: BlockKey, payload: bytes, prefix="kvcr") -> Path:
     return path
 
 
-def _reader_runner(root: Path, destination, *, local=None, **options):
+def _reader_runner(root: Path, destination, *, local=None, telemetry=False, **options):
     pool = None
     if local is not None:
         pool = LocalDramOptions([("", ctypes.addressof(local), len(local))])
@@ -1739,7 +1742,11 @@ def _reader_runner(root: Path, destination, *, local=None, **options):
         primary,
         FakePrimaryPinning(),
         FakeBytesControl(),
-        config=KVCRConfig(nixl_agent_name="target", pool_layouts=[("", _SIZE)]),
+        config=KVCRConfig(
+            nixl_agent_name="target",
+            pool_layouts=[("", _SIZE)],
+            enable_telemetry=telemetry,
+        ),
         framework_regions=[_buffer_region(destination, _SIZE)],
         local_dram=pool,
         g4=G4Options(root=root, **options),
@@ -1815,6 +1822,156 @@ def test_query_reports_a_short_file_as_a_miss(tmp_path) -> None:
         kvcr.query((key,))
         _check_until(kvcr, key, (QueryStatus.MISS, None))
         assert kvcr._core._g4._available[key][0] is False
+
+
+def _record_g4_events(monkeypatch, g4) -> Counter[str]:
+    """Count every G4 event as it is raised, before poll_main flushes it."""
+    events: Counter[str] = Counter()
+    original = g4._event
+
+    def recording(reason: str, count: int = 1) -> None:
+        events[reason] += count
+        original(reason, count)
+
+    monkeypatch.setattr(g4, "_event", recording)
+    return events
+
+
+def _hold_query_checks(monkeypatch, g4) -> threading.Event:
+    """Hold every presence check until the returned event is set."""
+    gate = threading.Event()
+    run = g4._run_query
+
+    def held(batch: list[BlockKey]):
+        assert gate.wait(10)
+        return run(batch)
+
+    monkeypatch.setattr(g4, "_run_query", held)
+    return gate
+
+
+def test_query_counts_an_expired_answer_when_it_is_checked_again(
+    tmp_path, monkeypatch
+) -> None:
+    key = BlockKey(b"aging")
+    _put_file(tmp_path, key, b"a" * _SIZE)
+    # Every answer is past its TTL as soon as it is stored.
+    monkeypatch.setattr(unmanaged_storage, "_QUERY_TTL_SECONDS", 0.0)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        g4 = kvcr._core._g4
+        events = _record_g4_events(monkeypatch, g4)
+        for expired in (0, 1):
+            stored = g4._available.get(key)
+            assert kvcr.query((key,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+            _poll_until(kvcr, lambda _: g4._available.get(key) is not stored)
+            assert events["query_answer_expired"] == expired
+
+
+def test_query_counts_answers_evicted_from_the_cache(tmp_path, monkeypatch) -> None:
+    keys = tuple(BlockKey(f"k{index}".encode()) for index in range(3))
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, telemetry=True, max_cached_keys=2)
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        events = _record_g4_events(monkeypatch, g4)
+        kvcr.query(keys)
+        _poll_until(kvcr, lambda _: not g4._querying)
+        assert events["query_key_evicted"] == 1
+        assert list(g4._available) == list(keys[1:])
+
+
+def _slow_check_lines(caplog) -> list[tuple[str, float]]:
+    """The slow-check warnings as (fields without the age, age in seconds)."""
+    lines = []
+    for record in caplog.records:
+        match = re.fullmatch(
+            r"G4 presence check pending: (key_sha256=\w+) "
+            r"age_seconds=([\d.]+) (request_id=\S+ slow_keys=\d+)",
+            record.getMessage(),
+        )
+        if match:
+            lines.append((f"{match[1]} {match[3]}", float(match[2])))
+    return lines
+
+
+def test_query_logs_a_slow_check_once_per_interval(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    key = BlockKey(b"slow")
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        g4 = kvcr._core._g4
+        gate = _hold_query_checks(monkeypatch, g4)
+        try:
+            kvcr.query((key,), request_id="req-1")
+            # Backdate the check instead of waiting out the 5 s threshold.
+            g4._query_started[key] -= 6
+            with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
+                kvcr.query((key,), request_id="req-2")
+                kvcr.query((key,), request_id="req-3")
+                g4._slow_query_logged_at -= 6
+                kvcr.query((key,), request_id="req-4")
+        finally:
+            gate.set()
+    lines = _slow_check_lines(caplog)
+    digest = hashlib.sha256(key).hexdigest()
+    assert [fields for fields, _ in lines] == [
+        f"key_sha256={digest} request_id={request} slow_keys=1"
+        for request in ("req-2", "req-4")
+    ]
+    assert all(6 <= age < 16 for _, age in lines)
+
+
+def test_query_logs_a_slow_check_while_the_breaker_is_open(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    key = BlockKey(b"hung")
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, telemetry=True)) as kvcr:
+        g4 = kvcr._core._g4
+        gate = _hold_query_checks(monkeypatch, g4)
+        try:
+            kvcr.query((key,))
+            g4._query_started[key] -= 6
+            # A hung storage call holds the breaker open.
+            monkeypatch.setattr(g4._breaker, "state", lambda now: "open")
+            with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
+                assert kvcr.query((key,), request_id="req-1") == [
+                    (QueryStatus.MISS, None)
+                ]
+        finally:
+            gate.set()
+    digest = hashlib.sha256(key).hexdigest()
+    assert [fields for fields, _ in _slow_check_lines(caplog)] == [
+        f"key_sha256={digest} request_id=req-1 slow_keys=1"
+    ]
+
+
+def test_query_telemetry_off_counts_and_logs_nothing(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    keys = tuple(BlockKey(f"k{index}".encode()) for index in range(3))
+    monkeypatch.setattr(unmanaged_storage, "_QUERY_TTL_SECONDS", 0.0)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, max_cached_keys=2)) as kvcr:
+        g4 = kvcr._core._g4
+        events = _record_g4_events(monkeypatch, g4)
+        with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
+            for _ in range(2):
+                kvcr.query(keys)
+                _poll_until(kvcr, lambda _: not g4._querying)
+            gate = _hold_query_checks(monkeypatch, g4)
+            try:
+                kvcr.query(keys[:1])
+                g4._query_started[keys[0]] -= 6
+                kvcr.query(keys[:1], request_id="req-1")
+            finally:
+                gate.set()
+    assert events["check_missing"] == 6
+    assert events["query_answer_expired"] == events["query_key_evicted"] == 0
+    assert _slow_check_lines(caplog) == []
 
 
 def test_g4_ignores_keys_it_cannot_name(tmp_path) -> None:
@@ -2146,11 +2303,20 @@ def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
         ("poll_interval_seconds", float("inf")),
         ("breaker_failures", -1),
         ("breaker_min_backoff_seconds", 0),
+        ("slow_query_log_seconds", 0),
+        ("slow_query_log_seconds", -1),
+        ("slow_query_log_seconds", True),
+        ("slow_query_log_seconds", float("nan")),
+        ("slow_query_log_seconds", float("inf")),
     ],
 )
 def test_g4_read_options_reject_invalid_values(tmp_path, name, value) -> None:
     with pytest.raises(ValueError, match=name):
         G4Options(root=tmp_path, **{name: value})
+
+
+def test_g4_slow_query_log_accepts_a_short_interval(tmp_path) -> None:
+    assert G4Options(root=tmp_path, slow_query_log_seconds=0.001)
 
 
 def test_g4_breaker_backoff_must_not_invert(tmp_path) -> None:
