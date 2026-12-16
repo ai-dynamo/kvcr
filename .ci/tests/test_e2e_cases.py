@@ -999,7 +999,7 @@ def test_tc04_does_not_wait_for_the_delivery_of_a_hit_of_zero_blocks(
             {PRESERVED: Step(BLOCKS * BLOCK, {0: deliver(BLOCKS - 1)})},
             [
                 f"{PRESERVED}: preserved blocks read back from the reclaimed pool "
-                "(local_deliver == hit blocks)"
+                "(local_deliver covers the hit)"
             ],
         ),
         (
