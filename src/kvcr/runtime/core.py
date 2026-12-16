@@ -384,6 +384,7 @@ class _KVCRCore:
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
+            on_completed=bindings.on_completed,
         )
 
     def start(self) -> None:
