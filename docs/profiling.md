@@ -27,6 +27,8 @@ Without the optional dependencies, tracing is a no-op. An explicit request for t
 
 Tracing is independent of KVCR telemetry and is not gated on profiler attachment. Consequently, low/medium payload construction also costs work outside a profiler. Use `off` as the baseline when measuring overhead. Annotation failures are kept out of KVCR's result and resource-ownership paths.
 
+To aggregate the same annotations into metrics instead of NVTX, see [Export as OTLP metrics](#export-as-otlp-metrics).
+
 ## Capture an application run
 
 Launch the application that already uses KVCR under Nsight Systems, replacing `python app.py` below with its normal command:
@@ -66,6 +68,68 @@ FROM NVTX_EVENTS AS e JOIN StringIds AS s ON s.id = e.textId
 WHERE s.value LIKE 'source.pin.%'
 ORDER BY e.start;
 ```
+
+## Export as OTLP metrics
+
+With `KVCR_TRACER_EXPORTER=otlp`, KVCR aggregates the annotations in process and pushes them as OpenTelemetry metrics in place of NVTX; no profiler and no `nvtx` package are involved. [Trace export over OTLP](otlp-trace-export.md) covers the design and the overhead. Install the exporter with the `otlp` extra:
+
+```bash
+uv sync --extra otlp
+```
+
+| `KVCR_NVTX_LEVEL` | `KVCR_TRACER_EXPORTER` | What KVCR sends |
+| --- | --- | --- |
+| `off` | any | Nothing. |
+| `low` or `medium` | unset, or anything but `otlp` | NVTX annotations, seen only by a profiler such as Nsight Systems. |
+| `low` or `medium` | `otlp` | `kvcr.trace.*` metrics, pushed every export interval. No NVTX. |
+
+The level selects the same events for NVTX and the OTLP exporter.
+
+### Metrics
+
+| Metric | Type | Attributes |
+| --- | --- | --- |
+| `kvcr.trace.events` (`{event}`) | Monotonic sum | `event`, `status`, `reason` |
+| `kvcr.trace.blocks` (`{block}`) | Monotonic sum | `event`, `field` |
+| `kvcr.trace.bytes` (`By`) | Monotonic sum | `event`, `field` |
+| `kvcr.trace.span.duration` (`s`) | Histogram without buckets | `span` |
+
+Each mark adds 1 to `kvcr.trace.events`, using the names in the [event reference](nvtx-events.md). Its `*_blocks` and `*_bytes` fields above 0 add to `kvcr.trace.blocks` and `kvcr.trace.bytes`, with `field` set to the name without the suffix: `completed_blocks` adds to `field=completed`. Byte counts are known only at `medium`, so at `low` `kvcr.trace.bytes` stays empty. Each range, push/pop or start/end, adds its duration to `kvcr.trace.span.duration` by name, which carries the interval's count, sum, minimum and maximum, but no percentiles.
+
+All values are per export interval (delta). Context marks, trace IDs and identity fields are not exported, so nothing identifies a request, peer or operation; for one request's history, record with NVTX instead.
+
+### Configuration
+
+KVCR reads only the standard `OTEL_*` variables, the same ones as Dynamo, and always exports over gRPC.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | Collector or agent to export to. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | 60000 ms | Time between exports. |
+| `OTEL_METRIC_EXPORT_TIMEOUT` | 30000 ms | Deadline for one export, retries included. |
+| `OTEL_SERVICE_NAME` | `unknown_service:python` | The resource's `service.name`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | none | Static tags, such as a run ID. |
+
+- An interval or timeout that is not a positive integer leaves tracing off with a warning.
+- The SDK also reads the headers, compression and TLS variables. `OTEL_METRICS_EXPORTER`, the protocol variables, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` do not apply.
+- In a Dynamo worker these variables are shared with Dynamo's export, so the interval and the tags apply to both.
+- Nothing exports at exit, so up to one interval is lost: with the 60-second default, that can be the last minute of a run.
+
+### Benchmark recipe
+
+```bash
+KVCR_NVTX_LEVEL=low KVCR_TRACER_EXPORTER=otlp \
+OTEL_METRICS_EXPORTER=otlp \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://<collector>:4317 \
+OTEL_SERVICE_NAME=kvcr-worker \
+OTEL_METRIC_EXPORT_INTERVAL=1000 OTEL_METRIC_EXPORT_TIMEOUT=3000 \
+OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=dev,benchmark.run=<run-id>,kvcr.mode=inproc" \
+python3 -m dynamo.vllm ...
+```
+
+- `OTEL_METRICS_EXPORTER=otlp` turns on Dynamo's export of `dynamo_*` and `vllm:*` too; KVCR exports without it. The 1-second interval then also applies to Dynamo's export.
+- With the KVCR Guard, set the same variables on the `kvcr-service` container, with `OTEL_SERVICE_NAME=kvcr-guard` and `kvcr.mode=guard`. Its stream stays empty until the Guard is promoted.
+- Repeat the run with `KVCR_NVTX_LEVEL=off` for the overhead baseline.
 
 ## Interpretation
 
