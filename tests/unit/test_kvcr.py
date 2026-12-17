@@ -22,6 +22,7 @@ from _kvcr_test_utils import (
     _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
+    _op_entries,
     _poll_until,
     _PrefixAdapter,
 )
@@ -1080,3 +1081,35 @@ def test_named_reference_validation_and_address_reporting():
             config,
             framework_regions=[regions[0], regions[0]],
         )
+
+
+def test_kvcr_bindings_on_completion_available_fires_on_async_deposit() -> None:
+    notified = threading.Event()
+    calls = 0
+
+    def on_completion_available() -> None:
+        nonlocal calls
+        calls += 1
+        notified.set()
+
+    agent = FakeNixlAgent()
+    local = (ctypes.c_ubyte * 64)()
+    framework = (ctypes.c_ubyte * 64)()
+    kvcr = _new_local_kvcr(
+        agent,
+        local,
+        slot_count=4,
+        framework_regions=[
+            RegionDescriptor(
+                addr=ctypes.addressof(framework), size=16, label="", count=4
+            )
+        ],
+        on_completion_available=on_completion_available,
+    )
+    key = BlockKey(b"notify-key")
+    handle = kvcr.deposit({key: [_mem_descriptor()]})
+    notified.clear()
+    agent.state = "DONE"
+    assert notified.wait(5)
+    assert calls >= 1
+    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]

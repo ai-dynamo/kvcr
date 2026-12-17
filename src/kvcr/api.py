@@ -78,6 +78,11 @@ class KVCRBindings(msgspec.Struct, frozen=True):
 
     # Resilience failures and transfer lifecycle events; defaults to logging.
     on_resilience_event: Callable[[Exception], None] | None = None
+    # Optional non-blocking signal invoked from the progress thread when
+    # completed work becomes available for poll_completed(). Notifications may
+    # be coalesced across multiple completions, must not call back into KVCR,
+    # and exceptions are logged and isolated from the progress thread.
+    on_completion_available: Callable[[], None] | None = None
 
 
 class KVCR:
