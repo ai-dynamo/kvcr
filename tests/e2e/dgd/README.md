@@ -13,7 +13,7 @@ Deploy the case’s DynamoGraphDeployment (DGD). Once its workers and frontend a
 | N‑02 · Nemotron Lightning 30B | Same-host KVCR reuse across 4 single-GPU workers serving a hybrid Mamba model | [N‑02 DGD](n02-dgd.yaml) | [launch.sh](n02/launch.sh) | [N‑02 AIPerf Job](aiperf/n02-job.yaml) |
 | N‑03 · Qwen3.5‑397B NVFP4 | Cross-host KVCR reuse with a hybrid GDN model served by 4 two-GPU workers on 2 hosts | [N‑03 DGD](n03-dgd.yaml) | [launch.sh](n03/launch.sh) | [N‑03 AIPerf Job](aiperf/n03-job.yaml) |
 
-Use Jinja `StrictUndefined` with the loader rooted at `tests/e2e/dgd`. The DGD embeds [serving-common.sh](serving-common.sh) and its case’s worker command. The Job embeds [runner.sh](aiperf/runner.sh).
+Use Jinja `StrictUndefined` with the loader rooted at `tests/e2e/dgd`. The DGD embeds [serving-common.sh](serving-common.sh) and its case’s worker command. The Job embeds [runner.sh](aiperf/runner.sh). [`render.py`](render.py) renders one: `--mode` sets `mode`, and each `--var name=value` sets another input.
 
 | Inputs | Values |
 |---|---|

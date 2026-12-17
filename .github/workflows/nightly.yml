@@ -35,3 +35,11 @@ jobs:
     with:
       mode: nightly
       stage: ${{ github.event_name == 'schedule' || inputs.release == true }}
+
+  benchmark:
+    name: DGD Benchmark
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/dgd-benchmark.yml
