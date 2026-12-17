@@ -74,6 +74,18 @@ if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
 
+# Previously acknowledged peers remain fresh for 5x metadata_retry_interval_ms
+# (500 ms by default) before a new target_metadata handshake is required.
+_SOURCE_QUIET_RETRY_MULTIPLIER = 5
+
+
+def _validate_target_regions(regions: _RegionMaps) -> None:
+    if any(
+        name != region.label for catalog in regions for name, region in catalog.items()
+    ):
+        raise ValueError("registration dictionary names must match region label")
+    _validate_memory_regions([*regions[0].values(), *regions[1].values()])
+
 
 @dataclass(frozen=True)
 class _RequestHint:
@@ -830,16 +842,21 @@ class _RemoteFWDram:
         if endpoint:
             self._source_answered_at[endpoint] = self._kvcr._clock()
 
+    def _source_quiet_window_seconds(self) -> float:
+        return (
+            self._options.metadata_retry_interval_ms
+            * _SOURCE_QUIET_RETRY_MULTIPLIER
+            / 1000
+        )
+
     def _source_quiet(self, endpoint: str, now: float) -> bool:
         """Whether ``endpoint`` must answer before a start_write is sent to it."""
         if self._control is None or self._control.endpoint is None:
             # Without a return address of our own, no answer can arrive.
             return False
-        # A metadata exchange counts as current for as long as it would go
-        # without a resend.
         return (
             now - self._source_answered_at.get(endpoint, -math.inf)
-            >= self._options.metadata_retry_interval_ms / 1000
+            >= self._source_quiet_window_seconds()
         )
 
     def _prune_source_answers(self) -> None:
@@ -848,7 +865,7 @@ class _RemoteFWDram:
         # Past the window an entry no longer skips the handshake, so dropping it
         # changes nothing and keeps departed endpoints from accumulating.
         now = self._kvcr._clock()
-        window = self._options.metadata_retry_interval_ms / 1000
+        window = self._source_quiet_window_seconds()
         if 0 <= now - self._source_answers_pruned_at < window:
             return
         self._source_answers_pruned_at = now
@@ -1387,16 +1404,6 @@ class _RemoteFWDram:
             regions = payload.target_regions
             if regions is msgspec.UNSET:
                 regions = ({}, {})
-        if regions is not None:
-            if any(
-                name != region.label
-                for catalog in regions
-                for name, region in catalog.items()
-            ):
-                raise ValueError(
-                    "registration dictionary names must match region label"
-                )
-            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None and cached[1] in progress._disconnected_remote_agents:
             # A disconnect may drop NIXL's native metadata; reload only if it did.
@@ -1416,6 +1423,10 @@ class _RemoteFWDram:
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
+        if regions is not None:
+            _validate_target_regions(regions)
+        if cached is not None:
+            _, remote_agent, _ = cached
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.

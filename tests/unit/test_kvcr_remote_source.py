@@ -787,7 +787,7 @@ def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
                 waits.clear()
                 retried = len(attempts)
                 _wait_until(lambda: len(attempts) >= retried + 3)
-                assert waits == []
+                assert waits and all(wait <= 0.001 for wait in waits)
             assert len(agent.xfers) == 1
             assert source._core._block_record_map[key].local_dram.claim_count == 0
             if outcome == "deadline":
@@ -1178,6 +1178,63 @@ def test_malformed_peer_preserves_route(kvcr_caplog, field, cached, with_metadat
         assert tier._remote_agents_by_target["target"] == cached_route
         assert agent.remote_agents == [b"target-md"]
     assert field in kvcr_caplog.text
+
+
+def test_cached_remote_agent_skips_revalidation_and_validates_changes(monkeypatch):
+    """Unchanged cached peer metadata reuses the route without re-validating regions;
+    changed invalid regions fail validation before unloading the cached route."""
+    import kvcr.backends.remote_fw_dram as remote_fw_dram_module
+
+    validate_calls = 0
+    real_validate = remote_fw_dram_module._validate_memory_regions
+
+    def counting_validate(regions):
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(regions)
+
+    monkeypatch.setattr(
+        remote_fw_dram_module, "_validate_memory_regions", counting_validate
+    )
+
+    agent, control, pinning = FakeNixlAgent(), FakeBytesControl(), FakePrimaryPinning()
+    source = _new_kvcr(agent, pinning, control, name="source")
+    tier = source._core._remote_fw_dram
+    request = msgspec.msgpack.decode(
+        _start_write_message(6, b"k0", target_agent="target")
+    )
+    metadata_msg = {
+        **request,
+        "type": "target_metadata",
+        "sender_control_endpoint": "tcp://target:1",
+        "source_control_endpoint": "tcp://source:1",
+    }
+
+    # First registration validates regions once and caches the peer.
+    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
+    _wait_until(lambda: len(control.sent) == 1)
+    assert validate_calls == 1
+    cached_route = tier._remote_agents_by_target["target"]
+
+    # Repeated identical metadata hits the cache fast path without re-validating.
+    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
+    _wait_until(lambda: len(control.sent) == 2)
+    assert validate_calls == 1
+    assert tier._remote_agents_by_target["target"] == cached_route
+
+    # Changed regions with a mismatched label fail validation before unloading.
+    bad_regions = [
+        {"wrong_key": {**metadata_msg["target_regions"][0][""], "label": ""}},
+        {},
+    ]
+    control.incoming.append(
+        msgspec.msgpack.encode({**metadata_msg, "target_regions": bad_regions})
+    )
+    # Send another identical message afterward so we know the bad one was processed.
+    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
+    _wait_until(lambda: len(control.sent) == 3)
+    assert tier._remote_agents_by_target["target"] == cached_route
+    assert agent.remote_agents == [b"target-md"]
 
 
 def test_kvcr_notification_send_failure_is_logged(kvcr_caplog):

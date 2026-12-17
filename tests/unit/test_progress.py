@@ -1023,6 +1023,54 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
         progress.close()
 
 
+def test_active_wait_wakes_immediately_on_submission(monkeypatch) -> None:
+    # Active operations use _wait_for_work rather than time.sleep, so a new
+    # submission interrupts the bounded poll wait immediately.
+    entered_wait = threading.Event()
+    woken_early: list[bool] = []
+    submitted = threading.Event()
+    sleep_calls: list[float] = []
+
+    def wait_for_input(wake_fd: int, timeout: float) -> bool:
+        entered_wait.set()
+        woken = _wait_for_wake(wake_fd, 5.0)
+        woken_early.append(woken)
+        return woken
+
+    monkeypatch.setattr(
+        progress_module,
+        "time",
+        SimpleNamespace(**{**vars(time), "sleep": sleep_calls.append}),
+    )
+
+    class Operation(_ProgressOp):
+        def progress(self, _progress, _event) -> tuple[bool, bool]:
+            return submitted.is_set(), False
+
+    def poll(_progress, items):
+        if "wake-me" in items:
+            submitted.set()
+        return {}, bool(items)
+
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        list,
+        lambda: None,
+        wait_for_input=wait_for_input,
+    )
+    progress.start()
+    try:
+        progress.submit(Operation(op_id=("test", 1), keys=frozenset()))
+        assert entered_wait.wait(5)
+        progress.submit("wake-me")
+        assert submitted.wait(5)
+        assert woken_early[0] is True
+        assert sleep_calls == []
+    finally:
+        progress.close()
+
+
 def test_close_exits_without_another_idle_wait(monkeypatch) -> None:
     # The iteration that consumes the stop request finds no other work, so the
     # loop must exit then rather than start another idle wait.
