@@ -349,11 +349,24 @@ class _KVCRCore:
         )
         self._memory_regions = (framework_regions, kvcr_regions)
         _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
-        dram_backends: set[str] = set()
-        if self._local_dram is not None:
-            dram_backends.add(local_dram_config.backend)
+        dram_backends: dict[str, dict[str, str]] = {}
         if self.framework_control is not None:
-            dram_backends.add(backend_configs.remote_fw_dram.backend)
+            remote_backend = backend_configs.remote_fw_dram.backend
+            dram_backends[remote_backend] = dict(
+                backend_configs.remote_fw_dram.backend_options
+            )
+        if self._local_dram is not None:
+            local_backend = local_dram_config.backend
+            local_options = dict(local_dram_config.backend_options)
+            if local_backend in dram_backends:
+                if local_options and local_options != dram_backends[local_backend]:
+                    raise ValueError(
+                        f"conflicting backend_options for shared DRAM backend "
+                        f"{local_backend!r}: local_dram.backend_options must be "
+                        "empty or identical to remote_fw_dram.backend_options"
+                    )
+            else:
+                dram_backends[local_backend] = local_options
         if not dram_backends:
             raise ValueError("at least one DRAM backend must be configured")
 
@@ -383,6 +396,9 @@ class _KVCRCore:
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
             dram_backends=list(dram_backends),
+            dram_backend_options={
+                name: opts for name, opts in dram_backends.items() if opts
+            },
             memory_regions=self._memory_regions,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,

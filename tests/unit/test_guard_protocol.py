@@ -361,6 +361,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
             "pool_layouts": _POOL_LAYOUTS,
             "g3": None,
             "remote_fw_dram_backend": "UCX",
+            "remote_fw_dram_backend_options": {},
         },
         "control_host": "127.0.0.1",
         "control_port": 5555,
@@ -376,6 +377,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "pool_layouts": _POOL_LAYOUTS,
         "g3": None,
         "remote_fw_dram_backend": "UCX",
+        "remote_fw_dram_backend_options": {},
     }
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]
