@@ -1,0 +1,385 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# N-03: Qwen3.5-397B NVFP4. Two TP2 workers on each of two hosts.
+# Both modes use the original NVFP4 checkpoint with FP8 KV cache and three-token MTP.
+{% set launch -%}
+{% include 'serving-common.sh' %}
+
+{% include 'n03/launch.sh' %}
+{% endset %}
+{% set case_env %}
+          - name: NIGHTLY_CASE
+            value: 'n03'
+          - name: MODEL_ID
+            value: 'nvidia/Qwen3.5-397B-A17B-NVFP4'
+          - name: MODEL_DIR
+            value: {{ ((model_snapshot_root | default('/models/hub', true)) ~ '/models--nvidia--Qwen3.5-397B-A17B-NVFP4/snapshots/12b28061efd8145b11226e4fab2528ee4f39ef09') | tojson }}
+          - name: PRIMARY_BYTES
+            value: '68719476736'
+          - name: G2_SLOTS
+            value: '1024'
+          - name: G2_ROW_BYTES
+            value: '70254592'
+{% if mode == "guard" %}
+          - name: GUARD_COMPATIBILITY_DIGEST
+            value: 'kvcr-nightly-n03-layout-v1'
+          - name: GUARD_POOL_GIB
+            value: '67'
+{% endif %}
+          - name: KVCR_COMMIT
+            value: {{ kvcr_commit.strip() | tojson }}
+          - name: BENCHMARK_RUN
+            value: {{ benchmark_run.strip() | tojson }}
+          - name: OTEL_METRICS_EXPORTER
+            value: otlp
+          - name: OTEL_EXPORTER_OTLP_METRICS_PROTOCOL
+            value: grpc
+          - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+            value: http://datadog-otlp-cluster.datadog.svc.cluster.local:4317
+          - name: OTEL_METRIC_EXPORT_INTERVAL
+            value: '1000'
+          - name: OTEL_RESOURCE_ATTRIBUTES
+            value: deployment.environment.name=dev,benchmark.run=$(BENCHMARK_RUN),datadog.container.tag.benchmark.run=$(BENCHMARK_RUN),datadog.container.tag.benchmark.case=n03-{{ mode }},datadog.container.tag.kvcr.mode={{ mode }}
+{% endset %}
+{% set pod_annotations %}
+        annotations:
+          ad.datadoghq.com/tags: '{{ {"benchmark.run": benchmark_run.strip(), "benchmark.case": "n03-" ~ mode} | tojson }}'
+{% endset %}
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: {{ dgd_name }}-roce
+spec:
+  spec:
+    devices:
+      requests:
+      - name: roce
+        exactly:
+          deviceClassName: roce.networking.k8s.aws
+          allocationMode: ExactCount
+          count: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: {{ dgd_name }}
+  annotations:
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-kube-discovery-mode: container
+spec:
+  backendFramework: vllm
+  env:
+  - name: KVCR_MODE
+    value: {{ mode }}
+  - name: DYN_EVENT_PLANE
+    value: zmq
+  - name: DYN_REQUEST_PLANE
+    value: tcp
+  - name: HF_HUB_OFFLINE
+    value: '1'
+  - name: TRANSFORMERS_OFFLINE
+    value: '1'
+  components:
+  - name: frontend
+    type: frontend
+    replicas: 1
+    providerOverride:
+      apiVersion: grove.io/v1alpha1
+      target: PodCliqueTemplateSpec
+      value:
+        spec:
+          minAvailable: 1
+    runtimeVersionOverride: {{ dynamo_runtime_version | string | tojson }}
+    podTemplate:
+      metadata:
+{{ pod_annotations }}
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        containers:
+        - name: main
+          image: {{ dynamo_arm64_image | string | tojson }}
+          command:
+          - /bin/bash
+          - -c
+          args:
+          - |
+{{ launch | indent(12, first=true) }}
+          - launch.sh
+          - frontend
+          - aggregated
+          env:
+{{ case_env }}
+          ports:
+          - name: http
+            containerPort: 8000
+          resources:
+            requests:
+              cpu: '4'
+              memory: 8Gi
+            limits:
+              memory: 8Gi
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: {{ model_pvc | default('shared-model-cache', true) | tojson }}
+            readOnly: true
+{% for group, base_slot in [('a', 0), ('b', 2)] %}
+  - name: workers-{{ group }}
+    type: worker
+    replicas: 2
+    providerOverride:
+      apiVersion: grove.io/v1alpha1
+      target: PodCliqueTemplateSpec
+      value:
+        spec:
+          minAvailable: 2
+    runtimeVersionOverride: {{ dynamo_runtime_version | string | tojson }}
+    podTemplate:
+      metadata:
+{{ pod_annotations }}
+        labels:
+          kvcr.nvidia.com/n03-host-group: {{ group }}
+      spec:
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n03-host-group: {{ group }}
+                  nvidia.com/dynamo-graph-deployment-name: {{ dgd_name }}
+              topologyKey: kubernetes.io/hostname
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  kvcr.nvidia.com/n03-host-group: {{ 'b' if group == 'a' else 'a' }}
+                  nvidia.com/dynamo-graph-deployment-name: {{ dgd_name }}
+              topologyKey: kubernetes.io/hostname
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        resourceClaims:
+        - name: roce
+          resourceClaimTemplateName: {{ dgd_name }}-roce
+        containers:
+        - name: main
+          image: {{ dynamo_arm64_image | string | tojson }}
+          command:
+          - /bin/bash
+          - -c
+          args:
+          - |
+{{ launch | indent(12, first=true) }}
+          - launch.sh
+          - aggregated
+          - "{{ base_slot }}"
+          - "2"
+          env:
+{{ case_env }}
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          - name: DYN_SYSTEM_PORT
+            value: '9090'
+          - name: PYTHONHASHSEED
+            value: '0'
+          - name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
+            value: '1'
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: system
+            containerPort: 9090
+          - name: kv-events
+            containerPort: 23080
+          - name: kvcr-control
+            containerPort: 23280
+          startupProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '16'
+              memory: {{ "223Gi" if mode == "guard" else "257Gi" }}
+              nvidia.com/gpu: '2'
+            limits:
+              memory: {{ "239Gi" if mode == "guard" else "273Gi" }}
+              nvidia.com/gpu: '2'
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: model-cache
+            mountPath: /models
+            readOnly: true
+{% if mode == "guard" %}
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+{% endif %}
+{% if base_slot == 0 %}
+        - name: kv-state-agent
+          image: {{ dynamo_arm64_image | string | tojson }}
+          command:
+          - /bin/bash
+          - -c
+          args:
+          - |
+{{ launch | indent(12, first=true) }}
+          - launch.sh
+          - state-agent
+          - "4"
+          env:
+{{ case_env }}
+          - name: OTEL_SERVICE_NAME
+            value: kvcr-n03-{{ mode }}-state
+          - name: CONTAINER_NAME
+            value: kv-state-agent
+          - name: DYN_COMPONENT
+            value: kv_state_agent
+          - name: DYN_DISCOVERY_BACKEND
+            value: kubernetes
+          - name: DYN_KUBE_DISCOVERY_MODE
+            value: container
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: 'false'
+          - name: DYN_SYSTEM_PORT
+            value: '9091'
+          - name: DYN_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-namespace']
+          - name: DYN_NAMESPACE_WORKER_SUFFIX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['nvidia.com/dynamo-worker-hash']
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: state-live
+            containerPort: 9091
+          readinessProbe:
+            exec:
+              command:
+              - /bin/bash
+              - -ec
+              - |
+                [[ ${GROVE_PCLQ_POD_INDEX:?missing Grove pod index} != 0 ]] ||
+                  exec python3 -c "from urllib.request import urlopen; urlopen('http://127.0.0.1:9091/live', timeout=1)"
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '1'
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+{% endif %}
+{% if mode == "guard" %}
+        - name: guard
+          image: {{ dynamo_arm64_image | string | tojson }}
+          command:
+          - /bin/bash
+          - -c
+          args:
+          - |
+{{ launch | indent(12, first=true) }}
+          - launch.sh
+          - guard
+          env:
+{{ case_env }}
+          - name: UCX_TLS
+            value: rc_x,rc,cuda_copy
+          - name: UCX_IB_ADDR_TYPE
+            value: eth
+          ports:
+          - name: guard-health
+            containerPort: 9092
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: guard-health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: '2'
+              memory: 76Gi
+            limits:
+              memory: 84Gi
+            claims:
+            - name: roce
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+          volumeMounts:
+          - name: guard-socket
+            mountPath: /run/kvcr
+          - name: guard-memory
+            mountPath: /dev/shm/kvcr
+{% endif %}
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: {{ model_pvc | default('shared-model-cache', true) | tojson }}
+            readOnly: true
+{% if mode == "guard" %}
+        - name: guard-socket
+          emptyDir: {}
+        - name: guard-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 72Gi
+        shareProcessNamespace: true
+{% endif %}
+    sharedMemorySize: 175Gi
+{% endfor %}
