@@ -39,6 +39,7 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
+    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -54,6 +55,7 @@ from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
+    _SUCCESS_RESULT,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -783,6 +785,70 @@ class _KVCRCore:
                     hints=hints,
                     key_layout=declaration,
                 )
+        return op_handle
+
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Asynchronously verify block and layout availability without copying data."""
+        declaration = self._validate_expected_layout(
+            [""] if expected_layout is None else expected_layout
+        )
+        requested = list(declaration)
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        ordered_keys = tuple(dict.fromkeys(keys))
+        with self._state_lock:
+            if self._local_dram is not None:
+                self._local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            initial_results: dict[BlockKey, OpEntryResult] = {}
+            probe_keys: list[BlockKey] = []
+            for key in ordered_keys:
+                record = self._block_record_map.get(key)
+                if record is not None and record.pending_invalidation:
+                    initial_results[key] = _FAILED_RESULT
+                    continue
+                residency = record.local_dram if record is not None else None
+                if (
+                    residency is not None
+                    and residency.state is _LocalDramState.READY
+                    and residency.ready_indices(requested) is not None
+                ):
+                    initial_results[key] = _SUCCESS_RESULT
+                elif self._g3 is not None and self._g3.is_ready(key, declaration):
+                    initial_results[key] = _SUCCESS_RESULT
+                elif request_id is not None and self._remote_fw_dram.query(
+                    key, request_id
+                ):
+                    probe_keys.append(key)
+                elif (
+                    residency is not None
+                    and residency.state is _LocalDramState.READY
+                    and not residency.can_wait_for_pieces(requested)
+                ) or (self._g3 is not None and self._g3.is_ready(key)):
+                    initial_results[key] = OpEntryResult(
+                        OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+                    )
+                else:
+                    initial_results[key] = OpEntryResult(
+                        OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
+                    )
+            if not probe_keys:
+                self._complete(op_handle, initial_results)
+                return op_handle
+            self._remote_fw_dram.probe(
+                op_handle,
+                ordered_keys,
+                tuple(probe_keys),
+                declaration,
+                initial_results,
+                request_id,
+                deadline=self._operation_deadline(),
+            )
         return op_handle
 
     def fetch(

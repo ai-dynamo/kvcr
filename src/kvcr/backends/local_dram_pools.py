@@ -316,6 +316,36 @@ class _LocalDramPools:
                 residency.refs = refs
             state.index[key] = residency
 
+    def check_layouts(
+        self,
+        keys: tuple[BlockKey, ...],
+        expected_layout: tuple[str, ...],
+    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]]:
+        """Classify keys in local G2 into layout matches and layout mismatches."""
+        requested = list(expected_layout)
+        state = self._source_state
+        with state.lock:
+            present: list[BlockKey] = []
+            mismatched: list[BlockKey] = []
+            for key in keys:
+                residency = state.index.get(key)
+                if residency is None:
+                    continue
+                if (
+                    expected_layout
+                    and residency.layout != expected_layout
+                    and _layout_indices(
+                        residency.layout,
+                        requested,
+                        indices_by_label=residency.indices_by_label,
+                    )
+                    is None
+                ):
+                    mismatched.append(key)
+                else:
+                    present.append(key)
+            return tuple(present), tuple(mismatched)
+
     def acquire_readers(
         self,
         keys: tuple[BlockKey, ...],

@@ -2590,3 +2590,164 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     assert target.kvcr.release((result.release_handle,)) == [
         (result.release_handle, True)
     ]
+
+
+def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
+    """probe() resolves local hits/mismatches immediately and checks hinted peers
+    via metadata-only control messages without pruning layout mismatches."""
+    source, target = pair.source, pair.target
+    local_key = BlockKey(b"local-ok")
+    remote_ok = BlockKey(b"remote-ok")
+    remote_mismatch = BlockKey(b"remote-mm")
+    remote_missing = BlockKey(b"remote-no")
+
+    # Seed local target with two-piece layout ("", ":tail").
+    target.agent.state = "DONE"
+    dep_local = target.kvcr.deposit(
+        {local_key: [target.ref(0, ""), target.ref(1, ":tail")]},
+        expected_layout=["", ":tail"],
+    )
+    pair.until(lambda: dep_local in target.results)
+    assert target.results[dep_local][local_key].success
+
+    # Local-only probe (request_id=None): hit, layout mismatch, and miss complete
+    # immediately without remote control traffic.
+    local_probe = target.kvcr.probe(
+        (local_key, remote_missing), expected_layout=["", ":tail"]
+    )
+    assert dict(_poll_until(target.kvcr, bool))[local_probe] == _op_entries(
+        {
+            local_key: True,
+            remote_missing: (OpEntryStatus.UNAVAILABLE, "not_resident"),
+        }
+    )
+    mismatch_local = target.kvcr.probe((local_key,), expected_layout=["", ":other"])
+    assert dict(_poll_until(target.kvcr, bool))[mismatch_local] == _op_entries(
+        {local_key: (OpEntryStatus.FAILED, "layout_mismatch")}
+    )
+
+    # Seed source with remote_ok having (":tail",) and remote_mismatch having ("",).
+    source.agent.state = "DONE"
+    dep_ok = source.kvcr.deposit(
+        {remote_ok: [source.ref(0, ":tail")]},
+        expected_layout=[":tail"],
+    )
+    dep_mm = source.kvcr.deposit(
+        {remote_mismatch: [source.ref(1, "")]},
+        expected_layout=[""],
+    )
+    pair.until(lambda: dep_ok in source.results and dep_mm in source.results)
+
+    target.kvcr._core._key_adapter = _ConstantHashAdapter()
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="probe")
+    xfers_before = len(source.agent.xfers)
+
+    handle = target.kvcr.probe(
+        (local_key, remote_ok, remote_mismatch, remote_missing),
+        request_id="probe",
+        expected_layout=[":tail"],
+    )
+    pair.until(lambda: handle in target.results and pair.idle())
+    assert target.results[handle] == _op_entries(
+        {
+            local_key: True,
+            remote_ok: True,
+            remote_mismatch: (OpEntryStatus.FAILED, "layout_mismatch"),
+            remote_missing: (OpEntryStatus.UNAVAILABLE, "not_resident"),
+        }
+    )
+    # Metadata-only: no NIXL transfers were created on the source.
+    assert len(source.agent.xfers) == xfers_before
+    # Only truly absent keys are pruned into hint.missing_keys; layout mismatches
+    # remain queryable and succeed when probed with their actual layout.
+    hint = target.kvcr._core._remote_fw_dram._request_hints["probe"]
+    assert hint.missing_keys == frozenset({remote_missing})
+    assert target.kvcr.query((remote_mismatch, remote_missing), "probe") == [
+        (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2),
+        (QueryStatus.MISS, None),
+    ]
+    retry = target.kvcr.probe(
+        (remote_mismatch,), request_id="probe", expected_layout=[""]
+    )
+    pair.until(lambda: retry in target.results and pair.idle())
+    assert target.results[retry] == _op_entries({remote_mismatch: True})
+
+
+def test_probe_ignores_wrong_peer_and_enforces_deadline():
+    """Layout probe acks from unexpected peers or past the deadline are rejected."""
+    now = [0.0]
+    agent = FakeNixlAgent(metadata=b"target-md")
+    control = FakeBytesControl(answers=False)
+    kvcr = _new_kvcr(
+        agent,
+        FakePrimaryPinning(),
+        control,
+        KVCRConfig(
+            nixl_agent_name="target",
+            pool_layouts=[("", 16)],
+            operation_timeout_ms=1000,
+            abandon_timeout_ms=7000,
+        ),
+    )
+    kvcr._core._clock = lambda: now[0]
+    kvcr._core._key_adapter = _ConstantHashAdapter()
+    endpoint = "tcp://source:1"
+    key = BlockKey(b"k-probe")
+    kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
+    control.sent.clear()
+
+    # 1. Wrong-peer ack is ignored; genuine peer ack still completes the probe.
+    handle = kvcr.probe((key,), request_id="r1", expected_layout=[""])
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "layout_probe"
+            for _, raw in control.sent
+        )
+    )
+    control.incoming.append(
+        msgspec.msgpack.encode(
+            {
+                "type": "layout_probe_ack",
+                "sender_control_endpoint": "tcp://impostor:9",
+                "op_handle": handle,
+                "present_keys": [],
+            }
+        )
+    )
+    control.incoming.append(
+        msgspec.msgpack.encode(
+            {
+                "type": "layout_probe_ack",
+                "sender_control_endpoint": endpoint,
+                "op_handle": handle,
+                "present_keys": [key],
+            }
+        )
+    )
+    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+
+    # 2. An ack arriving at or past the deadline is rejected in favor of TIMEOUT.
+    control.sent.clear()
+    late = kvcr.probe((key,), request_id="r1", expected_layout=[""])
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "layout_probe"
+            for _, raw in control.sent
+        )
+    )
+    now[0] = 1.0
+    control.incoming.append(
+        msgspec.msgpack.encode(
+            {
+                "type": "layout_probe_ack",
+                "sender_control_endpoint": endpoint,
+                "op_handle": late,
+                "present_keys": [key],
+            }
+        )
+    )
+    assert _poll_until(kvcr, bool) == [
+        (late, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
+    ]
+    assert kvcr._core._remote_fw_dram._request_hints["r1"].failed
+    assert not _has_outstanding_operations(kvcr)
