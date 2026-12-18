@@ -700,7 +700,7 @@ class _KVCRProgress:
                     # Bound polling when work cannot signal its completion while
                     # still waking immediately on submissions or control traffic.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    self._wait_for_work(_IDLE_WAIT_SECONDS)
+                    self._wait_for_work(idle_wait)
                     continue
                 self._wait_for_work(idle_wait)
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)

@@ -1970,8 +1970,8 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         payload.source_control_endpoint = "tcp://source:1"
         with patch.object(
             remote_fw_dram_module,
-            "_validate_target_regions",
-            wraps=remote_fw_dram_module._validate_target_regions,
+            "_validate_memory_regions",
+            wraps=remote_fw_dram_module._validate_memory_regions,
         ) as validate:
             first = tier._remote_agent(progress, payload)
             assert first == ("worker-a", "remote-1")

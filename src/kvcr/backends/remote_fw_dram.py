@@ -75,14 +75,6 @@ if TYPE_CHECKING:
     from .local_dram import _NamedSource
 
 
-def _validate_target_regions(regions: _RegionMaps) -> None:
-    if any(
-        name != region.label for catalog in regions for name, region in catalog.items()
-    ):
-        raise ValueError("registration dictionary names must match region label")
-    _validate_memory_regions([*regions[0].values(), *regions[1].values()])
-
-
 @dataclass(frozen=True)
 class _RequestHint:
     source: str | None
@@ -1415,9 +1407,16 @@ class _RemoteFWDram:
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
         if regions is not None:
-            _validate_target_regions(regions)
+            if any(
+                name != region.label
+                for catalog in regions
+                for name, region in catalog.items()
+            ):
+                raise ValueError(
+                    "registration dictionary names must match region label"
+                )
+            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         if cached is not None:
-            _, remote_agent, _ = cached
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.
