@@ -76,12 +76,8 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     stats_factory: Callable[[], TelemetryStats] | None = None
     policy: "KVCachePolicy | None" = None
 
-    # Resilience failures and transfer lifecycle events; defaults to logging.
+    # Resilience events (defaults to logging) and non-blocking owner-poll scheduling.
     on_resilience_event: Callable[[Exception], None] | None = None
-    # Optional non-blocking hook asking the framework to arrange a future
-    # poll_completed() call on the KVCR owner thread. May be invoked from
-    # another thread, carries no results, may be coalesced across pending work,
-    # must not call back into KVCR, and exceptions are logged and isolated.
     schedule_poll: Callable[[], None] | None = None
 
 
