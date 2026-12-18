@@ -157,7 +157,7 @@ class _KVCRProgress:
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
-        on_completion_available: Callable[[], None] | None = None,
+        schedule_poll: Callable[[], None] | None = None,
     ) -> None:
         if batch_size < 0:
             raise ValueError("batch_size must be non-negative")
@@ -192,7 +192,7 @@ class _KVCRProgress:
         self._wait_for_input = wait_for_input
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
-        self._on_completion_available = on_completion_available
+        self._schedule_poll = schedule_poll
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -609,6 +609,9 @@ class _KVCRProgress:
                 break
         return completed
 
+    def has_completed(self) -> bool:
+        return not self._completed.empty()
+
     def raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
@@ -806,13 +809,11 @@ class _KVCRProgress:
         while self._completed_backlog and count < limit:
             self._completed.put(self._completed_backlog.popleft())
             count += 1
-        if count and self._on_completion_available is not None:
+        if count and self._schedule_poll is not None:
             try:
-                self._on_completion_available()
+                self._schedule_poll()
             except Exception:
-                logger.warning(
-                    "KVCR on_completion_available callback failed", exc_info=True
-                )
+                logger.warning("KVCR schedule_poll callback failed", exc_info=True)
         return count
 
     def _initialize_nixl(self) -> None:

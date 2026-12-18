@@ -593,7 +593,7 @@ def _new_kvcr(
     capacity_needed_callback=None,
     policy=None,
     on_resilience_event=None,
-    on_completion_available=None,
+    schedule_poll=None,
 ) -> KVCR:
     config = msgspec.structs.replace(
         config
@@ -619,7 +619,7 @@ def _new_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
-                on_completion_available=on_completion_available,
+                schedule_poll=schedule_poll,
                 stats_factory=(FakeTelemetryStats if config.enable_telemetry else None),
             ),
             KVCRBackendConfigs(
@@ -653,7 +653,7 @@ def _new_local_kvcr(
     local_dram_backend="UCX",
     framework_regions: list[RegionDescriptor] | None = None,
     on_resilience_event=None,
-    on_completion_available=None,
+    schedule_poll=None,
 ) -> KVCR:
     pinning = FakePrimaryPinning()
     with _use_nixl_agent(agent):
@@ -673,7 +673,7 @@ def _new_local_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
-                on_completion_available=on_completion_available,
+                schedule_poll=schedule_poll,
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions or [],

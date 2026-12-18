@@ -1066,14 +1066,14 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
-def test_on_completion_available_coalesces_and_isolates_exceptions(caplog) -> None:
-    # Publishing a batch of completions triggers one coalesced notification, and
+def test_schedule_poll_coalesces_and_isolates_exceptions(caplog) -> None:
+    # Publishing a batch of completions triggers one coalesced wakeup, and
     # an exception raised by the callback must not break the progress thread.
     calls = 0
     notified = threading.Event()
     fail_once = True
 
-    def on_completion_available() -> None:
+    def schedule_poll() -> None:
         nonlocal calls, fail_once
         calls += 1
         notified.set()
@@ -1097,7 +1097,7 @@ def test_on_completion_available_coalesces_and_isolates_exceptions(caplog) -> No
         poll,
         flush,
         lambda: None,
-        on_completion_available=on_completion_available,
+        schedule_poll=schedule_poll,
     )
     progress.start()
     try:
@@ -1106,8 +1106,10 @@ def test_on_completion_available_coalesces_and_isolates_exceptions(caplog) -> No
             progress._completed_backlog.extend(["a", "b", "c"])
             assert progress._publish_completed(10) == 3
             assert calls == 1
+            assert progress.has_completed()
             assert progress.take_completed() == ["a", "b", "c"]
-            assert "on_completion_available callback failed" in caplog.text
+            assert not progress.has_completed()
+            assert "schedule_poll callback failed" in caplog.text
 
             # Progress thread stays healthy and notifies on subsequent work.
             notified.clear()

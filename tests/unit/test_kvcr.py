@@ -1083,14 +1083,18 @@ def test_named_reference_validation_and_address_reporting():
         )
 
 
-def test_kvcr_bindings_on_completion_available_fires_on_async_deposit() -> None:
+def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> None:
     notified = threading.Event()
     calls = 0
+    fail_next = False
 
-    def on_completion_available() -> None:
-        nonlocal calls
+    def schedule_poll() -> None:
+        nonlocal calls, fail_next
         calls += 1
         notified.set()
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("schedule boom")
 
     agent = FakeNixlAgent()
     local = (ctypes.c_ubyte * 64)()
@@ -1104,12 +1108,55 @@ def test_kvcr_bindings_on_completion_available_fires_on_async_deposit() -> None:
                 addr=ctypes.addressof(framework), size=16, label="", count=4
             )
         ],
-        on_completion_available=on_completion_available,
+        schedule_poll=schedule_poll,
     )
-    key = BlockKey(b"notify-key")
-    handle = kvcr.deposit({key: [_mem_descriptor()]})
+    # Drain any startup progress updates before asserting exact wake counts.
+    list(kvcr.poll_completed())
+    calls = 0
     notified.clear()
+
+    # 1. Immediate completions schedule one coalesced poll, and draining them
+    # does not trigger a redundant follow-up wake.
+    h1 = kvcr.deliver({})
+    h2 = kvcr.deliver({})
+    assert calls == 1
+    assert list(kvcr.poll_completed()) == [(h1, {}), (h2, {})]
+    assert calls == 1
+
+    # 2. Asynchronous completions from progress wake the owner without extra
+    # wakes once drained.
+    key = BlockKey(b"notify-key")
+    dep = kvcr.deposit({key: [_mem_descriptor()]})
+    notified.clear()
+    calls_before = calls
     agent.state = "DONE"
     assert notified.wait(5)
-    assert calls >= 1
-    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+    assert calls == calls_before + 1
+    assert _poll_until(kvcr, bool) == [(dep, _op_entries({key: True}))]
+    assert calls == calls_before + 1
+
+    # 3. A bounded poll (batch_size=64) that leaves queued progress items rearms
+    # schedule_poll so a caller running one poll per turn drains the remainder.
+    progress = kvcr._core._progress
+    batch_size = progress._batch_size
+    errors = [RuntimeError(f"err-{i}") for i in range(batch_size + 1)]
+    seen: list[Exception] = []
+    kvcr._core._on_resilience_event_callback = seen.append
+    for err in errors:
+        progress._completed.put(err)
+    calls = 0
+    assert list(kvcr.poll_completed()) == []
+    assert len(seen) == batch_size
+    assert calls == 1
+    assert list(kvcr.poll_completed()) == []
+    assert len(seen) == batch_size + 1
+    assert calls == 1
+
+    # 4. A callback exception is isolated and does not wedge future wakeups.
+    with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
+        fail_next = True
+        h3 = kvcr.deliver({})
+        assert "schedule_poll callback failed" in caplog.text
+        h4 = kvcr.deliver({})
+        assert calls == 3
+        assert list(kvcr.poll_completed()) == [(h3, {}), (h4, {})]
