@@ -6,7 +6,7 @@ import logging
 import queue
 import threading
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Literal, cast
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 def _layout_indices(
     layout: tuple[str, ...],
-    requested: list[str],
+    requested: Sequence[str],
     *,
     indices_by_label: dict[str, int | None] | None = None,
 ) -> list[int] | None:
@@ -50,7 +50,11 @@ def _layout_indices(
     if len(labels) != len(requested):
         # Repeated pools are positional: require every occurrence in layout order.
         indices = [index for index, label in enumerate(layout) if label in labels]
-        return indices if [layout[index] for index in indices] == requested else None
+        return (
+            indices
+            if tuple(layout[index] for index in indices) == tuple(requested)
+            else None
+        )
     if indices_by_label is not None:
         indices = [indices_by_label.get(label) for label in requested]
         return None if None in indices else cast(list[int], indices)
@@ -160,7 +164,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
                 indices[label] = None if label in indices else index
             self.indices_by_label = indices
 
-    def ready_indices(self, requested: list[str]) -> list[int] | None:
+    def ready_indices(self, requested: Sequence[str]) -> list[int] | None:
         if self.pending_labels and not self.pending_labels.isdisjoint(requested):
             return None
         return _layout_indices(
@@ -171,7 +175,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         # A fetch supplies the whole key layout even when filling only missing pieces.
         return not key_layout and pieces < len(self.key_layout)
 
-    def can_wait_for_pieces(self, requested: list[str]) -> bool:
+    def can_wait_for_pieces(self, requested: Sequence[str]) -> bool:
         return (
             _layout_indices(
                 self.layout, requested, indices_by_label=self.indices_by_label
@@ -322,7 +326,9 @@ class _LocalDramPools:
         expected_layout: tuple[str, ...],
     ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]]:
         """Classify keys in local G2 into layout matches and layout mismatches."""
-        requested = list(expected_layout)
+        # TODO: Also inspect partially deposited blocks with ready pieces;
+        # _source_state.index only publishes complete keys, so probing a ready
+        # piece of a partial remote block conservatively reports a miss.
         state = self._source_state
         with state.lock:
             present: list[BlockKey] = []
@@ -336,7 +342,7 @@ class _LocalDramPools:
                     and residency.layout != expected_layout
                     and _layout_indices(
                         residency.layout,
-                        requested,
+                        expected_layout,
                         indices_by_label=residency.indices_by_label,
                     )
                     is None

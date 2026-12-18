@@ -143,6 +143,7 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
+        self._pending_layout_probes: dict[OpHandle, _TargetLayoutProbeOp] = {}
         self._connected_remote_count = 0
         self._sources = _RemoteSources(self, kvcr)
 
@@ -285,8 +286,9 @@ class _RemoteFWDram:
             deadline=deadline,
             started_at=started_at,
         )
-        kvcr._outstanding_operations += 1
         kvcr._progress.submit(op)
+        kvcr._outstanding_operations += 1
+        self._pending_layout_probes[op_handle] = op
         return None
 
     def _start_target_pull(
@@ -556,6 +558,18 @@ class _RemoteFWDram:
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
+        for probe in self._pending_layout_probes.values():
+            if probe.request_id == request_id:
+                probe.superseded_keys.update(probe.probe_keys)
+
+    def supersede_layout_probes(
+        self, request_id: str | None, keys: Collection[BlockKey]
+    ) -> None:
+        if not self._pending_layout_probes or request_id is None:
+            return
+        for probe in self._pending_layout_probes.values():
+            if probe.request_id == request_id:
+                probe.superseded_keys.update(keys)
 
     def _fail_request_hint(self, request_id: str | None) -> None:
         if request_id is None:
@@ -572,6 +586,7 @@ class _RemoteFWDram:
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
+        self._pending_layout_probes.clear()
         self._sources.close()
 
     # -------------------------------------------------------------------------
@@ -655,6 +670,7 @@ class _RemoteFWDram:
     def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
         kvcr = self._kvcr
         kvcr._outstanding_operations -= 1
+        self._pending_layout_probes.pop(op.op_handle, None)
         results = op.initial_results
         if op.failure_reason is not None:
             failed = _failed_result(op.failure_reason.value)
@@ -683,12 +699,17 @@ class _RemoteFWDram:
                 op.present_keys
                 and op.request_id is not None
                 and (hint := self._request_hints.get(op.request_id)) is not None
-                and not hint.failed
                 and hint.source == op.remote_ctrl_ep
             ):
-                kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
-                    op.present_keys
-                )
+                eligible = [
+                    key
+                    for key in op.present_keys
+                    if key not in op.superseded_keys and self.query(key, op.request_id)
+                ]
+                if eligible:
+                    kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
+                        eligible
+                    )
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op.op_handle, results)
@@ -736,8 +757,10 @@ class _RemoteFWDram:
                         item.source_control_endpoint,
                     )
             elif isinstance(item, _TargetLayoutProbeOp):
-                self._active_layout_probes[item.op_handle] = item
-                if not self._send_control(
+                if self._kvcr._clock() >= item.deadline:
+                    item.failure_reason = Reason.DEADLINE
+                    self._progress_outbound.append(item)
+                elif not self._send_control(
                     progress,
                     item.remote_ctrl_ep,
                     _LayoutProbe(
@@ -746,9 +769,10 @@ class _RemoteFWDram:
                         key_layout=item.key_layout,
                     ),
                 ):
-                    self._active_layout_probes.pop(item.op_handle, None)
                     item.failure_reason = Reason.CONTROL_ERROR
                     self._progress_outbound.append(item)
+                else:
+                    self._active_layout_probes[item.op_handle] = item
             else:
                 raise TypeError(f"unsupported KVCR progress item: {type(item)!r}")
 
@@ -1024,10 +1048,8 @@ class _RemoteFWDram:
             self._dangling_ops.sources[probe.remote_ctrl_ep] = incarnation
         self._active_layout_probes.pop(payload.op_handle, None)
         allowed = frozenset(probe.probe_keys)
-        probe.present_keys = frozenset(payload.present_keys) & allowed
-        probe.mismatched_keys = (
-            frozenset(payload.mismatched_keys) & allowed
-        ) - probe.present_keys
+        probe.present_keys = allowed.intersection(payload.present_keys)
+        probe.mismatched_keys = frozenset(payload.mismatched_keys)
         self._progress_outbound.append(probe)
 
     def _handle_target_metadata(

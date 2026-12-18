@@ -1123,11 +1123,14 @@ class _LocalDram:
             or op.active_keys
         ):
             return
-        if op.op_id[0] == "fetch":
-            remote_keys = self._kvcr._remote_delivery_keys.get(op.request_id)
-            if remote_keys:
-                remote_keys.difference_update(
-                    key for key, result in op.results.items() if result.success
+        if op.op_id[0] == "fetch" and op.request_id is not None:
+            fetched_keys = [key for key, result in op.results.items() if result.success]
+            if fetched_keys:
+                remote_keys = self._kvcr._remote_delivery_keys.get(op.request_id)
+                if remote_keys:
+                    remote_keys.difference_update(fetched_keys)
+                self._kvcr._remote_fw_dram.supersede_layout_probes(
+                    op.request_id, fetched_keys
                 )
         op.capacity_waiters.clear()
         self._pending_residency_ops.pop(op.op_id)

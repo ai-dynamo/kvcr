@@ -359,7 +359,7 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     for probe_layout, expected in (
         (None, True),
         (layout, True),
-        (["swa:b"], (OpEntryStatus.FAILED, "layout_mismatch")),
+        (["swa:missing"], (OpEntryStatus.FAILED, "layout_mismatch")),
     ):
         probe = kvcr.probe((first,), expected_layout=probe_layout)
         assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})

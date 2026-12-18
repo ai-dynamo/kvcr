@@ -135,6 +135,7 @@ class _TargetLayoutProbeOp:
     started_at: float | None = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
+    superseded_keys: set[BlockKey] = field(default_factory=set)
     failure_reason: Reason | None = None
 
 

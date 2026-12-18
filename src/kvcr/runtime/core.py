@@ -39,6 +39,7 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
+    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -81,6 +82,12 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_NOT_RESIDENT_RESULT = OpEntryResult(
+    OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
+)
+_LAYOUT_MISMATCH_RESULT = OpEntryResult(
+    OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+)
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -638,6 +645,17 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
+    def _prefers_remote_delivery(
+        self,
+        key: BlockKey,
+        request_id: str | None,
+        remote_keys: Collection[BlockKey],
+    ) -> bool:
+        return key in remote_keys and (
+            not self._has_complete_local(key)
+            or self._remote_fw_dram.query(key, request_id)
+        )
+
     def deliver(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
@@ -670,10 +688,7 @@ class _KVCRCore:
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
                         rejected[key] = _FAILED_RESULT
-                    elif key in remote_keys and (
-                        not self._has_complete_local(key)
-                        or self._remote_fw_dram.query(key, request_id)
-                    ):
+                    elif self._prefers_remote_delivery(key, request_id, remote_keys):
                         remote_blocks[key] = destination
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
@@ -793,12 +808,7 @@ class _KVCRCore:
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         """Asynchronously check block availability, optionally checking a layout."""
-        from ..backends.remote_ops import _failed_result
-
         declaration = self._validate_expected_layout(expected_layout)
-        requested = list(declaration) if declaration is not None else None
-        not_resident = _failed_result(Reason.NOT_RESIDENT.value)
-        layout_mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
@@ -808,17 +818,26 @@ class _KVCRCore:
             self._drain_invalidation()
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
+            remote_keys = self._remote_delivery_keys.get(request_id, ())
             for key in dict.fromkeys(keys):
-                local_result, can_probe = self._classify_local_probe_key(
-                    key, declaration, requested, not_resident, layout_mismatch
-                )
+                record = self._block_record_map.get(key)
+                if record is not None and record.pending_invalidation:
+                    initial_results[key] = _FAILED_RESULT
+                    continue
+                if self._prefers_remote_delivery(key, request_id, remote_keys):
+                    if self._remote_fw_dram.query(key, request_id):
+                        probe_keys.append(key)
+                    else:
+                        initial_results[key] = _NOT_RESIDENT_RESULT
+                    continue
+                local_result = self._classify_local_probe_key(key, declaration)
                 if (
-                    can_probe
+                    local_result is not _SUCCESS_RESULT
                     and request_id is not None
                     and self._remote_fw_dram.query(key, request_id)
                 ):
-                    if local_result is layout_mismatch:
-                        initial_results[key] = layout_mismatch
+                    if local_result is _LAYOUT_MISMATCH_RESULT:
+                        initial_results[key] = local_result
                     probe_keys.append(key)
                 else:
                     initial_results[key] = local_result
@@ -841,37 +860,28 @@ class _KVCRCore:
         self,
         key: BlockKey,
         declaration: tuple[str, ...] | None,
-        requested: list[str] | None,
-        not_resident: OpEntryResult,
-        layout_mismatch: OpEntryResult,
-    ) -> tuple[OpEntryResult, bool]:
-        """Classify a key locally and report whether a remote peer may be probed."""
+    ) -> OpEntryResult:
+        """Classify a key's local DRAM / G3 availability for probe()."""
         record = self._block_record_map.get(key)
-        if record is not None and record.pending_invalidation:
-            return _FAILED_RESULT, False
         residency = record.local_dram if record is not None else None
-        local_ready = (
-            residency is not None
-            and residency.state is _LocalDramState.READY
-            and residency.ready_indices(requested) is not None
-            if requested is not None
-            else self._has_complete_local(key)
-        )
+        local_mismatch = False
+        if residency is not None and residency.state is _LocalDramState.READY:
+            if declaration is None:
+                if self._has_complete_local(key):
+                    return _SUCCESS_RESULT
+            elif residency.can_wait_for_pieces(declaration):
+                if not residency.pending_labels or residency.pending_labels.isdisjoint(
+                    declaration
+                ):
+                    return _SUCCESS_RESULT
+            else:
+                local_mismatch = True
         # TODO: Support subset layout matching in local G3.
-        if local_ready or (
-            self._g3 is not None and self._g3.is_ready(key, declaration)
-        ):
-            return _SUCCESS_RESULT, False
-        if requested is not None and (
-            (
-                residency is not None
-                and residency.state is _LocalDramState.READY
-                and not residency.can_wait_for_pieces(requested)
-            )
-            or (self._g3 is not None and self._g3.is_ready(key))
-        ):
-            return layout_mismatch, True
-        return not_resident, True
+        if self._g3 is not None and self._g3.is_ready(key):
+            if declaration is None or self._g3.is_ready(key, declaration):
+                return _SUCCESS_RESULT
+            return _LAYOUT_MISMATCH_RESULT
+        return _LAYOUT_MISMATCH_RESULT if local_mismatch else _NOT_RESIDENT_RESULT
 
     def fetch(
         self,
