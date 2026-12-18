@@ -801,6 +801,7 @@ class _KVCRCore:
         layout_mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
+        immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
             if self._local_dram is not None:
                 self._local_dram._pools._drain_source_completions()
@@ -808,55 +809,69 @@ class _KVCRCore:
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
             for key in dict.fromkeys(keys):
-                record = self._block_record_map.get(key)
-                if record is not None and record.pending_invalidation:
-                    initial_results[key] = _FAILED_RESULT
-                    continue
-                residency = record.local_dram if record is not None else None
-                local_ready = (
-                    residency is not None
-                    and residency.state is _LocalDramState.READY
-                    and (
-                        residency.ready_indices(requested) is not None
-                        if requested is not None
-                        else (
-                            not residency.pending_labels
-                            and len(residency.slots) == len(residency.key_layout)
-                        )
-                    )
+                local_result, can_probe = self._classify_local_probe_key(
+                    key, declaration, requested, not_resident, layout_mismatch
                 )
-                # TODO: Support subset layout matching in local G3.
-                if local_ready:
-                    initial_results[key] = _SUCCESS_RESULT
-                elif self._g3 is not None and self._g3.is_ready(key, declaration):
-                    initial_results[key] = _SUCCESS_RESULT
-                elif request_id is not None and self._remote_fw_dram.query(
-                    key, request_id
+                if (
+                    can_probe
+                    and request_id is not None
+                    and self._remote_fw_dram.query(key, request_id)
                 ):
+                    if local_result is layout_mismatch:
+                        initial_results[key] = layout_mismatch
                     probe_keys.append(key)
-                elif requested is not None and (
-                    (
-                        residency is not None
-                        and residency.state is _LocalDramState.READY
-                        and not residency.can_wait_for_pieces(requested)
-                    )
-                    or (self._g3 is not None and self._g3.is_ready(key))
-                ):
-                    initial_results[key] = layout_mismatch
                 else:
-                    initial_results[key] = not_resident
+                    initial_results[key] = local_result
             if not probe_keys:
-                self._complete(op_handle, initial_results)
-                return op_handle
-            self._remote_fw_dram.probe(
-                op_handle,
-                tuple(probe_keys),
-                declaration or (),
-                initial_results,
-                request_id,
-                deadline=self._operation_deadline(),
-            )
+                immediate_results = initial_results
+            else:
+                immediate_results = self._remote_fw_dram.probe(
+                    op_handle,
+                    tuple(probe_keys),
+                    declaration or (),
+                    initial_results,
+                    request_id,
+                    deadline=self._operation_deadline(),
+                )
+        if immediate_results is not None:
+            self._complete(op_handle, immediate_results)
         return op_handle
+
+    def _classify_local_probe_key(
+        self,
+        key: BlockKey,
+        declaration: tuple[str, ...] | None,
+        requested: list[str] | None,
+        not_resident: OpEntryResult,
+        layout_mismatch: OpEntryResult,
+    ) -> tuple[OpEntryResult, bool]:
+        """Classify a key locally and report whether a remote peer may be probed."""
+        record = self._block_record_map.get(key)
+        if record is not None and record.pending_invalidation:
+            return _FAILED_RESULT, False
+        residency = record.local_dram if record is not None else None
+        local_ready = (
+            residency is not None
+            and residency.state is _LocalDramState.READY
+            and residency.ready_indices(requested) is not None
+            if requested is not None
+            else self._has_complete_local(key)
+        )
+        # TODO: Support subset layout matching in local G3.
+        if local_ready or (
+            self._g3 is not None and self._g3.is_ready(key, declaration)
+        ):
+            return _SUCCESS_RESULT, False
+        if requested is not None and (
+            (
+                residency is not None
+                and residency.state is _LocalDramState.READY
+                and not residency.can_wait_for_pieces(requested)
+            )
+            or (self._g3 is not None and self._g3.is_ready(key))
+        ):
+            return layout_mismatch, True
+        return not_resident, True
 
     def fetch(
         self,

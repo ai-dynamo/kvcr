@@ -2704,18 +2704,25 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     key = BlockKey(b"k-probe")
     kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
 
-    def ack(handle: int, sender: str, present: tuple[BlockKey, ...] = ()) -> bytes:
+    def ack(
+        handle: int,
+        sender: str,
+        present: tuple[BlockKey, ...] = (),
+        *,
+        incarnation: str | None = None,
+    ) -> bytes:
         return msgspec.msgpack.encode(
             _LayoutProbeAck(
                 sender_control_endpoint=sender,
+                sender_incarnation=incarnation,
                 op_handle=handle,
                 present_keys=present,
             )
         )
 
-    def submit_probe() -> int:
+    def submit_probe(request_id: str = "r1") -> int:
         control.sent.clear()
-        handle = kvcr.probe((key,), request_id="r1", expected_layout=[""])
+        handle = kvcr.probe((key,), request_id=request_id, expected_layout=[""])
         _wait_until(
             lambda: any(
                 _decode_control_message(raw)["type"] == "layout_probe"
@@ -2725,16 +2732,33 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
         return handle
 
     # 1. Wrong-peer ack is ignored (and does not mark the impostor fresh);
-    # genuine peer ack completes the probe and records freshness.
+    # genuine peer ack completes the probe, records freshness, and invalidates
+    # cached metadata if the peer restarted with a new incarnation.
+    backend = kvcr._core._remote_fw_dram
+    backend._dangling_ops.sources[endpoint] = "inc-1"
+    backend._metadata_acked_sources.add(endpoint)
     handle = submit_probe()
-    control.incoming.append(ack(handle, "tcp://impostor:9"))
-    control.incoming.append(ack(handle, endpoint, (key,)))
+    control.incoming.append(ack(handle, "tcp://impostor:9", incarnation="bad"))
+    control.incoming.append(ack(handle, endpoint, (key,), incarnation="inc-2"))
     assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
-    answered = kvcr._core._remote_fw_dram._source_answered_at
+    answered = backend._source_answered_at
     assert "tcp://impostor:9" not in answered
     assert endpoint in answered
+    assert backend._dangling_ops.sources[endpoint] == "inc-2"
+    assert endpoint not in backend._metadata_acked_sources
 
-    # 2. Target without a return address cannot receive replies and fails fast.
+    # 2. If the hint is replaced with a different peer while a probe is in flight,
+    # the old peer's ack must not record remote delivery preference on the new hint.
+    replaced = submit_probe()
+    kvcr.discard_hint("r1")
+    kvcr.submit_hint(_router_hint("tcp://other:1"), request_id="r1")
+    control.incoming.append(ack(replaced, endpoint, (key,), incarnation="inc-2"))
+    assert _poll_until(kvcr, bool) == [(replaced, _op_entries({key: True}))]
+    assert key not in kvcr._core._remote_delivery_keys.get("r1", ())
+    kvcr.discard_hint("r1")
+    kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
+
+    # 3. Target without a return address cannot receive replies and fails fast.
     saved_endpoint = control.endpoint
     control.endpoint = None
     control.sent.clear()
@@ -2745,7 +2769,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     assert control.sent == []
     control.endpoint = saved_endpoint
 
-    # 3. An ack at or past the deadline is rejected in favor of TIMEOUT, while
+    # 4. An ack at or past the deadline is rejected in favor of TIMEOUT, while
     # leaving the request hint usable for subsequent operations.
     late = submit_probe()
     now[0] = 1.0

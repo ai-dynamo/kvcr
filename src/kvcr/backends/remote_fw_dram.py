@@ -258,8 +258,8 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         deadline: float,
-    ) -> None:
-        """Start a metadata-only remote layout probe for ``probe_keys``."""
+    ) -> dict[BlockKey, OpEntryResult] | None:
+        """Start a metadata-only remote probe; return immediate results on fast-fail."""
         kvcr = self._kvcr
         started_at = kvcr._timer()
         hint = self._request_hints.get(request_id) if request_id is not None else None
@@ -279,8 +279,7 @@ class _RemoteFWDram:
             for key in probe_keys:
                 initial_results[key] = failed
             kvcr._record_duration("remote_layout_probe", started_at, _outcome(reason))
-            kvcr._complete(op_handle, initial_results)
-            return
+            return initial_results
         op = _TargetLayoutProbeOp(
             op_handle=op_handle,
             request_id=request_id,
@@ -293,6 +292,7 @@ class _RemoteFWDram:
         )
         kvcr._outstanding_operations += 1
         kvcr._progress.submit(op)
+        return None
 
     def _start_target_pull(
         self,
@@ -679,13 +679,17 @@ class _RemoteFWDram:
                 elif key in op.mismatched_keys:
                     results[key] = mismatch
                     has_mismatch = True
+                elif key in results:
+                    has_mismatch = True
                 else:
                     results[key] = missing
                     has_miss = True
             if (
                 op.present_keys
                 and op.request_id is not None
-                and op.request_id in self._request_hints
+                and (hint := self._request_hints.get(op.request_id)) is not None
+                and not hint.failed
+                and hint.source == op.remote_ctrl_ep
             ):
                 kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
                     op.present_keys
@@ -1017,7 +1021,12 @@ class _RemoteFWDram:
             return
         if self._kvcr._clock() >= probe.deadline:
             return
-        self._source_answered(payload.sender_control_endpoint)
+        self._source_answered(probe.remote_ctrl_ep)
+        incarnation = payload.sender_incarnation
+        if incarnation:
+            if self._dangling_ops.sources.get(probe.remote_ctrl_ep) != incarnation:
+                self._invalidate_control_peer(probe.remote_ctrl_ep)
+            self._dangling_ops.sources[probe.remote_ctrl_ep] = incarnation
         self._active_layout_probes.pop(payload.op_handle, None)
         allowed = frozenset(probe.probe_keys)
         probe.present_keys = frozenset(payload.present_keys) & allowed
