@@ -163,7 +163,7 @@ For `on_resilience_event` and optional framework-memory quarantine, see the [res
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
 
-For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed.
+For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed. When using `schedule_poll`, integrations still need periodic fallback polling—even without framework pinning—until owner-side deadline, pin-readiness, and source-release wakeups are implemented.
 
 ### Development loop
 

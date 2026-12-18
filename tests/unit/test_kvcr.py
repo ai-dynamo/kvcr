@@ -1100,12 +1100,17 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     )
     schedule_poll.assert_not_called()
 
-    # 1. Immediate completions coalesce into one poll and do not rearm on drain.
-    h1 = kvcr.deliver({})
+    # 1. Immediate completions isolate a callback exception, then coalesce
+    # follow-up completions into one poll without rearming on drain.
+    schedule_poll.side_effect = [RuntimeError("schedule boom"), None]
+    with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
+        h1 = kvcr.deliver({})
+        assert "schedule_poll callback failed" in caplog.text
     h2 = kvcr.deliver({})
-    schedule_poll.assert_called_once()
-    assert list(kvcr.poll_completed()) == [(h1, {}), (h2, {})]
-    schedule_poll.assert_called_once()
+    h3 = kvcr.deliver({})
+    assert schedule_poll.call_count == 2
+    assert list(kvcr.poll_completed()) == [(h1, {}), (h2, {}), (h3, {})]
+    assert schedule_poll.call_count == 2
 
     # 2. Async completion behind a full batch wakes once; the first bounded
     # poll returns [] and rearms once, and the second returns the deposit.
@@ -1116,6 +1121,7 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     for i in range(batch_size):
         progress._completed.put(RuntimeError(f"err-{i}"))
     schedule_poll.reset_mock()
+    schedule_poll.side_effect = notified.set
     notified.clear()
     agent.state = "DONE"
     assert notified.wait(5)
@@ -1143,27 +1149,4 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     assert list(kvcr.poll_completed()) == []
     assert on_event.call_args.args == (mid_poll_error,)
     schedule_poll.assert_called_once()
-
-    # 4. A callback exception is isolated and does not wedge future wakeups.
-    schedule_poll.reset_mock()
-    schedule_poll.side_effect = [RuntimeError("schedule boom"), None]
-    with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
-        h3 = kvcr.deliver({})
-        assert "schedule_poll callback failed" in caplog.text
-        h4 = kvcr.deliver({})
-        assert schedule_poll.call_count == 2
-        assert list(kvcr.poll_completed()) == [(h3, {}), (h4, {})]
-
-    # 5. Closing KVCR suppresses schedule_poll during teardown flush.
-    schedule_poll.reset_mock(side_effect=True)
-    teardown_error = RuntimeError("teardown")
-    teardown_pending = [teardown_error]
-    orig_flush = progress._flush
-    progress._flush = lambda: (
-        [teardown_pending.pop()]
-        if progress._close_requested and teardown_pending
-        else orig_flush()
-    )
     kvcr.close()
-    schedule_poll.assert_not_called()
-    assert on_event.call_args.args == (teardown_error,)

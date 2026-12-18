@@ -330,6 +330,8 @@ def test_start_bounds_its_wait_for_a_background_preparation(monkeypatch) -> None
 def test_close_drains_queued_submissions(monkeypatch) -> None:
     entered, resume, stopping = (threading.Event() for _ in range(3))
     received = []
+    schedule_poll = Mock()
+    flushed = ["teardown"]
 
     def poll(_progress, items):
         entered.set()
@@ -337,7 +339,13 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         received.extend(items)
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, list, lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [flushed.pop()] if progress._close_requested and flushed else [],
+        lambda: None,
+        schedule_poll=schedule_poll,
+    )
     progress.start()
     assert entered.wait(5)
     progress.submit("queued")
@@ -351,6 +359,8 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         closer.join(5)
     assert not closer.is_alive()
     assert received == ["queued"]
+    assert progress.take_completed() == ["teardown"]
+    schedule_poll.assert_not_called()
 
 
 @pytest.mark.parametrize(
