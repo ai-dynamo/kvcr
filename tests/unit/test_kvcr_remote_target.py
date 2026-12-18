@@ -2642,6 +2642,21 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="probe")
     xfers_before = len(source.agent.xfers)
 
+    # With framework pinning enabled on the source, missing G2 keys are reported
+    # as unavailable without pruning the hint (the peer may still pin them).
+    non_auth = target.kvcr.probe(
+        (remote_missing,), request_id="probe", expected_layout=[":tail"]
+    )
+    pair.until(lambda: non_auth in target.results and pair.idle())
+    assert target.results[non_auth] == _op_entries(
+        {remote_missing: (OpEntryStatus.UNAVAILABLE, "not_resident")}
+    )
+    hint = target.kvcr._core._remote_fw_dram._request_hints["probe"]
+    assert hint.missing_keys == frozenset()
+
+    # On a G2-only source, absence is authoritative: missing keys are pruned
+    # while layout mismatches stay queryable and succeed with their actual layout.
+    source.kvcr._core._remote_fw_dram._framework_pinning = False
     handle = target.kvcr.probe(
         (local_key, remote_ok, remote_mismatch, remote_missing),
         request_id="probe",
@@ -2658,8 +2673,6 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     )
     # Metadata-only: no NIXL transfers were created on the source.
     assert len(source.agent.xfers) == xfers_before
-    # Only truly absent keys are pruned into hint.missing_keys; layout mismatches
-    # remain queryable and succeed when probed with their actual layout.
     hint = target.kvcr._core._remote_fw_dram._request_hints["probe"]
     assert hint.missing_keys == frozenset({remote_missing})
     assert target.kvcr.query((remote_mismatch, remote_missing), "probe") == [
@@ -2674,7 +2687,8 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
 
 
 def test_probe_ignores_wrong_peer_and_enforces_deadline():
-    """Layout probe acks from unexpected peers or past the deadline are rejected."""
+    """Layout probe acks from unexpected peers or past the deadline are rejected,
+    and a target without a return address fails fast instead of timing out."""
     now = [0.0]
     agent = FakeNixlAgent(metadata=b"target-md")
     control = FakeBytesControl(answers=False)
@@ -2696,7 +2710,8 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
     control.sent.clear()
 
-    # 1. Wrong-peer ack is ignored; genuine peer ack still completes the probe.
+    # 1. Wrong-peer ack is ignored (and does not mark the impostor fresh);
+    # genuine peer ack completes the probe and records freshness.
     handle = kvcr.probe((key,), request_id="r1", expected_layout=[""])
     _wait_until(
         lambda: any(
@@ -2725,8 +2740,22 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
         )
     )
     assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+    answered = kvcr._core._remote_fw_dram._source_answered_at
+    assert "tcp://impostor:9" not in answered
+    assert endpoint in answered
 
-    # 2. An ack arriving at or past the deadline is rejected in favor of TIMEOUT.
+    # 2. Target without a return address cannot receive replies and fails fast.
+    saved_endpoint = control.endpoint
+    control.endpoint = None
+    control.sent.clear()
+    no_reply = kvcr.probe((key,), request_id="r1", expected_layout=[""])
+    assert list(kvcr.poll_completed()) == [
+        (no_reply, _op_entries({key: (OpEntryStatus.UNAVAILABLE, "hint_unavailable")}))
+    ]
+    assert control.sent == []
+    control.endpoint = saved_endpoint
+
+    # 3. An ack arriving at or past the deadline is rejected in favor of TIMEOUT.
     control.sent.clear()
     late = kvcr.probe((key,), request_id="r1", expected_layout=[""])
     _wait_until(

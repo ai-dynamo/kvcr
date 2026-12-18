@@ -842,7 +842,6 @@ class _KVCRCore:
                 return op_handle
             self._remote_fw_dram.probe(
                 op_handle,
-                ordered_keys,
                 tuple(probe_keys),
                 declaration,
                 initial_results,

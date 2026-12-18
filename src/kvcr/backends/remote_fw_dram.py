@@ -252,7 +252,6 @@ class _RemoteFWDram:
     def probe(
         self,
         op_handle: OpHandle,
-        ordered_keys: tuple[BlockKey, ...],
         probe_keys: tuple[BlockKey, ...],
         key_layout: tuple[str, ...],
         initial_results: dict[BlockKey, OpEntryResult],
@@ -264,7 +263,13 @@ class _RemoteFWDram:
         kvcr = self._kvcr
         started_at = kvcr._timer()
         hint = self._request_hints.get(request_id) if request_id is not None else None
-        if hint is None or hint.source is None or hint.failed or self._control is None:
+        if (
+            hint is None
+            or hint.source is None
+            or hint.failed
+            or self._control is None
+            or self._control.endpoint is None
+        ):
             reason = (
                 Reason.HINT_INVALIDATED.value
                 if hint is not None and hint.failed
@@ -281,7 +286,6 @@ class _RemoteFWDram:
             op_handle=op_handle,
             request_id=request_id,
             remote_ctrl_ep=hint.source,
-            ordered_keys=ordered_keys,
             probe_keys=probe_keys,
             key_layout=key_layout,
             initial_results=initial_results,
@@ -680,6 +684,7 @@ class _RemoteFWDram:
             absent = frozenset(op.probe_keys) - op.present_keys - op.mismatched_keys
             if (
                 absent
+                and op.authoritative
                 and op.request_id is not None
                 and (hint := self._request_hints.get(op.request_id)) is not None
             ):
@@ -823,10 +828,6 @@ class _RemoteFWDram:
                     False,
                     reason=Reason.SHUTDOWN.value,
                 )
-        for probe in self._active_layout_probes.values():
-            probe.failure_reason = Reason.SHUTDOWN
-            self._progress_outbound.append(probe)
-        self._active_layout_probes.clear()
         self._pending_local_sources.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
@@ -850,15 +851,7 @@ class _RemoteFWDram:
             except (TypeError, msgspec.DecodeError):
                 continue
             handled_at = self._kvcr._timer()
-            if isinstance(
-                payload,
-                (
-                    _TargetMetadataAck,
-                    _WriteRefused,
-                    _WriteProbeAck,
-                    _LayoutProbeAck,
-                ),
-            ):
+            if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
                 # Replies name the endpoint this target addressed.
                 self._source_answered(payload.sender_control_endpoint)
             if isinstance(payload, _StartWrite):
@@ -1017,6 +1010,7 @@ class _RemoteFWDram:
                 op_handle=payload.op_handle,
                 present_keys=present,
                 mismatched_keys=mismatched,
+                authoritative=not self._framework_pinning,
             ),
         )
 
@@ -1028,12 +1022,14 @@ class _RemoteFWDram:
             return
         if self._kvcr._clock() >= probe.deadline:
             return
+        self._source_answered(payload.sender_control_endpoint)
         self._active_layout_probes.pop(payload.op_handle, None)
         allowed = frozenset(probe.probe_keys)
         probe.present_keys = frozenset(payload.present_keys) & allowed
         probe.mismatched_keys = (
             frozenset(payload.mismatched_keys) & allowed
         ) - probe.present_keys
+        probe.authoritative = payload.authoritative
         self._progress_outbound.append(probe)
 
     def _handle_target_metadata(

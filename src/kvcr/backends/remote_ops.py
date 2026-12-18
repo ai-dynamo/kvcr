@@ -119,6 +119,7 @@ class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
     op_handle: OpHandle
     present_keys: tuple[BlockKey, ...] = ()
     mismatched_keys: tuple[BlockKey, ...] = ()
+    authoritative: bool = True
 
 
 @dataclass
@@ -128,7 +129,6 @@ class _TargetLayoutProbeOp:
     op_handle: OpHandle
     request_id: str | None
     remote_ctrl_ep: str
-    ordered_keys: tuple[BlockKey, ...]
     probe_keys: tuple[BlockKey, ...]
     key_layout: tuple[str, ...]
     initial_results: dict[BlockKey, OpEntryResult]
@@ -136,6 +136,7 @@ class _TargetLayoutProbeOp:
     started_at: float | None = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
+    authoritative: bool = True
     failure_reason: Reason | None = None
 
 
