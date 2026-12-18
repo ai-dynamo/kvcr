@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{% set runner %}{% include 'aiperf/runner.sh' %}{% endset %}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: {{ dgd_name }}-aiperf-
+  labels:
+    app.kubernetes.io/name: kvcr-nightly-aiperf
+    app.kubernetes.io/component: n01-{{ mode }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                nvidia.com/dynamo-component-type: frontend
+                nvidia.com/dynamo-graph-deployment-name: {{ dgd_name }}
+            topologyKey: kubernetes.io/hostname
+      containers:
+      - name: aiperf
+        image: nvcr.io/nvidia/ai-dynamo/aiperf@sha256:49712f3f604585eeee8e4fc49aa7993b10c4e20afcf4c39bb8017f59f8dacdb9
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+{{ runner | indent(10, first=true) }}
+        env:
+        - name: FRONTEND_URL
+          value: http://{{ dgd_name }}-frontend:8000
+        - name: MODEL_ID
+          value: Qwen/Qwen3-32B
+        - name: MODEL_DIR
+          value: {{ ((model_snapshot_root | default('/models/hub', true)) ~ '/models--Qwen--Qwen3-32B/snapshots/9216db5781bf21249d130ec9da846c4624c16137') | tojson }}
+        - name: CONCURRENCY
+          value: "8"
+        - name: TRACE_CAP
+          value: "128000"
+        - name: AIPERF_DATASET_WEKA_PARALLEL_WORKERS
+          value: "4"
+        - name: BENCHMARK_RUN
+          value: {{ benchmark_run.strip() | tojson }}
+        - name: BENCHMARK_CASE
+          value: n01-{{ mode }}
+        - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+          value: http://datadog-otlp-cluster.datadog.svc.cluster.local:4317
+        - name: OTEL_SERVICE_NAME
+          value: kvcr-n01-{{ mode }}-aiperf
+        resources:
+          requests:
+            cpu: "2"
+            memory: 4Gi
+          limits:
+            cpu: "8"
+            memory: 12Gi
+        volumeMounts:
+        - name: models
+          mountPath: /models
+          readOnly: true
+        - name: scratch
+          mountPath: /scratch
+      volumes:
+      - name: models
+        persistentVolumeClaim:
+          claimName: {{ model_pvc | default("shared-model-cache", true) | tojson }}
+          readOnly: true
+      - name: scratch
+        emptyDir: {}
