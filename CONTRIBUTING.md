@@ -67,8 +67,9 @@ maintainers can start it from the Actions tab on `main`, the only branch with
 access to the cluster; there they can also name another image. The workflow
 lists the cases, each with a mode, native or guard, a DynamoGraphDeployment
 (DGD) template and an AIPerf Job template; add a case there to run it. The
-cases run in parallel in the run's namespace, `gh-kvcr-deploy-<run id>`, the
-only name the cluster admits, and the names of each case's objects and pods
+cases run one at a time, since the cluster gives KVCR 8 GPUs, as many as the
+largest case uses. They share the run's namespace, `gh-kvcr-deploy-<run id>`,
+the only name the cluster admits, and the names of each case's objects and pods
 begin with `kvcr-<run id>-<attempt>-<case>`: `tests/e2e/dgd/render.py` renders
 both templates for the mode, the workflow deploys the DGD, waits until it is
 ready, and runs the AIPerf Job against it. When AIPerf finishes, the Job sends

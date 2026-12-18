@@ -153,6 +153,9 @@ jobs:
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     strategy:
       fail-fast: false
+      # The cluster's KVCR queue holds 8 GPUs, which one N-03 case fills, and a case that waits for
+      # GPUs longer than the ready timeout fails.
+      max-parallel: 1
       matrix:
         # Each case deploys its DGD in the run's namespace, then runs its AIPerf Job against it.
         include:
