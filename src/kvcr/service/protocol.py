@@ -81,7 +81,12 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
                 raise ValueError("G3 requires page-aligned slots")
-            if self.g3.capacity_bytes_per_file < block_size_bytes:
+            if self.g3.object_capacity_bytes:
+                if self.g3.object_capacity_bytes < block_size_bytes:
+                    raise ValueError(
+                        "G3 object capacity must contain at least one complete slot"
+                    )
+            elif self.g3.capacity_bytes_per_file < block_size_bytes:
                 raise ValueError(
                     "G3 file capacity must contain at least one complete slot"
                 )
@@ -321,6 +326,7 @@ class KVCRClient:
             "capacity_bytes_per_file": g3.capacity_bytes_per_file,
             "backend": g3.backend,
             "backend_options": _normalize_g3_backend_options(g3),
+            "object_capacity_bytes": g3.object_capacity_bytes,
         }
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
