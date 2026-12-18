@@ -970,11 +970,7 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
     # Work that only advances when polled, such as a retry nothing will signal, must
     # not let the loop back off.
     waits = _WaitRecorder(monkeypatch)
-    pending, retrying, woke_on_submit = (
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-    )
+    pending, retrying, woke_on_submit = (threading.Event() for _ in range(3))
     polled_at: list[int] = []
 
     class Operation(_ProgressOp):

@@ -46,7 +46,12 @@ from kvcr.backends.remote_sources import _FwMemResidency, _RemoteSources, _Sourc
 from kvcr.config import KVCRConfig, LocalDramOptions
 from kvcr.policy import FIFOPolicy
 from kvcr.runtime.core import _BlockRecord, _KVCRCore
-from kvcr.runtime.progress import _STOP, _TransferRef, _wait_for_wake
+from kvcr.runtime.progress import (
+    _IDLE_WAIT_SECONDS,
+    _STOP,
+    _TransferRef,
+    _wait_for_wake,
+)
 from kvcr.service.recovery_journal import install_recovery_records
 from kvcr.types import (
     BlockKey,
@@ -788,7 +793,7 @@ def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
                 waits.clear()
                 retried = len(attempts)
                 _wait_until(lambda: len(attempts) >= retried + 3)
-                assert waits and all(wait <= 0.001 for wait in waits)
+                assert waits and all(wait <= _IDLE_WAIT_SECONDS for wait in waits)
             assert len(agent.xfers) == 1
             assert source._core._block_record_map[key].local_dram.claim_count == 0
             if outcome == "deadline":
