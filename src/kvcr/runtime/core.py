@@ -970,6 +970,7 @@ class _KVCRCore:
     # on the owner thread while preserving each operation's original deadline.
     # TODO: Arrange an owner poll when a framework pin becomes ready (with a
     # bounded retry while a pin or release is pending for polling adapters).
+    # TODO: Request an owner poll when source reader releases queue completions.
     def _request_poll(self) -> None:
         callback = self._schedule_poll_callback
         if callback is None:
