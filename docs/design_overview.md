@@ -225,7 +225,9 @@ A deployment may choose to use only framework-owned memory. In that case, it use
 
 **Completion and cancellation**
 
-`fetch`, `deposit`, and `deliver` accept batches and report per-entry outcomes through `poll_completed` as operations finish. Rather than per-operation callbacks, callers may register a single `schedule_poll` hook on `KVCRBindings`. `schedule_poll` asks the framework to arrange a future `poll_completed()` call on the KVCR owner thread; it may be invoked from another thread, carries no results, may be coalesced while a poll is outstanding, and rearms if a bounded poll leaves queued work or if new work arrives during the drain. Because `poll_completed()` also runs owner-thread KVCR work (such as handling incoming peer requests), a scheduled poll may return an empty list. Callers still need a bounded fallback poll for owner-side deadlines and `poll_pin_results` polling until timer and pin wakeups are added. The hook must be non-blocking and must not call back into KVCR; exceptions are logged and isolated.
+`fetch`, `deposit`, and `deliver` report per-entry outcomes through `poll_completed()`. Frameworks may register an optional `schedule_poll` hook to arrange a future poll on the KVCR owner thread whenever owner-side work is needed. The hook may run on another thread and must be non-blocking and non-reentrant.
+
+Notifications are coalesced and rescheduled when work remains. A poll may return no results while processing internal work.
 
 `abort` is best effort and may target selected entries. Shared acquisition or transfer work continues while other operations still depend on it.
 
