@@ -6,7 +6,6 @@ import logging
 import os
 import resource
 import threading
-import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -909,7 +908,6 @@ class _WaitRecorder:
         self.waits: list[float] = []
         self.long_wait_woken: list[bool] = []
         self.long_wait = threading.Event()
-        real_sleep = time.sleep
 
         def wait(wake_fd: int, timeout: float) -> bool:
             self.waits.append(timeout)
@@ -923,14 +921,7 @@ class _WaitRecorder:
                 self.long_wait_woken.append(woken)
             return woken
 
-        def sleep(seconds: float) -> None:
-            self.waits.append(seconds)
-            real_sleep(seconds)
-
         self.wait_for_input = wait
-        monkeypatch.setattr(
-            progress_module, "time", SimpleNamespace(**{**vars(time), "sleep": sleep})
-        )
         # Let an idle wait back off far enough that only a wakeup ends it early.
         monkeypatch.setattr(progress_module, "_IDLE_WAIT_MAX_SECONDS", 10.0)
 

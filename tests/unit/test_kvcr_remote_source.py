@@ -38,6 +38,7 @@ from kvcr import (
     TRANSFER_BYTES_METRIC,
     UNSERVED_BLOCKS_METRIC,
 )
+from kvcr.backends import remote_fw_dram as remote_fw_dram_module
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.backends.remote_fw_dram import _RemoteFWDram
 from kvcr.backends.remote_ops import _CONTROL_DECODER, _failed_result, _TargetMetadata
@@ -1947,23 +1948,8 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
     assert released == [stale]
 
 
-def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route(
-    monkeypatch,
-) -> None:
+def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> None:
     """Busy routes survive refresh requests and can be replaced after draining."""
-    import kvcr.backends.remote_fw_dram as remote_fw_dram_module
-
-    validate_calls = 0
-    real_validate = remote_fw_dram_module._validate_target_regions
-
-    def counting_validate(regions):
-        nonlocal validate_calls
-        validate_calls += 1
-        return real_validate(regions)
-
-    monkeypatch.setattr(
-        remote_fw_dram_module, "_validate_target_regions", counting_validate
-    )
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
     removed = []
     agent.remove_remote_agent = removed.append
@@ -1977,11 +1963,17 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route(
         payload.target_agent_metadata = b"gen-1"
         payload.sender_control_endpoint = "tcp://target:1"
         payload.source_control_endpoint = "tcp://source:1"
-        first = tier._remote_agent(progress, payload)
-        assert first == ("worker-a", "remote-1")
-        assert validate_calls == 1
-        assert tier._remote_agent(progress, payload) == first
-        assert validate_calls == 1
+        with patch.object(
+            remote_fw_dram_module,
+            "_validate_target_regions",
+            wraps=remote_fw_dram_module._validate_target_regions,
+        ) as validate:
+            first = tier._remote_agent(progress, payload)
+            assert first == ("worker-a", "remote-1")
+            assert validate.call_count == 1
+            repeat = _CONTROL_DECODER.decode(msgspec.msgpack.encode(payload))
+            assert tier._remote_agent(progress, repeat) == first
+            assert validate.call_count == 1
         assert agent.remote_agents == [b"gen-1"]
 
         # Reject malformed replacement geometry or names before changing the route.

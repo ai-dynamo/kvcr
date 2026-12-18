@@ -741,7 +741,8 @@ class _KVCRProgress:
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
         read_fd = self._wake_pipe[0].fileno()
-        self._wait_for_input(read_fd, timeout)
+        if not self._wait_for_input(read_fd, timeout):
+            return
         try:
             while os.read(read_fd, 4096):
                 pass
