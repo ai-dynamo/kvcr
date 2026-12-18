@@ -354,11 +354,14 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
-    # G3 probe() supports omitted layout, exact layout match, and layout mismatch.
+    # G3 probe() matches deliver(): omitted/exact/subset layouts hit, missing
+    # piece mismatches; once local G2 is partially resident, probe() follows
+    # deliver()'s G2-before-G3 tier precedence rather than falling through to G3.
     layout = ["full", "swa:a", "swa:b"]
     for probe_layout, expected in (
         (None, True),
         (layout, True),
+        (["swa:b"], True),
         (["swa:missing"], (OpEntryStatus.FAILED, "layout_mismatch")),
     ):
         probe = kvcr.probe((first,), expected_layout=probe_layout)
@@ -367,6 +370,13 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     # G3 fills the missing pieces of an incrementally deposited key.
     handle = kvcr.deposit({first: [_mem_descriptor(0, "full")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[handle][first].success
+    for probe_layout, expected in (
+        (["full"], True),
+        (layout, (OpEntryStatus.UNAVAILABLE, "not_resident")),
+        (None, (OpEntryStatus.UNAVAILABLE, "not_resident")),
+    ):
+        probe = kvcr.probe((first,), expected_layout=probe_layout)
+        assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
     handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})
     assert dict(_poll_until(kvcr, bool))[handle][first].success
     handle = kvcr.fetch((first,), expected_layout=layout)

@@ -139,6 +139,7 @@ class _TargetLayoutProbeOp:
     mismatched_keys: frozenset[BlockKey] = frozenset()
     superseded_keys: set[BlockKey] = field(default_factory=set)
     discarded: bool = False
+    sent_incarnation_epoch: int = 0
     failure_reason: Reason | None = None
 
 

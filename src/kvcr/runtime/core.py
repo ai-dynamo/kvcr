@@ -270,6 +270,10 @@ class _KVCRCore:
         self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
+        # Probe-verified remote layouts: scoped to verified pieces per request/key.
+        self._probed_remote_layouts: dict[
+            str, dict[BlockKey, set[tuple[str, ...]]]
+        ] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
         self._closed = False
@@ -477,6 +481,7 @@ class _KVCRCore:
 
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
+        self._probed_remote_layouts.pop(request_id, None)
         self._remote_fw_dram.discard_hint(request_id)
 
     def resolve_hashes(
@@ -650,11 +655,31 @@ class _KVCRCore:
         key: BlockKey,
         request_id: str | None,
         remote_keys: Collection[BlockKey],
+        probed_layouts: Mapping[BlockKey, set[tuple[str, ...]]] | None = None,
+        requested_layout: tuple[str, ...] | None = None,
     ) -> bool:
-        return key in remote_keys and (
-            not self._has_complete_local(key)
-            or self._remote_fw_dram.query(key, request_id)
-        )
+        if key in remote_keys:
+            return not self._has_complete_local(key) or self._remote_fw_dram.query(
+                key, request_id
+            )
+        if (
+            probed_layouts
+            and (verified := probed_layouts.get(key)) is not None
+            and (
+                () in verified
+                or (
+                    requested_layout is not None
+                    and any(
+                        _layout_indices(layout, requested_layout) is not None
+                        for layout in verified
+                    )
+                )
+            )
+        ):
+            return not self._has_complete_local(key) or self._remote_fw_dram.query(
+                key, request_id
+            )
+        return False
 
     def deliver(
         self,
@@ -684,11 +709,20 @@ class _KVCRCore:
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
+                probed_layouts = self._probed_remote_layouts.get(request_id)
                 for key, destination in normalized.items():
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
                         rejected[key] = _FAILED_RESULT
-                    elif self._prefers_remote_delivery(key, request_id, remote_keys):
+                    elif self._prefers_remote_delivery(
+                        key,
+                        request_id,
+                        remote_keys,
+                        probed_layouts,
+                        tuple(ref.label for ref in destination)
+                        if probed_layouts and key in probed_layouts
+                        else None,
+                    ):
                         remote_blocks[key] = destination
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
@@ -819,12 +853,15 @@ class _KVCRCore:
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
             remote_keys = self._remote_delivery_keys.get(request_id, ())
+            probed_layouts = self._probed_remote_layouts.get(request_id)
             for key in dict.fromkeys(keys):
                 record = self._block_record_map.get(key)
                 if record is not None and record.pending_invalidation:
                     initial_results[key] = _FAILED_RESULT
                     continue
-                if self._prefers_remote_delivery(key, request_id, remote_keys):
+                if self._prefers_remote_delivery(
+                    key, request_id, remote_keys, probed_layouts, declaration
+                ):
                     if self._remote_fw_dram.query(key, request_id):
                         probe_keys.append(key)
                     else:
@@ -861,28 +898,29 @@ class _KVCRCore:
         key: BlockKey,
         declaration: tuple[str, ...] | None,
     ) -> OpEntryResult:
-        """Classify a key's local DRAM / G3 availability for probe()."""
-        record = self._block_record_map.get(key)
-        residency = record.local_dram if record is not None else None
-        local_mismatch = False
-        if residency is not None and residency.state is _LocalDramState.READY:
+        """Classify local DRAM / G3 availability matching deliver() precedence."""
+        if self._is_local_resident(key):
+            residency = self._block_record_map[key].local_dram
+            if residency.state is not _LocalDramState.READY:
+                return _NOT_RESIDENT_RESULT
             if declaration is None:
-                if self._has_complete_local(key):
-                    return _SUCCESS_RESULT
-            elif residency.can_wait_for_pieces(declaration):
-                if not residency.pending_labels or residency.pending_labels.isdisjoint(
-                    declaration
-                ):
-                    return _SUCCESS_RESULT
-            else:
-                local_mismatch = True
-        # TODO: Support subset layout matching in local G3 and let deliver()
-        # fall back to G3 when local G2 lacks some requested pieces.
+                return (
+                    _SUCCESS_RESULT
+                    if self._has_complete_local(key)
+                    else _NOT_RESIDENT_RESULT
+                )
+            if not residency.can_wait_for_pieces(declaration):
+                return _LAYOUT_MISMATCH_RESULT
+            if not residency.pending_labels or residency.pending_labels.isdisjoint(
+                declaration
+            ):
+                return _SUCCESS_RESULT
+            return _NOT_RESIDENT_RESULT
         if self._g3 is not None and self._g3.is_ready(key):
-            if declaration is None or self._g3.is_ready(key, declaration):
+            if self._g3.can_deliver(key, declaration):
                 return _SUCCESS_RESULT
             return _LAYOUT_MISMATCH_RESULT
-        return _LAYOUT_MISMATCH_RESULT if local_mismatch else _NOT_RESIDENT_RESULT
+        return _NOT_RESIDENT_RESULT
 
     def fetch(
         self,
@@ -1168,6 +1206,7 @@ class _KVCRCore:
 
     def _close_main_resources(self) -> None:
         self._remote_delivery_keys.clear()
+        self._probed_remote_layouts.clear()
         self._no_retain.clear()
         # Every stage runs even if an earlier one failed: skipping the rest
         # would leak files and pins for a failure that says nothing about them.

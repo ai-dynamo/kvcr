@@ -167,6 +167,7 @@ class _RemoteFWDram:
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
         self._active_layout_probes: dict[OpHandle, _TargetLayoutProbeOp] = {}
+        self._source_incarnation_epoch: dict[str, int] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
@@ -750,9 +751,9 @@ class _RemoteFWDram:
                 else:
                     eligible = candidates
                 if eligible:
-                    kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
-                        eligible
-                    )
+                    probed = kvcr._probed_remote_layouts.setdefault(op.request_id, {})
+                    for key in eligible:
+                        probed.setdefault(key, set()).add(op.key_layout)
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op.op_handle, results)
@@ -803,19 +804,23 @@ class _RemoteFWDram:
                 if self._kvcr._clock() >= item.deadline:
                     item.failure_reason = Reason.DEADLINE
                     self._progress_outbound.append(item)
-                elif not self._send_control(
-                    progress,
-                    item.remote_ctrl_ep,
-                    _LayoutProbe(
-                        op_handle=item.op_handle,
-                        keys=item.probe_keys,
-                        key_layout=item.key_layout,
-                    ),
-                ):
-                    item.failure_reason = Reason.CONTROL_ERROR
-                    self._progress_outbound.append(item)
                 else:
-                    self._active_layout_probes[item.op_handle] = item
+                    item.sent_incarnation_epoch = self._source_incarnation_epoch.get(
+                        item.remote_ctrl_ep, 0
+                    )
+                    if not self._send_control(
+                        progress,
+                        item.remote_ctrl_ep,
+                        _LayoutProbe(
+                            op_handle=item.op_handle,
+                            keys=item.probe_keys,
+                            key_layout=item.key_layout,
+                        ),
+                    ):
+                        item.failure_reason = Reason.CONTROL_ERROR
+                        self._progress_outbound.append(item)
+                    else:
+                        self._active_layout_probes[item.op_handle] = item
             else:
                 raise TypeError(f"unsupported KVCR progress item: {type(item)!r}")
 
@@ -1075,6 +1080,17 @@ class _RemoteFWDram:
             ),
         )
 
+    def _update_source_incarnation(
+        self, endpoint: str, incarnation: str | None
+    ) -> None:
+        if incarnation is None:
+            self._dangling_ops.sources.pop(endpoint, None)
+        else:
+            self._dangling_ops.sources[endpoint] = incarnation
+        self._source_incarnation_epoch[endpoint] = (
+            self._source_incarnation_epoch.get(endpoint, 0) + 1
+        )
+
     def _handle_layout_probe_ack(self, payload: _LayoutProbeAck) -> None:
         probe = self._active_layout_probes.get(payload.op_handle)
         if probe is None:
@@ -1083,12 +1099,23 @@ class _RemoteFWDram:
             return
         if self._kvcr._clock() >= probe.deadline:
             return
-        self._source_answered(probe.remote_ctrl_ep)
         incarnation = payload.sender_incarnation
-        if incarnation:
-            if self._dangling_ops.sources.get(probe.remote_ctrl_ep) != incarnation:
+        current = self._dangling_ops.sources.get(probe.remote_ctrl_ep)
+        same_epoch = (
+            self._source_incarnation_epoch.get(probe.remote_ctrl_ep, 0)
+            == probe.sent_incarnation_epoch
+        )
+        if not (
+            incarnation
+            and current is not None
+            and current != incarnation
+            and not same_epoch
+        ):
+            self._source_answered(probe.remote_ctrl_ep)
+        if incarnation and same_epoch and current != incarnation:
+            if current is not None:
                 self._invalidate_control_peer(probe.remote_ctrl_ep)
-            self._dangling_ops.sources[probe.remote_ctrl_ep] = incarnation
+            self._update_source_incarnation(probe.remote_ctrl_ep, incarnation)
         self._active_layout_probes.pop(payload.op_handle, None)
         probe.present_keys = probe.probe_key_set.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
@@ -1122,7 +1149,7 @@ class _RemoteFWDram:
         # A delayed refusal must not evict a generation learned after this op.
         refused_incarnation = op.source_incarnation
         if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._dangling_ops.sources.pop(endpoint, None)
+            self._update_source_incarnation(endpoint, None)
         incarnation = payload.sender_incarnation
         if (
             payload.reason
@@ -1156,7 +1183,8 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            self._dangling_ops.sources[source_endpoint] = incarnation
+            if self._dangling_ops.sources.get(source_endpoint) != incarnation:
+                self._update_source_incarnation(source_endpoint, incarnation)
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))
