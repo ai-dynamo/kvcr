@@ -151,7 +151,7 @@ class _PinTracer(_PayloadEmitter):
             detail = {}
             if self.level == "medium":
                 refs = tuple(ref for block in op.src_descriptors for ref in block)
-                targets = tuple(ref for block in op.dst_descriptors for ref in block)
+                targets = (ref for block in op.dst_descriptors for ref in block)
                 detail = dict(
                     selected_bytes=kvcr._descriptor_bytes(refs),
                     source_tier=tier(refs),
