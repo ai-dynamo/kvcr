@@ -876,7 +876,8 @@ class _KVCRCore:
                     return _SUCCESS_RESULT
             else:
                 local_mismatch = True
-        # TODO: Support subset layout matching in local G3.
+        # TODO: Support subset layout matching in local G3 and let deliver()
+        # fall back to G3 when local G2 lacks some requested pieces.
         if self._g3 is not None and self._g3.is_ready(key):
             if declaration is None or self._g3.is_ready(key, declaration):
                 return _SUCCESS_RESULT

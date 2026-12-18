@@ -143,7 +143,9 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
-        self._pending_layout_probes: dict[OpHandle, _TargetLayoutProbeOp] = {}
+        self._pending_layout_probes_by_request: dict[
+            str, dict[OpHandle, _TargetLayoutProbeOp]
+        ] = {}
         self._connected_remote_count = 0
         self._sources = _RemoteSources(self, kvcr)
 
@@ -285,10 +287,15 @@ class _RemoteFWDram:
             initial_results=initial_results,
             deadline=deadline,
             started_at=started_at,
+            probe_key_set=frozenset(probe_keys),
+            submitted_hint=hint,
         )
         kvcr._progress.submit(op)
         kvcr._outstanding_operations += 1
-        self._pending_layout_probes[op_handle] = op
+        assert request_id is not None
+        self._pending_layout_probes_by_request.setdefault(request_id, {})[op_handle] = (
+            op
+        )
         return None
 
     def _start_target_pull(
@@ -558,18 +565,27 @@ class _RemoteFWDram:
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
-        for probe in self._pending_layout_probes.values():
-            if probe.request_id == request_id:
-                probe.superseded_keys.update(probe.probe_keys)
+        probes = self._pending_layout_probes_by_request.pop(request_id, None)
+        if probes:
+            for probe in probes.values():
+                probe.discarded = True
+
+    def has_pending_layout_probes(self, request_id: str) -> bool:
+        return bool(self._pending_layout_probes_by_request.get(request_id))
 
     def supersede_layout_probes(
         self, request_id: str | None, keys: Collection[BlockKey]
     ) -> None:
-        if not self._pending_layout_probes or request_id is None:
+        if request_id is None:
             return
-        for probe in self._pending_layout_probes.values():
-            if probe.request_id == request_id:
-                probe.superseded_keys.update(keys)
+        probes = self._pending_layout_probes_by_request.get(request_id)
+        if not probes:
+            return
+        key_set = keys if isinstance(keys, (set, frozenset)) else set(keys)
+        for probe in probes.values():
+            overlap = key_set.intersection(probe.probe_key_set)
+            if overlap:
+                probe.superseded_keys.update(overlap)
 
     def _fail_request_hint(self, request_id: str | None) -> None:
         if request_id is None:
@@ -586,7 +602,7 @@ class _RemoteFWDram:
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
-        self._pending_layout_probes.clear()
+        self._pending_layout_probes_by_request.clear()
         self._sources.close()
 
     # -------------------------------------------------------------------------
@@ -670,7 +686,12 @@ class _RemoteFWDram:
     def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
         kvcr = self._kvcr
         kvcr._outstanding_operations -= 1
-        self._pending_layout_probes.pop(op.op_handle, None)
+        if op.request_id is not None:
+            by_request = self._pending_layout_probes_by_request.get(op.request_id)
+            if by_request is not None:
+                by_request.pop(op.op_handle, None)
+                if not by_request:
+                    del self._pending_layout_probes_by_request[op.request_id]
         results = op.initial_results
         if op.failure_reason is not None:
             failed = _failed_result(op.failure_reason.value)
@@ -698,14 +719,36 @@ class _RemoteFWDram:
             if (
                 op.present_keys
                 and op.request_id is not None
+                and not op.discarded
                 and (hint := self._request_hints.get(op.request_id)) is not None
                 and hint.source == op.remote_ctrl_ep
+                and not hint.failed
             ):
-                eligible = [
+                candidates = [
                     key
                     for key in op.present_keys
-                    if key not in op.superseded_keys and self.query(key, op.request_id)
+                    if key not in op.superseded_keys and key not in hint.missing_keys
                 ]
+                submitted_hint = op.submitted_hint
+                needs_revalidate = (
+                    submitted_hint is None
+                    or hint.block_hashes != submitted_hint.block_hashes
+                    or hint.evict_on_finish != submitted_hint.evict_on_finish
+                )
+                if needs_revalidate:
+                    try:
+                        eligible = [
+                            key for key in candidates if self.query(key, op.request_id)
+                        ]
+                    except Exception:
+                        logger.warning(
+                            "KVCR layout probe hint revalidation failed for %r",
+                            op.request_id,
+                            exc_info=True,
+                        )
+                        eligible = []
+                else:
+                    eligible = candidates
                 if eligible:
                     kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
                         eligible
@@ -1047,8 +1090,7 @@ class _RemoteFWDram:
                 self._invalidate_control_peer(probe.remote_ctrl_ep)
             self._dangling_ops.sources[probe.remote_ctrl_ep] = incarnation
         self._active_layout_probes.pop(payload.op_handle, None)
-        allowed = frozenset(probe.probe_keys)
-        probe.present_keys = allowed.intersection(payload.present_keys)
+        probe.present_keys = probe.probe_key_set.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
         self._progress_outbound.append(probe)
 

@@ -26,7 +26,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram
+    from .remote_fw_dram import _RemoteFWDram, _RequestHint
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -133,9 +133,12 @@ class _TargetLayoutProbeOp:
     initial_results: dict[BlockKey, OpEntryResult]
     deadline: float
     started_at: float | None = None
+    probe_key_set: frozenset[BlockKey] = frozenset()
+    submitted_hint: "_RequestHint | None" = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
     superseded_keys: set[BlockKey] = field(default_factory=set)
+    discarded: bool = False
     failure_reason: Reason | None = None
 
 
