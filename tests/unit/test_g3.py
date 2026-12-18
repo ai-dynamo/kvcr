@@ -21,6 +21,7 @@ from _kvcr_test_utils import (
     _invalidate,
     _mem_descriptor,
     _new_kvcr,
+    _op_entries,
     _poll_until,
     _recovered_record,
     _router_hint,
@@ -50,6 +51,7 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
+    OpEntryStatus,
     PlacementAction,
     QueryStatus,
     RegionDescriptor,
@@ -352,8 +354,17 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
-    # G3 fills the missing pieces of an incrementally deposited key.
+    # G3 probe() supports omitted layout, exact layout match, and layout mismatch.
     layout = ["full", "swa:a", "swa:b"]
+    for probe_layout, expected in (
+        (None, True),
+        (layout, True),
+        (["swa:b"], (OpEntryStatus.FAILED, "layout_mismatch")),
+    ):
+        probe = kvcr.probe((first,), expected_layout=probe_layout)
+        assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
+
+    # G3 fills the missing pieces of an incrementally deposited key.
     handle = kvcr.deposit({first: [_mem_descriptor(0, "full")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[handle][first].success
     handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})

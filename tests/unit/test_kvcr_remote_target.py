@@ -2680,6 +2680,18 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     assert target.results[deliver_tail] == _op_entries({partial_key: True})
     assert len(source.agent.xfers) == xfers_before + 1
 
+    # Keys pending invalidation fail immediately on probe().
+    claim_handle = source.kvcr.fetch((partial_key,), expected_layout=["", ":tail"])
+    pair.until(lambda: claim_handle in source.results)
+    release_handle = source.results[claim_handle][partial_key].release_handle
+    assert release_handle is not None
+    _invalidate(source.kvcr, (partial_key,))
+    inv_probe = source.kvcr.probe((partial_key,), expected_layout=["", ":tail"])
+    assert dict(_poll_until(source.kvcr, bool))[inv_probe] == _op_entries(
+        {partial_key: False}
+    )
+    source.kvcr.release((release_handle,))
+
 
 def test_probe_ignores_wrong_peer_and_enforces_deadline():
     """Layout probe acks from unexpected peers or past the deadline are rejected,
@@ -2779,3 +2791,17 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     ]
     assert kvcr.query((key,), "r1") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
     assert not _has_outstanding_operations(kvcr)
+
+    # 5. Control send failure reports control_error, and close() cleanly flushes
+    # an active probe with shutdown.
+    orig_send = control.send
+    control.send = lambda _ep, _raw: False
+    send_err = kvcr.probe((key,), request_id="r1", expected_layout=[""])
+    assert _poll_until(kvcr, bool) == [
+        (send_err, _op_entries({key: (OpEntryStatus.FAILED, "control_error")}))
+    ]
+    control.send = orig_send
+    active = submit_probe()
+    kvcr.close()
+    assert not backend._active_layout_probes
+    assert active not in backend._active_layout_probes

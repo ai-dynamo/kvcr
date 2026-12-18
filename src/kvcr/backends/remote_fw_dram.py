@@ -266,15 +266,10 @@ class _RemoteFWDram:
         if (
             hint is None
             or hint.source is None
-            or hint.failed
             or self._control is None
             or self._control.endpoint is None
         ):
-            reason = (
-                Reason.HINT_INVALIDATED.value
-                if hint is not None and hint.failed
-                else Reason.HINT_UNAVAILABLE.value
-            )
+            reason = Reason.HINT_UNAVAILABLE.value
             failed = _failed_result(reason)
             for key in probe_keys:
                 initial_results[key] = failed
