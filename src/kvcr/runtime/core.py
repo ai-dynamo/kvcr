@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from itertools import islice
 from math import ceil, gcd
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -688,7 +688,6 @@ class _KVCRCore:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         deadline = self._operation_deadline()
-        local_dram = self._local_dram
         normalized = {
             key: self._normalize_descriptors(descriptors)
             for key, descriptors in blocks.items()
@@ -702,74 +701,9 @@ class _KVCRCore:
                 pushed = trace.push("op.deliver")
         try:
             with self._state_lock:
-                local_blocks: dict[BlockKey, list[_TransferRef]] = {}
-                g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
-                remote_blocks: dict[BlockKey, list[_TransferRef]] = {}
-                # Record pending-removal failures while other keys proceed.
-                rejected: dict[BlockKey, OpEntryResult] = {}
-                remote_keys = self._remote_delivery_keys.get(request_id, ())
-                probed_layouts = self._probed_remote_layouts.get(request_id)
-                probe_routed_keys: set[BlockKey] = set()
-                for key, destination in normalized.items():
-                    record = self._block_record_map.get(key)
-                    if record is not None and record.pending_invalidation:
-                        rejected[key] = _FAILED_RESULT
-                    elif self._prefers_remote_delivery(
-                        key,
-                        request_id,
-                        remote_keys,
-                        probed_layouts,
-                        tuple(ref.label for ref in destination)
-                        if probed_layouts and key in probed_layouts
-                        else None,
-                    ):
-                        remote_blocks[key] = destination
-                        if key not in remote_keys and (
-                            self._is_local_resident(key)
-                            or (self._g3 is not None and self._g3.is_ready(key))
-                        ):
-                            probe_routed_keys.add(key)
-                    elif self._is_local_resident(key):
-                        local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
-                    else:
-                        remote_blocks[key] = destination
-
-                if trace is not None:
-                    trace.mark(
-                        "op.dispatched",
-                        local_blocks=len(local_blocks),
-                        remote_blocks=len(remote_blocks),
-                        g3_blocks=len(g3_blocks),
-                    )
-                if (
-                    sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
-                    > 1
-                ):
-                    self._joined_completions[op_handle] = (set(blocks), {})
-                if rejected:
-                    self._complete(op_handle, rejected)
-                if local_dram is not None and local_blocks:
-                    local_dram.deliver(op_handle, local_blocks, deadline=deadline)
-                if g3_blocks and (
-                    self._g3 is None
-                    or not self._g3.start_deliver(op_handle, g3_blocks, deadline)
-                ):
-                    self._complete(
-                        op_handle,
-                        dict.fromkeys(g3_blocks, _FAILED_RESULT),
-                    )
-                if remote_blocks:
-                    self._remote_fw_dram.deliver(
-                        op_handle,
-                        remote_blocks,
-                        request_id,
-                        deadline=deadline,
-                        probe_routed_keys=probe_routed_keys,
-                    )
-                elif not blocks:
-                    self._complete(op_handle, {})
+                self._dispatch_deliver(
+                    op_handle, normalized, request_id, deadline, trace=trace
+                )
         except Exception:
             self._nvtx_operations.pop(op_handle, None)
             if trace is not None:
@@ -779,6 +713,92 @@ class _KVCRCore:
             if trace is not None:
                 trace.tracer.pop(pushed)
         return op_handle
+
+    def _dispatch_deliver(
+        self,
+        op_handle: OpHandle,
+        blocks: Mapping[BlockKey, list[_TransferRef]],
+        request_id: str | None,
+        deadline: float,
+        *,
+        trace: Any = None,
+    ) -> None:
+        local_dram = self._local_dram
+        local_blocks: dict[BlockKey, list[_TransferRef]] = {}
+        g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
+        remote_blocks: dict[BlockKey, list[_TransferRef]] = {}
+        # Record pending-removal failures while other keys proceed.
+        rejected: dict[BlockKey, OpEntryResult] = {}
+        remote_keys = self._remote_delivery_keys.get(request_id, ())
+        probed_layouts = self._probed_remote_layouts.get(request_id)
+        probe_routed_keys: set[BlockKey] = set()
+        probe_route_epoch: int | None = None
+        for key, destination in blocks.items():
+            record = self._block_record_map.get(key)
+            if record is not None and record.pending_invalidation:
+                rejected[key] = _FAILED_RESULT
+            elif self._prefers_remote_delivery(
+                key,
+                request_id,
+                remote_keys,
+                probed_layouts,
+                tuple(ref.label for ref in destination)
+                if probed_layouts and key in probed_layouts
+                else None,
+            ):
+                remote_blocks[key] = destination
+                if key not in remote_keys and (
+                    self._is_local_resident(key)
+                    or (self._g3 is not None and self._g3.is_ready(key))
+                ):
+                    probe_routed_keys.add(key)
+                    if (
+                        probed_layouts is not None
+                        and (verified := probed_layouts.get(key)) is not None
+                    ):
+                        probe_route_epoch = verified[1]
+            elif self._is_local_resident(key):
+                local_blocks[key] = destination
+            elif self._g3 is not None and self._g3.is_ready(key):
+                g3_blocks[key] = destination
+            else:
+                remote_blocks[key] = destination
+
+        if trace is not None:
+            trace.mark(
+                "op.dispatched",
+                local_blocks=len(local_blocks),
+                remote_blocks=len(remote_blocks),
+                g3_blocks=len(g3_blocks),
+            )
+        if (
+            sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected))) > 1
+            and op_handle not in self._joined_completions
+        ):
+            self._joined_completions[op_handle] = (set(blocks), {})
+        if rejected:
+            self._complete(op_handle, rejected)
+        if local_dram is not None and local_blocks:
+            local_dram.deliver(op_handle, local_blocks, deadline=deadline)
+        if g3_blocks and (
+            self._g3 is None
+            or not self._g3.start_deliver(op_handle, g3_blocks, deadline)
+        ):
+            self._complete(
+                op_handle,
+                dict.fromkeys(g3_blocks, _FAILED_RESULT),
+            )
+        if remote_blocks:
+            self._remote_fw_dram.deliver(
+                op_handle,
+                remote_blocks,
+                request_id,
+                deadline=deadline,
+                probe_routed_keys=probe_routed_keys,
+                probe_route_epoch=probe_route_epoch,
+            )
+        elif not blocks:
+            self._complete(op_handle, {})
 
     def deposit(
         self,

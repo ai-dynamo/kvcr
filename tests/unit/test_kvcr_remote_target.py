@@ -2991,6 +2991,85 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
         assert control.sent == []
         kvcr.discard_hint(req_id)
 
+    # Probe-routed deliveries revalidate peer generation before sending a write:
+    # both quiet-peer metadata refresh and pre-submit refusal reroute back to a
+    # ready local copy when a replacement peer answers, while a stable peer
+    # still proceeds remotely after a quiet handshake.
+    quiet_gap = backend._options.metadata_retry_interval_ms / 1000 + 0.1
+    for req_id, probe_key, old_inc, new_inc, mode in (
+        ("quiet-replace", BlockKey(b"k-quiet-rep"), "inc-5", "inc-6", "quiet"),
+        ("refuse-replace", BlockKey(b"k-refuse-rep"), "inc-6", "inc-7", "refuse"),
+        ("quiet-stable", BlockKey(b"k-quiet-ok"), "inc-7", "inc-7", "stable"),
+    ):
+        kvcr.submit_hint(_router_hint(endpoint), request_id=req_id)
+        control.sent.clear()
+        p_handle = kvcr.probe((probe_key,), request_id=req_id, expected_layout=[""])
+        _wait_until(
+            lambda: any(
+                _decode_control_message(raw)["type"] == "layout_probe"
+                for _, raw in control.sent
+            )
+        )
+        control.incoming.append(
+            _layout_probe_ack_message(
+                p_handle, endpoint, (probe_key,), incarnation=old_inc
+            )
+        )
+        assert _poll_until(kvcr, bool) == [(p_handle, _op_entries({probe_key: True}))]
+        agent.state = "DONE"
+        dep_local = kvcr.deposit({probe_key: [_mem_descriptor()]})
+        assert _poll_until(kvcr, bool) == [(dep_local, _op_entries({probe_key: True}))]
+        if mode in ("quiet", "stable"):
+            now[0] += quiet_gap
+        control.sent.clear()
+        d_handle = kvcr.deliver({probe_key: [_mem_descriptor()]}, request_id=req_id)
+        if mode in ("quiet", "stable"):
+            _wait_until(
+                lambda: any(
+                    _decode_control_message(raw)["type"] == "target_metadata"
+                    for _, raw in control.sent
+                )
+            )
+            assert not any(
+                _decode_control_message(raw)["type"] == "start_write"
+                for _, raw in control.sent
+            )
+            control.incoming.append(
+                msgspec.msgpack.encode(
+                    {
+                        "type": "target_metadata_ack",
+                        "sender_control_endpoint": endpoint,
+                        "sender_incarnation": new_inc,
+                    }
+                )
+            )
+            if mode == "stable":
+                sw = _start_write_sent(control)
+                assert sw["source_incarnation"] == new_inc
+                agent.notifs["source"] = [_write_done_notification(sw["op_handle"])]
+        else:
+            sw = _start_write_sent(control)
+            assert sw["source_incarnation"] == old_inc
+            control.sent.clear()
+            control.incoming.append(
+                msgspec.msgpack.encode(
+                    {
+                        "type": "write_refused",
+                        "sender_control_endpoint": endpoint,
+                        "sender_incarnation": new_inc,
+                        "op_handle": sw["op_handle"],
+                        "reason": Reason.SOURCE_RESTARTED.value,
+                    }
+                )
+            )
+        assert _poll_until(kvcr, bool) == [(d_handle, _op_entries({probe_key: True}))]
+        if mode != "stable":
+            assert not any(
+                _decode_control_message(raw)["type"] == "start_write"
+                for _, raw in control.sent
+            )
+        kvcr.discard_hint(req_id)
+
     # 2. Replacing or discarding the hint prevents a delayed ack from recording
     # remote delivery preference; adapter errors during revalidation never lose
     # completions in the same poll batch.
@@ -3006,7 +3085,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             kvcr.discard_hint("r1")
         kvcr.submit_hint(replacement, request_id="r1")
         control.incoming.append(
-            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-5")
+            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-7")
         )
         assert _poll_until(kvcr, bool) == [(stale, _op_entries({key: True}))]
         assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
@@ -3023,9 +3102,9 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     control.incoming.extend(
         (
             _layout_probe_ack_message(
-                reval_fail, endpoint, (key,), incarnation="inc-5"
+                reval_fail, endpoint, (key,), incarnation="inc-7"
             ),
-            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-5"),
+            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-7"),
         )
     )
     batch: dict[int, object] = {}
@@ -3043,7 +3122,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
 
     # 3. Late ack yields TIMEOUT without failing the hint; pre-send expiry skips send.
     late = submit_probe()
-    now[0] = 1.0
+    now[0] += 1.0
     control.incoming.append(_layout_probe_ack_message(late, endpoint, (key,)))
     assert _poll_until(kvcr, bool) == [
         (late, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
