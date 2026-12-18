@@ -55,11 +55,6 @@ class LocalDramOptions(msgspec.Struct, frozen=True):
     backend: str = "UCX"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        msgspec.structs.force_setattr(
-            self, "backend_options", _normalize_backend_options(self.backend_options)
-        )
-
 
 # Early pinning optimization was considered, but its complexity outweighed the benefit.
 class RemoteFWDramOptions(msgspec.Struct, frozen=True):
@@ -68,11 +63,6 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        msgspec.structs.force_setattr(
-            self, "backend_options", _normalize_backend_options(self.backend_options)
-        )
 
 
 class G3Options(msgspec.Struct, frozen=True, kw_only=True):

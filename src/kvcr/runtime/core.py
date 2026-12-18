@@ -27,6 +27,7 @@ from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
     TelemetryStats,
+    _normalize_backend_options,
     _validate_pool_layouts,
 )
 from ..hints.dispatcher import HintDispatcher
@@ -352,12 +353,14 @@ class _KVCRCore:
         dram_backends: dict[str, dict[str, str]] = {}
         if self.framework_control is not None:
             remote_backend = backend_configs.remote_fw_dram.backend
-            dram_backends[remote_backend] = dict(
+            dram_backends[remote_backend] = _normalize_backend_options(
                 backend_configs.remote_fw_dram.backend_options
             )
         if self._local_dram is not None:
             local_backend = local_dram_config.backend
-            local_options = dict(local_dram_config.backend_options)
+            local_options = _normalize_backend_options(
+                local_dram_config.backend_options
+            )
             if local_backend in dram_backends:
                 if local_options and local_options != dram_backends[local_backend]:
                     raise ValueError(
@@ -395,10 +398,7 @@ class _KVCRCore:
             close_progress,
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
-            dram_backends=list(dram_backends),
-            dram_backend_options={
-                name: opts for name, opts in dram_backends.items() if opts
-            },
+            dram_backends=dram_backends,
             memory_regions=self._memory_regions,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,

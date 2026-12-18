@@ -75,7 +75,9 @@ class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         _compute_pool_geometry(self.size_bytes, self.block_size_bytes)
 
 
-class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class _TierConfig(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True
+):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
