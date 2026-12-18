@@ -40,7 +40,7 @@ from kvcr.config import (
     RemoteFWDramOptions,
 )
 from kvcr.runtime import progress as kvcr_progress
-from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.core import _BlockRecord, _KVCRCore
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
@@ -469,7 +469,9 @@ def test_service_journal_is_attached_before_primary_start(
     )
     backend_configs = KVCRBackendConfigs(
         g3=g3_config,
-        remote_fw_dram=RemoteFWDramOptions(backend="REMOTE"),
+        remote_fw_dram=RemoteFWDramOptions(
+            backend="REMOTE", backend_options={"num_threads": "8"}
+        ),
     )
     controller = KVCR(
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
@@ -489,6 +491,7 @@ def test_service_journal_is_attached_before_primary_start(
         ("127.0.0.1", 5555),
         g3_config,
         "REMOTE",
+        {"num_threads": "8"},
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
@@ -539,6 +542,103 @@ def test_kvcr_rejects_no_dram_backends() -> None:
             KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(),
         )
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        pytest.param("not-a-mapping", "mapping", id="non-mapping"),
+        pytest.param({"": "1"}, "non-empty strings", id="empty-key"),
+        pytest.param({"num_threads": 2}, "must be a string", id="non-string-value"),
+    ],
+)
+def test_dram_backend_options_validation(options, match: str) -> None:
+    config = KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)])
+    bindings = KVCRBindings(
+        key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
+    )
+    with pytest.raises(ValueError, match=match):
+        _KVCRCore(
+            config,
+            bindings,
+            KVCRBackendConfigs(
+                remote_fw_dram=RemoteFWDramOptions(backend_options=options)
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    ("local_backend", "local_opts", "remote_backend", "remote_opts", "expected"),
+    [
+        pytest.param(
+            "UCX",
+            {},
+            "UCX",
+            {"num_threads": "2"},
+            {"UCX": {"num_threads": "2"}},
+            id="shared-inherits-remote",
+        ),
+        pytest.param(
+            "UCX",
+            {"num_threads": "2"},
+            "UCX",
+            {"num_threads": "2"},
+            {"UCX": {"num_threads": "2"}},
+            id="shared-identical",
+        ),
+        pytest.param(
+            "POSIX",
+            {"use_aio": "true"},
+            "UCX",
+            {"num_threads": "2"},
+            {"UCX": {"num_threads": "2"}, "POSIX": {"use_aio": "true"}},
+            id="distinct-backends",
+        ),
+        pytest.param(
+            "UCX",
+            {"num_threads": "2"},
+            "UCX",
+            {},
+            None,
+            id="shared-local-only-conflict",
+        ),
+        pytest.param(
+            "UCX",
+            {"num_threads": "2"},
+            "UCX",
+            {"num_threads": "4"},
+            None,
+            id="shared-differing-conflict",
+        ),
+    ],
+)
+def test_dram_backend_options_sharing_rules(
+    local_backend: str,
+    local_opts: dict[str, str],
+    remote_backend: str,
+    remote_opts: dict[str, str],
+    expected: dict[str, dict[str, str]] | None,
+) -> None:
+    config = KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)])
+    bindings = KVCRBindings(
+        key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
+    )
+    backends = KVCRBackendConfigs(
+        local_dram=LocalDramOptions(
+            pools=[("", 0x1000, 4096)],
+            backend=local_backend,
+            backend_options=local_opts,
+        ),
+        remote_fw_dram=RemoteFWDramOptions(
+            backend=remote_backend, backend_options=remote_opts
+        ),
+    )
+    if expected is None:
+        with pytest.raises(ValueError, match="conflicting backend_options"):
+            _KVCRCore(config, bindings, backends)
+    else:
+        core = _KVCRCore(config, bindings, backends)
+        assert core._progress._dram_backend_options == expected
 
 
 def test_kvcr_rejects_ambiguous_pool_names() -> None:

@@ -941,7 +941,12 @@ class _Guard:
         The first claim fixes configuration for the service's lifetime: the
         bytes stay, and a changed block size or G3 path order misnames every slot.
         """
-        if self._configured is not None and self._configured != tier_config:
+        if self._configured is not None and (
+            self._configured.pool_layouts != tier_config.pool_layouts
+            or self._configured.g3 != tier_config.g3
+            or self._configured.remote_fw_dram_backend
+            != tier_config.remote_fw_dram_backend
+        ):
             raise RecoveryMirrorError(
                 "KVCR pool was claimed with another tier configuration"
             )
@@ -1062,6 +1067,7 @@ class _Guard:
                 for pool in self._recovery.pools
             ],
             self._configured.remote_fw_dram_backend,
+            self._configured.remote_fw_dram_backend_options,
         )
         self._log_promotion_stage("core_init_start")
         core = _KVCRCore(
@@ -1076,7 +1082,8 @@ class _Guard:
                 local_dram=dram,
                 g3=None,
                 remote_fw_dram=RemoteFWDramOptions(
-                    backend=self._configured.remote_fw_dram_backend
+                    backend=self._configured.remote_fw_dram_backend,
+                    backend_options=self._configured.remote_fw_dram_backend_options,
                 ),
             ),
         )
