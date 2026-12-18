@@ -60,6 +60,40 @@ Check the "Verify cross-rank KVCR reuse" step for results.
 Full logs and responses are available in the `kvcr-vllm-e2e-<attempt>`
 artifact.
 
+The DGD Benchmark workflow runs the nightly cases in `tests/e2e/dgd/` on the
+`dynamo-aws-gb300` cluster. The Nightly workflow runs it with Dynamo's
+`vllm-runtime-nightly:latest` image, pinned by digest for the whole run, and
+maintainers can start it from the Actions tab on `main`, the only branch with
+access to the cluster; there they can also name another image. The workflow
+lists the cases, each with a mode, native or guard, a DynamoGraphDeployment
+(DGD) template and an AIPerf Job template; add a case there to run it. The
+cases run one at a time, since the cluster gives KVCR 8 GPUs, as many as the
+largest case uses. They share the run's namespace, `gh-kvcr-deploy-<run id>`,
+the only name the cluster admits, and the names of each case's objects and pods
+begin with `kvcr-<run id>-<attempt>-<case>`: `tests/e2e/dgd/render.py` renders
+both templates for the mode, the workflow deploys the DGD, waits until it is
+ready, and runs the AIPerf Job against it. When AIPerf finishes, the Job sends
+its results over OTLP to the cluster's Datadog collector as `aiperf.*` gauges,
+tagged `benchmark.run:gh-<run id>-<attempt>` and `benchmark.case:<case>`; the
+serving pods' metrics and the GPU metrics that the Datadog agent collects for
+them carry the same tags. `<run id>` and
+`<attempt>` are the GitHub Actions run ID and attempt, those of the Nightly run
+when the schedule starts it, so a run in Datadog leads back to
+`https://github.com/ai-dynamo/kvcr/actions/runs/<run id>`. That run's summary
+names the Dynamo image, and its commit is the KVCR commit the pods install,
+from GitHub's source archive, when they start. Its artifacts,
+`dgd-benchmark-<case>-<attempt>`, kept for 14 days, hold the rest: the logs of
+the case's pods, including AIPerf's with its summary, their events, the deployed
+resources, and the rendered manifests. A case ends within two hours, the
+longest session the cluster login allows: up to 30 minutes for the DGD to
+become ready and 60 for AIPerf. It then deletes its DGD, and a last job deletes
+the namespace after every case and waits until it is gone. Before the cases
+start, a first job deletes the namespaces of finished runs that their last job
+left behind. Runs share the cluster's GPUs, so a run waits until the one before
+it ends. The models come from a PVC that the cluster provides in the namespace.
+GB300 nodes are arm64, so the image needs an arm64 build; a run without one
+fails before it deploys anything.
+
 ## Signing Your Work
 
 We require that all contributors "sign-off" on their commits. This certifies that the contribution is your original work, or you have rights to submit it under the same license, or a compatible license.

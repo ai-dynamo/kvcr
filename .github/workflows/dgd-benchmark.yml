@@ -1,0 +1,392 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: DGD Benchmark
+
+on:
+  # nightly.yml calls this with the defaults.
+  workflow_call:
+    inputs:
+      image:
+        required: false
+        type: string
+        default: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest
+      ready_timeout_minutes:
+        required: false
+        type: number
+        default: 30
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Dynamo vLLM runtime image with an arm64 build that the nodes can pull; the run pins it by digest
+        required: true
+        type: string
+        default: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest
+      ready_timeout_minutes:
+        description: Minutes to wait for the DGD to become ready (1 to 30)
+        required: true
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  # Runs share the cluster's GPU queue, so a run waits until the one before it ends. The group is
+  # a literal because github.workflow names the caller when nightly.yml calls this.
+  group: dgd-benchmark
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TEST_NAMESPACE: gh-kvcr-deploy-${{ github.run_id }}
+
+jobs:
+  resolve:
+    name: Pin the Dynamo image
+    if: github.repository == 'ai-dynamo/kvcr' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Check the ready timeout
+        env:
+          READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$READY_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || (( READY_TIMEOUT_MINUTES < 1 || READY_TIMEOUT_MINUTES > 30 )); then
+            echo "::error::Enter a ready timeout from 1 to 30 minutes."
+            exit 1
+          fi
+      - name: Install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/crane.tar.gz" \
+            https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  $RUNNER_TEMP/crane.tar.gz" | sha256sum --check --quiet
+          mkdir "$RUNNER_TEMP/crane"
+          tar -xzf "$RUNNER_TEMP/crane.tar.gz" -C "$RUNNER_TEMP/crane" crane
+          echo "$RUNNER_TEMP/crane" >> "$GITHUB_PATH"
+      - name: Pin the image digest
+        id: image
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          # Every case pulls this digest, even if the tag moves while they run.
+          image="${IMAGE%%@*}@$(crane digest "$IMAGE")"
+          # Otherwise the pods take their GPUs, fail to pull, and keep them until the ready timeout.
+          # crane picks the arm64 build from a multi-arch image but returns a single-arch one as is.
+          arch=$(crane config --platform linux/arm64 "$image" | jq -r .architecture)
+          if [[ "$arch" != arm64 ]]; then
+            echo "::error::$IMAGE has no linux/arm64 build."
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Dynamo image: $image" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  recover:
+    name: Delete finished runs' namespaces
+    if: github.repository == 'ai-dynamo/kvcr' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Connect to dynamo-aws-gb300
+        uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
+        with:
+          cluster: dynamo-aws-gb300
+      - name: Delete finished runs' namespaces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Frees the GPUs of a run whose cleanup job failed or never ran, before the cases need them.
+        run: |
+          set -euo pipefail
+          lookup() {
+            curl -sS --retry 3 -o "$RUNNER_TEMP/run.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$1"
+          }
+          # A 404 means the run was deleted only if the token can see this run; otherwise it could
+          # hide an active run.
+          own=$(lookup "$GITHUB_RUN_ID") || true
+          status=0
+          namespaces=$(kubectl get namespaces -o name --request-timeout=30s)
+          for ns in $namespaces; do
+            ns=${ns#namespace/}
+            [[ "$ns" =~ ^gh-kvcr-deploy-([0-9]+)$ ]] || continue
+            run=${BASH_REMATCH[1]}
+            [[ "$run" != "$GITHUB_RUN_ID" ]] || continue
+            code=$(lookup "$run") || true
+            if [[ "$code" == 404 && "$own" == 200 ]]; then
+              echo "Deleting $ns: run $run was deleted."
+            elif [[ "$code" != 200 ]] || ! state=$(jq -er .status "$RUNNER_TEMP/run.json"); then
+              echo "::warning::Keeping $ns: looking up run $run failed (HTTP $code)."
+              continue
+            # A rerun of a finished run makes it active again, and needs its namespace.
+            elif [[ "$state" != completed ]]; then
+              echo "Keeping $ns: run $run is $state."
+              continue
+            else
+              echo "Deleting $ns: run $run has completed."
+            fi
+            kubectl delete namespace "$ns" --ignore-not-found --wait=false --request-timeout=30s || status=1
+          done
+          exit "$status"
+
+  test:
+    name: ${{ matrix.name }}
+    needs: [resolve, recover]
+    # A failed recovery fails the run but does not stop the cases.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    strategy:
+      fail-fast: false
+      # The cluster's KVCR queue holds 8 GPUs, which one N-03 case fills, and a case that waits for
+      # GPUs longer than the ready timeout fails.
+      max-parallel: 1
+      matrix:
+        # Each case deploys its DGD in the run's namespace, then runs its AIPerf Job against it.
+        include:
+          - {name: n01-native, mode: native, dgd: tests/e2e/dgd/n01-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n01-job.yaml}
+          - {name: n01-guard, mode: guard, dgd: tests/e2e/dgd/n01-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n01-job.yaml}
+          - {name: n02-native, mode: native, dgd: tests/e2e/dgd/n02-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n02-job.yaml}
+          - {name: n02-guard, mode: guard, dgd: tests/e2e/dgd/n02-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n02-job.yaml}
+          - {name: n03-native, mode: native, dgd: tests/e2e/dgd/n03-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n03-job.yaml}
+          - {name: n03-guard, mode: guard, dgd: tests/e2e/dgd/n03-dgd.yaml, aiperf: tests/e2e/dgd/aiperf/n03-job.yaml}
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    # Below the cluster login's certificate TTL, which the bot's Teleport role caps at 2 hours: up to
+    # 30 minutes for the DGD to become ready and 60 for AIPerf.
+    timeout-minutes: 115
+    env:
+      # The names of the case's objects and pods begin with it, which keeps the cases apart in the
+      # shared namespace. Beyond 36 characters the operator truncates it.
+      DGD_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      DGD_TEMPLATE: ${{ matrix.dgd }}
+      AIPERF_TEMPLATE: ${{ matrix.aiperf }}
+      MODE: ${{ matrix.mode }}
+      READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "0.12.6"
+          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
+      - name: Render the DGD and the AIPerf Job
+        env:
+          DYNAMO_IMAGE: ${{ needs.resolve.outputs.image }}
+          # Nightly image tags carry no semantic version, so the operator needs it set.
+          # TODO: take it from the image; this goes stale when the nightly moves past 1.9 and is wrong
+          # for a manual run that names an image of another version.
+          DYNAMO_RUNTIME_VERSION: 1.9.0
+          BENCHMARK_RUN: gh-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir e2e-artifacts
+          render() {
+            uv run -q --no-project --with jinja2==3.1.6 --with pyyaml==6.0.3 python tests/e2e/dgd/render.py "$1" \
+              --mode "$MODE" --var dgd_name="$DGD_NAME" --var dynamo_arm64_image="$DYNAMO_IMAGE" \
+              --var dynamo_runtime_version="$DYNAMO_RUNTIME_VERSION" --var kvcr_commit="$GITHUB_SHA" \
+              --var benchmark_run="$BENCHMARK_RUN"
+          }
+          render "$DGD_TEMPLATE" > e2e-artifacts/dgd.yaml
+          render "$AIPERF_TEMPLATE" > e2e-artifacts/aiperf-job.yaml
+      - name: Connect to dynamo-aws-gb300
+        uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
+        with:
+          cluster: dynamo-aws-gb300
+          certificate-ttl: 2h
+      - name: Create the test namespace
+        id: namespace
+        env:
+          CASE: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          # The first case creates it. A rerun waits until the earlier attempt's cleanup job has
+          # removed it, since objects cannot be created in a terminating namespace.
+          for (( i = 0; i < 60; i++ )); do
+            phase=$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o jsonpath='{.status.phase}' --request-timeout=30s)
+            [[ "$phase" == Active ]] && break
+            if [[ -z "$phase" ]]; then
+              # Where the nscleanup reaper runs, it deletes the namespace after the TTL once none
+              # of its pods is running.
+              kubectl create namespace "$TEST_NAMESPACE" --dry-run=client -o json |
+                jq '.metadata.labels += {"nscleanup/enabled": "true", "nscleanup/ttl": "21600"}' |
+                kubectl create -f - --request-timeout=30s 2> "$RUNNER_TEMP/namespace.err" ||
+                grep -q AlreadyExists "$RUNNER_TEMP/namespace.err" || { cat "$RUNNER_TEMP/namespace.err" >&2; exit 1; }
+            else
+              sleep 5
+            fi
+          done
+          if [[ "$phase" != Active ]]; then
+            echo "::error::$TEST_NAMESPACE is ${phase:-missing}, not Active."
+            exit 1
+          fi
+          echo 'created=true' >> "$GITHUB_OUTPUT"
+          # If the earlier attempt's cleanup job failed too, the DGD of a case whose runner died
+          # keeps its GPUs until GPU Reaper v2 deletes it after 4 idle hours.
+          for (( attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++ )); do
+            kubectl -n "$TEST_NAMESPACE" delete dynamographdeployment "kvcr-$GITHUB_RUN_ID-$attempt-$CASE" --ignore-not-found --wait=false --request-timeout=30s
+          done
+      - name: Deploy the DGD
+        run: kubectl -n "$TEST_NAMESPACE" create -f e2e-artifacts/dgd.yaml -o name --request-timeout=60s
+      - name: Wait for the DGD to become ready
+        run: |
+          set -euo pipefail
+          deadline=$(( SECONDS + READY_TIMEOUT_MINUTES * 60 ))
+          last=
+          while true; do
+            if dgd=$(kubectl -n "$TEST_NAMESPACE" get dynamographdeployment "$DGD_NAME" -o json --request-timeout=30s); then
+              if jq -e '.status.state == "successful" and any(.status.conditions[]?; .type == "Ready" and .status == "True")' <<< "$dgd" > /dev/null; then
+                echo "$DGD_NAME is ready."
+                break
+              fi
+              report=$(jq -r '(first(.status.conditions[]? | select(.type == "Ready")) // {}) as $ready
+                | "state=\(.status.state // "none") ready=\($ready.status // "unknown")\($ready.message // "" | if . == "" then "" else ": " + . end)"' <<< "$dgd")
+              # Waiting reasons such as ErrImagePull or CrashLoopBackOff; a Guard sidecar is an init container.
+              pods=$(kubectl -n "$TEST_NAMESPACE" get pods -l "nvidia.com/dynamo-graph-deployment-name=$DGD_NAME" --no-headers --request-timeout=30s \
+                -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName,INIT:.status.initContainerStatuses[*].state.waiting.reason,WAITING:.status.containerStatuses[*].state.waiting.reason' || true)
+              if [[ "$report $pods" != "$last" ]]; then
+                printf '%s %s\n%s\n' "$(date -u +%H:%M:%S)" "$report" "$pods"
+                last="$report $pods"
+              fi
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::$DGD_NAME did not become ready in $READY_TIMEOUT_MINUTES minutes."
+              exit 1
+            fi
+            sleep 15
+          done
+      - name: Run the AIPerf Job
+        id: aiperf
+        run: |
+          set -euo pipefail
+          job=$(kubectl -n "$TEST_NAMESPACE" create -f e2e-artifacts/aiperf-job.yaml -o name --request-timeout=60s)
+          job=${job#job.batch/}
+          echo "job=$job" >> "$GITHUB_OUTPUT"
+          echo "Started $job"
+          # The Job's activeDeadlineSeconds ends it after 60 minutes.
+          deadline=$(( SECONDS + 65 * 60 ))
+          last=
+          while true; do
+            status=$(kubectl -n "$TEST_NAMESPACE" get job "$job" -o json --request-timeout=30s |
+              jq -r 'first(.status.conditions[]? | select(.status == "True" and (.type == "Complete" or .type == "Failed")) | .type) // "Running"') || status=Unknown
+            if [[ "$status" != "$last" ]]; then
+              echo "$(date -u +%H:%M:%S) $job: $status"
+              last=$status
+            fi
+            [[ "$status" == Complete || "$status" == Failed ]] && break
+            if (( SECONDS >= deadline )); then
+              status=Timeout
+              break
+            fi
+            sleep 30
+          done
+          # The full log is saved with the other pods' logs.
+          kubectl -n "$TEST_NAMESPACE" logs "job/$job" --request-timeout=60s > "$RUNNER_TEMP/aiperf.log" || true
+          tail -n 200 "$RUNNER_TEMP/aiperf.log"
+          # runner.sh prints this and still exits 0, so the case passes without results in Datadog.
+          if grep -q 'Sending the AIPerf results over OTLP failed' "$RUNNER_TEMP/aiperf.log"; then
+            echo "::warning::$job did not send its results to Datadog."
+          fi
+          if [[ "$status" != Complete ]]; then
+            echo "::error::The AIPerf Job ended with $status."
+            exit 1
+          fi
+      - name: Save the deployment status and logs
+        if: always() && steps.namespace.outputs.created == 'true'
+        env:
+          JOB: ${{ steps.aiperf.outputs.job }}
+        run: |
+          set -uo pipefail
+          dir=e2e-artifacts/cluster
+          mkdir -p "$dir/logs"
+          # The other cases share the namespace; the names of this case's pods begin with its DGD's.
+          # shellcheck disable=SC2016 # $n is jq's variable.
+          ours='def ours: . == $n or startswith($n + "-");'
+          kubectl -n "$TEST_NAMESPACE" get pods -o json --request-timeout=60s |
+            jq --arg n "$DGD_NAME" "$ours"' .items |= map(select(.metadata.name | ours))' > "$dir/pods.json"
+          mapfile -t pods < <(jq -r '.items[].metadata.name' "$dir/pods.json")
+          (( ${#pods[@]} )) && kubectl -n "$TEST_NAMESPACE" get pods "${pods[@]}" -o wide --request-timeout=30s
+          for pod in "${pods[@]}"; do
+            kubectl -n "$TEST_NAMESPACE" logs "$pod" --all-containers --prefix --timestamps --request-timeout=120s > "$dir/logs/$pod.log" 2>&1
+            # kubectl logs shows a container's current run only, and Guard mode restarts workers.
+            for container in $(jq -r --arg p "$pod" '.items[] | select(.metadata.name == $p)
+              | (.status.initContainerStatuses // []) + (.status.containerStatuses // []) | .[] | select(.restartCount > 0) | .name' "$dir/pods.json"); do
+              kubectl -n "$TEST_NAMESPACE" logs "$pod" -c "$container" --previous --prefix --timestamps --request-timeout=120s \
+                > "$dir/logs/$pod.$container.previous.log" 2>&1
+            done
+          done
+          kubectl -n "$TEST_NAMESPACE" get events -o json --request-timeout=30s |
+            jq -r --arg n "$DGD_NAME" "$ours"' .items | sort_by(.metadata.creationTimestamp)[] | select(.involvedObject.name | ours)
+              | "\(.lastTimestamp // .eventTime) \(.type) \(.reason) \(.involvedObject.kind)/\(.involvedObject.name): \(.message)"' > "$dir/events.txt"
+          tail -n 30 "$dir/events.txt"
+          # The KVCR identity reads pods, logs and events, but maybe not these.
+          kubectl -n "$TEST_NAMESPACE" get -f e2e-artifacts/dgd.yaml -o yaml --request-timeout=60s > "$dir/dgd.yaml" ||
+            rm -f "$dir/dgd.yaml"
+          [[ -z "$JOB" ]] || kubectl -n "$TEST_NAMESPACE" get job "$JOB" -o yaml --request-timeout=30s > "$dir/aiperf-job.yaml" ||
+            rm -f "$dir/aiperf-job.yaml"
+          exit 0
+      - name: Upload the artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dgd-benchmark-${{ matrix.name }}-${{ github.run_attempt }}
+          path: e2e-artifacts/
+          retention-days: 14
+      - name: Delete the DGD
+        if: always() && steps.namespace.outputs.created == 'true'
+        # Frees the case's GPUs now. The finished AIPerf Job holds none, and goes with the namespace,
+        # which the cleanup job deletes once every case ends.
+        run: kubectl -n "$TEST_NAMESPACE" delete -f e2e-artifacts/dgd.yaml --ignore-not-found --wait=false --request-timeout=60s
+
+  cleanup:
+    name: Delete the run namespace
+    needs: [resolve, test]
+    # Also runs when a case's runner died before its own cleanup, and when the run is cancelled.
+    if: always() && needs.resolve.result == 'success'
+    runs-on:
+      group: ai-dynamo-cpu
+      labels: dynamo-cpu-4gi-amd64
+    timeout-minutes: 20
+    steps:
+      - name: Connect to dynamo-aws-gb300
+        uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
+        with:
+          cluster: dynamo-aws-gb300
+      - name: Delete the run namespace
+        # kubectl delete --wait times out on this cluster: its watch never receives the
+        # initial-events bookmark. So this polls until the namespace is gone.
+        run: |
+          set -euo pipefail
+          for (( attempt = 1; attempt <= 3; attempt++ )); do
+            kubectl delete namespace "$TEST_NAMESPACE" --ignore-not-found --wait=false --request-timeout=30s && break
+            (( attempt < 3 )) || exit 1
+            sleep 10
+          done
+          for (( i = 0; i < 60; i++ )); do
+            phase=$(kubectl get namespace "$TEST_NAMESPACE" --ignore-not-found -o jsonpath='{.status.phase}' --request-timeout=30s) ||
+              phase=unknown
+            [[ -z "$phase" ]] && exit 0
+            sleep 10
+          done
+          echo "::error::$TEST_NAMESPACE is still $phase after 10 minutes."
+          kubectl get namespace "$TEST_NAMESPACE" --request-timeout=30s \
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status}: {.message}{"\n"}{end}' || true
+          kubectl -n "$TEST_NAMESPACE" get pods -o wide --request-timeout=30s || true
+          exit 1
