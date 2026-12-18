@@ -275,12 +275,11 @@ class _RemoteFWDram:
                 if hint is not None and hint.failed
                 else Reason.HINT_UNAVAILABLE.value
             )
-            results = dict(initial_results)
             failed = _failed_result(reason)
             for key in probe_keys:
-                results[key] = failed
+                initial_results[key] = failed
             kvcr._record_duration("remote_layout_probe", started_at, _outcome(reason))
-            kvcr._complete(op_handle, results)
+            kvcr._complete(op_handle, initial_results)
             return
         op = _TargetLayoutProbeOp(
             op_handle=op_handle,
@@ -661,42 +660,37 @@ class _RemoteFWDram:
     def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
         kvcr = self._kvcr
         kvcr._outstanding_operations -= 1
-        results = dict(op.initial_results)
+        results = op.initial_results
         if op.failure_reason is not None:
             failed = _failed_result(op.failure_reason.value)
             for key in op.probe_keys:
                 results[key] = failed
-            if op.failure_reason in (Reason.CONTROL_ERROR, Reason.DEADLINE):
-                self._fail_request_hint(op.request_id)
             kvcr._record_duration(
                 "remote_layout_probe", op.started_at, _outcome(op.failure_reason.value)
             )
         else:
             missing = _failed_result(Reason.NOT_RESIDENT.value)
             mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
+            has_miss = False
+            has_mismatch = False
             for key in op.probe_keys:
                 if key in op.present_keys:
                     results[key] = _SUCCESS_RESULT
                 elif key in op.mismatched_keys:
                     results[key] = mismatch
+                    has_mismatch = True
                 else:
                     results[key] = missing
-            absent = frozenset(op.probe_keys) - op.present_keys - op.mismatched_keys
+                    has_miss = True
             if (
-                absent
-                and op.authoritative
+                op.present_keys
                 and op.request_id is not None
-                and (hint := self._request_hints.get(op.request_id)) is not None
+                and op.request_id in self._request_hints
             ):
-                self._request_hints[op.request_id] = replace(
-                    hint, missing_keys=hint.missing_keys.union(absent)
+                kvcr._remote_delivery_keys.setdefault(op.request_id, set()).update(
+                    op.present_keys
                 )
-            if not absent and not op.mismatched_keys:
-                outcome = "success"
-            elif absent:
-                outcome = "miss"
-            else:
-                outcome = "failed"
+            outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op.op_handle, results)
 
@@ -996,6 +990,8 @@ class _RemoteFWDram:
         source_endpoint = payload.source_control_endpoint or (
             self._control.endpoint if self._control is not None else None
         )
+        # TODO: Query framework-owned blocks through an optional read-only
+        # probe_blocks() binding when G2 cannot satisfy the request.
         local = self._kvcr._local_dram
         present, mismatched = (
             local._pools.check_layouts(payload.keys, payload.key_layout)
@@ -1010,7 +1006,6 @@ class _RemoteFWDram:
                 op_handle=payload.op_handle,
                 present_keys=present,
                 mismatched_keys=mismatched,
-                authoritative=not self._framework_pinning,
             ),
         )
 
@@ -1029,7 +1024,6 @@ class _RemoteFWDram:
         probe.mismatched_keys = (
             frozenset(payload.mismatched_keys) & allowed
         ) - probe.present_keys
-        probe.authoritative = payload.authoritative
         self._progress_outbound.append(probe)
 
     def _handle_target_metadata(

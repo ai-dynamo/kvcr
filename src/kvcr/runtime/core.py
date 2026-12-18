@@ -39,7 +39,6 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
-    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -793,31 +792,41 @@ class _KVCRCore:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Asynchronously verify block and layout availability without copying data."""
-        declaration = self._validate_expected_layout(
-            [""] if expected_layout is None else expected_layout
-        )
-        requested = list(declaration)
+        """Asynchronously check block availability, optionally checking a layout."""
+        from ..backends.remote_ops import _failed_result
+
+        declaration = self._validate_expected_layout(expected_layout)
+        requested = list(declaration) if declaration is not None else None
+        not_resident = _failed_result(Reason.NOT_RESIDENT.value)
+        layout_mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
-        ordered_keys = tuple(dict.fromkeys(keys))
         with self._state_lock:
             if self._local_dram is not None:
                 self._local_dram._pools._drain_source_completions()
             self._drain_invalidation()
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
-            for key in ordered_keys:
+            for key in dict.fromkeys(keys):
                 record = self._block_record_map.get(key)
                 if record is not None and record.pending_invalidation:
                     initial_results[key] = _FAILED_RESULT
                     continue
                 residency = record.local_dram if record is not None else None
-                if (
+                local_ready = (
                     residency is not None
                     and residency.state is _LocalDramState.READY
-                    and residency.ready_indices(requested) is not None
-                ):
+                    and (
+                        residency.ready_indices(requested) is not None
+                        if requested is not None
+                        else (
+                            not residency.pending_labels
+                            and len(residency.slots) == len(residency.key_layout)
+                        )
+                    )
+                )
+                # TODO: Support subset layout matching in local G3.
+                if local_ready:
                     initial_results[key] = _SUCCESS_RESULT
                 elif self._g3 is not None and self._g3.is_ready(key, declaration):
                     initial_results[key] = _SUCCESS_RESULT
@@ -825,25 +834,24 @@ class _KVCRCore:
                     key, request_id
                 ):
                     probe_keys.append(key)
-                elif (
-                    residency is not None
-                    and residency.state is _LocalDramState.READY
-                    and not residency.can_wait_for_pieces(requested)
-                ) or (self._g3 is not None and self._g3.is_ready(key)):
-                    initial_results[key] = OpEntryResult(
-                        OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+                elif requested is not None and (
+                    (
+                        residency is not None
+                        and residency.state is _LocalDramState.READY
+                        and not residency.can_wait_for_pieces(requested)
                     )
+                    or (self._g3 is not None and self._g3.is_ready(key))
+                ):
+                    initial_results[key] = layout_mismatch
                 else:
-                    initial_results[key] = OpEntryResult(
-                        OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
-                    )
+                    initial_results[key] = not_resident
             if not probe_keys:
                 self._complete(op_handle, initial_results)
                 return op_handle
             self._remote_fw_dram.probe(
                 op_handle,
                 tuple(probe_keys),
-                declaration,
+                declaration or (),
                 initial_results,
                 request_id,
                 deadline=self._operation_deadline(),

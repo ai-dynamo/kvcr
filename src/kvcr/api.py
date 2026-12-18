@@ -203,7 +203,7 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Asynchronously verify block and layout availability without copying data."""
+        """Asynchronously check block availability, optionally checking a layout."""
         return self._core.probe(keys, request_id, expected_layout)
 
     def release(

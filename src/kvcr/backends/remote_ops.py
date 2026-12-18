@@ -106,7 +106,7 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
 
 
 class _LayoutProbe(_PeerMessage, tag="layout_probe"):
-    """Metadata-only check whether the source holds complete layouts for keys."""
+    """Check peer block availability and optional piece requirements."""
 
     op_handle: OpHandle
     keys: tuple[BlockKey, ...]
@@ -119,7 +119,6 @@ class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
     op_handle: OpHandle
     present_keys: tuple[BlockKey, ...] = ()
     mismatched_keys: tuple[BlockKey, ...] = ()
-    authoritative: bool = True
 
 
 @dataclass
@@ -136,7 +135,6 @@ class _TargetLayoutProbeOp:
     started_at: float | None = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
-    authoritative: bool = True
     failure_reason: Reason | None = None
 
 
