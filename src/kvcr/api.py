@@ -76,8 +76,9 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     stats_factory: Callable[[], TelemetryStats] | None = None
     policy: "KVCachePolicy | None" = None
 
-    # Resilience failures and transfer lifecycle events; defaults to logging.
+    # Resilience and transfer lifecycle events (logged by default), and poll scheduling.
     on_resilience_event: Callable[[Exception], None] | None = None
+    schedule_poll: Callable[[], None] | None = None
 
 
 class KVCR:
@@ -133,6 +134,7 @@ class KVCR:
             raise
         self._core = core
         self._pool_hold = pool_hold
+        core.enable_poll_scheduling()
 
     @property
     def config(self) -> KVCRConfig:

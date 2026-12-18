@@ -22,6 +22,7 @@ from _kvcr_test_utils import (
     _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
+    _op_entries,
     _poll_until,
     _PrefixAdapter,
 )
@@ -1080,3 +1081,69 @@ def test_named_reference_validation_and_address_reporting():
             config,
             framework_regions=[regions[0], regions[0]],
         )
+
+
+def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> None:
+    schedule_poll = Mock(side_effect=[RuntimeError("schedule boom"), None])
+    on_event = Mock()
+    agent = FakeNixlAgent()
+    local = (ctypes.c_ubyte * 16)()
+    framework = (ctypes.c_ubyte * 16)()
+    kvcr = _new_local_kvcr(
+        agent,
+        local,
+        slot_count=1,
+        framework_regions=[RegionDescriptor(addr=ctypes.addressof(framework), size=16)],
+        on_resilience_event=on_event,
+        schedule_poll=schedule_poll,
+    )
+    schedule_poll.assert_not_called()
+
+    # 1. Immediate completions isolate a callback exception, then coalesce
+    # follow-up completions into one poll without rearming on drain.
+    with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
+        h1 = kvcr.deliver({})
+        assert "schedule_poll callback failed" in caplog.text
+    h2 = kvcr.deliver({})
+    h3 = kvcr.deliver({})
+    assert schedule_poll.call_count == 2
+    assert list(kvcr.poll_completed()) == [(h1, {}), (h2, {}), (h3, {})]
+    assert schedule_poll.call_count == 2
+
+    # 2. Async completion behind a full batch wakes once; the first bounded
+    # poll returns [] and rearms once, and the second returns the deposit.
+    progress = kvcr._core._progress
+    batch_size = progress._batch_size
+    key = BlockKey(b"notify-key")
+    dep = kvcr.deposit({key: [_mem_descriptor()]})
+    for i in range(batch_size):
+        progress._completed.put(RuntimeError(f"err-{i}"))
+    notified = threading.Event()
+    schedule_poll.reset_mock()
+    schedule_poll.side_effect = notified.set
+    agent.state = "DONE"
+    assert notified.wait(5)
+    assert schedule_poll.call_count == 1
+    assert list(kvcr.poll_completed()) == []
+    assert on_event.call_count == batch_size
+    assert schedule_poll.call_count == 2
+    assert list(kvcr.poll_completed()) == [(dep, _op_entries({key: True}))]
+    assert schedule_poll.call_count == 2
+
+    # 3. Work arriving during poll_completed() is suppressed and rearms in finally.
+    schedule_poll.reset_mock()
+    mid_poll_error = RuntimeError("mid-poll")
+
+    def enqueue_during_poll(_error: Exception) -> None:
+        progress._completed.put(mid_poll_error)
+        kvcr._core._request_poll()
+        schedule_poll.assert_not_called()
+        on_event.side_effect = None
+
+    on_event.side_effect = enqueue_during_poll
+    progress._completed.put(RuntimeError("trigger"))
+    assert list(kvcr.poll_completed()) == []
+    schedule_poll.assert_called_once()
+    assert list(kvcr.poll_completed()) == []
+    assert on_event.call_args.args == (mid_poll_error,)
+    schedule_poll.assert_called_once()

@@ -329,6 +329,8 @@ def test_start_bounds_its_wait_for_a_background_preparation(monkeypatch) -> None
 def test_close_drains_queued_submissions(monkeypatch) -> None:
     entered, resume, stopping = (threading.Event() for _ in range(3))
     received = []
+    schedule_poll = Mock()
+    flushed = ["teardown"]
 
     def poll(_progress, items):
         entered.set()
@@ -336,7 +338,13 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         received.extend(items)
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, list, lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [flushed.pop()] if progress._close_requested and flushed else [],
+        lambda: None,
+        schedule_poll=schedule_poll,
+    )
     progress.start()
     assert entered.wait(5)
     progress.submit("queued")
@@ -350,6 +358,8 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         closer.join(5)
     assert not closer.is_alive()
     assert received == ["queued"]
+    assert progress.take_completed() == ["teardown"]
+    schedule_poll.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -748,6 +758,7 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
     published = [object() for _ in range(3)]
     seen: list[object] = []
     outbound: list[object] = []
+    schedule_calls: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -764,17 +775,27 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
         return items
 
     progress = _KVCRProgress(
-        lambda _: None, poll, flush, lambda: None, batch_size=batch_size
+        lambda _: None,
+        poll,
+        flush,
+        lambda: None,
+        batch_size=batch_size,
+        schedule_poll=lambda: schedule_calls.append(None),
     )
     for item in submitted:
         progress.submit(item)
 
     assert progress._run_one_iteration()
     assert seen == submitted[:first_count]
+    assert progress.has_poll_work()
+    assert len(schedule_calls) == 1
     assert progress.take_completed() == published[:first_count]
+    assert not progress.has_poll_work()
 
-    assert progress._run_one_iteration() is (first_count < len(submitted))
+    has_more = first_count < len(submitted)
+    assert progress._run_one_iteration() is has_more
     assert seen == submitted
+    assert len(schedule_calls) == (2 if has_more else 1)
     assert progress.take_completed() == published[first_count:]
     assert progress.take_completed() == []
 
@@ -844,11 +865,13 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     def initialize(_progress: _KVCRProgress) -> None:
         raise expected
 
+    wakes: list[None] = []
     progress = _KVCRProgress(
         initialize,
         lambda _, items: ({}, False),
         lambda: [],
         lambda: None,
+        schedule_poll=lambda: wakes.append(None),
     )
     if prepared:
         # A preparer that already died is not restarted.
@@ -859,11 +882,13 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     with pytest.raises(RuntimeError, match="startup failed") as exc_info:
         progress.start()
     assert exc_info.value is expected
+    assert wakes == []
 
 
 def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
     expected = RuntimeError("loop failed")
     wake_write_started = threading.Event()
+    wakes: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -874,7 +899,13 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
             raise expected
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, lambda: [], lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [],
+        lambda: None,
+        schedule_poll=lambda: wakes.append(None),
+    )
     progress.start()
     reader_ref, writer_ref = map(weakref.ref, progress._wake_pipe[:2])
     writer_fd = progress._wake_pipe[2]
@@ -893,6 +924,8 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
         progress.submit(object())
     assert wake_write_started.is_set()
     assert reader_ref() is None and writer_ref() is None
+    assert progress.has_poll_work()
+    assert len(wakes) == 1
 
     with pytest.raises(RuntimeError, match="loop failed") as exc_info:
         progress.close()
