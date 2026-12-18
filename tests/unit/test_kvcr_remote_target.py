@@ -1591,7 +1591,7 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
                 handle_ack(progress, payload)
                 if not stalled:
                     stalled.append(True)
-                    now[0] += 0.6
+                    now[0] += 0.2
                     control.answers = True
 
             backend._handle_target_metadata_ack = handle_then_stall
@@ -1642,65 +1642,6 @@ def test_source_answer_times_are_pruned_once_stale():
     _wait_until(lambda: len(backend._source_answered_at) == 4)
     now[0] = 1.0
     _wait_until(lambda: not backend._source_answered_at)
-
-
-def test_source_stays_fresh_within_quiet_window_multiplier():
-    """A previously acknowledged peer stays fresh for 5x metadata_retry_interval_ms
-    before a new handshake is required, while retry cadence stays unchanged."""
-    now = [0.0]
-    agent = FakeNixlAgent(metadata=b"target-md")
-    control = FakeBytesControl(answers=False)
-    kvcr = _new_kvcr(
-        agent,
-        FakePrimaryPinning(),
-        control,
-        KVCRConfig(
-            nixl_agent_name="target",
-            pool_layouts=[("", 16)],
-            operation_timeout_ms=1000,
-            abandon_timeout_ms=7000,
-        ),
-    )
-    kvcr._core._clock = lambda: now[0]
-    endpoint = "tcp://source:1"
-    primed, wire = _acked_deliver(control, kvcr, endpoint, BlockKey(b"k0"))
-    agent.notifs["source"] = [_write_done_notification(wire)]
-    assert _poll_until(kvcr, bool) == [(primed, _op_entries({BlockKey(b"k0"): True}))]
-
-    # Within 5x metadata_retry_interval_ms (500 ms default), start_write goes
-    # directly without another target_metadata handshake.
-    now[0] = 0.4
-    control.sent.clear()
-    kvcr.submit_hint(_router_hint(endpoint), request_id="fresh")
-    handle = kvcr.deliver({BlockKey(b"k1"): [_mem_descriptor()]}, request_id="fresh")
-    start_write = _start_write_sent(control)
-    assert [_decode_control_message(raw)["type"] for _, raw in control.sent] == [
-        "start_write"
-    ]
-    agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
-    assert _poll_until(kvcr, bool) == [(handle, _op_entries({BlockKey(b"k1"): True}))]
-
-    # At or past 5x metadata_retry_interval_ms, the target must re-handshake.
-    now[0] = 0.9
-    control.sent.clear()
-    kvcr.submit_hint(_router_hint(endpoint), request_id="stale")
-    handle = kvcr.deliver({BlockKey(b"k2"): [_mem_descriptor()]}, request_id="stale")
-    _wait_until(lambda: bool(control.sent))
-    assert [_decode_control_message(raw)["type"] for _, raw in control.sent] == [
-        "target_metadata"
-    ]
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {
-                "type": "target_metadata_ack",
-                "sender_control_endpoint": endpoint,
-                "sender_incarnation": "source",
-            }
-        )
-    )
-    start_write = _start_write_sent(control)
-    agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
-    assert _poll_until(kvcr, bool) == [(handle, _op_entries({BlockKey(b"k2"): True}))]
 
 
 def test_target_without_a_return_address_sends_start_write_directly():

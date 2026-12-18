@@ -907,6 +907,7 @@ class _WaitRecorder:
 
     def __init__(self, monkeypatch, wait_for_input=_wait_for_wake) -> None:
         self.waits: list[float] = []
+        self.sleeps: list[float] = []
         self.long_wait_woken: list[bool] = []
         self.long_wait = threading.Event()
         real_sleep = time.sleep
@@ -924,6 +925,7 @@ class _WaitRecorder:
             return woken
 
         def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
             self.waits.append(seconds)
             real_sleep(seconds)
 
@@ -1013,60 +1015,13 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
         while_pending = waits.waits[polled_at[0] : polled_at[19]]
         assert len(while_pending) >= 15
         assert set(while_pending) == {progress_module._IDLE_WAIT_SECONDS}
+        assert waits.sleeps == []
 
         # With nothing pending, the loop backs off again.
         waits.long_wait.clear()
         pending.clear()
         retrying.clear()
         assert waits.long_wait.wait(5)
-    finally:
-        progress.close()
-
-
-def test_active_wait_wakes_immediately_on_submission(monkeypatch) -> None:
-    # Active operations use _wait_for_work rather than time.sleep, so a new
-    # submission interrupts the bounded poll wait immediately.
-    entered_wait = threading.Event()
-    woken_early: list[bool] = []
-    submitted = threading.Event()
-    sleep_calls: list[float] = []
-
-    def wait_for_input(wake_fd: int, timeout: float) -> bool:
-        entered_wait.set()
-        woken = _wait_for_wake(wake_fd, 5.0)
-        woken_early.append(woken)
-        return woken
-
-    monkeypatch.setattr(
-        progress_module,
-        "time",
-        SimpleNamespace(**{**vars(time), "sleep": sleep_calls.append}),
-    )
-
-    class Operation(_ProgressOp):
-        def progress(self, _progress, _event) -> tuple[bool, bool]:
-            return submitted.is_set(), False
-
-    def poll(_progress, items):
-        if "wake-me" in items:
-            submitted.set()
-        return {}, bool(items)
-
-    progress = _KVCRProgress(
-        lambda _: None,
-        poll,
-        list,
-        lambda: None,
-        wait_for_input=wait_for_input,
-    )
-    progress.start()
-    try:
-        progress.submit(Operation(op_id=("test", 1), keys=frozenset()))
-        assert entered_wait.wait(5)
-        progress.submit("wake-me")
-        assert submitted.wait(5)
-        assert woken_early[0] is True
-        assert sleep_calls == []
     finally:
         progress.close()
 

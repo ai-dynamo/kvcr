@@ -1180,63 +1180,6 @@ def test_malformed_peer_preserves_route(kvcr_caplog, field, cached, with_metadat
     assert field in kvcr_caplog.text
 
 
-def test_cached_remote_agent_skips_revalidation_and_validates_changes(monkeypatch):
-    """Unchanged cached peer metadata reuses the route without re-validating regions;
-    changed invalid regions fail validation before unloading the cached route."""
-    import kvcr.backends.remote_fw_dram as remote_fw_dram_module
-
-    validate_calls = 0
-    real_validate = remote_fw_dram_module._validate_memory_regions
-
-    def counting_validate(regions):
-        nonlocal validate_calls
-        validate_calls += 1
-        return real_validate(regions)
-
-    monkeypatch.setattr(
-        remote_fw_dram_module, "_validate_memory_regions", counting_validate
-    )
-
-    agent, control, pinning = FakeNixlAgent(), FakeBytesControl(), FakePrimaryPinning()
-    source = _new_kvcr(agent, pinning, control, name="source")
-    tier = source._core._remote_fw_dram
-    request = msgspec.msgpack.decode(
-        _start_write_message(6, b"k0", target_agent="target")
-    )
-    metadata_msg = {
-        **request,
-        "type": "target_metadata",
-        "sender_control_endpoint": "tcp://target:1",
-        "source_control_endpoint": "tcp://source:1",
-    }
-
-    # First registration validates regions once and caches the peer.
-    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
-    _wait_until(lambda: len(control.sent) == 1)
-    assert validate_calls == 1
-    cached_route = tier._remote_agents_by_target["target"]
-
-    # Repeated identical metadata hits the cache fast path without re-validating.
-    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
-    _wait_until(lambda: len(control.sent) == 2)
-    assert validate_calls == 1
-    assert tier._remote_agents_by_target["target"] == cached_route
-
-    # Changed regions with a mismatched label fail validation before unloading.
-    bad_regions = [
-        {"wrong_key": {**metadata_msg["target_regions"][0][""], "label": ""}},
-        {},
-    ]
-    control.incoming.append(
-        msgspec.msgpack.encode({**metadata_msg, "target_regions": bad_regions})
-    )
-    # Send another identical message afterward so we know the bad one was processed.
-    control.incoming.append(msgspec.msgpack.encode(metadata_msg))
-    _wait_until(lambda: len(control.sent) == 3)
-    assert tier._remote_agents_by_target["target"] == cached_route
-    assert agent.remote_agents == [b"target-md"]
-
-
 def test_kvcr_notification_send_failure_is_logged(kvcr_caplog):
     class FailingNotificationAgent(FakeNixlAgent):
         def send_notif(self, agent_name, notif_msg):
@@ -2004,8 +1947,23 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
     assert released == [stale]
 
 
-def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> None:
+def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route(
+    monkeypatch,
+) -> None:
     """Busy routes survive refresh requests and can be replaced after draining."""
+    import kvcr.backends.remote_fw_dram as remote_fw_dram_module
+
+    validate_calls = 0
+    real_validate = remote_fw_dram_module._validate_target_regions
+
+    def counting_validate(regions):
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(regions)
+
+    monkeypatch.setattr(
+        remote_fw_dram_module, "_validate_target_regions", counting_validate
+    )
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
     removed = []
     agent.remove_remote_agent = removed.append
@@ -2021,7 +1979,9 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         payload.source_control_endpoint = "tcp://source:1"
         first = tier._remote_agent(progress, payload)
         assert first == ("worker-a", "remote-1")
+        assert validate_calls == 1
         assert tier._remote_agent(progress, payload) == first
+        assert validate_calls == 1
         assert agent.remote_agents == [b"gen-1"]
 
         # Reject malformed replacement geometry or names before changing the route.

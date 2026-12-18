@@ -74,10 +74,6 @@ if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
 
-# Previously acknowledged peers remain fresh for 5x metadata_retry_interval_ms
-# (500 ms by default) before a new target_metadata handshake is required.
-_SOURCE_QUIET_RETRY_MULTIPLIER = 5
-
 
 def _validate_target_regions(regions: _RegionMaps) -> None:
     if any(
@@ -842,21 +838,16 @@ class _RemoteFWDram:
         if endpoint:
             self._source_answered_at[endpoint] = self._kvcr._clock()
 
-    def _source_quiet_window_seconds(self) -> float:
-        return (
-            self._options.metadata_retry_interval_ms
-            * _SOURCE_QUIET_RETRY_MULTIPLIER
-            / 1000
-        )
-
     def _source_quiet(self, endpoint: str, now: float) -> bool:
         """Whether ``endpoint`` must answer before a start_write is sent to it."""
         if self._control is None or self._control.endpoint is None:
             # Without a return address of our own, no answer can arrive.
             return False
+        # A metadata exchange counts as current for as long as it would go
+        # without a resend.
         return (
             now - self._source_answered_at.get(endpoint, -math.inf)
-            >= self._source_quiet_window_seconds()
+            >= self._options.metadata_retry_interval_ms / 1000
         )
 
     def _prune_source_answers(self) -> None:
@@ -865,7 +856,7 @@ class _RemoteFWDram:
         # Past the window an entry no longer skips the handshake, so dropping it
         # changes nothing and keeps departed endpoints from accumulating.
         now = self._kvcr._clock()
-        window = self._source_quiet_window_seconds()
+        window = self._options.metadata_retry_interval_ms / 1000
         if 0 <= now - self._source_answers_pruned_at < window:
             return
         self._source_answers_pruned_at = now
