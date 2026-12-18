@@ -38,6 +38,10 @@ profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
 dev = [
   "pytest>=8,<9",
   "ruff>=0.16.3,<0.17",
+  # OBJ tests talk to moto's S3 server. flask serves that HTTP endpoint.
+  "moto[s3]>=5.1,<6",
+  "flask>=3,<4",
+  "flask-cors>=5,<7",
 ]
 
 [tool.hatch.build.targets.wheel]
