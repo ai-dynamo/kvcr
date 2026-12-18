@@ -10,7 +10,7 @@ To try the integrated stack without modifying source, follow the [vLLM quick sta
 
 Use a Linux development environment with:
 
-- Python 3.10 or newer;
+- Python 3.11 or newer;
 - [`uv`](https://docs.astral.sh/uv/);
 - a C/C++ runtime compatible with the NIXL wheel selected by the project;
 - enough local memory and disk space for the tests you intend to run; and
