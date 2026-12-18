@@ -664,16 +664,11 @@ class _KVCRCore:
             )
         if (
             probed_layouts
+            and requested_layout is not None
             and (verified := probed_layouts.get(key)) is not None
-            and (
-                () in verified
-                or (
-                    requested_layout is not None
-                    and any(
-                        _layout_indices(layout, requested_layout) is not None
-                        for layout in verified
-                    )
-                )
+            and any(
+                _layout_indices(layout, requested_layout) is not None
+                for layout in verified
             )
         ):
             return not self._has_complete_local(key) or self._remote_fw_dram.query(

@@ -140,6 +140,7 @@ class _TargetLayoutProbeOp:
     superseded_keys: set[BlockKey] = field(default_factory=set)
     discarded: bool = False
     sent_incarnation_epoch: int = 0
+    stale_incarnation: bool = False
     failure_reason: Reason | None = None
 
 

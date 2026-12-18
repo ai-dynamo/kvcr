@@ -2750,6 +2750,31 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     assert target.results[deliver_tail] == _op_entries({partial_key: True})
     assert len(source.agent.xfers) == xfers_before + 1
 
+    # Layout scoping survives a remote delivery for ":tail": a follow-up local
+    # deliver("") still stays local with zero extra remote transfers.
+    deliver_local_after = target.kvcr.deliver(
+        {partial_key: [target.ref(0, "")]}, request_id="tail"
+    )
+    pair.until(lambda: deliver_local_after in target.results and pair.idle())
+    assert target.results[deliver_local_after] == _op_entries({partial_key: True})
+    assert len(source.agent.xfers) == xfers_before + 1
+
+    # An omitted-layout remote probe verifies no specific pieces and must not
+    # install a wildcard preference that steers local deliver("") to the peer.
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="omitted")
+    assert run_probe((partial_key,), request_id="omitted") == _op_entries(
+        {partial_key: True}
+    )
+    assert partial_key not in target.kvcr._core._probed_remote_layouts.get(
+        "omitted", ()
+    )
+    deliver_after_omitted = target.kvcr.deliver(
+        {partial_key: [target.ref(0, "")]}, request_id="omitted"
+    )
+    pair.until(lambda: deliver_after_omitted in target.results and pair.idle())
+    assert target.results[deliver_after_omitted] == _op_entries({partial_key: True})
+    assert len(source.agent.xfers) == xfers_before + 1
+
 
 def test_probe_ignores_wrong_peer_and_enforces_deadline():
     """Layout probe acks from unexpected peers, stale hints, or past the deadline
@@ -2810,7 +2835,10 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     assert endpoint not in backend._metadata_acked_sources
 
     # A delayed probe ack from an older incarnation must not roll back a newer
-    # metadata-acked incarnation; the next StartWrite quotes the newer one first.
+    # metadata-acked incarnation or install a routing preference; the next
+    # StartWrite quotes the newer incarnation first.
+    kvcr._core._probed_remote_layouts.clear()
+    kvcr._core._remote_delivery_keys.clear()
     delayed_old = submit_probe()
     control.incoming.append(
         msgspec.msgpack.encode(
@@ -2828,12 +2856,46 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     assert _poll_until(kvcr, bool) == [(delayed_old, _op_entries({key: True}))]
     assert backend._dangling_ops.sources[endpoint] == "inc-3"
     assert endpoint in backend._metadata_acked_sources
+    assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
     control.sent.clear()
     first_write = kvcr.deliver({key: [_mem_descriptor()]}, request_id="r1")
     start_write = _start_write_sent(control)
     assert start_write["source_incarnation"] == "inc-3"
     agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
     assert _poll_until(kvcr, bool) == [(first_write, _op_entries({key: True}))]
+
+    # Guard takeover via WriteProbeAck also advances the incarnation epoch so a
+    # delayed dead-worker layout probe ack cannot roll back Guard's incarnation.
+    kvcr._core._probed_remote_layouts.clear()
+    kvcr._core._remote_delivery_keys.clear()
+    guard_probe = submit_probe()
+    control.sent.clear()
+    dead_write = kvcr.deliver({key: [_mem_descriptor()]}, request_id="r1")
+    _start_write_sent(control)
+    control.incoming.append(
+        _probe_ack(
+            dead_write, endpoint, sender_incarnation="guard", dead_incarnation="inc-3"
+        )
+    )
+    _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == "guard")
+    control.incoming.append(
+        _layout_probe_ack_message(guard_probe, endpoint, (key,), incarnation="inc-3")
+    )
+    completed: dict[int, object] = {}
+    _wait_until(
+        lambda: (completed.update(kvcr.poll_completed()), len(completed) == 2)[1]
+    )
+    assert completed[guard_probe] == _op_entries({key: True})
+    assert backend._dangling_ops.sources[endpoint] == "guard"
+    assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
+    kvcr.discard_hint("r1")
+    kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
+    control.sent.clear()
+    after_guard = kvcr.deliver({key: [_mem_descriptor()]}, request_id="r1")
+    guard_start = _start_write_sent(control)
+    assert guard_start["source_incarnation"] == "guard"
+    agent.notifs["source"] = [_write_done_notification(guard_start["op_handle"])]
+    assert _poll_until(kvcr, bool) == [(after_guard, _op_entries({key: True}))]
 
     # 2. Replacing or discarding the hint prevents a delayed ack from recording
     # remote delivery preference; adapter errors during revalidation never lose
@@ -2850,7 +2912,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             kvcr.discard_hint("r1")
         kvcr.submit_hint(replacement, request_id="r1")
         control.incoming.append(
-            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-3")
+            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="guard")
         )
         assert _poll_until(kvcr, bool) == [(stale, _op_entries({key: True}))]
         assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
@@ -2867,9 +2929,9 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     control.incoming.extend(
         (
             _layout_probe_ack_message(
-                reval_fail, endpoint, (key,), incarnation="inc-3"
+                reval_fail, endpoint, (key,), incarnation="guard"
             ),
-            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-3"),
+            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="guard"),
         )
     )
     batch: dict[int, object] = {}

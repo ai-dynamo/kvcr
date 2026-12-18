@@ -439,7 +439,14 @@ class _RemoteFWDram:
                 op.trace.end("target.remote")
             raise
         if not local_fill and request_id is not None:
-            kvcr._remote_delivery_keys.setdefault(request_id, set()).update(keys)
+            probed_keys = kvcr._probed_remote_layouts.get(request_id)
+            whole_keys = (
+                [key for key in keys if key not in probed_keys] if probed_keys else keys
+            )
+            if whole_keys:
+                kvcr._remote_delivery_keys.setdefault(request_id, set()).update(
+                    whole_keys
+                )
         return None
 
     def _reject_pull(
@@ -719,8 +726,10 @@ class _RemoteFWDram:
                     has_miss = True
             if (
                 op.present_keys
+                and op.key_layout
                 and op.request_id is not None
                 and not op.discarded
+                and not op.stale_incarnation
                 and (hint := self._request_hints.get(op.request_id)) is not None
                 and hint.source == op.remote_ctrl_ep
                 and not hint.failed
@@ -1105,18 +1114,17 @@ class _RemoteFWDram:
             self._source_incarnation_epoch.get(probe.remote_ctrl_ep, 0)
             == probe.sent_incarnation_epoch
         )
-        if not (
-            incarnation
-            and current is not None
-            and current != incarnation
-            and not same_epoch
-        ):
+        stale_incarnation = bool(
+            incarnation and not same_epoch and current != incarnation
+        )
+        if not stale_incarnation:
             self._source_answered(probe.remote_ctrl_ep)
         if incarnation and same_epoch and current != incarnation:
             if current is not None:
                 self._invalidate_control_peer(probe.remote_ctrl_ep)
             self._update_source_incarnation(probe.remote_ctrl_ep, incarnation)
         self._active_layout_probes.pop(payload.op_handle, None)
+        probe.stale_incarnation = stale_incarnation
         probe.present_keys = probe.probe_key_set.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
         self._progress_outbound.append(probe)
