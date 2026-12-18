@@ -41,7 +41,7 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        for py in 3.10 3.12; do
+        for py in 3.11 3.12; do
           venv="${RUNNER_TEMP}/venv-${py}"
           uv venv --python "${py}" "${venv}"
           uv pip install --python "${venv}/bin/python" "${WHEEL}[profiling]"
