@@ -749,6 +749,7 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
     published = [object() for _ in range(3)]
     seen: list[object] = []
     outbound: list[object] = []
+    schedule_calls: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -765,18 +766,31 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
         return items
 
     progress = _KVCRProgress(
-        lambda _: None, poll, flush, lambda: None, batch_size=batch_size
+        lambda _: None,
+        poll,
+        flush,
+        lambda: None,
+        batch_size=batch_size,
+        schedule_poll=lambda: schedule_calls.append(None),
     )
     for item in submitted:
         progress.submit(item)
 
+    assert not progress.has_completed()
     assert progress._run_one_iteration()
     assert seen == submitted[:first_count]
+    assert progress.has_completed()
+    assert len(schedule_calls) == 1
     assert progress.take_completed() == published[:first_count]
+    assert not progress.has_completed()
 
-    assert progress._run_one_iteration() is (first_count < len(submitted))
+    has_more = first_count < len(submitted)
+    assert progress._run_one_iteration() is has_more
     assert seen == submitted
+    assert progress.has_completed() is has_more
+    assert len(schedule_calls) == (2 if has_more else 1)
     assert progress.take_completed() == published[first_count:]
+    assert not progress.has_completed()
     assert progress.take_completed() == []
 
 
@@ -1064,58 +1078,3 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-
-
-def test_schedule_poll_coalesces_and_isolates_exceptions(caplog) -> None:
-    # Publishing a batch of completions triggers one coalesced wakeup, and
-    # an exception raised by the callback must not break the progress thread.
-    calls = 0
-    notified = threading.Event()
-    fail_once = True
-
-    def schedule_poll() -> None:
-        nonlocal calls, fail_once
-        calls += 1
-        notified.set()
-        if fail_once:
-            fail_once = False
-            raise RuntimeError("callback boom")
-
-    outbound: list[object] = []
-
-    def poll(_progress, items):
-        outbound.extend(items)
-        return {}, bool(items)
-
-    def flush() -> list[object]:
-        drained = list(outbound)
-        outbound.clear()
-        return drained
-
-    progress = _KVCRProgress(
-        lambda _: None,
-        poll,
-        flush,
-        lambda: None,
-        schedule_poll=schedule_poll,
-    )
-    progress.start()
-    try:
-        with caplog.at_level(logging.WARNING, logger="kvcr.runtime.progress"):
-            # Coalesce multiple completions into one publication call, raising once.
-            progress._completed_backlog.extend(["a", "b", "c"])
-            assert progress._publish_completed(10) == 3
-            assert calls == 1
-            assert progress.has_completed()
-            assert progress.take_completed() == ["a", "b", "c"]
-            assert not progress.has_completed()
-            assert "schedule_poll callback failed" in caplog.text
-
-            # Progress thread stays healthy and notifies on subsequent work.
-            notified.clear()
-            progress.submit("next")
-            assert notified.wait(5)
-            _wait_until(lambda: progress.take_completed() == ["next"])
-            assert calls == 2
-    finally:
-        progress.close()

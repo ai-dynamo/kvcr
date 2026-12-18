@@ -593,7 +593,6 @@ def _new_kvcr(
     capacity_needed_callback=None,
     policy=None,
     on_resilience_event=None,
-    schedule_poll=None,
 ) -> KVCR:
     config = msgspec.structs.replace(
         config
@@ -619,7 +618,6 @@ def _new_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
-                schedule_poll=schedule_poll,
                 stats_factory=(FakeTelemetryStats if config.enable_telemetry else None),
             ),
             KVCRBackendConfigs(

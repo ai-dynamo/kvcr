@@ -810,10 +810,7 @@ class _KVCRProgress:
             self._completed.put(self._completed_backlog.popleft())
             count += 1
         if count and self._schedule_poll is not None:
-            try:
-                self._schedule_poll()
-            except Exception:
-                logger.warning("KVCR schedule_poll callback failed", exc_info=True)
+            self._schedule_poll()
         return count
 
     def _initialize_nixl(self) -> None:
