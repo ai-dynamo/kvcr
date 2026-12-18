@@ -270,9 +270,9 @@ class _KVCRCore:
         self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
-        # Probe-verified remote layouts: scoped to verified pieces per request/key.
+        # Probe-verified remote layouts: (endpoint, incarnation_epoch, layouts).
         self._probed_remote_layouts: dict[
-            str, dict[BlockKey, set[tuple[str, ...]]]
+            str, dict[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
         ] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
@@ -655,7 +655,8 @@ class _KVCRCore:
         key: BlockKey,
         request_id: str | None,
         remote_keys: Collection[BlockKey],
-        probed_layouts: Mapping[BlockKey, set[tuple[str, ...]]] | None = None,
+        probed_layouts: Mapping[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
+        | None = None,
         requested_layout: tuple[str, ...] | None = None,
     ) -> bool:
         if key in remote_keys:
@@ -666,9 +667,12 @@ class _KVCRCore:
             probed_layouts
             and requested_layout is not None
             and (verified := probed_layouts.get(key)) is not None
+            and self._remote_fw_dram.is_peer_generation_current(
+                verified[0], verified[1]
+            )
             and any(
                 _layout_indices(layout, requested_layout) is not None
-                for layout in verified
+                for layout in verified[2]
             )
         ):
             return not self._has_complete_local(key) or self._remote_fw_dram.query(
@@ -705,6 +709,7 @@ class _KVCRCore:
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
                 probed_layouts = self._probed_remote_layouts.get(request_id)
+                probe_routed_keys: set[BlockKey] = set()
                 for key, destination in normalized.items():
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
@@ -719,6 +724,11 @@ class _KVCRCore:
                         else None,
                     ):
                         remote_blocks[key] = destination
+                        if key not in remote_keys and (
+                            self._is_local_resident(key)
+                            or (self._g3 is not None and self._g3.is_ready(key))
+                        ):
+                            probe_routed_keys.add(key)
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
                     elif self._g3 is not None and self._g3.is_ready(key):
@@ -752,7 +762,11 @@ class _KVCRCore:
                     )
                 if remote_blocks:
                     self._remote_fw_dram.deliver(
-                        op_handle, remote_blocks, request_id, deadline=deadline
+                        op_handle,
+                        remote_blocks,
+                        request_id,
+                        deadline=deadline,
+                        probe_routed_keys=probe_routed_keys,
                     )
                 elif not blocks:
                     self._complete(op_handle, {})

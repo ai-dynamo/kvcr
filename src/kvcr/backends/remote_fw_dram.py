@@ -309,6 +309,7 @@ class _RemoteFWDram:
         local_fill: bool,
         evict_on_finish: bool,
         named_source: "_NamedSource | None" = None,
+        probe_routed_keys: Collection[BlockKey] = (),
     ) -> str | None:
         """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
@@ -439,9 +440,10 @@ class _RemoteFWDram:
                 op.trace.end("target.remote")
             raise
         if not local_fill and request_id is not None:
-            probed_keys = kvcr._probed_remote_layouts.get(request_id)
             whole_keys = (
-                [key for key in keys if key not in probed_keys] if probed_keys else keys
+                [key for key in keys if key not in probe_routed_keys]
+                if probe_routed_keys
+                else keys
             )
             if whole_keys:
                 kvcr._remote_delivery_keys.setdefault(request_id, set()).update(
@@ -477,6 +479,7 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         deadline: float,
+        probe_routed_keys: Collection[BlockKey] = (),
     ) -> None:
         kvcr = self._kvcr
         if not blocks:
@@ -490,6 +493,7 @@ class _RemoteFWDram:
             op_handle,
             local_fill=False,
             evict_on_finish=evict,
+            probe_routed_keys=probe_routed_keys,
         )
         if reason is None:
             return
@@ -730,6 +734,9 @@ class _RemoteFWDram:
                 and op.request_id is not None
                 and not op.discarded
                 and not op.stale_incarnation
+                and self.is_peer_generation_current(
+                    op.remote_ctrl_ep, op.verified_incarnation_epoch
+                )
                 and (hint := self._request_hints.get(op.request_id)) is not None
                 and hint.source == op.remote_ctrl_ep
                 and not hint.failed
@@ -762,7 +769,19 @@ class _RemoteFWDram:
                 if eligible:
                     probed = kvcr._probed_remote_layouts.setdefault(op.request_id, {})
                     for key in eligible:
-                        probed.setdefault(key, set()).add(op.key_layout)
+                        existing = probed.get(key)
+                        if (
+                            existing is not None
+                            and existing[0] == op.remote_ctrl_ep
+                            and existing[1] == op.verified_incarnation_epoch
+                        ):
+                            existing[2].add(op.key_layout)
+                        else:
+                            probed[key] = (
+                                op.remote_ctrl_ep,
+                                op.verified_incarnation_epoch,
+                                {op.key_layout},
+                            )
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op.op_handle, results)
@@ -1089,6 +1108,9 @@ class _RemoteFWDram:
             ),
         )
 
+    def is_peer_generation_current(self, endpoint: str, epoch: int) -> bool:
+        return self._source_incarnation_epoch.get(endpoint, 0) == epoch
+
     def _update_source_incarnation(
         self, endpoint: str, incarnation: str | None
     ) -> None:
@@ -1114,8 +1136,8 @@ class _RemoteFWDram:
             self._source_incarnation_epoch.get(probe.remote_ctrl_ep, 0)
             == probe.sent_incarnation_epoch
         )
-        stale_incarnation = bool(
-            incarnation and not same_epoch and current != incarnation
+        stale_incarnation = not same_epoch and (
+            not incarnation or current != incarnation
         )
         if not stale_incarnation:
             self._source_answered(probe.remote_ctrl_ep)
@@ -1125,6 +1147,9 @@ class _RemoteFWDram:
             self._update_source_incarnation(probe.remote_ctrl_ep, incarnation)
         self._active_layout_probes.pop(payload.op_handle, None)
         probe.stale_incarnation = stale_incarnation
+        probe.verified_incarnation_epoch = self._source_incarnation_epoch.get(
+            probe.remote_ctrl_ep, 0
+        )
         probe.present_keys = probe.probe_key_set.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
         self._progress_outbound.append(probe)

@@ -2775,6 +2775,39 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     assert target.results[deliver_after_omitted] == _op_entries({partial_key: True})
     assert len(source.agent.xfers) == xfers_before + 1
 
+    # Probing "" while a key is absent locally must not prevent an independent
+    # remote deliver(":tail") from establishing remote preference before "" is
+    # deposited locally.
+    _invalidate(target.kvcr, (partial_key,))
+    indep_key = BlockKey(b"indep-remote")
+    dep_indep_remote = source.kvcr.deposit(
+        {indep_key: [source.ref(0, ""), source.ref(1, ":tail")]},
+        expected_layout=["", ":tail"],
+    )
+    pair.until(lambda: dep_indep_remote in source.results)
+    assert source.results[dep_indep_remote][indep_key].success
+    indep_xfers = len(source.agent.xfers)
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="indep")
+    assert run_probe((indep_key,), request_id="indep", expected_layout=[""]) == (
+        _op_entries({indep_key: True})
+    )
+    deliver_indep_first = target.kvcr.deliver(
+        {indep_key: [target.ref(1, ":tail")]}, request_id="indep"
+    )
+    pair.until(lambda: deliver_indep_first in target.results and pair.idle())
+    assert target.results[deliver_indep_first] == _op_entries({indep_key: True})
+    dep_indep_local = target.kvcr.deposit(
+        {indep_key: [target.ref(0, "")]}, expected_layout=["", ":tail"]
+    )
+    pair.until(lambda: dep_indep_local in target.results)
+    assert target.results[dep_indep_local][indep_key].success
+    deliver_indep_second = target.kvcr.deliver(
+        {indep_key: [target.ref(1, ":tail")]}, request_id="indep"
+    )
+    pair.until(lambda: deliver_indep_second in target.results and pair.idle())
+    assert target.results[deliver_indep_second] == _op_entries({indep_key: True})
+    assert len(source.agent.xfers) == indep_xfers + 2
+
 
 def test_probe_ignores_wrong_peer_and_enforces_deadline():
     """Layout probe acks from unexpected peers, stale hints, or past the deadline
@@ -2784,6 +2817,8 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
         FakeNixlAgent(metadata=b"target-md"),
         FakeBytesControl(answers=False),
     )
+    primary_buf = ctypes.create_string_buffer(b"x" * 64, 64)
+    local_buf = ctypes.create_string_buffer(64)
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
@@ -2792,6 +2827,8 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             nixl_agent_name="target", pool_layouts=[("", 16)], operation_timeout_ms=1000
         ),
         key_adapter=_ConstantHashAdapter(),
+        framework_regions=[_buffer_region(primary_buf, 16)],
+        local_dram=LocalDramOptions([("", ctypes.addressof(local_buf), 64)]),
         remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
     )
     kvcr._core._clock = lambda: now[0]
@@ -2897,6 +2934,63 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     agent.notifs["source"] = [_write_done_notification(guard_start["op_handle"])]
     assert _poll_until(kvcr, bool) == [(after_guard, _op_entries({key: True}))]
 
+    # A valid probe preference must not survive a peer replacement learned
+    # either before or after poll_completed(); deliver() falls back to local.
+    for req_id, probe_key, old_inc, new_inc, replace_before_poll in (
+        ("replace-before", BlockKey(b"k-rep-before"), "guard", "inc-4", True),
+        ("replace-after", BlockKey(b"k-rep-after"), "inc-4", "inc-5", False),
+    ):
+        kvcr.submit_hint(_router_hint(endpoint), request_id=req_id)
+        control.sent.clear()
+        rep_probe = kvcr.probe((probe_key,), request_id=req_id, expected_layout=[""])
+        _wait_until(
+            lambda: any(
+                _decode_control_message(raw)["type"] == "layout_probe"
+                for _, raw in control.sent
+            )
+        )
+        control.incoming.append(
+            _layout_probe_ack_message(
+                rep_probe, endpoint, (probe_key,), incarnation=old_inc
+            )
+        )
+        if replace_before_poll:
+            _wait_until(lambda: rep_probe not in backend._active_layout_probes)
+            control.incoming.append(
+                msgspec.msgpack.encode(
+                    {
+                        "type": "target_metadata_ack",
+                        "sender_control_endpoint": endpoint,
+                        "sender_incarnation": new_inc,
+                    }
+                )
+            )
+            _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == new_inc)
+        assert _poll_until(kvcr, bool) == [(rep_probe, _op_entries({probe_key: True}))]
+        agent.state = "DONE"
+        dep_local = kvcr.deposit({probe_key: [_mem_descriptor()]})
+        assert _poll_until(kvcr, bool) == [(dep_local, _op_entries({probe_key: True}))]
+        if not replace_before_poll:
+            control.incoming.append(
+                msgspec.msgpack.encode(
+                    {
+                        "type": "target_metadata_ack",
+                        "sender_control_endpoint": endpoint,
+                        "sender_incarnation": new_inc,
+                    }
+                )
+            )
+            _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == new_inc)
+        control.sent.clear()
+        local_deliver = kvcr.deliver(
+            {probe_key: [_mem_descriptor()]}, request_id=req_id
+        )
+        assert _poll_until(kvcr, bool) == [
+            (local_deliver, _op_entries({probe_key: True}))
+        ]
+        assert control.sent == []
+        kvcr.discard_hint(req_id)
+
     # 2. Replacing or discarding the hint prevents a delayed ack from recording
     # remote delivery preference; adapter errors during revalidation never lose
     # completions in the same poll batch.
@@ -2912,7 +3006,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             kvcr.discard_hint("r1")
         kvcr.submit_hint(replacement, request_id="r1")
         control.incoming.append(
-            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="guard")
+            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-5")
         )
         assert _poll_until(kvcr, bool) == [(stale, _op_entries({key: True}))]
         assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
@@ -2929,9 +3023,9 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     control.incoming.extend(
         (
             _layout_probe_ack_message(
-                reval_fail, endpoint, (key,), incarnation="guard"
+                reval_fail, endpoint, (key,), incarnation="inc-5"
             ),
-            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="guard"),
+            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-5"),
         )
     )
     batch: dict[int, object] = {}
