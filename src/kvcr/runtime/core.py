@@ -895,25 +895,18 @@ class _KVCRCore:
     # TODO: Expose individual entry completions as they become available.
     def poll_completed(self) -> Iterable[OpResult]:
         self._progress.raise_if_failed()
+        if self._schedule_poll_callback is None:
+            return self._poll_once()
         with self._poll_schedule_lock:
             self._poll_scheduled = False
             self._in_poll = True
         try:
             return self._poll_once()
         finally:
-            rearm: Callable[[], None] | None = None
             with self._poll_schedule_lock:
                 self._in_poll = False
-                if (
-                    self._poll_schedule_enabled
-                    and not self._poll_scheduled
-                    and self._schedule_poll_callback is not None
-                    and self._has_queued_poll_work()
-                ):
-                    self._poll_scheduled = True
-                    rearm = self._schedule_poll_callback
-            if rearm is not None:
-                self._invoke_schedule_poll(rearm)
+            if self._has_queued_poll_work():
+                self._request_poll()
 
     def _poll_once(self) -> list[OpResult]:
         self._notify_transfer_errors(self._progress.take_completed())
@@ -940,22 +933,14 @@ class _KVCRCore:
         return completed
 
     def enable_poll_scheduling(self) -> None:
-        callback = self._schedule_poll_callback
-        if callback is None:
+        if self._schedule_poll_callback is None:
             return
-        rearm = False
         with self._poll_schedule_lock:
-            if not self._closed:
-                self._poll_schedule_enabled = True
-                if (
-                    not self._in_poll
-                    and not self._poll_scheduled
-                    and self._has_queued_poll_work()
-                ):
-                    self._poll_scheduled = True
-                    rearm = True
-        if rearm:
-            self._invoke_schedule_poll(callback)
+            if self._closed:
+                return
+            self._poll_schedule_enabled = True
+        if self._has_queued_poll_work():
+            self._request_poll()
 
     def _has_queued_poll_work(self) -> bool:
         return (
@@ -979,9 +964,6 @@ class _KVCRCore:
             if not self._poll_schedule_enabled or self._in_poll or self._poll_scheduled:
                 return
             self._poll_scheduled = True
-        self._invoke_schedule_poll(callback)
-
-    def _invoke_schedule_poll(self, callback: Callable[[], None]) -> None:
         try:
             callback()
         except Exception:
@@ -1578,7 +1560,8 @@ class _KVCRCore:
         if trace is not None:
             trace.completed(entries)
         self._completion_queue.append((op_handle, entries))
-        self._request_poll()
+        if self._schedule_poll_callback is not None and not self._in_poll:
+            self._request_poll()
 
     # Timing and telemetry helpers.
 
