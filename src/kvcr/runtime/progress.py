@@ -612,6 +612,9 @@ class _KVCRProgress:
     def has_completed(self) -> bool:
         return not self._completed.empty()
 
+    def has_failed(self) -> bool:
+        return self._failure is not None
+
     def raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
@@ -728,6 +731,13 @@ class _KVCRProgress:
             except BaseException as error:
                 if self._failure is None:
                     self._failure = error
+            if (
+                self._ready.is_set()
+                and self._failure is not None
+                and not self._close_requested
+                and self._schedule_poll is not None
+            ):
+                self._schedule_poll()
             self._ready.set()
             # Both ends close once the worker and any in-flight wake release the pair.
             self._wake_pipe = None
@@ -809,7 +819,7 @@ class _KVCRProgress:
         while self._completed_backlog and count < limit:
             self._completed.put(self._completed_backlog.popleft())
             count += 1
-        if count and self._schedule_poll is not None:
+        if count and not self._close_requested and self._schedule_poll is not None:
             self._schedule_poll()
         return count
 

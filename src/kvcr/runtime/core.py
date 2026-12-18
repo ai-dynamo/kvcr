@@ -312,6 +312,7 @@ class _KVCRCore:
         )
         self._schedule_poll_callback = bindings.schedule_poll
         self._poll_schedule_lock = threading.Lock()
+        self._poll_schedule_enabled = False
         self._poll_scheduled = False
         self._in_poll = False
         self._local_dram = (
@@ -898,46 +899,68 @@ class _KVCRCore:
             self._poll_scheduled = False
             self._in_poll = True
         try:
-            self._notify_transfer_errors(self._progress.take_completed())
-            progress_items = self._pending_progress_items
-            self._pending_progress_items = []
-            with self._state_lock:
-                if not self._closed:
-                    if self._g3 is not None:
-                        progress_items = self._g3.poll_main(progress_items)
-                    if self._local_dram is not None:
-                        progress_items = self._local_dram.poll_main(progress_items)
-                    self._remote_fw_dram.poll_main(progress_items)
-                    self._drain_invalidation()
-            self._independent_hint_handler.poll()
-            completed = self._completion_queue
-            self._completion_queue = []
-            if self._independent_hint_handler._pending_operations:
-                completed = self._independent_hint_handler.finish(completed)
-            if self._nvtx_operations:
-                for handle, _ in completed:
-                    trace = self._nvtx_operations.pop(handle, None)
-                    if trace is not None:
-                        trace.returned()
-            return completed
+            return self._poll_once()
         finally:
-            rearm = False
+            rearm: Callable[[], None] | None = None
             with self._poll_schedule_lock:
                 self._in_poll = False
                 if (
-                    not self._closed
+                    self._poll_schedule_enabled
                     and not self._poll_scheduled
                     and self._schedule_poll_callback is not None
                     and self._has_queued_poll_work()
                 ):
                     self._poll_scheduled = True
+                    rearm = self._schedule_poll_callback
+            if rearm is not None:
+                self._invoke_schedule_poll(rearm)
+
+    def _poll_once(self) -> list[OpResult]:
+        self._notify_transfer_errors(self._progress.take_completed())
+        progress_items = self._pending_progress_items
+        self._pending_progress_items = []
+        with self._state_lock:
+            if not self._closed:
+                if self._g3 is not None:
+                    progress_items = self._g3.poll_main(progress_items)
+                if self._local_dram is not None:
+                    progress_items = self._local_dram.poll_main(progress_items)
+                self._remote_fw_dram.poll_main(progress_items)
+                self._drain_invalidation()
+        self._independent_hint_handler.poll()
+        completed = self._completion_queue
+        self._completion_queue = []
+        if self._independent_hint_handler._pending_operations:
+            completed = self._independent_hint_handler.finish(completed)
+        if self._nvtx_operations:
+            for handle, _ in completed:
+                trace = self._nvtx_operations.pop(handle, None)
+                if trace is not None:
+                    trace.returned()
+        return completed
+
+    def enable_poll_scheduling(self) -> None:
+        callback = self._schedule_poll_callback
+        if callback is None:
+            return
+        rearm = False
+        with self._poll_schedule_lock:
+            if not self._closed:
+                self._poll_schedule_enabled = True
+                if (
+                    not self._in_poll
+                    and not self._poll_scheduled
+                    and self._has_queued_poll_work()
+                ):
+                    self._poll_scheduled = True
                     rearm = True
-            if rearm:
-                self._invoke_schedule_poll()
+        if rearm:
+            self._invoke_schedule_poll(callback)
 
     def _has_queued_poll_work(self) -> bool:
         return (
-            self._progress.has_completed()
+            self._progress.has_failed()
+            or self._progress.has_completed()
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)
@@ -948,18 +971,16 @@ class _KVCRCore:
     # TODO: Arrange an owner poll when a framework pin becomes ready (with a
     # bounded retry while a pin or release is pending for polling adapters).
     def _request_poll(self) -> None:
-        if self._schedule_poll_callback is None:
-            return
-        with self._poll_schedule_lock:
-            if self._closed or self._in_poll or self._poll_scheduled:
-                return
-            self._poll_scheduled = True
-        self._invoke_schedule_poll()
-
-    def _invoke_schedule_poll(self) -> None:
         callback = self._schedule_poll_callback
         if callback is None:
             return
+        with self._poll_schedule_lock:
+            if not self._poll_schedule_enabled or self._in_poll or self._poll_scheduled:
+                return
+            self._poll_scheduled = True
+        self._invoke_schedule_poll(callback)
+
+    def _invoke_schedule_poll(self, callback: Callable[[], None]) -> None:
         try:
             callback()
         except Exception:
@@ -1019,6 +1040,8 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
+        with self._poll_schedule_lock:
+            self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:

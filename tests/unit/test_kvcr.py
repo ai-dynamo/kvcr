@@ -1087,6 +1087,8 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     notified = threading.Event()
     calls = 0
     fail_next = False
+    seen: list[Exception] = []
+    mid_poll_hook = []
 
     def schedule_poll() -> None:
         nonlocal calls, fail_next
@@ -1095,6 +1097,11 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
         if fail_next:
             fail_next = False
             raise RuntimeError("schedule boom")
+
+    def on_event(error: Exception) -> None:
+        seen.append(error)
+        if mid_poll_hook:
+            mid_poll_hook.pop()()
 
     agent = FakeNixlAgent()
     local = (ctypes.c_ubyte * 64)()
@@ -1108,12 +1115,10 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
                 addr=ctypes.addressof(framework), size=16, label="", count=4
             )
         ],
+        on_resilience_event=on_event,
         schedule_poll=schedule_poll,
     )
-    # Drain any startup progress updates before asserting exact wake counts.
-    list(kvcr.poll_completed())
-    calls = 0
-    notified.clear()
+    assert calls == 0
 
     # 1. Immediate completions schedule one coalesced poll, and draining them
     # does not trigger a redundant follow-up wake.
@@ -1139,11 +1144,8 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     # schedule_poll so a caller running one poll per turn drains the remainder.
     progress = kvcr._core._progress
     batch_size = progress._batch_size
-    errors = [RuntimeError(f"err-{i}") for i in range(batch_size + 1)]
-    seen: list[Exception] = []
-    kvcr._core._on_resilience_event_callback = seen.append
-    for err in errors:
-        progress._completed.put(err)
+    for i in range(batch_size + 1):
+        progress._completed.put(RuntimeError(f"err-{i}"))
     calls = 0
     assert list(kvcr.poll_completed()) == []
     assert len(seen) == batch_size
@@ -1152,7 +1154,25 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     assert len(seen) == batch_size + 1
     assert calls == 1
 
-    # 4. A callback exception is isolated and does not wedge future wakeups.
+    # 4. Work arriving while poll_completed() is running is suppressed during
+    # the drain and rearms once in finally.
+    calls = 0
+    mid_poll_error = RuntimeError("mid-poll")
+
+    def enqueue_during_poll() -> None:
+        progress._completed.put(mid_poll_error)
+        kvcr._core._request_poll()
+        assert calls == 0
+
+    mid_poll_hook.append(enqueue_during_poll)
+    progress._completed.put(RuntimeError("trigger"))
+    assert list(kvcr.poll_completed()) == []
+    assert calls == 1
+    assert list(kvcr.poll_completed()) == []
+    assert seen[-1] is mid_poll_error
+    assert calls == 1
+
+    # 5. A callback exception is isolated and does not wedge future wakeups.
     with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
         fail_next = True
         h3 = kvcr.deliver({})
@@ -1160,3 +1180,9 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
         h4 = kvcr.deliver({})
         assert calls == 3
         assert list(kvcr.poll_completed()) == [(h3, {}), (h4, {})]
+
+    # 6. Closing KVCR suppresses schedule_poll during teardown.
+    calls_before_close = calls
+    progress._completed_backlog.append(RuntimeError("teardown"))
+    kvcr.close()
+    assert calls == calls_before_close

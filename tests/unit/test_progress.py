@@ -859,11 +859,13 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     def initialize(_progress: _KVCRProgress) -> None:
         raise expected
 
+    wakes: list[None] = []
     progress = _KVCRProgress(
         initialize,
         lambda _, items: ({}, False),
         lambda: [],
         lambda: None,
+        schedule_poll=lambda: wakes.append(None),
     )
     if prepared:
         # A preparer that already died is not restarted.
@@ -874,11 +876,13 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     with pytest.raises(RuntimeError, match="startup failed") as exc_info:
         progress.start()
     assert exc_info.value is expected
+    assert wakes == []
 
 
 def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
     expected = RuntimeError("loop failed")
     wake_write_started = threading.Event()
+    wakes: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -889,7 +893,13 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
             raise expected
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, lambda: [], lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [],
+        lambda: None,
+        schedule_poll=lambda: wakes.append(None),
+    )
     progress.start()
     reader_ref, writer_ref = map(weakref.ref, progress._wake_pipe[:2])
     writer_fd = progress._wake_pipe[2]
@@ -908,6 +918,8 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
         progress.submit(object())
     assert wake_write_started.is_set()
     assert reader_ref() is None and writer_ref() is None
+    assert progress.has_failed()
+    assert len(wakes) == 1
 
     with pytest.raises(RuntimeError, match="loop failed") as exc_info:
         progress.close()

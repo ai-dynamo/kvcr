@@ -134,6 +134,7 @@ class KVCR:
             raise
         self._core = core
         self._pool_hold = pool_hold
+        core.enable_poll_scheduling()
 
     @property
     def config(self) -> KVCRConfig:
