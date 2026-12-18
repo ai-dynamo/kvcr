@@ -609,11 +609,8 @@ class _KVCRProgress:
                 break
         return completed
 
-    def has_completed(self) -> bool:
-        return not self._completed.empty()
-
-    def has_failed(self) -> bool:
-        return self._failure is not None
+    def has_poll_work(self) -> bool:
+        return self._failure is not None or not self._completed.empty()
 
     def raise_if_failed(self) -> None:
         if self._failure is not None:

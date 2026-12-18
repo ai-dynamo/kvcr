@@ -944,8 +944,7 @@ class _KVCRCore:
 
     def _has_queued_poll_work(self) -> bool:
         return (
-            self._progress.has_failed()
-            or self._progress.has_completed()
+            self._progress.has_poll_work()
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)

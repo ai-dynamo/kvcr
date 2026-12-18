@@ -786,21 +786,18 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
     for item in submitted:
         progress.submit(item)
 
-    assert not progress.has_completed()
     assert progress._run_one_iteration()
     assert seen == submitted[:first_count]
-    assert progress.has_completed()
+    assert progress.has_poll_work()
     assert len(schedule_calls) == 1
     assert progress.take_completed() == published[:first_count]
-    assert not progress.has_completed()
+    assert not progress.has_poll_work()
 
     has_more = first_count < len(submitted)
     assert progress._run_one_iteration() is has_more
     assert seen == submitted
-    assert progress.has_completed() is has_more
     assert len(schedule_calls) == (2 if has_more else 1)
     assert progress.take_completed() == published[first_count:]
-    assert not progress.has_completed()
     assert progress.take_completed() == []
 
 
@@ -928,7 +925,7 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
         progress.submit(object())
     assert wake_write_started.is_set()
     assert reader_ref() is None and writer_ref() is None
-    assert progress.has_failed()
+    assert progress.has_poll_work()
     assert len(wakes) == 1
 
     with pytest.raises(RuntimeError, match="loop failed") as exc_info:

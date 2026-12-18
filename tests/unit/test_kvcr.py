@@ -1084,8 +1084,7 @@ def test_named_reference_validation_and_address_reporting():
 
 
 def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> None:
-    notified = threading.Event()
-    schedule_poll = Mock(side_effect=notified.set)
+    schedule_poll = Mock(side_effect=[RuntimeError("schedule boom"), None])
     on_event = Mock()
     agent = FakeNixlAgent()
     local = (ctypes.c_ubyte * 16)()
@@ -1102,7 +1101,6 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
 
     # 1. Immediate completions isolate a callback exception, then coalesce
     # follow-up completions into one poll without rearming on drain.
-    schedule_poll.side_effect = [RuntimeError("schedule boom"), None]
     with caplog.at_level(logging.WARNING, logger="kvcr.runtime.core"):
         h1 = kvcr.deliver({})
         assert "schedule_poll callback failed" in caplog.text
@@ -1120,9 +1118,9 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     dep = kvcr.deposit({key: [_mem_descriptor()]})
     for i in range(batch_size):
         progress._completed.put(RuntimeError(f"err-{i}"))
+    notified = threading.Event()
     schedule_poll.reset_mock()
     schedule_poll.side_effect = notified.set
-    notified.clear()
     agent.state = "DONE"
     assert notified.wait(5)
     assert schedule_poll.call_count == 1
@@ -1149,4 +1147,3 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     assert list(kvcr.poll_completed()) == []
     assert on_event.call_args.args == (mid_poll_error,)
     schedule_poll.assert_called_once()
-    kvcr.close()
