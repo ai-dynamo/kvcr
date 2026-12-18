@@ -1560,7 +1560,11 @@ class _KVCRCore:
         if trace is not None:
             trace.completed(entries)
         self._completion_queue.append((op_handle, entries))
-        if self._schedule_poll_callback is not None and not self._in_poll:
+        if (
+            self._schedule_poll_callback is not None
+            and not self._in_poll
+            and not self._poll_scheduled
+        ):
             self._request_poll()
 
     # Timing and telemetry helpers.
