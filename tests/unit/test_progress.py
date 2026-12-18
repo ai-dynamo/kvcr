@@ -907,7 +907,6 @@ class _WaitRecorder:
 
     def __init__(self, monkeypatch, wait_for_input=_wait_for_wake) -> None:
         self.waits: list[float] = []
-        self.sleeps: list[float] = []
         self.long_wait_woken: list[bool] = []
         self.long_wait = threading.Event()
         real_sleep = time.sleep
@@ -925,7 +924,6 @@ class _WaitRecorder:
             return woken
 
         def sleep(seconds: float) -> None:
-            self.sleeps.append(seconds)
             self.waits.append(seconds)
             real_sleep(seconds)
 
@@ -981,7 +979,11 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
     # Work that only advances when polled, such as a retry nothing will signal, must
     # not let the loop back off.
     waits = _WaitRecorder(monkeypatch)
-    pending, retrying = threading.Event(), threading.Event()
+    pending, retrying, woke_on_submit = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
     polled_at: list[int] = []
 
     class Operation(_ProgressOp):
@@ -990,6 +992,8 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
             return not pending.is_set(), False
 
     def poll(_progress, items):
+        if "wake" in items:
+            woke_on_submit.set()
         if retrying.is_set():
             polled_at.append(len(waits.waits))
         return {}, bool(items)
@@ -1015,7 +1019,17 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
         while_pending = waits.waits[polled_at[0] : polled_at[19]]
         assert len(while_pending) >= 15
         assert set(while_pending) == {progress_module._IDLE_WAIT_SECONDS}
-        assert waits.sleeps == []
+
+        # While active work is still pending, a new submission interrupts the wait.
+        short_wait = progress_module._IDLE_WAIT_SECONDS
+        waits.long_wait.clear()
+        waits.long_wait_woken.clear()
+        monkeypatch.setattr(progress_module, "_IDLE_WAIT_SECONDS", 10.0)
+        assert waits.long_wait.wait(5)
+        monkeypatch.setattr(progress_module, "_IDLE_WAIT_SECONDS", short_wait)
+        progress.submit("wake")
+        assert woke_on_submit.wait(5)
+        assert waits.long_wait_woken == [True]
 
         # With nothing pending, the loop backs off again.
         waits.long_wait.clear()
