@@ -697,9 +697,10 @@ class _KVCRProgress:
                     or self._active_transfers
                     or (self._needs_poll is not None and self._needs_poll())
                 ):
-                    # Keep polling when work cannot signal its completion.
+                    # Bound polling when work cannot signal its completion while
+                    # still waking immediately on submissions or control traffic.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    time.sleep(_IDLE_WAIT_SECONDS)
+                    self._wait_for_work(idle_wait)
                     continue
                 self._wait_for_work(idle_wait)
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)
@@ -740,7 +741,8 @@ class _KVCRProgress:
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
         read_fd = self._wake_pipe[0].fileno()
-        self._wait_for_input(read_fd, timeout)
+        if not self._wait_for_input(read_fd, timeout):
+            return
         try:
             while os.read(read_fd, 4096):
                 pass

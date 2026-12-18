@@ -38,6 +38,7 @@ from kvcr import (
     TRANSFER_BYTES_METRIC,
     UNSERVED_BLOCKS_METRIC,
 )
+from kvcr.backends import remote_fw_dram as remote_fw_dram_module
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.backends.remote_fw_dram import _RemoteFWDram
 from kvcr.backends.remote_ops import _CONTROL_DECODER, _failed_result, _TargetMetadata
@@ -45,7 +46,12 @@ from kvcr.backends.remote_sources import _FwMemResidency, _RemoteSources, _Sourc
 from kvcr.config import KVCRConfig, LocalDramOptions
 from kvcr.policy import FIFOPolicy
 from kvcr.runtime.core import _BlockRecord, _KVCRCore
-from kvcr.runtime.progress import _STOP, _TransferRef, _wait_for_wake
+from kvcr.runtime.progress import (
+    _IDLE_WAIT_SECONDS,
+    _STOP,
+    _TransferRef,
+    _wait_for_wake,
+)
 from kvcr.service.recovery_journal import install_recovery_records
 from kvcr.types import (
     BlockKey,
@@ -787,7 +793,7 @@ def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
                 waits.clear()
                 retried = len(attempts)
                 _wait_until(lambda: len(attempts) >= retried + 3)
-                assert waits == []
+                assert waits and all(wait <= _IDLE_WAIT_SECONDS for wait in waits)
             assert len(agent.xfers) == 1
             assert source._core._block_record_map[key].local_dram.claim_count == 0
             if outcome == "deadline":
@@ -1962,9 +1968,17 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         payload.target_agent_metadata = b"gen-1"
         payload.sender_control_endpoint = "tcp://target:1"
         payload.source_control_endpoint = "tcp://source:1"
-        first = tier._remote_agent(progress, payload)
-        assert first == ("worker-a", "remote-1")
-        assert tier._remote_agent(progress, payload) == first
+        with patch.object(
+            remote_fw_dram_module,
+            "_validate_memory_regions",
+            wraps=remote_fw_dram_module._validate_memory_regions,
+        ) as validate:
+            first = tier._remote_agent(progress, payload)
+            assert first == ("worker-a", "remote-1")
+            assert validate.call_count == 1
+            repeat = _CONTROL_DECODER.decode(msgspec.msgpack.encode(payload))
+            assert tier._remote_agent(progress, repeat) == first
+            assert validate.call_count == 1
         assert agent.remote_agents == [b"gen-1"]
 
         # Reject malformed replacement geometry or names before changing the route.
