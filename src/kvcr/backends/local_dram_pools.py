@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Local DRAM pool allocation, residency, claims, and eviction."""
 
+import heapq
 import logging
 import queue
 import threading
+from array import array
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping
 from contextlib import closing
 from enum import Enum, auto
+from math import isfinite, ulp
 from typing import TYPE_CHECKING, Literal, cast
 
 import msgspec
+import numpy as np
 
 from ..config import LocalDramOptions
-from ..runtime.policy_runtime import _EvictionQueue
+from ..runtime.policy_runtime import _EvictionHeap, _EvictionQueue
 from ..runtime.progress import _OpId, _TransferRef
 from ..types import (
     BlockKey,
@@ -94,6 +98,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     _layout: tuple[str, ...] | None = None
     _pool_counts: tuple[tuple[str, int], ...] | None = None
     _cached_size: int | None = None
+    _slot_bytes: bytes | None = None
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
 
     def __post_init__(self) -> None:
@@ -104,6 +109,13 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             self.pending_labels = {label for label, _ in self.slots}
         if self.pending_labels and not self.writers:
             self.writers = [0] * len(self.slots)
+
+    def ensure_slot_bytes(self) -> bytes:
+        sb = self._slot_bytes
+        if sb is None:
+            sb = array("Q", (slot for _, slot in self.slots)).tobytes()
+            self._slot_bytes = sb
+        return sb
 
     def __eq__(self, other: object) -> bool:
         # The cached fields (refs onward) do not take part in equality.
@@ -237,6 +249,16 @@ class _LocalDramPools:
         self._evictable_slots: Counter[str] = Counter()
         self._unscored: set[BlockKey] = set()
         self._capacity_eviction_key: BlockKey | None = None
+        self._layout_index_cache: dict[
+            tuple[tuple[str, ...], tuple[str, ...]], slice | tuple[int, ...] | None
+        ] = {}
+        self._dram_pool_array_cache: dict[
+            tuple[str, ...],
+            tuple[np.ndarray, np.ndarray, tuple[str, ...], Counter[str], tuple[tuple[str, int], ...], int],
+        ] = {}
+        self._pool_frozensets: dict[
+            tuple[tuple[str, int], ...], frozenset[str]
+        ] = {}
         # Handle -> (key, residency, retention); retention marks a no_evict claim.
         self._public_claims: dict[
             ReleaseHandle, tuple[BlockKey, _LocalDramResidency, bool]
@@ -576,6 +598,132 @@ class _LocalDramPools:
         self._update_capacity_pressure()
         return sources
 
+    def resolve_dram_pool_arrays(
+        self, labels: tuple[str, ...]
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        tuple[str, ...],
+        Counter[str],
+        tuple[tuple[str, int], ...],
+        int,
+    ]:
+        """Resolve and cache DRAM base addresses, slot sizes, and pool counts for labels."""
+        cached = self._dram_pool_array_cache.get(labels)
+        if cached is not None:
+            return cached
+        regions = self._regions
+        bases = []
+        sizes = []
+        pool_names = []
+        required: Counter[str] = Counter()
+        total_bytes = 0
+        for label in labels:
+            pool = label.partition(":")[0]
+            addr, _, slot_size = regions[pool]
+            bases.append(addr)
+            sizes.append(slot_size)
+            pool_names.append(pool)
+            required[pool] += 1
+            total_bytes += slot_size
+        entry = (
+            np.array(bases, dtype=np.uint64),
+            np.array(sizes, dtype=np.uint64),
+            tuple(pool_names),
+            required,
+            tuple(required.items()),
+            total_bytes,
+        )
+        if len(self._dram_pool_array_cache) < 4096:
+            self._dram_pool_array_cache[labels] = entry
+        return entry
+
+    def _allocate_slots_fast(
+        self,
+        layout: tuple[str, ...],
+        pool_names: tuple[str, ...],
+        required: Counter[str],
+        protected: frozenset[BlockKey],
+        deadline: float,
+    ) -> tuple[list[tuple[str, int]] | None, array | None, list[BlockKey], bool]:
+        """Fast slot allocation using precomputed pool names and Counter."""
+        free_slots = self._free_slots
+        if all(len(free_slots[name]) >= count for name, count in required.items()):
+            slot_idxs = array("Q")
+            slots: list[tuple[str, int]] = []
+            for label, pool in zip(layout, pool_names):
+                idx = free_slots[pool].popleft()
+                slots.append((label, idx))
+                slot_idxs.append(idx)
+            return slots, slot_idxs, [], False
+        slots_slow, evicted, pending = self._allocate_slots(
+            list(layout), protected, deadline
+        )
+        if slots_slow is None:
+            return None, None, evicted, pending
+        return (
+            slots_slow,
+            array("Q", (idx for _, idx in slots_slow)),
+            evicted,
+            pending,
+        )
+
+    def resolve_layout_indices(
+        self,
+        residency: _LocalDramResidency,
+        requested: tuple[str, ...],
+    ) -> slice | tuple[int, ...] | None:
+        layout = residency.layout
+        cache_key = (layout, requested)
+        cached = self._layout_index_cache.get(cache_key)
+        if cached is not None or cache_key in self._layout_index_cache:
+            return cached
+        residency.prepare_label_index()
+        indices = _layout_indices(
+            layout, list(requested), indices_by_label=residency.indices_by_label
+        )
+        if indices is None:
+            resolved: slice | tuple[int, ...] | None = None
+        elif (
+            indices
+            and indices[-1] - indices[0] + 1 == len(indices)
+            and indices == list(range(indices[0], indices[-1] + 1))
+        ):
+            resolved = slice(indices[0], indices[-1] + 1)
+        else:
+            resolved = tuple(indices)
+        if len(self._layout_index_cache) < 4096:
+            self._layout_index_cache[cache_key] = resolved
+        return resolved
+
+    def extend_source_refs(
+        self,
+        residency: _LocalDramResidency,
+        indices: slice | tuple[int, ...],
+        out: list[_TransferRef],
+    ) -> None:
+        cached = residency.refs
+        if type(cached) is tuple:
+            if type(indices) is slice:
+                out.extend(cached[indices])
+            else:
+                for index in indices:
+                    out.append(cached[index])
+            return
+        slots = residency.slots
+        descriptor = self._descriptor
+        it = (
+            range(indices.start, indices.stop)
+            if type(indices) is slice
+            else indices
+        )
+        for index in it:
+            ref = cached.get(index)
+            if ref is None:
+                label, slot = slots[index]
+                ref = cached[index] = descriptor(label, slot)
+            out.append(ref)
+
     def source_refs(
         self, residency: _LocalDramResidency, indices: Collection[int]
     ) -> tuple[_TransferRef, ...]:
@@ -667,6 +815,317 @@ class _LocalDramPools:
         self._remove_evictable(key, residency)
         residency.claim_count += 1
 
+    def _acquire_claims_batch(
+        self,
+        items: list[tuple[BlockKey, _LocalDramResidency]],
+    ) -> None:
+        """Claim a batch of non-discarding residencies, amortizing eviction-queue removal."""
+        if not items:
+            return
+        discarding = _LocalDramState.DISCARDING
+        unscored = self._unscored
+        has_unscored = bool(unscored)
+        part_map = self._evictable._partition
+        heaps = self._evictable._heaps
+        evictable_slots = self._evictable_slots
+        emptied_pools: set[frozenset[str]] | None = None
+        first_pool_counts = items[0][1].pool_counts
+        uniform_removed = 0
+        for key, residency in items:
+            if residency.state is discarding:
+                raise RuntimeError(f"cannot claim discarded local DRAM entry {key!r}")
+            residency.claim_count += 1
+            if has_unscored:
+                unscored.discard(key)
+            partition = part_map.pop(key, None)
+            if partition is not None:
+                pools, heap = partition
+                heap._live.pop(key, None)
+                if not heap._live:
+                    if emptied_pools is None:
+                        emptied_pools = {pools}
+                    else:
+                        emptied_pools.add(pools)
+                pc = residency.pool_counts
+                if pc == first_pool_counts:
+                    uniform_removed += 1
+                else:
+                    for pool, count in pc:
+                        evictable_slots[pool] -= count
+        if uniform_removed:
+            for pool, count in first_pool_counts:
+                evictable_slots[pool] -= count * uniform_removed
+        if emptied_pools is not None:
+            for pools in emptied_pools:
+                part = heaps.get(pools)
+                if part is not None and not part[1]._live:
+                    del heaps[pools]
+
+    def _release_delivery_claims(
+        self,
+        ordered_keys: tuple[BlockKey, ...],
+        claimed_keys: set[BlockKey],
+        *,
+        all_claimed: bool = False,
+    ) -> None:
+        """Release delivery claims in batch, amortizing lock and eviction-queue work."""
+        records = self._kvcr._block_record_map
+        fast_mode = (
+            self._kvcr._fast_eviction_mode
+            if "eviction_score" not in self._kvcr._policy.__dict__
+            else 0
+        )
+        ready_state = _LocalDramState.READY
+        has_remote_control = self._kvcr.framework_control is not None
+        if all_claimed:
+            if len(claimed_keys) == len(ordered_keys):
+                claimed_keys.clear()
+            else:
+                claimed_keys.difference_update(ordered_keys)
+
+        # Single pass: decrement claim_count, separate fast-path queueable items from slow cases.
+        fast_records: list[tuple[BlockKey, _BlockRecord, _LocalDramResidency]] = []
+        slow_items: list[tuple[BlockKey, _BlockRecord, _LocalDramResidency]] = []
+        for key in ordered_keys:
+            if not all_claimed:
+                if key not in claimed_keys:
+                    continue
+                claimed_keys.remove(key)
+            record = records.get(key)
+            residency = record.local_dram if record is not None else None
+            if record is None or residency is None or residency.claim_count <= 0:
+                continue
+            residency.claim_count -= 1
+            if record.pending_invalidation:
+                self._kvcr._invalidation_handler.notify(key)
+                if residency.claim_count == 0:
+                    slow_items.append((key, record, residency))
+            elif residency.claim_count == 0:
+                if (
+                    fast_mode
+                    and residency.state is ready_state
+                    and not residency.retire_on_release
+                    and not residency.pending_labels
+                ):
+                    fast_records.append((key, record, residency))
+                else:
+                    slow_items.append((key, record, residency))
+
+        if fast_records or slow_items:
+            self._finish_released_claims(
+                fast_records, slow_items, fast_mode, has_remote_control
+            )
+
+    def _release_delivery_claims_fast(
+        self,
+        ordered_keys: tuple[BlockKey, ...],
+        ordered_records: tuple["_BlockRecord", ...],
+        op_id: _OpId,
+        *,
+        success: bool,
+        now: float,
+    ) -> None:
+        """Single-pass delivery completion: verify state, record access, release claims, clear op_id."""
+        fast_mode = (
+            self._kvcr._fast_eviction_mode
+            if "eviction_score" not in self._kvcr._policy.__dict__
+            else 0
+        )
+        ready_state = _LocalDramState.READY
+        has_remote_control = self._kvcr.framework_control is not None
+        prune = self._kvcr._prune_block_record
+        notify_invalidation = self._kvcr._invalidation_handler.notify
+        fast_records: list[tuple[BlockKey, _BlockRecord, _LocalDramResidency]] = []
+        slow_items: list[tuple[BlockKey, _BlockRecord, _LocalDramResidency]] = []
+
+        # Validate first before mutating so an inconsistent residency raises cleanly.
+        for key, record in zip(ordered_keys, ordered_records):
+            residency = record.local_dram
+            if residency is None or residency.state is not ready_state:
+                raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
+
+        for key, record in zip(ordered_keys, ordered_records):
+            residency = record.local_dram
+            assert residency is not None
+            if success:
+                record.access_count += 1
+                record.last_access = now
+            ops = record.in_flight_ops
+            if ops is not None:
+                ops.discard(op_id)
+                if not ops:
+                    record.in_flight_ops = None
+            if residency.claim_count > 0:
+                residency.claim_count -= 1
+                if record.pending_invalidation:
+                    notify_invalidation(key)
+                    if residency.claim_count == 0:
+                        slow_items.append((key, record, residency))
+                elif residency.claim_count == 0:
+                    if (
+                        fast_mode
+                        and not residency.retire_on_release
+                        and not residency.pending_labels
+                    ):
+                        fast_records.append((key, record, residency))
+                    else:
+                        slow_items.append((key, record, residency))
+            elif record.pending_invalidation:
+                prune(key)
+
+        if fast_records or slow_items:
+            self._finish_released_claims(
+                fast_records, slow_items, fast_mode, has_remote_control
+            )
+
+    def _finish_released_claims(
+        self,
+        fast_records: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency]],
+        slow_items: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency]],
+        fast_mode: int,
+        has_remote_control: bool,
+    ) -> None:
+        if fast_records:
+            if has_remote_control:
+                state = self._source_state
+                with state.lock:
+                    to_queue = [
+                        item for item in fast_records if not item[2].source_readers
+                    ]
+            else:
+                to_queue = fast_records
+            if to_queue:
+                unscored = self._unscored
+                has_unscored = bool(unscored)
+                pool_frozensets = self._pool_frozensets
+                evictable = self._evictable
+                evictable_slots = self._evictable_slots
+                first_pc = to_queue[0][2]._pool_counts or to_queue[0][2].pool_counts
+                first_pools = pool_frozensets.get(first_pc)
+                if first_pools is None:
+                    first_pools = pool_frozensets[first_pc] = frozenset(
+                        pool for pool, _ in first_pc
+                    )
+                partition = evictable._heaps.get(first_pools)
+                if partition is None:
+                    partition = evictable._heaps[first_pools] = (
+                        first_pools,
+                        _EvictionHeap(evictable._sequence),
+                    )
+                heap = partition[1]
+                heap_list = heap._heap
+                live = heap._live
+                next_seq = heap._sequence.__next__
+                heappush = heapq.heappush
+                part_map = evictable._partition
+                added = 0
+                if fast_mode == 2:
+                    prev_ts = float("nan")
+                    prev_ulp = 0.0
+                    for key, record, residency in to_queue:
+                        ts = record.last_access
+                        if ts is None:
+                            ts = -1.0
+                        pos = record.position
+                        if pos <= 0:
+                            score: float | None = float(ts)
+                        else:
+                            if ts != prev_ts:
+                                prev_ts = ts
+                                prev_ulp = ulp(ts)
+                            score = float(ts - pos * prev_ulp)
+                        if not isfinite(score):
+                            score = evictable.score(key)
+                            if score is None:
+                                unscored.add(key)
+                                has_unscored = True
+                                continue
+                        if has_unscored:
+                            unscored.discard(key)
+                        pc = residency._pool_counts
+                        if pc is None:
+                            pc = residency.pool_counts
+                        if pc == first_pc:
+                            if key in part_map:
+                                prev_part = part_map[key]
+                                if prev_part[0] != first_pools:
+                                    raise RuntimeError(
+                                        f"evictable key {key!r} cannot move to pools {sorted(first_pools)}"
+                                    )
+                                previous = live.get(key)
+                                if previous is not None and previous[0] == score:
+                                    continue
+                                entry = (score, next_seq(), key)
+                                live[key] = entry
+                                heappush(heap_list, entry)
+                                if previous is None:
+                                    added += 1
+                            else:
+                                part_map[key] = partition
+                                entry = (score, next_seq(), key)
+                                live[key] = entry
+                                heappush(heap_list, entry)
+                                added += 1
+                        else:
+                            pools = pool_frozensets.get(pc)
+                            if pools is None:
+                                pools = pool_frozensets[pc] = frozenset(
+                                    pool for pool, _ in pc
+                                )
+                            if evictable.insert(key, score, pools):
+                                for pool, count in pc:
+                                    evictable_slots[pool] += count
+                else:
+                    for key, record, residency in to_queue:
+                        if has_unscored:
+                            unscored.discard(key)
+                        pc = residency._pool_counts
+                        if pc is None:
+                            pc = residency.pool_counts
+                        if pc == first_pc:
+                            if key in part_map:
+                                prev_part = part_map[key]
+                                if prev_part[0] != first_pools:
+                                    raise RuntimeError(
+                                        f"evictable key {key!r} cannot move to pools {sorted(first_pools)}"
+                                    )
+                                previous = live.get(key)
+                                if previous is not None and previous[0] == 0.0:
+                                    continue
+                                entry = (0.0, next_seq(), key)
+                                live[key] = entry
+                                heappush(heap_list, entry)
+                                if previous is None:
+                                    added += 1
+                            else:
+                                part_map[key] = partition
+                                entry = (0.0, next_seq(), key)
+                                live[key] = entry
+                                heappush(heap_list, entry)
+                                added += 1
+                        else:
+                            pools = pool_frozensets.get(pc)
+                            if pools is None:
+                                pools = pool_frozensets[pc] = frozenset(
+                                    pool for pool, _ in pc
+                                )
+                            if evictable.insert(key, 0.0, pools):
+                                for pool, count in pc:
+                                    evictable_slots[pool] += count
+                if added:
+                    if len(heap_list) > 2 * len(live):
+                        heap._heap = [
+                            item for item in heap_list if live.get(item[2]) is item
+                        ]
+                        heapq.heapify(heap._heap)
+                    for pool, count in first_pc:
+                        evictable_slots[pool] += count * added
+                elif not live:
+                    evictable._heaps.pop(first_pools, None)
+
+        for key, record, residency in slow_items:
+            self._after_last_claim(key, residency, record=record)
+
     def _release_claim(self, key: BlockKey, residency: _LocalDramResidency) -> None:
         record = self._kvcr._block_record_map.get(key)
         if (
@@ -675,15 +1134,30 @@ class _LocalDramPools:
             or residency.claim_count <= 0
         ):
             raise RuntimeError(f"invalid local DRAM claim for {key!r}")
+        self._release_claim_record(key, record, residency)
+
+    def _release_claim_record(
+        self,
+        key: BlockKey,
+        record: "_BlockRecord",
+        residency: _LocalDramResidency,
+    ) -> None:
         residency.claim_count -= 1
         if record.pending_invalidation:
             self._kvcr._invalidation_handler.notify(key)
         if residency.claim_count == 0:
-            self._after_last_claim(key, residency)
+            self._after_last_claim(key, residency, record=record)
 
-    def _after_last_claim(self, key: BlockKey, residency: _LocalDramResidency) -> bool:
+    def _after_last_claim(
+        self,
+        key: BlockKey,
+        residency: _LocalDramResidency,
+        *,
+        record: "_BlockRecord | None" = None,
+    ) -> bool:
         state = self._source_state
-        record = self._kvcr._block_record_map[key]
+        if record is None:
+            record = self._kvcr._block_record_map[key]
         retiring = (
             residency.state is not _LocalDramState.READY or residency.retire_on_release
         )
@@ -696,7 +1170,7 @@ class _LocalDramPools:
                 record.local_dram = None
         if not retiring:
             if not record.pending_invalidation:
-                self._make_evictable(key)
+                self._make_evictable_record(key, record, residency)
             # Pending removal owns cleanup; avoid scoring a copy about to drop.
             return False
         if residency.state is _LocalDramState.READY:
@@ -902,30 +1376,65 @@ class _LocalDramPools:
         if record is None:
             raise RuntimeError(f"missing block record for {key!r}")
         residency = record.local_dram
-        if not self._queueable(residency):
+        if residency is None:
             return
-        score = self._kvcr._policy.eviction_score(
-            self._kvcr._block_meta(key, record, self._size_bytes(residency)),
-            CacheTier.LOCAL_G2,
-            previous_score=self._evictable.score(key),
-        )
-        # eviction_score may call back into KVCR and drop, replace or claim this
-        # copy. Queue the score only if it still describes the key's copy.
-        current = self._kvcr._block_record_map.get(key)
+        self._make_evictable_record(key, record, residency)
+
+    def _make_evictable_record(
+        self,
+        key: BlockKey,
+        record: "_BlockRecord",
+        residency: _LocalDramResidency,
+    ) -> None:
         if (
-            current is None
-            or current.local_dram is not residency
-            or not self._queueable(residency)
+            residency.state is not _LocalDramState.READY
+            or residency.claim_count
+            or residency.retire_on_release
+            or residency.pending_labels
         ):
             return
+        fast_mode = (
+            self._kvcr._fast_eviction_mode
+            if "eviction_score" not in self._kvcr._policy.__dict__
+            else 0
+        )
+        if fast_mode == 2:
+            ts = record.last_access if record.last_access is not None else -1.0
+            pos = record.position
+            score: float | None = float(ts - (pos if pos > 0 else 0) * ulp(ts))
+            if not isfinite(score):
+                score = self._evictable.score(key)
+        elif fast_mode == 1:
+            score = 0.0
+        else:
+            score = self._kvcr._policy.eviction_score(
+                self._kvcr._block_meta(key, record, self._size_bytes(residency)),
+                CacheTier.LOCAL_G2,
+                previous_score=self._evictable.score(key),
+            )
+            # eviction_score may call back into KVCR and drop, replace or claim this
+            # copy. Queue the score only if it still describes the key's copy.
+            current = self._kvcr._block_record_map.get(key)
+            if (
+                current is None
+                or current.local_dram is not residency
+                or not self._queueable(residency)
+            ):
+                return
         if score is None:
             self._unscored.add(key)
             return
-        self._unscored.discard(key)
-        pools = frozenset(pool for pool, _ in residency.pool_counts)
+        if self._unscored:
+            self._unscored.discard(key)
+        pool_counts = residency.pool_counts
+        pools = self._pool_frozensets.get(pool_counts)
+        if pools is None:
+            pools = self._pool_frozensets[pool_counts] = frozenset(
+                pool for pool, _ in pool_counts
+            )
         if self._evictable.insert(key, score, pools):
             evictable_slots = self._evictable_slots
-            for pool, count in residency.pool_counts:
+            for pool, count in pool_counts:
                 evictable_slots[pool] += count
 
     def _remove_evictable(self, key: BlockKey, residency: _LocalDramResidency) -> None:

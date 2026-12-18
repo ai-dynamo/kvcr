@@ -3,11 +3,15 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
+import time
+from array import array
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
+
+import numpy as np
 
 from ..config import LocalDramOptions
 from ..hints.parser import _LOGGED_HINT_ISSUES
@@ -42,6 +46,8 @@ if TYPE_CHECKING:
     from ..runtime.core import _BlockRecord, _KVCRCore
 
 logger = logging.getLogger(__name__)
+
+LOCAL_COPY_STAGE_SECONDS = "kvcr_local_copy_stage_seconds"
 
 _Clock = Callable[[], float]
 
@@ -137,11 +143,20 @@ class _LocalCopyOp(_ProgressOp):
     backend: str
     clock: _Clock = field(repr=False, compare=False)
     started_at: float | None = field(repr=False, compare=False)
+    submit_started_at: float | None = field(default=None, repr=False, compare=False)
+    submit_finished_at: float | None = field(default=None, repr=False, compare=False)
+    completion_observed_at: float | None = field(default=None, repr=False, compare=False)
     transfer_id: int | None = None
     success: bool = False
     failure_latched: bool = False
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
+    byte_count: int | None = None
+    pre_resolved_cuda: tuple[int, bool, np.ndarray, np.ndarray, np.ndarray] | None = (
+        None
+    )
+    ordered_records: tuple["_BlockRecord", ...] | None = None
+    uniform_report: tuple[str, tuple[str, ...], np.ndarray] | None = None
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -154,15 +169,27 @@ class _LocalCopyOp(_ProgressOp):
                 logger.debug(
                     "KVCR_EVENT local_copy_expired_before_submit op=%s", self.op_id
                 )
+                self._observe_completion()
                 return True, True
+            if self.started_at is not None:
+                self.submit_started_at = time.monotonic()
             try:
-                transfer_id, submitted = progress.submit_transfer(
-                    "WRITE",
-                    self.src_descriptors,
-                    self.dst_descriptors,
-                    remote_side_agent=progress.nixl_agent_name,
-                    backend=self.backend,
-                )
+                if (
+                    self.pre_resolved_cuda is not None
+                    and progress._local_cuda_copier is not None
+                ):
+                    transfer_id, submitted = progress.submit_local_cuda_resolved(
+                        self.pre_resolved_cuda,
+                        remote_side_agent=progress.nixl_agent_name,
+                    )
+                else:
+                    transfer_id, submitted = progress.submit_transfer(
+                        "WRITE",
+                        self.src_descriptors,
+                        self.dst_descriptors,
+                        remote_side_agent=progress.nixl_agent_name,
+                        backend=self.backend,
+                    )
                 self.transfer_id = transfer_id
                 self.failure_latched = not submitted
                 if not submitted:
@@ -172,7 +199,13 @@ class _LocalCopyOp(_ProgressOp):
                 observed_work = True
             except Exception:
                 logger.warning("KVCR local transfer submission failed", exc_info=True)
+                self._observe_completion()
                 return True, True
+            finally:
+                if self.submit_started_at is not None:
+                    self.submit_finished_at = (
+                        self.completion_observed_at or time.monotonic()
+                    )
 
         transfer_id = self.transfer_id
         if transfer_id is None:
@@ -203,9 +236,14 @@ class _LocalCopyOp(_ProgressOp):
             return False, observed_work
         self.transfer_id = None
         self.success = result[0] and not self.failure_latched
+        self._observe_completion()
         if self.uncertain:
             self._report_memory(progress, "quiesced")
         return True, True
+
+    def _observe_completion(self) -> None:
+        if self.started_at is not None:
+            self.completion_observed_at = time.monotonic()
 
     def close(self, progress: _KVCRProgress) -> bool:
         self.failure_latched = True
@@ -215,22 +253,57 @@ class _LocalCopyOp(_ProgressOp):
     def _report_memory(
         self, progress: _KVCRProgress, state: Literal["uncertain", "quiesced"]
     ) -> None:
-        sources = iter(self.src_descriptors)
-        source_blocks = (
-            {
-                key: [
+        if self.uniform_report is not None and not self.src_descriptors and not self.dst_descriptors:
+            ep, labels, elem_indices = self.uniform_report
+            if self.deliver_op_id is None:
+                source_blocks = {
+                    key: [
+                        MemoryRef(
+                            end_point_name=ep,
+                            label=label,
+                            element_index=int(elem_idx),
+                        )
+                        for label in labels
+                    ]
+                    for key, elem_idx in zip(self.ordered_keys, elem_indices)
+                }
+                destination_regions: list[MemoryRef] = []
+            else:
+                source_blocks = None
+                destination_regions = [
                     MemoryRef(
-                        end_point_name=ref.end_point_name,
-                        label=ref.label,
-                        element_index=ref.element_index,
+                        end_point_name=ep,
+                        label=label,
+                        element_index=int(elem_idx),
                     )
-                    for ref in islice(sources, len(indices))
+                    for elem_idx in elem_indices
+                    for label in labels
                 ]
-                for key, indices in zip(self.ordered_keys, self.local_indices)
-            }
-            if self.deliver_op_id is None
-            else None
-        )
+        else:
+            sources = iter(self.src_descriptors)
+            source_blocks = (
+                {
+                    key: [
+                        MemoryRef(
+                            end_point_name=ref.end_point_name,
+                            label=ref.label,
+                            element_index=ref.element_index,
+                        )
+                        for ref in islice(sources, len(indices))
+                    ]
+                    for key, indices in zip(self.ordered_keys, self.local_indices)
+                }
+                if self.deliver_op_id is None
+                else None
+            )
+            destination_regions = [
+                MemoryRef(
+                    end_point_name=ref.end_point_name,
+                    label=ref.label,
+                    element_index=ref.element_index,
+                )
+                for ref in self.dst_descriptors
+            ]
         progress._completed_backlog.append(
             TransferError(
                 "KVCR local copy memory",
@@ -240,14 +313,7 @@ class _LocalCopyOp(_ProgressOp):
                 source_owners=dict.fromkeys(source_blocks, "framework")
                 if source_blocks is not None
                 else None,
-                destination_regions=[
-                    MemoryRef(
-                        end_point_name=ref.end_point_name,
-                        label=ref.label,
-                        element_index=ref.element_index,
-                    )
-                    for ref in self.dst_descriptors
-                ],
+                destination_regions=destination_regions,
                 destination_owner="kvcr" if self.deliver_op_id is None else "framework",
             )
         )
@@ -273,6 +339,213 @@ class _LocalDram:
         self._abandon_grace = (
             kvcr.config.abandon_timeout_ms - kvcr.config.operation_timeout_ms
         ) / 1000
+
+    def deposit_uniform(
+        self,
+        op_handle: OpHandle,
+        keys: tuple[BlockKey, ...],
+        labels: tuple[str, ...],
+        elem_indices: np.ndarray,
+        fw_meta: tuple[int, np.ndarray, np.ndarray, np.ndarray, int],
+        end_point_name: str,
+        *,
+        no_evict: bool,
+        hints: object | None,
+        key_layout: tuple[str, ...] | None,
+    ) -> None:
+        if not keys:
+            self._kvcr._complete(op_handle, {})
+            return
+
+        deadline = self._kvcr._operation_deadline()
+        sources: dict[BlockKey, list[_TransferRef]] = {}
+        op = _PendingResidencyOp(
+            op_id=("deposit", op_handle),
+            keys=frozenset(keys),
+            deadline=deadline,
+            claim_on_ready=no_evict,
+            sources=sources,
+            hints=hints,
+            key_layout=key_layout,
+        )
+        self._pending_residency_ops[op.op_id] = op
+        self._admit(op)
+
+        device_id, fw_addrs, fw_strides, fw_sizes, total_block_bytes = fw_meta
+        local_layout = key_layout if key_layout is not None else labels
+        declaration = local_layout
+        full_layout_match = labels == local_layout
+        pools = self._pools
+        dram_bases, dram_sizes, pool_names, required, pool_counts_tuple, local_size_bytes = (
+            pools.resolve_dram_pool_arrays(local_layout)
+        )
+        k_labels = len(labels)
+        full_indices = tuple(range(k_labels))
+        no_retain = self._kvcr._no_retain
+        adapter = self._kvcr._key_adapter
+        lookup_failed = False
+        now = self._kvcr._clock()
+        expired = now >= op.deadline
+        discarding = _LocalDramState.DISCARDING
+        filling = _LocalDramState.FILLING
+        block_record = self._kvcr._block_record
+        block_meta = self._kvcr._block_meta
+        decide_ingest = self._kvcr._policy.decide_ingest
+        allocate_fast = pools._allocate_slots_fast
+        mark_source_pending = pools._mark_source_pending
+        drop_action = PlacementAction.DROP
+        fw_g2 = CacheTier.FW_G2
+        results = op.results
+        active_keys = op.active_keys
+        op_keys = op.keys
+
+        copy_keys: list[BlockKey] = []
+        copy_indices: list[tuple[int, ...]] = []
+        ok_pos: list[int] = []
+        slot_chunks: list[bytes] = []
+        evicted: list[BlockKey] = []
+        slow_keys: list[BlockKey] = []
+
+        for idx, key in enumerate(keys):
+            if expired:
+                results[key] = _FAILED_RESULT
+                continue
+            record = block_record(key)
+            residency = record.local_dram
+            if residency is not None:
+                if (
+                    residency.state is discarding
+                    or residency.retire_on_release
+                    or key_layout is not None
+                    and residency.key_layout != key_layout
+                ):
+                    results[key] = _FAILED_RESULT
+                    continue
+                # Existing residency (complete hit or partial fill): populate lazily & defer to standard path.
+                elem_idx = int(elem_indices[idx])
+                sources[key] = [
+                    _TransferRef(end_point_name, elem_idx, lbl) for lbl in labels
+                ]
+                slow_keys.append(key)
+                continue
+
+            if no_retain and adapter is not None and not no_evict:
+                marked = False
+                try:
+                    marked = adapter.encode_to_router(key) in no_retain
+                except Exception:
+                    if not lookup_failed:
+                        lookup_failed = True
+                        logger.warning(
+                            "KVCR no_retain lookup failed: %r", key, exc_info=True
+                        )
+                if marked:
+                    results[key] = _DROPPED_RESULT
+                    continue
+
+            decision = decide_ingest(
+                block_meta(key, record, local_size_bytes),
+                fw_g2,
+                required_local=no_evict,
+                framework_hints=hints,
+            )
+            if decision[0] is drop_action:
+                results[key] = _DROPPED_RESULT
+                continue
+
+            if not full_layout_match:
+                elem_idx = int(elem_indices[idx])
+                sources[key] = [
+                    _TransferRef(end_point_name, elem_idx, lbl) for lbl in labels
+                ]
+                slow_keys.append(key)
+                continue
+
+            locations, slot_idxs, evicted_keys, eviction_pending = allocate_fast(
+                local_layout, pool_names, required, op_keys, op.deadline
+            )
+            if evicted_keys:
+                evicted.extend(evicted_keys)
+            if locations is None or slot_idxs is None:
+                if eviction_pending:
+                    elem_idx = int(elem_indices[idx])
+                    sources[key] = [
+                        _TransferRef(end_point_name, elem_idx, lbl) for lbl in labels
+                    ]
+                    self._enqueue_capacity_waiter(op, key)
+                else:
+                    results[key] = _FAILED_RESULT
+                continue
+
+            slot_bytes = slot_idxs.tobytes()
+            residency = _LocalDramResidency(
+                locations,
+                filling,
+                claim_count=1,
+                key_layout=declaration,
+                pending_deposits=1,
+                writers=[1] * k_labels,
+                _layout=local_layout,
+                _pool_counts=pool_counts_tuple,
+                _cached_size=local_size_bytes,
+                _slot_bytes=slot_bytes,
+            )
+            mark_source_pending(key)
+            record.local_dram = residency
+            active_keys.add(key)
+            copy_keys.append(key)
+            copy_indices.append(full_indices)
+            ok_pos.append(idx)
+            slot_chunks.append(slot_bytes)
+
+        pools._update_capacity_pressure()
+        if evicted:
+            self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
+        if copy_keys:
+            n_ok = len(copy_keys)
+            ok_elems = (
+                elem_indices
+                if n_ok == len(keys)
+                else elem_indices[ok_pos]
+            )
+            dram_slots = np.frombuffer(b"".join(slot_chunks), dtype=np.uint64).reshape(
+                n_ok, k_labels
+            )
+            src_addrs = (
+                fw_addrs[None, :]
+                + ok_elems.astype(np.uint64)[:, None] * fw_strides[None, :]
+            ).ravel()
+            dst_addrs = (
+                dram_bases[None, :] + dram_slots * dram_sizes[None, :]
+            ).ravel()
+            sizes = (
+                np.broadcast_to(fw_sizes[None, :], (n_ok, k_labels)).ravel().copy()
+            )
+            self._kvcr._progress.submit(
+                _LocalCopyOp(
+                    op_id=("local_copy", self._kvcr._next_fill_handle),
+                    keys=frozenset(copy_keys),
+                    deliver_op_id=None,
+                    ordered_keys=tuple(copy_keys),
+                    local_indices=tuple(copy_indices),
+                    src_descriptors=(),
+                    dst_descriptors=(),
+                    deadline=op.deadline,
+                    abandon_deadline=op.deadline + self._abandon_grace,
+                    backend=self._backend,
+                    clock=self._kvcr._clock,
+                    started_at=self._kvcr._timer(),
+                    deposit_op=op,
+                    byte_count=n_ok * total_block_bytes,
+                    pre_resolved_cuda=(device_id, False, dst_addrs, src_addrs, sizes),
+                    uniform_report=(end_point_name, labels, ok_elems),
+                )
+            )
+            self._kvcr._next_fill_handle -= 1
+        if slow_keys:
+            self._start_deposits(op, slow_keys)
+        else:
+            self._finish_residency_if_ready(op)
 
     def deposit(
         self,
@@ -645,6 +918,200 @@ class _LocalDram:
             failures=failures,
         )
 
+    def deliver_uniform(
+        self,
+        op_handle: OpHandle,
+        keys: tuple[BlockKey, ...],
+        records_list: list["_BlockRecord"],
+        labels: tuple[str, ...],
+        elem_indices: np.ndarray,
+        fw_meta: tuple[int, np.ndarray, np.ndarray, np.ndarray, int],
+        end_point_name: str,
+        *,
+        deadline: float,
+        key_set: frozenset[BlockKey] | None = None,
+    ) -> None:
+        op_id: _OpId = ("local_deliver", op_handle)
+        if key_set is None:
+            key_set = frozenset(keys)
+        destinations: dict[BlockKey, list[_TransferRef]] = {}
+        op = _PendingDeliverOp(
+            op_id=op_id,
+            keys=key_set,
+            deadline=deadline,
+            destinations=destinations,
+        )
+        self._pending_deliver_ops[op_id] = op
+        self._kvcr._outstanding_operations += 1
+
+        device_id, fw_addrs, fw_strides, fw_sizes, total_block_bytes = fw_meta
+        pools = self._pools
+        dram_bases, dram_sizes, _, _, _, _ = pools.resolve_dram_pool_arrays(labels)
+        resolve_layout_indices = pools.resolve_layout_indices
+        discarding = _LocalDramState.DISCARDING
+        now = self._kvcr._clock()
+        expired = now >= deadline
+        results = op.results
+        k_labels = len(labels)
+
+        all_copied = True
+        copy_keys: list[BlockKey] = []
+        copy_records: list[_BlockRecord] = []
+        ok_pos: list[int] = []
+        slot_chunks: list[bytes] = []
+        to_claim: list[tuple[BlockKey, _LocalDramResidency]] = []
+
+        prev_layout: tuple[str, ...] | None = None
+        prev_indices: slice | tuple[int, ...] | None = None
+        prev_is_slice = False
+        prev_b_start = 0
+        prev_b_stop = 0
+
+        for idx, (key, record) in enumerate(zip(keys, records_list)):
+            ops = record.in_flight_ops
+            if ops is None:
+                record.in_flight_ops = {op_id}
+            else:
+                ops.add(op_id)
+            residency = record.local_dram
+            if residency is None or residency.state is discarding or expired:
+                if all_copied:
+                    all_copied = False
+                    copy_keys = list(keys[:idx])
+                    copy_records = list(records_list[:idx])
+                    ok_pos = list(range(idx))
+                    op.claimed_keys.update(copy_keys)
+                    op.active_keys.update(copy_keys)
+                results[key] = _FAILED_RESULT
+                continue
+            pending = residency.pending_labels
+            r_layout = residency._layout
+            if (
+                pending is None
+                and r_layout is not None
+                and (r_layout is prev_layout or r_layout == prev_layout)
+            ):
+                indices = prev_indices
+                is_slice = prev_is_slice
+                b_start = prev_b_start
+                b_stop = prev_b_stop
+            else:
+                indices = resolve_layout_indices(residency, labels)
+                is_slice = type(indices) is slice
+                if is_slice:
+                    b_start = indices.start * 8  # type: ignore[union-attr]
+                    b_stop = indices.stop * 8  # type: ignore[union-attr]
+                else:
+                    b_start = 0
+                    b_stop = 0
+                if pending is None:
+                    prev_layout = residency.layout
+                    prev_indices = indices
+                    prev_is_slice = is_slice
+                    prev_b_start = b_start
+                    prev_b_stop = b_stop
+                elif indices is not None and not pending.isdisjoint(labels):
+                    # Pieces exist in layout, but at least one is still filling.
+                    if all_copied:
+                        all_copied = False
+                        copy_keys = list(keys[:idx])
+                        copy_records = list(records_list[:idx])
+                        ok_pos = list(range(idx))
+                        op.claimed_keys.update(copy_keys)
+                        op.active_keys.update(copy_keys)
+                    if residency.claim_count > 0:
+                        residency.claim_count += 1
+                    else:
+                        to_claim.append((key, residency))
+                    op.claimed_keys.add(key)
+                    elem_idx = int(elem_indices[idx])
+                    destinations[key] = [
+                        _TransferRef(end_point_name, elem_idx, lbl) for lbl in labels
+                    ]
+                    continue
+
+            if indices is None:
+                if all_copied:
+                    all_copied = False
+                    copy_keys = list(keys[:idx])
+                    copy_records = list(records_list[:idx])
+                    ok_pos = list(range(idx))
+                    op.claimed_keys.update(copy_keys)
+                    op.active_keys.update(copy_keys)
+                results[key] = _FAILED_RESULT
+                continue
+            if residency.claim_count > 0:
+                residency.claim_count += 1
+            else:
+                to_claim.append((key, residency))
+            if not all_copied:
+                op.claimed_keys.add(key)
+                op.active_keys.add(key)
+                copy_keys.append(key)
+                copy_records.append(record)
+                ok_pos.append(idx)
+            if is_slice:
+                sb = residency._slot_bytes
+                if sb is None:
+                    sb = residency.ensure_slot_bytes()
+                slot_chunks.append(sb[b_start:b_stop])
+            else:
+                slots = residency.slots
+                slot_chunks.append(
+                    array("Q", (slots[i][1] for i in indices)).tobytes()  # type: ignore[union-attr]
+                )
+
+        if all_copied:
+            n_ok = len(keys)
+            op.claimed_keys = set(key_set)
+            op.active_keys = set(key_set)
+        else:
+            n_ok = len(copy_keys)
+
+        if to_claim:
+            pools._acquire_claims_batch(to_claim)
+            pools._update_capacity_pressure()
+        if n_ok:
+            ok_elems = elem_indices if all_copied else elem_indices[ok_pos]
+            dram_slots = np.frombuffer(b"".join(slot_chunks), dtype=np.uint64).reshape(
+                n_ok, k_labels
+            )
+            src_addrs = (
+                dram_bases[None, :] + dram_slots * dram_sizes[None, :]
+            ).ravel()
+            dst_addrs = (
+                fw_addrs[None, :]
+                + ok_elems.astype(np.uint64)[:, None] * fw_strides[None, :]
+            ).ravel()
+            sizes = (
+                np.broadcast_to(fw_sizes[None, :], (n_ok, k_labels)).ravel().copy()
+            )
+            copy_key_set = key_set if all_copied else frozenset(copy_keys)
+            self._kvcr._progress.submit(
+                _LocalCopyOp(
+                    op_id=("local_copy", self._kvcr._next_fill_handle),
+                    keys=copy_key_set,
+                    deliver_op_id=op_id,
+                    ordered_keys=keys if all_copied else tuple(copy_keys),
+                    local_indices=(),
+                    src_descriptors=(),
+                    dst_descriptors=(),
+                    deadline=deadline,
+                    abandon_deadline=deadline + self._abandon_grace,
+                    backend=self._backend,
+                    clock=self._kvcr._clock,
+                    started_at=self._kvcr._timer(),
+                    byte_count=n_ok * total_block_bytes,
+                    pre_resolved_cuda=(device_id, True, dst_addrs, src_addrs, sizes),
+                    ordered_records=(
+                        tuple(records_list) if all_copied else tuple(copy_records)
+                    ),
+                    uniform_report=(end_point_name, labels, ok_elems),
+                )
+            )
+            self._kvcr._next_fill_handle -= 1
+        self._finish_deliver_if_ready(op)
+
     def deliver(
         self,
         op_handle: OpHandle,
@@ -760,9 +1227,15 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                 self._finish_deliver_if_ready(op)
             return
-        byte_count = self._kvcr._descriptor_bytes(copy.src_descriptors)
+        byte_count = (
+            copy.byte_count
+            if copy.byte_count is not None
+            else self._kvcr._descriptor_bytes(copy.src_descriptors)
+        )
+        scope = "local_deliver" if copy.deliver_op_id is not None else "local_fill"
+        self._record_copy_stages(copy, scope)
         self._kvcr._record_transfer(
-            "local_deliver" if copy.deliver_op_id is not None else "local_fill",
+            scope,
             copy.started_at,
             copy.success,
             len(copy.ordered_keys),
@@ -781,6 +1254,36 @@ class _LocalDram:
             dst_descriptors=(
                 copy.dst_descriptors if self._kvcr.framework_control is not None else ()
             ),
+        )
+
+    def _record_copy_stages(self, copy: _LocalCopyOp, scope: str) -> None:
+        stats = self._kvcr._stats
+        started = copy.started_at
+        observed = copy.completion_observed_at
+        if stats is None or started is None or observed is None:
+            return
+        result = "success" if copy.success else "failed"
+        submitted = copy.submit_started_at
+        queue_end = observed if submitted is None else submitted
+        stats.observe_histogram(
+            LOCAL_COPY_STAGE_SECONDS, queue_end - started, (scope, "queue", result)
+        )
+        submit_finished = copy.submit_finished_at
+        if submitted is not None and submit_finished is not None:
+            stats.observe_histogram(
+                LOCAL_COPY_STAGE_SECONDS,
+                submit_finished - submitted,
+                (scope, "submit", result),
+            )
+            stats.observe_histogram(
+                LOCAL_COPY_STAGE_SECONDS,
+                observed - submit_finished,
+                (scope, "wait_for_completion", result),
+            )
+        stats.observe_histogram(
+            LOCAL_COPY_STAGE_SECONDS,
+            time.monotonic() - observed,
+            (scope, "completion_to_owner", result),
         )
 
     def _apply_fill_result(
@@ -1041,39 +1544,139 @@ class _LocalDram:
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         now = self._kvcr._clock()
-        for key in keys:
-            if key in op.results or key in op.active_keys:
-                continue
-            record = self._kvcr._block_record_map.get(key)
-            residency = record.local_dram if record is not None else None
-            if residency is None:
-                op.results[key] = _FAILED_RESULT
-            elif residency.state is _LocalDramState.DISCARDING or now >= op.deadline:
-                op.results[key] = _FAILED_RESULT
-            else:
-                labels = [descriptor.label for descriptor in op.destinations[key]]
-                residency.prepare_label_index()
-                indices = residency.ready_indices(labels)
-                if indices is None and not residency.can_wait_for_pieces(labels):
-                    op.results[key] = _FAILED_RESULT
-                    continue
-                if key not in op.claimed_keys:
-                    self._pools._acquire_claim(key, residency)
-                    op.claimed_keys.add(key)
-                if indices is None:
-                    # A producer may submit the next piece after this delivery.
-                    continue
-                op.active_keys.add(key)
-                copy_keys.append(key)
-                src_descriptors.extend(self._pools.source_refs(residency, indices))
-                dst_descriptors.extend(op.destinations[key])
+        expired = now >= op.deadline
+        records = self._kvcr._block_record_map
+        results = op.results
+        active_keys = op.active_keys
+        claimed_keys = op.claimed_keys
+        destinations = op.destinations
+        pools = self._pools
+        discarding = _LocalDramState.DISCARDING
+        acquire_claim = pools._acquire_claim
+        resolve_layout_indices = pools.resolve_layout_indices
+        extend_source_refs = pools.extend_source_refs
 
-        self._pools._update_capacity_pressure()
+        prev_labels: tuple[str, ...] | None = None
+        prev_len = -1
+        l0 = l1 = l2 = l3 = ""
+        prev_layout: tuple[str, ...] | None = None
+        prev_indices: slice | tuple[int, ...] | None = None
+        uniform_block_bytes: int | None = None
+        total_bytes = 0
+        has_prev_bytes = False
+        label_sizes = self._kvcr._label_sizes
+        block_sizes = self._kvcr._block_sizes
+        to_claim: list[tuple[BlockKey, _LocalDramResidency]] = []
+        fresh = not results and not active_keys and not claimed_keys
+        items = (
+            destinations.items()
+            if keys is destinations
+            else ((k, destinations[k]) for k in keys)
+        )
+
+        for key, dest in items:
+            if not fresh and (key in results or key in active_keys):
+                continue
+            record = records.get(key)
+            residency = record.local_dram if record is not None else None
+            if residency is None or residency.state is discarding or expired:
+                results[key] = _FAILED_RESULT
+                continue
+            # Fast check whether this block has the exact same destination labels as the previous one.
+            same_labels = False
+            if prev_len == len(dest):
+                if prev_len == 4:
+                    same_labels = (
+                        dest[0].label == l0
+                        and dest[1].label == l1
+                        and dest[2].label == l2
+                        and dest[3].label == l3
+                    )
+                elif prev_len == 1:
+                    same_labels = dest[0].label == l0
+                else:
+                    same_labels = True
+                    for d_ref, p_lbl in zip(dest, prev_labels):  # type: ignore[arg-type]
+                        if d_ref.label != p_lbl:
+                            same_labels = False
+                            break
+            if same_labels:
+                labels_tuple = prev_labels  # type: ignore[assignment]
+            else:
+                labels_tuple = tuple(d_ref.label for d_ref in dest)
+                prev_labels = labels_tuple
+                prev_len = len(labels_tuple)
+                if prev_len == 4:
+                    l0, l1, l2, l3 = labels_tuple
+                elif prev_len == 1:
+                    l0 = labels_tuple[0]
+                prev_layout = None
+                prev_indices = None
+                blk_b = 0
+                for lbl in labels_tuple:
+                    sz = label_sizes.get(lbl)
+                    if sz is None:
+                        sz = block_sizes[lbl.partition(":")[0]]
+                        label_sizes[lbl] = sz
+                    blk_b += sz
+                uniform_block_bytes = blk_b
+                has_prev_bytes = True
+
+            pending = residency.pending_labels
+            r_layout = residency._layout
+            if pending is None and r_layout is not None and r_layout == prev_layout:
+                indices = prev_indices
+            else:
+                indices = resolve_layout_indices(residency, labels_tuple)
+                if pending is None:
+                    prev_layout = residency.layout
+                    prev_indices = indices
+                elif indices is not None and not pending.isdisjoint(labels_tuple):
+                    # Pieces exist in layout, but at least one is still filling.
+                    if fresh or key not in claimed_keys:
+                        to_claim.append((key, residency))
+                        claimed_keys.add(key)
+                    continue
+
+            if indices is None:
+                results[key] = _FAILED_RESULT
+                continue
+            if fresh or key not in claimed_keys:
+                to_claim.append((key, residency))
+                claimed_keys.add(key)
+            active_keys.add(key)
+            copy_keys.append(key)
+            cached_refs = residency.refs
+            if type(cached_refs) is tuple and type(indices) is slice:
+                src_descriptors.extend(cached_refs[indices])
+            elif (
+                type(cached_refs) is dict
+                and type(indices) is slice
+                and indices.start == 0
+                and indices.stop == 4
+                and len(cached_refs) == 4
+                and len(residency.slots) == 4
+            ):
+                src_descriptors.extend(
+                    (cached_refs[0], cached_refs[1], cached_refs[2], cached_refs[3])
+                )
+            else:
+                extend_source_refs(residency, indices, src_descriptors)
+            dst_descriptors.extend(dest)
+            if has_prev_bytes:
+                total_bytes += uniform_block_bytes  # type: ignore[operator]
+
+        if to_claim:
+            pools._acquire_claims_batch(to_claim)
+        pools._update_capacity_pressure()
         if copy_keys:
+            copy_key_set = (
+                op.keys if len(copy_keys) == len(op.keys) else frozenset(copy_keys)
+            )
             self._kvcr._progress.submit(
                 _LocalCopyOp(
                     op_id=("local_copy", self._kvcr._next_fill_handle),
-                    keys=frozenset(copy_keys),
+                    keys=copy_key_set,
                     deliver_op_id=op.op_id,
                     ordered_keys=tuple(copy_keys),
                     local_indices=(),  # The claim protects immutable source slots.
@@ -1084,6 +1687,7 @@ class _LocalDram:
                     backend=self._backend,
                     clock=self._kvcr._clock,
                     started_at=self._kvcr._timer(),
+                    byte_count=total_bytes if has_prev_bytes else None,
                 )
             )
             self._kvcr._next_fill_handle -= 1
@@ -1093,23 +1697,77 @@ class _LocalDram:
         if copy.deliver_op_id is None:
             raise RuntimeError("local delivery has no owning operation")
         op = self._pending_deliver_ops.get(copy.deliver_op_id)
-        for key in copy.ordered_keys:
-            record = self._kvcr._block_record_map.get(key)
-            residency = record.local_dram if record is not None else None
-            if (
-                residency is None
-                or (op is not None and key not in op.claimed_keys)
-                or residency.state is not _LocalDramState.READY
-            ):
-                raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
-            if copy.success:
-                self._kvcr._record_access((key,))
-            self._pools._release_claim(key, residency)
-            if op is not None:
-                op.claimed_keys.remove(key)
-                op.active_keys.discard(key)
-                op.results[key] = _SUCCESS_RESULT if copy.success else _FAILED_RESULT
-        self._pools._update_capacity_pressure()
+        pools = self._pools
+        success = copy.success
+        entry_result = _SUCCESS_RESULT if success else _FAILED_RESULT
+        ordered_keys = copy.ordered_keys
+        if (
+            op is not None
+            and copy.ordered_records is not None
+            and len(ordered_keys) == len(op.keys)
+            and len(op.claimed_keys) == len(ordered_keys)
+            and not op.results
+        ):
+            # Ultra-fast single-pass completion for uniform bulk local deliveries.
+            pools._release_delivery_claims_fast(
+                ordered_keys,
+                copy.ordered_records,
+                op.op_id,
+                success=success,
+                now=self._kvcr._clock(),
+            )
+            pools._update_capacity_pressure()
+            op.active_keys.clear()
+            op.claimed_keys.clear()
+            if self._pending_deliver_ops.pop(op.op_id, None) is not None:
+                self._kvcr._outstanding_operations -= 1
+                self._kvcr._complete(
+                    cast(OpHandle, op.op_id[1]),
+                    dict.fromkeys(ordered_keys, entry_result),
+                )
+            return
+
+        records = self._kvcr._block_record_map
+        release_claim_record = pools._release_claim_record
+        ready_state = _LocalDramState.READY
+        if op is not None:
+            claimed_keys = op.claimed_keys
+            active_keys = op.active_keys
+            results = op.results
+            for key in ordered_keys:
+                record = records.get(key)
+                residency = record.local_dram if record is not None else None
+                if (
+                    residency is None
+                    or key not in claimed_keys
+                    or residency.state is not ready_state
+                ):
+                    raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
+            if success:
+                self._kvcr._record_access(ordered_keys)
+            pools._release_delivery_claims(ordered_keys, claimed_keys, all_claimed=True)
+            if len(active_keys) == len(ordered_keys):
+                active_keys.clear()
+            else:
+                active_keys.difference_update(ordered_keys)
+            if not results:
+                op.results = dict.fromkeys(ordered_keys, entry_result)
+            else:
+                results.update(dict.fromkeys(ordered_keys, entry_result))
+        else:
+            for key in ordered_keys:
+                record = records.get(key)
+                residency = record.local_dram if record is not None else None
+                if residency is None or residency.state is not ready_state:
+                    raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
+            if success:
+                self._kvcr._record_access(ordered_keys)
+            for key in ordered_keys:
+                record = records[key]
+                residency = record.local_dram
+                assert residency is not None
+                release_claim_record(key, record, residency)
+        pools._update_capacity_pressure()
         if op is not None:
             self._finish_deliver_if_ready(op)
 

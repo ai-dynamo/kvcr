@@ -4,10 +4,11 @@
 
 import contextlib
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
 
 from .config import (
     FrameworkControl,
@@ -175,6 +176,24 @@ class KVCR:
         """Asynchronously deliver whole blocks or named parts to caller destinations."""
         return self._core.deliver(blocks, request_id)
 
+    def deliver_uniform(
+        self,
+        keys: Sequence[BlockKey],
+        labels: Sequence[str],
+        element_indices: Sequence[int] | np.ndarray,
+        request_id: str | None = None,
+        *,
+        end_point_name: str | None = None,
+    ) -> OpHandle:
+        """Asynchronously deliver identical piece labels for a uniform batch of blocks."""
+        return self._core.deliver_uniform(
+            keys,
+            labels,
+            element_indices,
+            request_id,
+            end_point_name=end_point_name,
+        )
+
     def deposit(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
@@ -186,6 +205,28 @@ class KVCR:
         """Asynchronously copy blocks into KVCR-managed storage."""
         return self._core.deposit(
             blocks, no_evict, hints, expected_layout=expected_layout
+        )
+
+    def deposit_uniform(
+        self,
+        keys: Sequence[BlockKey],
+        labels: Sequence[str],
+        element_indices: Sequence[int] | np.ndarray,
+        no_evict: bool = False,
+        hints: object | None = None,
+        *,
+        expected_layout: list[str] | None = None,
+        end_point_name: str | None = None,
+    ) -> OpHandle:
+        """Asynchronously deposit identical piece labels for a uniform batch of blocks."""
+        return self._core.deposit_uniform(
+            keys,
+            labels,
+            element_indices,
+            no_evict,
+            hints,
+            expected_layout=expected_layout,
+            end_point_name=end_point_name,
         )
 
     def fetch(

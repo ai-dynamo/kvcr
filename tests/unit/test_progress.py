@@ -20,7 +20,10 @@ from nixl import nixlRemoteDisconnectError
 from kvcr.runtime import progress as progress_module
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.progress import (
+    _CUDA_ERROR_NOT_READY,
+    _CUDA_SUCCESS,
     _KVCRProgress,
+    _LocalCudaBatchCopier,
     _MemDescriptor,
     _ProgressOp,
     _TransferRef,
@@ -1064,3 +1067,374 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+class _FakeCudaBatchCopier:
+    def __init__(self, *, device_count: int = 2) -> None:
+        self.device_count = device_count
+        self.submitted: list[tuple[int, bool, list[int], list[int], list[int]]] = []
+        self.query_results: list[int] = [_CUDA_SUCCESS]
+        self.released: list[tuple[int, int]] = []
+        self.closed = False
+        self.submit_error: Exception | None = None
+        self._next_event = 100
+
+    def error_string(self, rc: int) -> str:
+        return f"fakeCudaError({rc})"
+
+    def submit(self, device_id: int, *, is_h2d: bool, dsts, srcs, sizes) -> int:
+        if self.submit_error is not None:
+            raise self.submit_error
+        self.submitted.append(
+            (device_id, is_h2d, list(dsts), list(srcs), list(sizes))
+        )
+        self._next_event += 1
+        return self._next_event
+
+    def query_event(self, device_id: int, event: int) -> int:
+        if len(self.query_results) > 1:
+            return self.query_results.pop(0)
+        return self.query_results[0]
+
+    def release_event(self, device_id: int, event: int) -> None:
+        self.released.append((device_id, event))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _cuda_batch_progress(
+    agent: _TransferAgent, copier: _FakeCudaBatchCopier
+) -> _KVCRProgress:
+    progress = _transfer_progress(agent, prepare=False)
+    progress._local_cuda_copier = copier
+    regions = (
+        {
+            "gpu:k": RegionDescriptor(
+                addr=4096, size=64, mem_type="VRAM", device_Id=0, label="gpu:k", count=8
+            ),
+            "gpu:strided": RegionDescriptor(
+                addr=8192,
+                size=64,
+                stride=128,
+                mem_type="VRAM",
+                device_Id=0,
+                label="gpu:strided",
+                count=4,
+            ),
+            "gpu:other": RegionDescriptor(
+                addr=16384,
+                size=64,
+                mem_type="VRAM",
+                device_Id=1,
+                label="gpu:other",
+                count=4,
+            ),
+        },
+        {
+            "dram": RegionDescriptor(
+                addr=1024, size=64, mem_type="DRAM", device_Id=0, label="dram", count=16
+            ),
+            "dram_small": RegionDescriptor(
+                addr=65536,
+                size=32,
+                mem_type="DRAM",
+                device_Id=0,
+                label="dram_small",
+                count=4,
+            ),
+        },
+    )
+    for name in ("", agent.name, "remote-agent"):
+        progress.prepare_memory(name, regions)
+    return progress
+
+
+def test_local_cuda_batch_coalesces_and_completes_h2d_d2h_and_read() -> None:
+    agent = _TransferAgent()
+    copier = _FakeCudaBatchCopier()
+    copier.query_results = [_CUDA_ERROR_NOT_READY, _CUDA_SUCCESS]
+    progress = _cuda_batch_progress(agent, copier)
+
+    # H2D WRITE: first 3 contiguous (dram[0..2] -> gpu:k[0..2]) coalesce into 192B;
+    # 4th is scattered (dram[7] -> gpu:strided[2]) so stays 64B.
+    tid, submitted = progress.submit_transfer(
+        "WRITE",
+        (
+            _mem(0, label="dram", framework=False),
+            _mem(1, label="dram", framework=False),
+            _mem(2, label="dram", framework=False),
+            _mem(7, label="dram", framework=False),
+        ),
+        (
+            _mem(0, label="gpu:k"),
+            _mem(1, label="gpu:k"),
+            _mem(2, label="gpu:k"),
+            _mem(2, label="gpu:strided"),
+        ),
+        remote_side_agent=agent.name,
+    )
+    assert submitted
+    assert not agent.make_calls
+    assert copier.submitted == [
+        (0, True, [4096, 8192 + 256], [1024, 1024 + 7 * 64], [192, 64])
+    ]
+    assert progress.poll_transfer(tid, require_completion=True) is None
+    assert tid in progress._active_transfers
+    assert progress.poll_transfer(tid, require_completion=True) == (True, None)
+    assert tid not in progress._active_transfers
+    assert copier.released == [(0, 101)]
+
+    # D2H WRITE (gpu -> dram)
+    tid2, submitted2 = progress.submit_transfer(
+        "WRITE",
+        (_mem(1, label="gpu:strided"),),
+        (_mem(4, label="dram", framework=False),),
+        remote_side_agent=agent.name,
+    )
+    assert submitted2
+    assert copier.submitted[-1] == (0, False, [1024 + 4 * 64], [8192 + 128], [64])
+    assert progress.poll_transfer(tid2, require_completion=True) == (True, None)
+
+    # H2D READ (remote=dram -> local=gpu)
+    tid3, submitted3 = progress.submit_transfer(
+        "READ",
+        (_mem(3, label="gpu:k"),),
+        (_mem(5, label="dram", framework=False),),
+        remote_side_agent=agent.name,
+    )
+    assert submitted3
+    assert copier.submitted[-1] == (0, True, [4096 + 3 * 64], [1024 + 5 * 64], [64])
+    assert progress.poll_transfer(tid3, require_completion=True) == (True, None)
+
+    progress._close_nixl()
+    assert copier.closed
+    assert progress._local_cuda_copier is None
+
+
+def test_local_cuda_batch_falls_back_to_nixl_when_ineligible() -> None:
+    agent = _TransferAgent()
+    copier = _FakeCudaBatchCopier()
+    progress = _cuda_batch_progress(agent, copier)
+
+    cases = [
+        # Remote peer
+        dict(
+            local=(_mem(0, label="dram", framework=False),),
+            remote=(_mem(0, owner="remote-agent", label="gpu:k"),),
+            remote_agent="remote-agent",
+            kwargs={},
+        ),
+        # Notification required
+        dict(
+            local=(_mem(0, label="dram", framework=False),),
+            remote=(_mem(0, label="gpu:k"),),
+            remote_agent=agent.name,
+            kwargs={"notif_msg": b"n"},
+        ),
+        # Telemetry requested
+        dict(
+            local=(_mem(0, label="dram", framework=False),),
+            remote=(_mem(0, label="gpu:k"),),
+            remote_agent=agent.name,
+            kwargs={"capture_telemetry": True},
+        ),
+        # DRAM -> DRAM (not DRAM <-> VRAM)
+        dict(
+            local=(_mem(0, label="dram", framework=False),),
+            remote=(_mem(1, label="dram", framework=False),),
+            remote_agent=agent.name,
+            kwargs={},
+        ),
+        # Multi-GPU span
+        dict(
+            local=(
+                _mem(0, label="dram", framework=False),
+                _mem(1, label="dram", framework=False),
+            ),
+            remote=(_mem(0, label="gpu:k"), _mem(0, label="gpu:other")),
+            remote_agent=agent.name,
+            kwargs={},
+        ),
+        # Mismatched element sizes
+        dict(
+            local=(_mem(0, label="dram_small", framework=False),),
+            remote=(_mem(0, label="gpu:k"),),
+            remote_agent=agent.name,
+            kwargs={},
+        ),
+    ]
+    for case in cases:
+        tid, submitted = progress.submit_transfer(
+            "WRITE",
+            case["local"],
+            case["remote"],
+            remote_side_agent=case["remote_agent"],
+            **case["kwargs"],
+        )
+        assert submitted
+        assert progress.poll_transfer(tid) is not None
+
+    assert copier.submitted == []
+    assert len(agent.make_calls) == len(cases)
+
+
+def test_local_cuda_batch_handles_submit_and_poll_errors(monkeypatch) -> None:
+    agent = _TransferAgent()
+    copier = _FakeCudaBatchCopier()
+    progress = _cuda_batch_progress(agent, copier)
+
+    # Submit failure leaves no event and finishes cleanly as False.
+    copier.submit_error = RuntimeError("boom")
+    tid, submitted = progress.submit_transfer(
+        "WRITE",
+        (_mem(0, label="dram", framework=False),),
+        (_mem(0, label="gpu:k"),),
+        remote_side_agent=agent.name,
+    )
+    assert not submitted
+    assert progress.poll_transfer(tid, require_completion=True) == (False, None)
+    assert tid not in progress._active_transfers
+
+    # Fatal poll error retains handle under require_completion=True, releases under False.
+    copier.submit_error = None
+    copier.query_results = [700]
+    tid2, submitted2 = progress.submit_transfer(
+        "WRITE",
+        (_mem(0, label="dram", framework=False),),
+        (_mem(0, label="gpu:k"),),
+        remote_side_agent=agent.name,
+    )
+    assert submitted2
+    assert progress.poll_transfer(tid2, require_completion=True) is None
+    assert tid2 in progress._active_transfers
+    assert progress.poll_transfer(tid2, require_completion=False) == (False, None)
+    assert tid2 not in progress._active_transfers
+
+    # Env var toggle cleanly disables copier creation.
+    monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
+    assert _LocalCudaBatchCopier.create() is None
+
+
+def test_local_cuda_batch_real_gpu_roundtrip_data_integrity() -> None:
+    copier = _LocalCudaBatchCopier.create()
+    if copier is None:
+        pytest.skip("CUDA 13 cudaMemcpyBatchAsync GPU not available")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU not available")
+
+    import ctypes
+    import mmap
+
+    slot = 14 * 1024
+    n_slots = 64
+    dram_bytes = n_slots * slot
+    dram_buf = mmap.mmap(-1, dram_bytes)
+    dram_addr = ctypes.addressof(ctypes.c_char.from_buffer(dram_buf))
+    cudart = torch.cuda.cudart()
+    assert int(cudart.cudaHostRegister(dram_addr, dram_bytes, 0)) == 0
+    # Strided VRAM tensor: shape (n_slots, 2, slot) -> stride=2*slot, piece size=slot.
+    vram = torch.zeros((n_slots, 2, slot), dtype=torch.uint8, device="cuda:0")
+    vram_k_addr = vram.data_ptr()
+    vram_v_addr = vram_k_addr + slot
+
+    agent = _TransferAgent()
+    progress = _transfer_progress(agent, prepare=False)
+    progress._local_cuda_copier = copier
+    regions = (
+        {
+            "kv:k": RegionDescriptor(
+                addr=vram_k_addr,
+                size=slot,
+                stride=2 * slot,
+                mem_type="VRAM",
+                device_Id=0,
+                label="kv:k",
+                count=n_slots,
+            ),
+            "kv:v": RegionDescriptor(
+                addr=vram_v_addr,
+                size=slot,
+                stride=2 * slot,
+                mem_type="VRAM",
+                device_Id=0,
+                label="kv:v",
+                count=n_slots,
+            ),
+        },
+        {
+            "pool": RegionDescriptor(
+                addr=dram_addr,
+                size=slot,
+                mem_type="DRAM",
+                device_Id=0,
+                label="pool",
+                count=n_slots,
+            )
+        },
+    )
+    host_view = None
+    try:
+        progress.prepare_memory("", regions)
+        progress.prepare_memory(agent.name, regions)
+
+        # Fill DRAM slots with distinct deterministic bytes.
+        host_view = np.frombuffer(dram_buf, dtype=np.uint8).reshape(n_slots, slot)
+        rng = np.random.default_rng(12345)
+        expected = rng.integers(0, 256, size=(n_slots, slot), dtype=np.uint8)
+        host_view[:] = expected
+
+        # Scattered H2D: DRAM[perm] -> VRAM kv:k[0..31] and kv:v[0..31]
+        perm = [(i * 19 + 5) % n_slots for i in range(n_slots)]
+        src_h2d = tuple(_mem(p, label="pool", framework=False) for p in perm)
+        dst_h2d = tuple(
+            _mem(i // 2, label="kv:k" if i % 2 == 0 else "kv:v")
+            for i in range(n_slots)
+        )
+        tid_h2d, submitted = progress.submit_transfer(
+            "WRITE", src_h2d, dst_h2d, remote_side_agent=agent.name
+        )
+        assert submitted
+        assert not agent.make_calls
+        res = None
+        deadline = time.monotonic() + 5.0
+        while res is None and time.monotonic() < deadline:
+            res = progress.poll_transfer(tid_h2d, require_completion=True)
+        assert res == (True, None)
+
+        # Verify GPU received exact bytes.
+        vram_cpu = vram.cpu().numpy()
+        for i, p in enumerate(perm):
+            actual = vram_cpu[i // 2, i % 2]
+            assert np.array_equal(actual, expected[p]), f"H2D mismatch at slot {i}"
+
+        # Now zero DRAM and D2H copy back VRAM -> DRAM in reversed order!
+        host_view[:] = 0
+        src_d2h = dst_h2d
+        dst_d2h = tuple(
+            _mem(n_slots - 1 - i, label="pool", framework=False) for i in range(n_slots)
+        )
+        tid_d2h, submitted = progress.submit_transfer(
+            "WRITE", src_d2h, dst_d2h, remote_side_agent=agent.name
+        )
+        assert submitted
+        res = None
+        deadline = time.monotonic() + 5.0
+        while res is None and time.monotonic() < deadline:
+            res = progress.poll_transfer(tid_d2h, require_completion=True)
+        assert res == (True, None)
+
+        for i, p in enumerate(perm):
+            assert np.array_equal(
+                host_view[n_slots - 1 - i], expected[p]
+            ), f"D2H mismatch at slot {i}"
+
+        progress._close_nixl()
+        assert progress.is_quiescent()
+    finally:
+        del host_view
+        cudart.cudaHostUnregister(dram_addr)
+        dram_buf.close()
+        del vram
+

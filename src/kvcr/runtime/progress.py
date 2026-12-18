@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Threaded progress and NIXL transfer lifecycle for KVCR backends."""
 
+import ctypes
+import ctypes.util
 import logging
+import operator
 import os
 import queue
 import select
@@ -25,6 +28,379 @@ from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
 
 logger = logging.getLogger(__name__)
+_REAL_NIXL_AGENT = nixl_agent
+
+_CUDA_SUCCESS = 0
+_CUDA_ERROR_NOT_READY = 600
+_CUDA_STREAM_NON_BLOCKING = 0x01
+_CUDA_EVENT_DISABLE_TIMING = 0x02
+_CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM = 1
+_CUDA_MIN_BATCH_RUNTIME_VERSION = 13000
+_CUDA_EVENT_POOL_MAX = 128
+
+_GET_REF_INDEX = operator.attrgetter("element_index")
+_GET_REF_LABEL = operator.attrgetter("label")
+_GET_REF_FRAMEWORK = operator.attrgetter("framework")
+
+
+@dataclass(slots=True)
+class _NamespaceRegionTable:
+    """Precomputed vectorized region lookup for one catalog namespace."""
+
+    label_to_id: dict[str, int]
+    addrs: np.ndarray
+    strides: np.ndarray
+    sizes: np.ndarray
+    counts: np.ndarray
+    devices: np.ndarray
+    mem_types: tuple[str, ...]
+    single_mem_type: str | None
+    single_device: int | None
+    single_size: int | None
+
+
+def _build_namespace_table(
+    registered: dict[str, RegionDescriptor],
+) -> _NamespaceRegionTable:
+    items = list(registered.items())
+    label_to_id = {label: idx for idx, (label, _) in enumerate(items)}
+    n = len(items)
+    addrs = np.empty(n, dtype=np.uint64)
+    strides = np.empty(n, dtype=np.uint64)
+    sizes = np.empty(n, dtype=np.uint64)
+    counts = np.empty(n, dtype=np.int64)
+    devices = np.empty(n, dtype=np.int32)
+    mem_types_list: list[str] = []
+    for idx, (_, r) in enumerate(items):
+        addrs[idx] = r.addr
+        strides[idx] = r.stride or r.size
+        sizes[idx] = r.size
+        counts[idx] = r.count
+        devices[idx] = r.device_Id
+        mem_types_list.append(r.mem_type)
+    mem_types = tuple(mem_types_list)
+    unique_mems = set(mem_types)
+    unique_devs = set(int(d) for d in devices) if n else set()
+    unique_sizes = set(int(s) for s in sizes) if n else set()
+    return _NamespaceRegionTable(
+        label_to_id=label_to_id,
+        addrs=addrs,
+        strides=strides,
+        sizes=sizes,
+        counts=counts,
+        devices=devices,
+        mem_types=mem_types,
+        single_mem_type=next(iter(unique_mems)) if len(unique_mems) == 1 else None,
+        single_device=next(iter(unique_devs)) if len(unique_devs) == 1 else None,
+        single_size=next(iter(unique_sizes)) if len(unique_sizes) == 1 else None,
+    )
+
+
+class _CudaMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CudaMemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _CudaMemLocation),
+        ("dstLocHint", _CudaMemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+class _LocalCudaBatchCopier:
+    """CUDA 13 cudaMemcpyBatchAsync fast-path for same-process DRAM<->VRAM copies.
+
+    Owned exclusively by the single ``_KVCRProgress`` thread: maintains one
+    high-priority H2D stream and one background D2H stream per GPU device,
+    plus a per-device pool of timing-disabled completion events.
+    """
+
+    def __init__(self, lib: Any, runtime_version: int, device_count: int) -> None:
+        self._lib = lib
+        self._runtime_version = runtime_version
+        self._device_count = device_count
+        self._current_device: int | None = None
+        self._streams: dict[int, tuple[int, int]] = {}
+        self._free_events: dict[int, list[int]] = {}
+        self._attr = _CudaMemcpyAttributes(
+            srcAccessOrder=_CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+            srcLocHint=_CudaMemLocation(0, 0),
+            dstLocHint=_CudaMemLocation(0, 0),
+            flags=0,
+        )
+        self._attr_idx = ctypes.c_size_t(0)
+        self._logged_devices: set[int] = set()
+
+    @classmethod
+    def create(cls) -> "_LocalCudaBatchCopier | None":
+        toggle = os.environ.get("KVCR_LOCAL_CUDA_BATCH", "1").strip().lower()
+        if toggle in ("0", "false", "off", "no"):
+            logger.info("KVCR local CUDA batch copier disabled via KVCR_LOCAL_CUDA_BATCH")
+            return None
+        if ctypes.sizeof(ctypes.c_void_p) != 8 or ctypes.sizeof(ctypes.c_size_t) != 8:
+            return None
+        lib_name = ctypes.util.find_library("cudart") or "libcudart.so"
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            return None
+        if not hasattr(lib, "cudaMemcpyBatchAsync"):
+            return None
+        try:
+            lib.cudaRuntimeGetVersion.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.cudaRuntimeGetVersion.restype = ctypes.c_int
+            lib.cudaGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.cudaGetDeviceCount.restype = ctypes.c_int
+            lib.cudaSetDevice.argtypes = [ctypes.c_int]
+            lib.cudaSetDevice.restype = ctypes.c_int
+            lib.cudaDeviceGetStreamPriorityRange.argtypes = [
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.cudaDeviceGetStreamPriorityRange.restype = ctypes.c_int
+            lib.cudaStreamCreateWithPriority.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint,
+                ctypes.c_int,
+            ]
+            lib.cudaStreamCreateWithPriority.restype = ctypes.c_int
+            lib.cudaStreamCreateWithFlags.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint,
+            ]
+            lib.cudaStreamCreateWithFlags.restype = ctypes.c_int
+            lib.cudaStreamDestroy.argtypes = [ctypes.c_void_p]
+            lib.cudaStreamDestroy.restype = ctypes.c_int
+            lib.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+            lib.cudaStreamSynchronize.restype = ctypes.c_int
+            lib.cudaEventCreateWithFlags.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint,
+            ]
+            lib.cudaEventCreateWithFlags.restype = ctypes.c_int
+            lib.cudaEventRecord.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.cudaEventRecord.restype = ctypes.c_int
+            lib.cudaEventQuery.argtypes = [ctypes.c_void_p]
+            lib.cudaEventQuery.restype = ctypes.c_int
+            lib.cudaEventDestroy.argtypes = [ctypes.c_void_p]
+            lib.cudaEventDestroy.restype = ctypes.c_int
+            lib.cudaMemcpyBatchAsync.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_CudaMemcpyAttributes),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            lib.cudaMemcpyBatchAsync.restype = ctypes.c_int
+            lib.cudaGetErrorString.argtypes = [ctypes.c_int]
+            lib.cudaGetErrorString.restype = ctypes.c_char_p
+        except AttributeError:
+            return None
+
+        runtime_version = ctypes.c_int(0)
+        if lib.cudaRuntimeGetVersion(ctypes.byref(runtime_version)) != _CUDA_SUCCESS:
+            return None
+        if runtime_version.value < _CUDA_MIN_BATCH_RUNTIME_VERSION:
+            return None
+        device_count = ctypes.c_int(0)
+        if lib.cudaGetDeviceCount(ctypes.byref(device_count)) != _CUDA_SUCCESS:
+            return None
+        if device_count.value <= 0:
+            return None
+        return cls(lib, runtime_version.value, device_count.value)
+
+    @property
+    def device_count(self) -> int:
+        return self._device_count
+
+    def error_string(self, rc: int) -> str:
+        raw = self._lib.cudaGetErrorString(rc)
+        return raw.decode("utf-8", errors="replace") if raw else f"cudaError({rc})"
+
+    def _set_device(self, device_id: int) -> None:
+        if self._current_device == device_id:
+            return
+        rc = self._lib.cudaSetDevice(device_id)
+        if rc != _CUDA_SUCCESS:
+            raise RuntimeError(
+                f"cudaSetDevice({device_id}) failed: {self.error_string(rc)} (rc={rc})"
+            )
+        self._current_device = device_id
+
+    def _get_stream(self, device_id: int, *, is_h2d: bool) -> int:
+        pair = self._streams.get(device_id)
+        if pair is None:
+            self._set_device(device_id)
+            least = ctypes.c_int(0)
+            greatest = ctypes.c_int(0)
+            use_priority = (
+                self._lib.cudaDeviceGetStreamPriorityRange(
+                    ctypes.byref(least), ctypes.byref(greatest)
+                )
+                == _CUDA_SUCCESS
+                and greatest.value != least.value
+            )
+            h2d = ctypes.c_void_p()
+            d2h = ctypes.c_void_p()
+            if use_priority:
+                rc_h2d = self._lib.cudaStreamCreateWithPriority(
+                    ctypes.byref(h2d), _CUDA_STREAM_NON_BLOCKING, greatest.value
+                )
+                rc_d2h = self._lib.cudaStreamCreateWithPriority(
+                    ctypes.byref(d2h), _CUDA_STREAM_NON_BLOCKING, least.value
+                )
+            else:
+                rc_h2d = self._lib.cudaStreamCreateWithFlags(
+                    ctypes.byref(h2d), _CUDA_STREAM_NON_BLOCKING
+                )
+                rc_d2h = self._lib.cudaStreamCreateWithFlags(
+                    ctypes.byref(d2h), _CUDA_STREAM_NON_BLOCKING
+                )
+            if rc_h2d != _CUDA_SUCCESS or rc_d2h != _CUDA_SUCCESS:
+                if rc_h2d == _CUDA_SUCCESS and h2d.value:
+                    self._lib.cudaStreamDestroy(h2d)
+                if rc_d2h == _CUDA_SUCCESS and d2h.value:
+                    self._lib.cudaStreamDestroy(d2h)
+                err_rc = rc_h2d if rc_h2d != _CUDA_SUCCESS else rc_d2h
+                raise RuntimeError(
+                    f"CUDA stream creation failed on device={device_id}: "
+                    f"{self.error_string(err_rc)} (rc={err_rc})"
+                )
+            pair = (int(h2d.value), int(d2h.value))
+            self._streams[device_id] = pair
+            if device_id not in self._logged_devices:
+                self._logged_devices.add(device_id)
+                logger.info(
+                    "KVCR local CUDA batch copier active on device=%d "
+                    "(CUDA %d.%d, priority_streams=%s)",
+                    device_id,
+                    self._runtime_version // 1000,
+                    (self._runtime_version % 1000) // 10,
+                    use_priority,
+                )
+        return pair[0] if is_h2d else pair[1]
+
+    def _acquire_event(self, device_id: int) -> int:
+        pool = self._free_events.get(device_id)
+        if pool:
+            return pool.pop()
+        self._set_device(device_id)
+        ev = ctypes.c_void_p()
+        rc = self._lib.cudaEventCreateWithFlags(
+            ctypes.byref(ev), _CUDA_EVENT_DISABLE_TIMING
+        )
+        if rc != _CUDA_SUCCESS:
+            raise RuntimeError(
+                f"cudaEventCreateWithFlags failed on device={device_id}: "
+                f"{self.error_string(rc)} (rc={rc})"
+            )
+        return int(ev.value)
+
+    def submit(
+        self,
+        device_id: int,
+        *,
+        is_h2d: bool,
+        dsts: np.ndarray,
+        srcs: np.ndarray,
+        sizes: np.ndarray,
+    ) -> int:
+        self._set_device(device_id)
+        stream = self._get_stream(device_id, is_h2d=is_h2d)
+        event = self._acquire_event(device_id)
+        rc = self._lib.cudaMemcpyBatchAsync(
+            dsts.ctypes.data,
+            srcs.ctypes.data,
+            sizes.ctypes.data,
+            len(sizes),
+            ctypes.byref(self._attr),
+            ctypes.byref(self._attr_idx),
+            1,
+            stream,
+        )
+        if rc != _CUDA_SUCCESS:
+            self.release_event(device_id, event)
+            raise RuntimeError(
+                f"cudaMemcpyBatchAsync failed on device={device_id} "
+                f"(count={len(sizes)}, h2d={is_h2d}): "
+                f"{self.error_string(rc)} (rc={rc})"
+            )
+        rc = self._lib.cudaEventRecord(event, stream)
+        if rc != _CUDA_SUCCESS:
+            self._lib.cudaStreamSynchronize(stream)
+            self.release_event(device_id, event)
+            raise RuntimeError(
+                f"cudaEventRecord failed on device={device_id}: "
+                f"{self.error_string(rc)} (rc={rc})"
+            )
+        return event
+
+    def query_event(self, device_id: int, event: int) -> int:
+        self._set_device(device_id)
+        return int(self._lib.cudaEventQuery(event))
+
+    def release_event(self, device_id: int, event: int) -> None:
+        pool = self._free_events.setdefault(device_id, [])
+        if len(pool) < _CUDA_EVENT_POOL_MAX:
+            pool.append(event)
+            return
+        self._set_device(device_id)
+        rc = self._lib.cudaEventDestroy(event)
+        if rc != _CUDA_SUCCESS:
+            logger.warning(
+                "cudaEventDestroy failed on device=%d: %s (rc=%d)",
+                device_id,
+                self.error_string(rc),
+                rc,
+            )
+
+    def close(self) -> None:
+        for device_id, pool in list(self._free_events.items()):
+            try:
+                self._set_device(device_id)
+            except RuntimeError:
+                logger.warning(
+                    "cudaSetDevice(%d) failed during event cleanup",
+                    device_id,
+                    exc_info=True,
+                )
+                continue
+            for ev in pool:
+                rc = self._lib.cudaEventDestroy(ev)
+                if rc != _CUDA_SUCCESS:
+                    logger.warning(
+                        "cudaEventDestroy failed on device=%d during close: %s (rc=%d)",
+                        device_id,
+                        self.error_string(rc),
+                        rc,
+                    )
+        self._free_events.clear()
+        for device_id, (h2d, d2h) in list(self._streams.items()):
+            try:
+                self._set_device(device_id)
+            except RuntimeError:
+                logger.warning(
+                    "cudaSetDevice(%d) failed during stream cleanup",
+                    device_id,
+                    exc_info=True,
+                )
+                continue
+            for stream in (h2d, d2h):
+                rc = self._lib.cudaStreamDestroy(stream)
+                if rc != _CUDA_SUCCESS:
+                    logger.warning(
+                        "cudaStreamDestroy failed on device=%d during close: %s (rc=%d)",
+                        device_id,
+                        self.error_string(rc),
+                        rc,
+                    )
+        self._streams.clear()
+        self._current_device = None
 _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
 _FAILED_RESULT = OpEntryResult(OpEntryStatus.FAILED)
 _TIMEOUT_RESULT = OpEntryResult(OpEntryStatus.TIMEOUT, reason=Reason.DEADLINE.value)
@@ -101,7 +477,7 @@ def _resolve_region(
 
 @dataclass(slots=True)
 class _TransferState:
-    """Hold one progress-owned NIXL transfer handle."""
+    """Hold one progress-owned transfer handle (NIXL or local CUDA batch)."""
 
     handle: Any
     remote_side_agent: str
@@ -110,6 +486,7 @@ class _TransferState:
     telemetry: Any | None = None
     next_release_log_at: float = 0.0
     trace: _nvtx._LifecycleTrace | None = None
+    cuda_device_id: int | None = None
 
 
 @dataclass
@@ -168,6 +545,7 @@ class _KVCRProgress:
         self._batch_size = batch_size or sys.maxsize
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
+        self._local_cuda_copier: _LocalCudaBatchCopier | None = None
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -181,6 +559,9 @@ class _KVCRProgress:
             str, dict[str, tuple[Any, tuple[dict[str, int], dict[str, int]]]]
         ] = {}
         self._catalogs: dict[str, tuple[str, _RegionMaps]] = {}
+        self._region_tables: dict[
+            str, tuple[_NamespaceRegionTable, _NamespaceRegionTable]
+        ] = {}
         self._nixl_agent_metadata: bytes | None = None
         self._submissions: queue.SimpleQueue[object] = queue.SimpleQueue()
         self._completed: queue.SimpleQueue[object] = queue.SimpleQueue()
@@ -233,6 +614,10 @@ class _KVCRProgress:
         state = self._active_transfers.get(transfer_id)
         if state is None:
             raise KeyError(f"unknown transfer {transfer_id}")
+        if state.cuda_device_id is not None:
+            return self._poll_local_cuda_transfer(
+                transfer_id, state, require_completion=require_completion
+            )
         agent = self.nixl_agent
         outcome = state.outcome
         if outcome is None or (require_completion and not outcome):
@@ -307,6 +692,27 @@ class _KVCRProgress:
                 raise ValueError("NIXL transfer descriptors must be non-empty")
             if not isinstance(remote_side_agent, str) or not remote_side_agent:
                 raise ValueError("NIXL remote-side agent must be non-empty")
+            if (
+                self._local_cuda_copier is not None
+                and remote_side_agent == self._nixl_agent_name
+                and not notif_msg
+                and not capture_telemetry
+                and operation in ("WRITE", "READ")
+                and isinstance(local_descriptors[0], _TransferRef)
+                and isinstance(remote_descriptors[0], _TransferRef)
+            ):
+                resolved = self._resolve_local_cuda_batch(
+                    operation,
+                    local_descriptors,
+                    remote_descriptors,
+                    remote_side_agent,
+                )
+                if resolved is not None:
+                    return self._submit_local_cuda_transfer(
+                        resolved,
+                        remote_side_agent=remote_side_agent,
+                        trace=trace,
+                    )
             agent = self.nixl_agent
             if any(
                 isinstance(descriptors[0], _MemDescriptor)
@@ -399,6 +805,423 @@ class _KVCRProgress:
             if trace is not None:
                 trace.tracer.pop(pushed)
 
+    def _resolve_local_cuda_batch(
+        self,
+        operation: str,
+        local_descriptors: Sequence[_TransferRef],
+        remote_descriptors: Sequence[_TransferRef],
+        remote_side_agent: str,
+    ) -> tuple[int, bool, np.ndarray, np.ndarray, np.ndarray] | None:
+        copier = self._local_cuda_copier
+        n = len(local_descriptors)
+        if copier is None or n != len(remote_descriptors):
+            return None
+        local_catalog = self._catalogs.get("")
+        remote_catalog = self._catalogs.get(remote_side_agent)
+        if local_catalog is None or remote_catalog is None:
+            return None
+        if operation == "WRITE":
+            src_refs, (src_owner, src_regions) = local_descriptors, local_catalog
+            dst_refs, (dst_owner, dst_regions) = remote_descriptors, remote_catalog
+            src_tables = self._region_tables.get("")
+            dst_tables = self._region_tables.get(remote_side_agent)
+        else:
+            src_refs, (src_owner, src_regions) = remote_descriptors, remote_catalog
+            dst_refs, (dst_owner, dst_regions) = local_descriptors, local_catalog
+            src_tables = self._region_tables.get(remote_side_agent)
+            dst_tables = self._region_tables.get("")
+
+        first_src_ref = src_refs[0]
+        first_dst_ref = dst_refs[0]
+        first_src = _resolve_region(first_src_ref, src_regions, src_owner)
+        first_dst = _resolve_region(first_dst_ref, dst_regions, dst_owner)
+        src_mem_type = first_src.mem_type
+        dst_mem_type = first_dst.mem_type
+        if src_mem_type == "DRAM" and dst_mem_type == "VRAM":
+            is_h2d = True
+            device_id = first_dst.device_Id
+        elif src_mem_type == "VRAM" and dst_mem_type == "DRAM":
+            is_h2d = False
+            device_id = first_src.device_Id
+        else:
+            return None
+        if not 0 <= device_id < copier.device_count:
+            return None
+        if first_src.size != first_dst.size:
+            return None
+
+        resolved = self._resolve_local_cuda_fast(
+            n,
+            src_refs,
+            dst_refs,
+            first_src_ref.framework,
+            first_dst_ref.framework,
+            src_mem_type,
+            dst_mem_type,
+            device_id,
+            is_h2d,
+            src_tables,
+            dst_tables,
+        )
+        if resolved is None:
+            resolved = self._resolve_local_cuda_slow(
+                src_refs,
+                dst_refs,
+                src_owner,
+                src_regions,
+                dst_owner,
+                dst_regions,
+                first_src,
+                first_dst,
+                src_mem_type,
+                dst_mem_type,
+                device_id,
+                is_h2d,
+            )
+        if resolved is None:
+            return None
+        srcs, dsts, sizes = resolved
+        if len(sizes) > 1:
+            adj = (srcs[1:] == srcs[:-1] + sizes[:-1]) & (
+                dsts[1:] == dsts[:-1] + sizes[:-1]
+            )
+            if adj.any():
+                starts = np.empty(len(sizes), dtype=np.bool_)
+                starts[0] = True
+                starts[1:] = ~adj
+                idx = np.flatnonzero(starts)
+                srcs = np.ascontiguousarray(srcs[idx])
+                dsts = np.ascontiguousarray(dsts[idx])
+                sizes = np.add.reduceat(sizes, idx)
+        return device_id, is_h2d, dsts, srcs, sizes
+
+    def _resolve_local_cuda_fast(
+        self,
+        n: int,
+        src_refs: Sequence[_TransferRef],
+        dst_refs: Sequence[_TransferRef],
+        src_fw: bool,
+        dst_fw: bool,
+        src_mem_type: str,
+        dst_mem_type: str,
+        device_id: int,
+        is_h2d: bool,
+        src_tables: tuple[_NamespaceRegionTable, _NamespaceRegionTable] | None,
+        dst_tables: tuple[_NamespaceRegionTable, _NamespaceRegionTable] | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        if src_tables is None or dst_tables is None:
+            return None
+        s_tbl = src_tables[0 if src_fw else 1]
+        d_tbl = dst_tables[0 if dst_fw else 1]
+        if (
+            s_tbl.single_mem_type != src_mem_type
+            or d_tbl.single_mem_type != dst_mem_type
+        ):
+            return None
+        vram_tbl = d_tbl if is_h2d else s_tbl
+        if vram_tbl.single_device != device_id:
+            return None
+        try:
+            if set(map(_GET_REF_FRAMEWORK, src_refs)) != {src_fw}:
+                return None
+            if set(map(_GET_REF_FRAMEWORK, dst_refs)) != {dst_fw}:
+                return None
+            s_raw = list(map(_GET_REF_INDEX, src_refs))
+            d_raw = list(map(_GET_REF_INDEX, dst_refs))
+            if set(map(type, s_raw)) != {int} or set(map(type, d_raw)) != {int}:
+                return None
+            s_ids = np.fromiter(
+                map(s_tbl.label_to_id.__getitem__, map(_GET_REF_LABEL, src_refs)),
+                dtype=np.intp,
+                count=n,
+            )
+            d_ids = np.fromiter(
+                map(d_tbl.label_to_id.__getitem__, map(_GET_REF_LABEL, dst_refs)),
+                dtype=np.intp,
+                count=n,
+            )
+        except (KeyError, TypeError, AttributeError):
+            return None
+
+        s_idxs = np.array(s_raw, dtype=np.int64)
+        d_idxs = np.array(d_raw, dtype=np.int64)
+        if (s_idxs < 0).any() or (s_idxs >= s_tbl.counts[s_ids]).any():
+            raise ValueError("memory reference element_index is outside its region")
+        if (d_idxs < 0).any() or (d_idxs >= d_tbl.counts[d_ids]).any():
+            raise ValueError("memory reference element_index is outside its region")
+
+        if s_tbl.single_size is not None and s_tbl.single_size == d_tbl.single_size:
+            sizes = np.full(n, s_tbl.single_size, dtype=np.uint64)
+        else:
+            s_sizes = s_tbl.sizes[s_ids]
+            d_sizes = d_tbl.sizes[d_ids]
+            if not np.array_equal(s_sizes, d_sizes):
+                return None
+            sizes = s_sizes
+
+        srcs = s_tbl.addrs[s_ids] + s_idxs.astype(np.uint64, copy=False) * s_tbl.strides[s_ids]
+        dsts = d_tbl.addrs[d_ids] + d_idxs.astype(np.uint64, copy=False) * d_tbl.strides[d_ids]
+        return srcs, dsts, sizes
+
+    def _resolve_local_cuda_slow(
+        self,
+        src_refs: Sequence[_TransferRef],
+        dst_refs: Sequence[_TransferRef],
+        src_owner: str,
+        src_regions: _RegionMaps,
+        dst_owner: str,
+        dst_regions: _RegionMaps,
+        first_src: RegionDescriptor,
+        first_dst: RegionDescriptor,
+        src_mem_type: str,
+        dst_mem_type: str,
+        device_id: int,
+        is_h2d: bool,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        first_src_ref = src_refs[0]
+        first_dst_ref = dst_refs[0]
+        src_cache: tuple[dict[str, tuple[int, int, int, int, int]], ...] = ({}, {})
+        dst_cache: tuple[dict[str, tuple[int, int, int, int, int]], ...] = ({}, {})
+        first_src_stride = first_src.stride or first_src.size
+        first_dst_stride = first_dst.stride or first_dst.size
+        src_cache[0 if first_src_ref.framework else 1][first_src_ref.label] = (
+            first_src.addr,
+            first_src_stride,
+            first_src.size,
+            first_src.count,
+            first_src.device_Id,
+        )
+        dst_cache[0 if first_dst_ref.framework else 1][first_dst_ref.label] = (
+            first_dst.addr,
+            first_dst_stride,
+            first_dst.size,
+            first_dst.count,
+            first_dst.device_Id,
+        )
+        srcs_list = [first_src.addr + first_src_ref.element_index * first_src_stride]
+        dsts_list = [first_dst.addr + first_dst_ref.element_index * first_dst_stride]
+        sizes_list = [first_src.size]
+        if len(src_refs) > 1:
+            s_iter = iter(src_refs)
+            d_iter = iter(dst_refs)
+            next(s_iter)
+            next(d_iter)
+            for s_ref, d_ref in zip(s_iter, d_iter):
+                if type(s_ref) is not _TransferRef:
+                    _resolve_region(s_ref, src_regions, src_owner)
+                if type(d_ref) is not _TransferRef:
+                    _resolve_region(d_ref, dst_regions, dst_owner)
+                s_fw = s_ref.framework
+                if type(s_fw) is not bool:
+                    _resolve_region(s_ref, src_regions, src_owner)
+                s_bucket = src_cache[0 if s_fw else 1]
+                s_entry = s_bucket.get(s_ref.label)
+                if s_entry is None:
+                    s_reg = _resolve_region(s_ref, src_regions, src_owner)
+                    if s_reg.mem_type != src_mem_type:
+                        raise ValueError("one NIXL descriptor list cannot mix memory types")
+                    s_entry = (
+                        s_reg.addr,
+                        s_reg.stride or s_reg.size,
+                        s_reg.size,
+                        s_reg.count,
+                        s_reg.device_Id,
+                    )
+                    s_bucket[s_ref.label] = s_entry
+                    s_idx = s_ref.element_index
+                else:
+                    if s_ref.end_point_name != src_owner:
+                        raise ValueError("memory reference has the wrong owning agent")
+                    s_idx = s_ref.element_index
+                    if type(s_idx) is not int or not 0 <= s_idx < s_entry[3]:
+                        raise ValueError(
+                            "memory reference element_index is outside its region"
+                        )
+
+                d_fw = d_ref.framework
+                if type(d_fw) is not bool:
+                    _resolve_region(d_ref, dst_regions, dst_owner)
+                d_bucket = dst_cache[0 if d_fw else 1]
+                d_entry = d_bucket.get(d_ref.label)
+                if d_entry is None:
+                    d_reg = _resolve_region(d_ref, dst_regions, dst_owner)
+                    if d_reg.mem_type != dst_mem_type:
+                        raise ValueError("one NIXL descriptor list cannot mix memory types")
+                    d_entry = (
+                        d_reg.addr,
+                        d_reg.stride or d_reg.size,
+                        d_reg.size,
+                        d_reg.count,
+                        d_reg.device_Id,
+                    )
+                    d_bucket[d_ref.label] = d_entry
+                    d_idx = d_ref.element_index
+                else:
+                    if d_ref.end_point_name != dst_owner:
+                        raise ValueError("memory reference has the wrong owning agent")
+                    d_idx = d_ref.element_index
+                    if type(d_idx) is not int or not 0 <= d_idx < d_entry[3]:
+                        raise ValueError(
+                            "memory reference element_index is outside its region"
+                        )
+
+                s_size = s_entry[2]
+                if s_size != d_entry[2]:
+                    return None
+                if (d_entry[4] if is_h2d else s_entry[4]) != device_id:
+                    return None
+                srcs_list.append(s_entry[0] + s_idx * s_entry[1])
+                dsts_list.append(d_entry[0] + d_idx * d_entry[1])
+                sizes_list.append(s_size)
+
+        return (
+            np.array(srcs_list, dtype=np.uint64),
+            np.array(dsts_list, dtype=np.uint64),
+            np.array(sizes_list, dtype=np.uint64),
+        )
+
+    def submit_local_cuda_resolved(
+        self,
+        resolved: tuple[int, bool, np.ndarray, np.ndarray, np.ndarray],
+        *,
+        remote_side_agent: str,
+        trace: _nvtx._LifecycleTrace | None = None,
+    ) -> tuple[int, bool]:
+        """Submit a pre-resolved local DRAM<->VRAM CUDA batch transfer directly."""
+        device_id, is_h2d, dsts, srcs, sizes = resolved
+        if len(sizes) > 1:
+            adj = (srcs[1:] == srcs[:-1] + sizes[:-1]) & (
+                dsts[1:] == dsts[:-1] + sizes[:-1]
+            )
+            if adj.any():
+                starts = np.empty(len(sizes), dtype=np.bool_)
+                starts[0] = True
+                starts[1:] = ~adj
+                idx = np.flatnonzero(starts)
+                srcs = np.ascontiguousarray(srcs[idx])
+                dsts = np.ascontiguousarray(dsts[idx])
+                sizes = np.add.reduceat(sizes, idx)
+                resolved = (device_id, is_h2d, dsts, srcs, sizes)
+        return self._submit_local_cuda_transfer(
+            resolved,
+            remote_side_agent=remote_side_agent,
+            trace=trace,
+        )
+
+    def _submit_local_cuda_transfer(
+        self,
+        resolved: tuple[int, bool, np.ndarray, np.ndarray, np.ndarray],
+        *,
+        remote_side_agent: str,
+        trace: _nvtx._LifecycleTrace | None = None,
+    ) -> tuple[int, bool]:
+        device_id, is_h2d, dsts, srcs, sizes = resolved
+        copier = self._local_cuda_copier
+        if copier is None:
+            raise RuntimeError("local CUDA batch copier is not initialized")
+        self._next_transfer_id += 1
+        transfer_id = self._next_transfer_id
+        state = _TransferState(
+            None,
+            remote_side_agent,
+            False,
+            trace=trace,
+            cuda_device_id=device_id,
+        )
+        self._active_transfers[transfer_id] = state
+        if trace is not None:
+            trace.start("nixl.write", transfer_id=transfer_id)
+        submitted = True
+        try:
+            state.handle = copier.submit(
+                device_id,
+                is_h2d=is_h2d,
+                dsts=dsts,
+                srcs=srcs,
+                sizes=sizes,
+            )
+        except Exception:
+            state.outcome = False
+            submitted = False
+            logger.warning("Local CUDA batch transfer submission failed", exc_info=True)
+        if trace is not None:
+            post_status, post_reason = (
+                (_nvtx.Status.PENDING, Reason.NONE)
+                if submitted
+                else (_nvtx.Status.REJECTED, Reason.SUBMIT_REJECTED)
+            )
+            trace.mark(
+                "nixl.write.posted",
+                once=True,
+                transfer_id=transfer_id,
+                status=post_status,
+                reason=post_reason,
+            )
+        return transfer_id, submitted
+
+    def _poll_local_cuda_transfer(
+        self,
+        transfer_id: int,
+        state: _TransferState,
+        *,
+        require_completion: bool = False,
+    ) -> tuple[bool, Any | None] | None:
+        copier = self._local_cuda_copier
+        device_id = state.cuda_device_id
+        if state.handle is None:
+            outcome = False
+            state.outcome = False
+        else:
+            if copier is None or device_id is None:
+                raise RuntimeError("local CUDA batch copier is not initialized")
+            rc = copier.query_event(device_id, state.handle)
+            if rc == _CUDA_ERROR_NOT_READY:
+                return None
+            if rc == _CUDA_SUCCESS:
+                outcome = state.outcome is not False
+                state.outcome = outcome
+                if state.trace is not None:
+                    state.trace.mark(
+                        "nixl.done_observed",
+                        once=True,
+                        transfer_id=transfer_id,
+                        status=_nvtx.Status.SUCCESS,
+                    )
+            else:
+                if state.outcome is not False:
+                    logger.warning(
+                        "Local CUDA batch transfer progress failed on device=%d: %s (rc=%d)",
+                        device_id,
+                        copier.error_string(rc),
+                        rc,
+                    )
+                state.outcome = False
+                if state.trace is not None:
+                    state.trace.mark(
+                        "nixl.write.error",
+                        once=True,
+                        transfer_id=transfer_id,
+                        status=_nvtx.Status.FAILED,
+                        reason=Reason.PROGRESS_ERROR,
+                    )
+                if require_completion:
+                    return None
+                outcome = False
+            copier.release_event(device_id, state.handle)
+            state.handle = None
+
+        self._active_transfers.pop(transfer_id, None)
+        if state.trace is not None:
+            state.trace.mark(
+                "nixl.write.released",
+                once=True,
+                transfer_id=transfer_id,
+                status=_nvtx.Status.SUCCESS if outcome else _nvtx.Status.FAILED,
+                reason=Reason.NONE if outcome else Reason.UNKNOWN,
+            )
+            state.trace.end("nixl.write")
+        return bool(outcome), None
+
     def _make_transfer_descriptors(self, descriptors: Sequence[_MemDescriptor]) -> Any:
         mem_type = descriptors[0].mem_type
         if any(descriptor.mem_type != mem_type for descriptor in descriptors):
@@ -461,6 +1284,12 @@ class _KVCRProgress:
         if not prepared:
             self._prepared.pop(agent_name, None)
             self._catalogs.pop(agent_name, None)
+            self._region_tables.pop(agent_name, None)
+        else:
+            self._region_tables[agent_name] = (
+                _build_namespace_table(framework),
+                _build_namespace_table(kvcr),
+            )
 
     def release_prepared(self, agent_name: str) -> None:
         """Release a catalog only after every transfer using it has released."""
@@ -476,6 +1305,7 @@ class _KVCRProgress:
             del prepared[mem_type]
         self._prepared.pop(agent_name, None)
         self._catalogs.pop(agent_name, None)
+        self._region_tables.pop(agent_name, None)
 
     def _prepared_indices(
         self, agent_name: str, descriptors: Sequence[_TransferRef]
@@ -825,6 +1655,10 @@ class _KVCRProgress:
                     backends=self._dram_backends,
                 ),
             )
+        if self._local_cuda_copier is None and isinstance(
+            self._nixl_agent, _REAL_NIXL_AGENT
+        ):
+            self._local_cuda_copier = _LocalCudaBatchCopier.create()
 
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):
@@ -853,6 +1687,9 @@ class _KVCRProgress:
             raise RuntimeError("cannot close NIXL with active transfers")
         if self._in_flight_ops:
             raise RuntimeError("cannot close NIXL with unresolved operations")
+        if self._local_cuda_copier is not None:
+            self._local_cuda_copier.close()
+            self._local_cuda_copier = None
         for agent_name in list(self._prepared):
             self.release_prepared(agent_name)
         failure: BaseException | None = None

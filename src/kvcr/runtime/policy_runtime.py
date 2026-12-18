@@ -251,6 +251,50 @@ class _EvictionQueue:
         self._partition[key] = partition
         return partition[1].insert(key, score)
 
+    def insert_uniform_batch(
+        self,
+        items: list[tuple[BlockKey, float]],
+        pools: frozenset[str],
+    ) -> int:
+        """Insert a batch of keys sharing the same ``pools``, returning newly added count."""
+        if not items:
+            return 0
+        partition = self._heaps.get(pools)
+        if partition is None:
+            partition = self._heaps[pools] = (pools, _EvictionHeap(self._sequence))
+        heap = partition[1]
+        heap_list = heap._heap
+        live = heap._live
+        next_seq = heap._sequence.__next__
+        heappush = heapq.heappush
+        part_map = self._partition
+        added = 0
+        for key, score in items:
+            prev_part = part_map.get(key)
+            if prev_part is not None:
+                if prev_part[0] != pools:
+                    raise RuntimeError(
+                        f"evictable key {key!r} cannot move to pools {sorted(pools)}"
+                    )
+                previous = live.get(key)
+                if previous is not None and previous[0] == score:
+                    continue
+                entry = (score, next_seq(), key)
+                live[key] = entry
+                heappush(heap_list, entry)
+                if previous is None:
+                    added += 1
+            else:
+                part_map[key] = partition
+                entry = (score, next_seq(), key)
+                live[key] = entry
+                heappush(heap_list, entry)
+                added += 1
+        if len(heap_list) > 2 * len(live):
+            heap._heap = [item for item in heap_list if live.get(item[2]) is item]
+            heapq.heapify(heap._heap)
+        return added
+
     def remove(self, key: BlockKey) -> bool:
         partition = self._partition.pop(key, None)
         if partition is None:

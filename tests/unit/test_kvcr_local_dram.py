@@ -60,9 +60,12 @@ from kvcr.types import (
 
 def test_expired_copy_logs_without_submitting(caplog):
     caplog.set_level(logging.DEBUG, logger="kvcr.backends.local_dram")
-    copy = SimpleNamespace(transfer_id=None, clock=lambda: 1, deadline=1, op_id=7)
+    copy = SimpleNamespace(
+        transfer_id=None, clock=lambda: 1, deadline=1, op_id=7, _observe_completion=Mock()
+    )
     progress = Mock()
     assert _LocalCopyOp.progress(copy, progress, None) == (True, True)
+    copy._observe_completion.assert_called_once_with()
     progress.submit_transfer.assert_not_called()
     assert "local_copy_expired_before_submit op=7" in caplog.text
 

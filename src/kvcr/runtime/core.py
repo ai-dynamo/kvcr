@@ -9,12 +9,13 @@ import os
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
@@ -31,7 +32,7 @@ from ..config import (
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
-from ..policy import G3LRUPolicy, LRUPolicy
+from ..policy import FIFOPolicy, G3FIFOPolicy, G3LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
@@ -193,6 +194,26 @@ class _KVCRCore:
             for region in memory_regions
         ):
             raise ValueError("registration elements must match configured pool sizes")
+        self._framework_region_counts: dict[str, int] = {
+            label: region.count for label, region in framework_regions.items()
+        }
+        self._label_sizes: dict[str, int] = {
+            **self._block_sizes,
+            **{label: region.size for label, region in framework_regions.items()},
+        }
+        self._uniform_fw_cache: dict[
+            tuple[str, tuple[str, ...]],
+            tuple[
+                int,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                int,
+                int,
+                bool,
+                tuple[int, ...],
+            ],
+        ] = {}
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         startup_timeout_seconds = self.config.startup_timeout_seconds
@@ -250,6 +271,13 @@ class _KVCRCore:
             policy,
             (((CacheTier.LOCAL_G2, CacheTier.G3),) if g3_config is not None else ()),
         )
+        policy_type = type(policy)
+        if policy_type in (FIFOPolicy, G3FIFOPolicy):
+            self._fast_eviction_mode = 1
+        elif policy_type in (LRUPolicy, G3LRUPolicy):
+            self._fast_eviction_mode = 2
+        else:
+            self._fast_eviction_mode = 0
 
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
@@ -629,6 +657,423 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
+    def _resolve_uniform_framework_regions(
+        self, labels: tuple[str, ...], end_point_name: str
+    ) -> tuple[
+        int,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        int,
+        int,
+        bool,
+        tuple[int, ...],
+    ]:
+        cache_key = (end_point_name, labels)
+        cached = self._uniform_fw_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if not labels:
+            raise ValueError("each block requires at least one MemoryRef")
+        if end_point_name != self.nixl_agent_name:
+            raise ValueError("memory reference has the wrong owning agent")
+        framework_regions = self._memory_regions[0]
+        seen_parts: set[str] = set()
+        addrs: list[int] = []
+        strides: list[int] = []
+        sizes: list[int] = []
+        counts: list[int] = []
+        total_bytes = 0
+        cuda_ok = True
+        device_id = -1
+        for label in labels:
+            if not isinstance(label, str):
+                raise ValueError("memory reference label must be a string")
+            region = framework_regions.get(label)
+            if region is None:
+                raise ValueError(f"unknown framework region {label!r}")
+            pool, separator, part = label.partition(":")
+            block_size = self._block_sizes.get(pool)
+            if block_size is None or (separator and part in ("", "*")):
+                raise ValueError("block descriptors must use configured pools")
+            if region.size != block_size:
+                raise ValueError("block descriptor has the wrong byte count")
+            if separator:
+                if label in seen_parts:
+                    raise ValueError("block part labels must be unique")
+                seen_parts.add(label)
+            addrs.append(region.addr)
+            strides.append(region.stride or region.size)
+            sizes.append(region.size)
+            counts.append(region.count)
+            total_bytes += region.size
+            if region.mem_type != "VRAM":
+                cuda_ok = False
+            elif device_id == -1:
+                device_id = region.device_Id
+            elif region.device_Id != device_id:
+                cuda_ok = False
+        result = (
+            device_id,
+            np.array(addrs, dtype=np.uint64),
+            np.array(strides, dtype=np.uint64),
+            np.array(sizes, dtype=np.uint64),
+            total_bytes,
+            min(counts),
+            cuda_ok,
+            tuple(counts),
+        )
+        if len(self._uniform_fw_cache) < 4096:
+            self._uniform_fw_cache[cache_key] = result
+        return result
+
+    @staticmethod
+    def _validate_uniform_indices(
+        element_indices: Sequence[int] | np.ndarray,
+        expected_len: int,
+        min_count: int,
+    ) -> np.ndarray:
+        if isinstance(element_indices, np.ndarray):
+            if element_indices.ndim != 1 or len(element_indices) != expected_len:
+                raise ValueError("element_indices length must match keys length")
+            if (
+                not np.issubdtype(element_indices.dtype, np.integer)
+                or element_indices.dtype == np.bool_
+            ):
+                raise ValueError("memory reference element_index must be an integer")
+            arr = (
+                element_indices
+                if element_indices.dtype == np.int64
+                and element_indices.flags.c_contiguous
+                else np.ascontiguousarray(element_indices, dtype=np.int64)
+            )
+        else:
+            if len(element_indices) != expected_len:
+                raise ValueError("element_indices length must match keys length")
+            raw = np.asarray(element_indices)
+            if (
+                raw.ndim != 1
+                or not np.issubdtype(raw.dtype, np.integer)
+                or raw.dtype == np.bool_
+            ):
+                raise ValueError("memory reference element_index must be an integer")
+            arr = np.ascontiguousarray(raw, dtype=np.int64)
+        if expected_len > 0:
+            if int(arr.min()) < 0 or int(arr.max()) >= min_count:
+                raise ValueError(
+                    "memory reference element_index is outside its region"
+                )
+        return arr
+
+    def deliver_uniform(
+        self,
+        keys: Sequence[BlockKey],
+        labels: Sequence[str],
+        element_indices: Sequence[int] | np.ndarray,
+        request_id: str | None = None,
+        *,
+        end_point_name: str | None = None,
+    ) -> OpHandle:
+        keys_tuple = keys if type(keys) is tuple else tuple(keys)
+        if not keys_tuple:
+            if len(element_indices) != 0:
+                raise ValueError("element_indices length must match keys length")
+            return self.deliver({}, request_id)
+        labels_tuple = labels if type(labels) is tuple else tuple(labels)
+        ep = self.nixl_agent_name if end_point_name is None else end_point_name
+        (
+            device_id,
+            fw_addrs,
+            fw_strides,
+            fw_sizes,
+            total_block_bytes,
+            min_count,
+            cuda_ok,
+            _,
+        ) = self._resolve_uniform_framework_regions(labels_tuple, ep)
+        elem_arr = self._validate_uniform_indices(
+            element_indices, len(keys_tuple), min_count
+        )
+        local_dram = self._local_dram
+        copier = self._progress._local_cuda_copier
+        unique_keys = frozenset(keys_tuple)
+        if (
+            local_dram is None
+            or copier is None
+            or not cuda_ok
+            or not (0 <= device_id < copier.device_count)
+            or len(unique_keys) != len(keys_tuple)
+        ):
+            blocks = {
+                key: [
+                    MemoryRef(
+                        end_point_name=ep,
+                        label=lbl,
+                        element_index=int(idx),
+                    )
+                    for lbl in labels_tuple
+                ]
+                for key, idx in zip(keys_tuple, elem_arr)
+            }
+            return self.deliver(blocks, request_id)
+
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        deadline = self._operation_deadline()
+        fw_meta = (device_id, fw_addrs, fw_strides, fw_sizes, total_block_bytes)
+        trace = None
+        pushed = False
+        if self._nvtx is not None:
+            trace = self._nvtx.operation(self, op_handle, keys_tuple, request_id)
+            if trace is not None:
+                self._nvtx_operations[op_handle] = trace
+                pushed = trace.push("op.deliver")
+        try:
+            with self._state_lock:
+                remote_keys = self._remote_delivery_keys.get(request_id, ())
+                records = self._block_record_map
+                discarding = _LocalDramState.DISCARDING
+                g3 = self._g3
+
+                local_keys_list: list[BlockKey] = []
+                local_records: list[_BlockRecord] = []
+                local_pos: list[int] = []
+                rejected: dict[BlockKey, OpEntryResult] = {}
+                g3_pos: list[int] = []
+                remote_pos: list[int] = []
+
+                if not remote_keys:
+                    all_local = True
+                    for idx, key in enumerate(keys_tuple):
+                        record = records.get(key)
+                        if record is not None:
+                            if record.pending_invalidation:
+                                rejected[key] = _FAILED_RESULT
+                                if all_local:
+                                    local_keys_list = list(keys_tuple[:idx])
+                                    local_pos = list(range(idx))
+                                    all_local = False
+                                continue
+                            local = record.local_dram
+                            if local is not None and local.state is not discarding:
+                                local_records.append(record)
+                                if not all_local:
+                                    local_keys_list.append(key)
+                                    local_pos.append(idx)
+                                continue
+                        if all_local:
+                            local_keys_list = list(keys_tuple[:idx])
+                            local_pos = list(range(idx))
+                            all_local = False
+                        if g3 is not None and g3.is_ready(key):
+                            g3_pos.append(idx)
+                        else:
+                            remote_pos.append(idx)
+                    if all_local:
+                        local_keys_list = keys_tuple  # type: ignore[assignment]
+                else:
+                    all_local = False
+                    for idx, key in enumerate(keys_tuple):
+                        record = records.get(key)
+                        if record is not None and record.pending_invalidation:
+                            rejected[key] = _FAILED_RESULT
+                        elif key in remote_keys and (
+                            not self._has_complete_local(key)
+                            or self._remote_fw_dram.query(key, request_id)
+                        ):
+                            remote_pos.append(idx)
+                        elif (
+                            record is not None
+                            and record.local_dram is not None
+                            and record.local_dram.state is not discarding
+                        ):
+                            local_keys_list.append(key)
+                            local_records.append(record)
+                            local_pos.append(idx)
+                        elif g3 is not None and g3.is_ready(key):
+                            g3_pos.append(idx)
+                        else:
+                            remote_pos.append(idx)
+
+                if trace is not None:
+                    trace.mark(
+                        "op.dispatched",
+                        local_blocks=len(local_records),
+                        remote_blocks=len(remote_pos),
+                        g3_blocks=len(g3_pos),
+                    )
+                if (
+                    sum(
+                        map(
+                            bool,
+                            (local_records, g3_pos, remote_pos, rejected),
+                        )
+                    )
+                    > 1
+                ):
+                    self._joined_completions[op_handle] = (set(keys_tuple), {})
+                if rejected:
+                    self._complete(op_handle, rejected)
+                if local_records:
+                    is_all_local = len(local_records) == len(keys_tuple)
+                    local_dram.deliver_uniform(
+                        op_handle,
+                        keys_tuple if is_all_local else tuple(local_keys_list),
+                        local_records,
+                        labels_tuple,
+                        elem_arr if is_all_local else elem_arr[local_pos],
+                        fw_meta,
+                        ep,
+                        deadline=deadline,
+                        key_set=unique_keys if is_all_local else None,
+                    )
+                if g3_pos:
+                    g3_blocks = {
+                        keys_tuple[i]: [
+                            _TransferRef(ep, int(elem_arr[i]), lbl)
+                            for lbl in labels_tuple
+                        ]
+                        for i in g3_pos
+                    }
+                    if g3 is None or not g3.start_deliver(
+                        op_handle, g3_blocks, deadline
+                    ):
+                        self._complete(
+                            op_handle,
+                            dict.fromkeys(g3_blocks, _FAILED_RESULT),
+                        )
+                if remote_pos:
+                    remote_blocks = {
+                        keys_tuple[i]: [
+                            _TransferRef(ep, int(elem_arr[i]), lbl)
+                            for lbl in labels_tuple
+                        ]
+                        for i in remote_pos
+                    }
+                    self._remote_fw_dram.deliver(
+                        op_handle, remote_blocks, request_id, deadline=deadline
+                    )
+        except Exception:
+            self._nvtx_operations.pop(op_handle, None)
+            if trace is not None:
+                trace.reject("op.rejected", Reason.UNKNOWN)
+            raise
+        finally:
+            if trace is not None:
+                trace.tracer.pop(pushed)
+        return op_handle
+
+    def deposit_uniform(
+        self,
+        keys: Sequence[BlockKey],
+        labels: Sequence[str],
+        element_indices: Sequence[int] | np.ndarray,
+        no_evict: bool = False,
+        hints: object | None = None,
+        *,
+        expected_layout: list[str] | None = None,
+        end_point_name: str | None = None,
+    ) -> OpHandle:
+        keys_tuple = keys if type(keys) is tuple else tuple(keys)
+        if not keys_tuple:
+            if len(element_indices) != 0:
+                raise ValueError("element_indices length must match keys length")
+            return self.deposit({}, no_evict, hints, expected_layout=expected_layout)
+        declaration = self._validate_expected_layout(expected_layout)
+        labels_tuple = labels if type(labels) is tuple else tuple(labels)
+        ep = self.nixl_agent_name if end_point_name is None else end_point_name
+        local_dram = self._local_dram
+        if local_dram is None:
+            op_handle = self._next_op_handle
+            self._next_op_handle += 1
+            with self._state_lock:
+                self._complete(
+                    op_handle,
+                    dict.fromkeys(keys_tuple, _FAILED_RESULT),
+                )
+            return op_handle
+        (
+            device_id,
+            fw_addrs,
+            fw_strides,
+            fw_sizes,
+            total_block_bytes,
+            min_count,
+            cuda_ok,
+            _,
+        ) = self._resolve_uniform_framework_regions(labels_tuple, ep)
+        elem_arr = self._validate_uniform_indices(
+            element_indices, len(keys_tuple), min_count
+        )
+        if declaration is not None:
+            indices_map = {}
+            for index, label in enumerate(declaration):
+                indices_map[label] = None if label in indices_map else index
+            if (
+                _layout_indices(
+                    declaration, list(labels_tuple), indices_by_label=indices_map
+                )
+                is None
+            ):
+                raise ValueError(
+                    "deposit pieces must belong to the local key layout"
+                )
+        copier = self._progress._local_cuda_copier
+        unique_keys = frozenset(keys_tuple)
+        if (
+            copier is None
+            or not cuda_ok
+            or not (0 <= device_id < copier.device_count)
+            or len(unique_keys) != len(keys_tuple)
+        ):
+            blocks = {
+                key: [
+                    MemoryRef(
+                        end_point_name=ep,
+                        label=lbl,
+                        element_index=int(idx),
+                    )
+                    for lbl in labels_tuple
+                ]
+                for key, idx in zip(keys_tuple, elem_arr)
+            }
+            return self.deposit(
+                blocks, no_evict, hints, expected_layout=expected_layout
+            )
+
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        fw_meta = (device_id, fw_addrs, fw_strides, fw_sizes, total_block_bytes)
+        with self._state_lock:
+            local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            if self._g3 is not None:
+                for key in keys_tuple:
+                    if self._g3.is_ready(key):
+                        record = self._block_record_map[key]
+                        if declaration is not None:
+                            layout = declaration
+                        elif record.local_dram is not None:
+                            layout = record.local_dram.key_layout
+                        else:
+                            layout = labels_tuple
+                        if not self._g3.is_ready(key, layout):
+                            raise ValueError(
+                                "deposit layout must match existing G3 key layout"
+                            )
+            local_dram.deposit_uniform(
+                op_handle,
+                keys_tuple,
+                labels_tuple,
+                elem_arr,
+                fw_meta,
+                ep,
+                no_evict=no_evict,
+                hints=hints,
+                key_layout=declaration,
+            )
+        return op_handle
+
     # TODO: Add optional completion callbacks to movement APIs.
     def deliver(
         self,
@@ -639,10 +1084,7 @@ class _KVCRCore:
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized = {
-            key: self._normalize_descriptors(descriptors)
-            for key, descriptors in blocks.items()
-        }
+        normalized = self._normalize_blocks(blocks)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -658,21 +1100,44 @@ class _KVCRCore:
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
-                for key, destination in normalized.items():
-                    record = self._block_record_map.get(key)
-                    if record is not None and record.pending_invalidation:
-                        rejected[key] = _FAILED_RESULT
-                    elif key in remote_keys and (
-                        not self._has_complete_local(key)
-                        or self._remote_fw_dram.query(key, request_id)
-                    ):
-                        remote_blocks[key] = destination
-                    elif self._is_local_resident(key):
-                        local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
-                    else:
-                        remote_blocks[key] = destination
+                records = self._block_record_map
+                discarding = _LocalDramState.DISCARDING
+                g3 = self._g3
+                if not remote_keys:
+                    for key, destination in normalized.items():
+                        record = records.get(key)
+                        if record is not None:
+                            if record.pending_invalidation:
+                                rejected[key] = _FAILED_RESULT
+                                continue
+                            local = record.local_dram
+                            if local is not None and local.state is not discarding:
+                                local_blocks[key] = destination
+                                continue
+                        if g3 is not None and g3.is_ready(key):
+                            g3_blocks[key] = destination
+                        else:
+                            remote_blocks[key] = destination
+                else:
+                    for key, destination in normalized.items():
+                        record = records.get(key)
+                        if record is not None and record.pending_invalidation:
+                            rejected[key] = _FAILED_RESULT
+                        elif key in remote_keys and (
+                            not self._has_complete_local(key)
+                            or self._remote_fw_dram.query(key, request_id)
+                        ):
+                            remote_blocks[key] = destination
+                        elif (
+                            record is not None
+                            and record.local_dram is not None
+                            and record.local_dram.state is not discarding
+                        ):
+                            local_blocks[key] = destination
+                        elif g3 is not None and g3.is_ready(key):
+                            g3_blocks[key] = destination
+                        else:
+                            remote_blocks[key] = destination
 
                 if trace is not None:
                     trace.mark(
@@ -726,10 +1191,7 @@ class _KVCRCore:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         if self._local_dram is not None:
-            blocks = {
-                key: self._normalize_descriptors(descriptors)
-                for key, descriptors in blocks.items()
-            }
+            blocks = self._normalize_blocks(blocks)
             if declaration is not None:
                 indices = {}
                 for index, label in enumerate(declaration):
@@ -1250,16 +1712,39 @@ class _KVCRCore:
         if new_operation:
             self._outstanding_operations += 1
         # Exclude rejected keys so work on other keys cannot delay their removal.
+        records = self._block_record_map
+        op_id = op.op_id
         for key in op.keys if keys is None else keys:
-            self._block_record(key).add_in_flight_op(op.op_id)
+            record = records.get(key)
+            if record is None:
+                record = records[key] = _BlockRecord()
+            ops = record.in_flight_ops
+            if ops is None:
+                record.in_flight_ops = {op_id}
+            else:
+                ops.add(op_id)
 
     def _remove_block_dependencies(self, op: _Op) -> None:
         self._outstanding_operations -= 1
+        records = self._block_record_map
+        op_id = op.op_id
+        prune = self._prune_block_record
         for key in op.keys:
-            record = self._block_record_map.get(key)
+            record = records.get(key)
             if record is not None:
-                record.discard_in_flight_op(op.op_id)
-                self._prune_block_record(key)
+                ops = record.in_flight_ops
+                if ops is not None:
+                    ops.discard(op_id)
+                    if not ops:
+                        record.in_flight_ops = None
+                if record.pending_invalidation or (
+                    record.local_dram is None
+                    and record.g3 is None
+                    and record.fw_mem is None
+                    and record.block_hash is None
+                    and record.in_flight_ops is None
+                ):
+                    prune(key)
 
     # Cross-backend DRAM coordination.
 
@@ -1340,7 +1825,117 @@ class _KVCRCore:
         )
 
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
-        return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
+        label_sizes = self._label_sizes
+        total = 0
+        for ref in refs:
+            size = label_sizes.get(ref.label)
+            if size is None:
+                size = self._block_sizes[ref.label.partition(":")[0]]
+                label_sizes[ref.label] = size
+            total += size
+        return total
+
+    def _normalize_blocks(
+        self, blocks: Mapping[BlockKey, list[MemoryRef]]
+    ) -> dict[BlockKey, list[_TransferRef]]:
+        agent_name = self.nixl_agent_name
+        fw_counts = self._framework_region_counts
+        mem_ref_type = MemoryRef
+        transfer_ref_cls = _TransferRef
+        prev_labels: tuple[str, ...] | None = None
+        prev_counts: tuple[int, ...] = ()
+        prev_len = -1
+        result: dict[BlockKey, list[_TransferRef]] = {}
+        l0 = l1 = l2 = l3 = ""
+        c0 = c1 = c2 = c3 = 0
+        for key, descriptors in blocks.items():
+            if type(descriptors) is list and len(descriptors) == prev_len:
+                if prev_len == 4:
+                    r0, r1, r2, r3 = descriptors
+                    if (
+                        type(r0) is mem_ref_type
+                        and type(r1) is mem_ref_type
+                        and type(r2) is mem_ref_type
+                        and type(r3) is mem_ref_type
+                        and r0.label == l0
+                        and r1.label == l1
+                        and r2.label == l2
+                        and r3.label == l3
+                        and r0.end_point_name == agent_name
+                        and r1.end_point_name == agent_name
+                        and r2.end_point_name == agent_name
+                        and r3.end_point_name == agent_name
+                    ):
+                        i0 = r0.element_index
+                        i1 = r1.element_index
+                        i2 = r2.element_index
+                        i3 = r3.element_index
+                        if (
+                            type(i0) is int
+                            and type(i1) is int
+                            and type(i2) is int
+                            and type(i3) is int
+                            and 0 <= i0 < c0
+                            and 0 <= i1 < c1
+                            and 0 <= i2 < c2
+                            and 0 <= i3 < c3
+                        ):
+                            result[key] = [
+                                transfer_ref_cls(agent_name, i0, l0),
+                                transfer_ref_cls(agent_name, i1, l1),
+                                transfer_ref_cls(agent_name, i2, l2),
+                                transfer_ref_cls(agent_name, i3, l3),
+                            ]
+                            continue
+                elif prev_len == 1:
+                    r0 = descriptors[0]
+                    if (
+                        type(r0) is mem_ref_type
+                        and r0.label == l0
+                        and r0.end_point_name == agent_name
+                    ):
+                        i0 = r0.element_index
+                        if type(i0) is int and 0 <= i0 < c0:
+                            result[key] = [transfer_ref_cls(agent_name, i0, l0)]
+                            continue
+                elif prev_len > 0:
+                    norm: list[_TransferRef] | None = []
+                    for ref, expected_label, expected_count in zip(
+                        descriptors, prev_labels, prev_counts  # type: ignore[arg-type]
+                    ):
+                        if type(ref) is not mem_ref_type:
+                            norm = None
+                            break
+                        idx = ref.element_index
+                        if (
+                            ref.label != expected_label
+                            or ref.end_point_name != agent_name
+                            or type(idx) is not int
+                            or idx < 0
+                            or idx >= expected_count
+                        ):
+                            norm = None
+                            break
+                        norm.append(transfer_ref_cls(agent_name, idx, expected_label))
+                    if norm is not None:
+                        result[key] = norm
+                        continue
+            norm = self._normalize_descriptors(descriptors)
+            result[key] = norm
+            if type(descriptors) is list and norm:
+                labels = tuple(ref.label for ref in norm)
+                counts = tuple(fw_counts.get(lbl, -1) for lbl in labels)
+                if -1 not in counts:
+                    prev_labels = labels
+                    prev_counts = counts
+                    prev_len = len(norm)
+                    if prev_len == 4:
+                        l0, l1, l2, l3 = labels
+                        c0, c1, c2, c3 = counts
+                    elif prev_len == 1:
+                        l0 = labels[0]
+                        c0 = counts[0]
+        return result
 
     def _normalize_descriptors(
         self, descriptors: list[MemoryRef]

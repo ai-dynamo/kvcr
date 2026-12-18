@@ -903,6 +903,14 @@ def test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path) -> None:
         ("counter", TRANSFER_BYTES_METRIC, "g3_fill"): page_size,
         ("counter", TRANSFER_BYTES_METRIC, "g3_deliver"): page_size,
     }.items() <= metrics.items()
+    for stage in ("queue", "submit", "wait_for_completion", "completion_to_owner"):
+        assert (
+            "histogram",
+            "kvcr_local_copy_stage_seconds",
+            "local_deliver",
+            stage,
+            "success",
+        ) in metrics
     for scope in (
         "local_fill",
         "local_deliver",
