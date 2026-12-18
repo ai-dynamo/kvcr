@@ -486,7 +486,7 @@ jobs:
       stage_path: ${{ needs.prepare.outputs.stage_path }}
       # Release pins match the vLLM 0.35.0 quick-start stack.
       base_image: vllm/vllm-openai@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
-      dynamo_version: 1.8.0.dev20261203
+      dynamo_version: 1.8.0
 
   # Nightlies never wait for the GPU test, as in Dynamo; a failure only alerts.
   e2e-nightly:
