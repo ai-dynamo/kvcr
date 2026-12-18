@@ -2695,12 +2695,12 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     # Local-only probes and a mixed batch (local hit + remote hit in one completion).
     target.deposit(local_only)
     target.agent.state = "DONE"
-    assert run_probe((local_only, missing), expected_layout=[""]) == _op_entries(
+    assert run_probe((local_only, missing)) == _op_entries(
         {local_only: True, missing: (OpEntryStatus.UNAVAILABLE, "not_resident")}
     )
-    assert run_probe((local_only,), expected_layout=[":other"]) == _op_entries(
-        {local_only: (OpEntryStatus.FAILED, "layout_mismatch")}
-    )
+    assert run_probe(
+        (local_only,), request_id="probe", expected_layout=[":other"]
+    ) == _op_entries({local_only: (OpEntryStatus.FAILED, "layout_mismatch")})
     assert run_probe(
         (local_only, partial_key), request_id="probe", expected_layout=[""]
     ) == _op_entries({local_only: True, partial_key: True})
