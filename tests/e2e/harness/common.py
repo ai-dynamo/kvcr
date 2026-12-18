@@ -125,6 +125,13 @@ def worker_identity(
     )
 
 
+def common_prefix_length(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return min(len(left), len(right))
+
+
 def expected_hit_blocks(
     prompt_tokens: int, shared_prefix_tokens: int, block: int = BLOCK_SIZE
 ) -> int:

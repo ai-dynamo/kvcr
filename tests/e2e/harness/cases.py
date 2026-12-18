@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,6 +25,7 @@ from .common import (
     TokenSample,
     ValidationError,
     cached_tokens,
+    common_prefix_length,
     compare_tokens,
     expected_hit_blocks,
     extract_sample,
@@ -57,17 +59,18 @@ SOURCE_SENT = re.compile(
 )
 
 
+# TC-02 needs at least two reusable blocks in the shared prefix and one more
+# in the full prompt. Each block size maps to (shared sections, total sections).
+TC02_SECTION_COUNTS = {64: (40, 80), 576: (140, 200), 1024: (224, 352)}
+
+
 @dataclass(frozen=True)
 class Prompts:
     """Deterministic prompt texts derived from one recorded run tag."""
 
     tag: str
-    # TC-02 prompt geometry in sections (~17 tokens each): the shared prefix P1
-    # must hold at least two complete hit blocks and the full prompt at least
-    # one more, so hybrid models whose attention block is 576 tokens need
-    # 140 / 200 instead of the dense 40 / 80.
-    tc02_shared: int = 40
-    tc02_sections: int = 80
+    tc02_shared: int = TC02_SECTION_COUNTS[64][0]
+    tc02_sections: int = TC02_SECTION_COUNTS[64][1]
     # Serve the shared prefix P1 as its own request before the full prompt, so
     # an engine that only checkpoints SSM state at a request's last aligned
     # boundary (vLLM mamba_cache_mode=align) holds the state at the P1/P2
@@ -78,6 +81,7 @@ class Prompts:
     # SSM checkpoint, to measure whether KVCR pulls attention pages beyond
     # the block the engine can actually reuse.
     tc02_extra_shared: int = 0
+    sections = 128
 
     @staticmethod
     def section(tag: str, index: int) -> str:
@@ -88,11 +92,17 @@ class Prompts:
 
     @property
     def tail(self) -> str:
-        return " Repeat the first word of this text exactly, then continue the list:"
+        return (
+            " Copy the text from the start of the input up to the first space."
+            "\nAnswer:"
+        )
+
+    def single(self, suffix: str) -> str:
+        return self.prefix(self.tag + suffix, 0, self.sections) + self.tail
 
     @property
     def tc01(self) -> str:
-        return self.prefix(self.tag + "a", 0, 80) + self.tail
+        return self.single("a")
 
     def filler(self, index: int) -> str:
         """A never-seen prompt of ~20 full blocks. Enough of them push the
@@ -130,50 +140,48 @@ class Prompts:
 
     @property
     def tc02_absent(self) -> str:
-        return self.prefix(self.tag + "e", 0, 80) + self.tail
+        return self.single("e")
 
     @property
     def tc03(self) -> str:
-        return self.prefix(self.tag + "f", 0, 80) + self.tail
+        return self.single("f")
 
     @property
     def tc03_isolated(self) -> str:
-        return self.prefix(self.tag + "g", 0, 80) + self.tail
+        return self.single("g")
 
     @property
     def tc04(self) -> str:
-        return self.prefix(self.tag + "h", 0, 80) + self.tail
+        return self.single("h")
 
     @property
     def tc04_fresh(self) -> str:
-        return self.prefix(self.tag + "i", 0, 80) + self.tail
+        return self.single("i")
 
     @property
     def tc04_second(self) -> str:
-        return self.prefix(self.tag + "j", 0, 80) + self.tail
+        return self.single("j")
 
     def short_filler(self, index: int) -> str:
         """~80 tokens: exactly one full 64-token block (cached, hence evicting)
         plus a tail. Sub-block prompts are freed, not cached, and evict nothing."""
         return self.prefix(f"{self.tag}y{index}", 0, 4) + self.tail
 
-    def all(self) -> dict[str, str]:
-        prompts = {
-            name: getattr(self, name)
-            for name in (
-                "tc01",
-                *(["tc02_p1"] if self.seed_prefix else []),
-                "tc02_full",
-                "tc02_partial",
-                "tc02_absent",
-                "tc03",
-                "tc03_isolated",
-                "tc04",
-                "tc04_fresh",
-                "tc04_second",
-            )
+    def all(self, cases: Collection[str] | None = None) -> dict[str, str]:
+        # P1, full, partial is the reference engine's cache-seeding order.
+        by_case = {
+            "TC-01": ("tc01",),
+            "TC-02": ("tc02_p1", "tc02_full", "tc02_partial", "tc02_absent"),
+            "TC-03": ("tc03", "tc03_isolated"),
+            "TC-04": ("tc04", "tc04_fresh", "tc04_second"),
         }
-        return prompts
+        return {
+            name: getattr(self, name)
+            for case, names in by_case.items()
+            if cases is None or case in cases
+            for name in names
+            if name != "tc02_p1" or self.seed_prefix
+        }
 
 
 def parse_iso(stamp: str) -> datetime:
@@ -777,11 +785,7 @@ def tc02(ctx: Context) -> CaseResult:
         ctx.compare(result, partial, "tc02_partial")
         full_ids = extract_sample(seed.body or {}).prompt_token_ids
         part_ids = extract_sample(partial.body or {}).prompt_token_ids
-        shared = 0
-        for left, right in zip(full_ids, part_ids):
-            if left != right:
-                break
-            shared += 1
+        shared = common_prefix_length(full_ids, part_ids)
         bound = expected_hit_blocks(len(part_ids), shared, ctx.hit_block_tokens)
         result.measurements["tc02_partial_shared_prefix_tokens"] = shared
         result.measurements["tc02_prompt_tokens"] = {
@@ -1201,14 +1205,15 @@ def tc04(ctx: Context) -> CaseResult:
         window = ctx.wait_window(
             0,
             again.started_at,
-            lambda w: w.blocks(LOCAL_DELIVER) >= hit_blocks and hit_blocks > 0,
+            lambda w: ctx.delivery_covers(w.blocks(LOCAL_DELIVER), hit_blocks),
         )
         delivered = window.blocks(LOCAL_DELIVER)
         result.check(
             "tc04-preserved-w0-replacement: preserved blocks read back from the "
-            "reclaimed pool (local_deliver == hit blocks)",
-            delivered == hit_blocks and hit_blocks > 0,
-            f"local_deliver blocks={delivered}, hit blocks={hit_blocks}",
+            "reclaimed pool (local_deliver covers the hit)",
+            ctx.delivery_covers(delivered, hit_blocks),
+            f"local_deliver pages={delivered}, "
+            f"expected={ctx.expected_pages(hit_blocks)}",
         )
         read_bytes = window.get(TIER_READ_BYTES)
         result.check(
