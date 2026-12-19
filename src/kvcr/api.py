@@ -197,6 +197,15 @@ class KVCR:
         """Asynchronously fetch blocks into KVCR-managed storage."""
         return self._core.fetch(keys, request_id, expected_layout, hints)
 
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Asynchronously check block availability, optionally checking a layout."""
+        return self._core.probe(keys, request_id, expected_layout)
+
     def release(
         self,
         handles: Collection[ReleaseHandle],

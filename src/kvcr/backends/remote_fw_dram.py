@@ -31,6 +31,7 @@ from ..runtime.core import (
     logger,
 )
 from ..runtime.progress import (
+    _SUCCESS_RESULT,
     _KVCRProgress,
     _OpId,
     _RegionMaps,
@@ -52,12 +53,15 @@ from .remote_ops import (
     _Invalidate,
     _KeysToFetch,
     _known_reason,
+    _LayoutProbe,
+    _LayoutProbeAck,
     _NvtxState,
     _outcome,
     _PeerMessage,
     _SourceWriteOp,
     _SourceWriteState,
     _StartWrite,
+    _TargetLayoutProbeOp,
     _TargetMetadata,
     _TargetMetadataAck,
     _TargetPullOp,
@@ -139,6 +143,7 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
+        self._pending_probe_keys: dict[str, dict[OpHandle, set[BlockKey]]] = {}
         self._connected_remote_count = 0
         self._sources = _RemoteSources(self, kvcr)
 
@@ -159,6 +164,7 @@ class _RemoteFWDram:
         self._source_answered_at: dict[str, float] = {}
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
+        self._source_incarnation_epoch: dict[str, int] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
@@ -180,6 +186,8 @@ class _RemoteFWDram:
             previous = self._request_hints.get(request_id)
             if previous is not None and previous.source != src:
                 self._request_hints[request_id] = replace(previous, failed=True)
+                self._pending_probe_keys.pop(request_id, None)
+                kvcr._probed_remote_layouts.pop(request_id, None)
                 if previous.trace is not None:
                     previous.trace.mark(
                         "hint.rejected",
@@ -187,6 +195,12 @@ class _RemoteFWDram:
                         reason=Reason.HINT_CONFLICT,
                     )
                 return
+            if previous is not None and (
+                previous.block_hashes != block_hashes
+                or previous.evict_on_finish != evict_on_finish
+            ):
+                self._pending_probe_keys.pop(request_id, None)
+                kvcr._probed_remote_layouts.pop(request_id, None)
             if previous is not None and previous.evict_on_finish != evict_on_finish:
                 logger.debug(
                     "KV hint eviction change ignored by existing operations; "
@@ -244,6 +258,53 @@ class _RemoteFWDram:
         hint = self._request_hints.get(request_id)
         return hint is not None and hint.evict_on_finish and not hint.failed
 
+    def probe(
+        self,
+        op_handle: OpHandle,
+        probe_keys: tuple[BlockKey, ...],
+        key_layout: tuple[str, ...],
+        initial_results: dict[BlockKey, OpEntryResult],
+        request_id: str | None,
+        *,
+        deadline: float,
+    ) -> dict[BlockKey, OpEntryResult] | None:
+        """Start a metadata-only remote probe; return immediate results on fast-fail."""
+        kvcr = self._kvcr
+        started_at = kvcr._timer()
+        hint = self._request_hints.get(request_id) if request_id is not None else None
+        if (
+            hint is None
+            or hint.source is None
+            or self._control is None
+            or self._control.endpoint is None
+        ):
+            reason = Reason.HINT_UNAVAILABLE.value
+            failed = _failed_result(reason)
+            for key in probe_keys:
+                initial_results[key] = failed
+            kvcr._record_duration("remote_layout_probe", started_at, _outcome(reason))
+            return initial_results
+        op = _TargetLayoutProbeOp(
+            op_id=("layout_probe", op_handle),
+            keys=frozenset(probe_keys),
+            started_at=started_at,
+            deadline=deadline,
+            remote_ctrl_ep=hint.source,
+            _backend=self,
+            ordered_keys=probe_keys,
+            key_layout=key_layout,
+            initial_results=initial_results,
+            request_id=request_id,
+        )
+        kvcr._progress.submit(op)
+        kvcr._outstanding_operations += 1
+        if key_layout:
+            assert request_id is not None
+            self._pending_probe_keys.setdefault(request_id, {})[op_handle] = set(
+                probe_keys
+            )
+        return None
+
     def _start_target_pull(
         self,
         blocks: Mapping[BlockKey, list[_TransferRef]],
@@ -254,6 +315,7 @@ class _RemoteFWDram:
         local_fill: bool,
         evict_on_finish: bool,
         named_source: "_NamedSource | None" = None,
+        probe_routed_keys: Collection[BlockKey] = (),
     ) -> str | None:
         """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
@@ -384,7 +446,15 @@ class _RemoteFWDram:
                 op.trace.end("target.remote")
             raise
         if not local_fill and request_id is not None:
-            kvcr._remote_delivery_keys.setdefault(request_id, set()).update(keys)
+            whole_keys = (
+                [key for key in keys if key not in probe_routed_keys]
+                if probe_routed_keys
+                else keys
+            )
+            if whole_keys:
+                kvcr._remote_delivery_keys.setdefault(request_id, set()).update(
+                    whole_keys
+                )
         return None
 
     def _reject_pull(
@@ -415,6 +485,7 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         deadline: float,
+        probe_routed_keys: Collection[BlockKey] = (),
     ) -> None:
         kvcr = self._kvcr
         if not blocks:
@@ -428,6 +499,7 @@ class _RemoteFWDram:
             op_handle,
             local_fill=False,
             evict_on_finish=evict,
+            probe_routed_keys=probe_routed_keys,
         )
         if reason is None:
             return
@@ -500,6 +572,8 @@ class _RemoteFWDram:
             elif isinstance(item, _KeysToFetch):
                 # A source resolved its hashes; fetch them once outside the lock.
                 self._kvcr._independent_hint_handler.receive(item)
+            elif isinstance(item, _TargetLayoutProbeOp):
+                self._finish_layout_probe(item)
             else:
                 raise TypeError(f"unsupported KVCR main item: {type(item)!r}")
         if not self._closed:
@@ -509,6 +583,21 @@ class _RemoteFWDram:
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
+        self._pending_probe_keys.pop(request_id, None)
+
+    def has_pending_layout_probes(self, request_id: str) -> bool:
+        return bool(self._pending_probe_keys.get(request_id))
+
+    def supersede_layout_probes(
+        self, request_id: str | None, keys: Collection[BlockKey]
+    ) -> None:
+        if request_id is None:
+            return
+        by_request = self._pending_probe_keys.get(request_id)
+        if not by_request:
+            return
+        for eligible in by_request.values():
+            eligible.difference_update(keys)
 
     def _fail_request_hint(self, request_id: str | None) -> None:
         if request_id is None:
@@ -525,6 +614,7 @@ class _RemoteFWDram:
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
+        self._pending_probe_keys.clear()
         self._sources.close()
 
     # -------------------------------------------------------------------------
@@ -604,6 +694,83 @@ class _RemoteFWDram:
         finally:
             if trace is not None:
                 trace.tracer.pop(pushed)
+
+    def _record_probed_layouts(
+        self, op: _TargetLayoutProbeOp, eligible_keys: set[BlockKey]
+    ) -> None:
+        if (
+            not op.present_keys
+            or op.request_id is None
+            or op.stale_incarnation
+            or not self.is_peer_generation_current(
+                op.remote_ctrl_ep, op.verified_incarnation_epoch
+            )
+            or (hint := self._request_hints.get(op.request_id)) is None
+            or hint.source != op.remote_ctrl_ep
+            or hint.failed
+        ):
+            return
+        eligible_keys.intersection_update(op.present_keys)
+        if hint.missing_keys:
+            eligible_keys.difference_update(hint.missing_keys)
+        if not eligible_keys:
+            return
+        probed = self._kvcr._probed_remote_layouts.setdefault(op.request_id, {})
+        for key in eligible_keys:
+            existing = probed.get(key)
+            if (
+                existing is not None
+                and existing[0] == op.remote_ctrl_ep
+                and existing[1] == op.verified_incarnation_epoch
+            ):
+                existing[2].add(op.key_layout)
+            else:
+                probed[key] = (
+                    op.remote_ctrl_ep,
+                    op.verified_incarnation_epoch,
+                    {op.key_layout},
+                )
+
+    def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
+        kvcr = self._kvcr
+        kvcr._outstanding_operations -= 1
+        op_handle = cast(OpHandle, op.op_id[1])
+        eligible_keys: set[BlockKey] | None = None
+        if op.request_id is not None:
+            by_request = self._pending_probe_keys.get(op.request_id)
+            if by_request is not None:
+                eligible_keys = by_request.pop(op_handle, None)
+                if not by_request:
+                    del self._pending_probe_keys[op.request_id]
+        results = op.initial_results
+        if op.failure_reason is not None:
+            failed = _failed_result(op.failure_reason.value)
+            for key in op.ordered_keys:
+                results[key] = failed
+            kvcr._record_duration(
+                "remote_layout_probe", op.started_at, _outcome(op.failure_reason.value)
+            )
+        else:
+            missing = _failed_result(Reason.NOT_RESIDENT.value)
+            mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
+            has_miss = False
+            has_mismatch = False
+            for key in op.ordered_keys:
+                if key in op.present_keys:
+                    results[key] = _SUCCESS_RESULT
+                elif key in op.mismatched_keys:
+                    results[key] = mismatch
+                    has_mismatch = True
+                elif key in results:
+                    has_mismatch = True
+                else:
+                    results[key] = missing
+                    has_miss = True
+            if eligible_keys:
+                self._record_probed_layouts(op, eligible_keys)
+            outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
+            kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
+        kvcr._complete(op_handle, results)
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
         if op.local_fill:
@@ -758,6 +925,10 @@ class _RemoteFWDram:
                 self._dangling_ops.handle_probe(progress, payload)
             elif isinstance(payload, _WriteProbeAck):
                 self._dangling_ops.handle_probe_ack(progress, payload)
+            elif isinstance(payload, _LayoutProbe):
+                self._handle_layout_probe(progress, payload)
+            elif isinstance(payload, _LayoutProbeAck):
+                self._handle_layout_probe_ack(progress, payload)
             handled = True
             if handled_at is not None:
                 self._record_progress_duration(
@@ -781,7 +952,7 @@ class _RemoteFWDram:
         sender_endpoint = self._control.endpoint
         if sender_endpoint is not None and payload.sender_control_endpoint is None:
             payload.sender_control_endpoint = sender_endpoint
-        if not isinstance(payload, _TargetMetadataAck):
+        if not isinstance(payload, (_TargetMetadataAck, _LayoutProbeAck)):
             payload.source_control_endpoint = endpoint
         includes_metadata = (
             not isinstance(
@@ -792,6 +963,8 @@ class _RemoteFWDram:
                     _Invalidate,
                     _KeysToFetch,
                     _WriteAccepted,
+                    _LayoutProbe,
+                    _LayoutProbeAck,
                 ),
             )
             and endpoint not in self._metadata_acked_sources
@@ -858,6 +1031,81 @@ class _RemoteFWDram:
             if now - answered < window
         }
 
+    def _handle_layout_probe(
+        self, progress: _KVCRProgress, payload: _LayoutProbe
+    ) -> None:
+        reply_to = payload.sender_control_endpoint
+        if not reply_to:
+            return
+        source_endpoint = payload.source_control_endpoint or (
+            self._control.endpoint if self._control is not None else None
+        )
+        # TODO: Query framework-owned blocks through an optional read-only
+        # probe_blocks() binding when G2 cannot satisfy the request.
+        local = self._kvcr._local_dram
+        present, mismatched = (
+            local._pools.check_layouts(payload.keys, payload.key_layout)
+            if local is not None
+            else ((), ())
+        )
+        self._send_control(
+            progress,
+            reply_to,
+            _LayoutProbeAck(
+                sender_control_endpoint=source_endpoint,
+                op_handle=payload.op_handle,
+                present_keys=present,
+                mismatched_keys=mismatched,
+            ),
+        )
+
+    def is_peer_generation_current(self, endpoint: str, epoch: int) -> bool:
+        return self._source_incarnation_epoch.get(endpoint, 0) == epoch
+
+    def _update_source_incarnation(
+        self, endpoint: str, incarnation: str | None
+    ) -> None:
+        if incarnation is None:
+            self._dangling_ops.sources.pop(endpoint, None)
+        else:
+            self._dangling_ops.sources[endpoint] = incarnation
+        self._source_incarnation_epoch[endpoint] = (
+            self._source_incarnation_epoch.get(endpoint, 0) + 1
+        )
+
+    def _handle_layout_probe_ack(
+        self, progress: _KVCRProgress, payload: _LayoutProbeAck
+    ) -> None:
+        probe = progress._in_flight_ops.get(("layout_probe", payload.op_handle))
+        if not isinstance(probe, _TargetLayoutProbeOp) or not probe.sent or probe.acked:
+            return
+        if payload.sender_control_endpoint != probe.remote_ctrl_ep:
+            return
+        if self._kvcr._clock() >= probe.deadline:
+            return
+        incarnation = payload.sender_incarnation
+        current = self._dangling_ops.sources.get(probe.remote_ctrl_ep)
+        same_epoch = (
+            self._source_incarnation_epoch.get(probe.remote_ctrl_ep, 0)
+            == probe.sent_incarnation_epoch
+        )
+        stale_incarnation = not same_epoch and (
+            not incarnation or current != incarnation
+        )
+        if not stale_incarnation:
+            self._source_answered(probe.remote_ctrl_ep)
+        if incarnation and same_epoch and current != incarnation:
+            if current is not None:
+                self._invalidate_control_peer(probe.remote_ctrl_ep)
+            self._update_source_incarnation(probe.remote_ctrl_ep, incarnation)
+        probe.stale_incarnation = stale_incarnation
+        probe.verified_incarnation_epoch = self._source_incarnation_epoch.get(
+            probe.remote_ctrl_ep, 0
+        )
+        probe.present_keys = probe.keys.intersection(payload.present_keys)
+        probe.mismatched_keys = frozenset(payload.mismatched_keys)
+        probe.acked = True
+
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata
     ) -> None:
@@ -883,11 +1131,20 @@ class _RemoteFWDram:
         # drop the snapshot and let the next request republish it.
         self._invalidate_control_peer(endpoint)
         # Refresh the generation for future writes, not already in-flight ones.
-        # A delayed refusal must not evict a generation learned after this op.
+        # A delayed refusal must not evict a generation learned after this op,
+        # and a same-incarnation metadata refresh does not indicate a restart.
         refused_incarnation = op.source_incarnation
-        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._dangling_ops.sources.pop(endpoint, None)
         incarnation = payload.sender_incarnation
+        same_incarnation_metadata = (
+            payload.reason == Reason.METADATA_REQUIRED.value
+            and bool(incarnation)
+            and refused_incarnation == incarnation
+        )
+        if (
+            not same_incarnation_metadata
+            and self._dangling_ops.sources.get(endpoint) == refused_incarnation
+        ):
+            self._update_source_incarnation(endpoint, None)
         if (
             payload.reason
             in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
@@ -920,7 +1177,8 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            self._dangling_ops.sources[source_endpoint] = incarnation
+            if self._dangling_ops.sources.get(source_endpoint) != incarnation:
+                self._update_source_incarnation(source_endpoint, incarnation)
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))

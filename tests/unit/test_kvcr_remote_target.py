@@ -47,6 +47,7 @@ from kvcr.backends.dangling_ops import _DanglingOps
 from kvcr.backends.remote_fw_dram import _RemoteFWDram, _TargetPullState
 from kvcr.backends.remote_ops import (
     _known_reason,
+    _LayoutProbeAck,
     _write_done_notif,
     _WriteProbeAck,
 )
@@ -65,6 +66,23 @@ from kvcr.types import (
 
 def _make_block_key(block_hash: bytes, group_idx: int) -> BlockKey:
     return BlockKey(block_hash + group_idx.to_bytes(4, "big", signed=False))
+
+
+def _layout_probe_ack_message(
+    handle: int,
+    sender: str,
+    present: tuple[BlockKey, ...] = (),
+    *,
+    incarnation: str | None = None,
+) -> bytes:
+    return msgspec.msgpack.encode(
+        _LayoutProbeAck(
+            sender_control_endpoint=sender,
+            sender_incarnation=incarnation,
+            op_handle=handle,
+            present_keys=present,
+        )
+    )
 
 
 class _CopyingWriteAgent(FakeNixlAgent):
@@ -1645,14 +1663,27 @@ def test_source_answer_times_are_pruned_once_stale():
 
 
 def test_target_without_a_return_address_sends_start_write_directly():
-    """A source cannot answer a target whose channel has no endpoint, such as a
-    Guard's shared listener, so that target skips the handshake."""
+    """A source cannot answer a target without an endpoint, so it skips the
+    handshake and fails layout probes fast."""
     agent = FakeNixlAgent(metadata=b"target-md")
     control = FakeBytesControl(answers=False)
     control.endpoint = None
-    kvcr = _new_kvcr(agent, FakePrimaryPinning(), control)
+    kvcr = _new_kvcr(
+        agent,
+        FakePrimaryPinning(),
+        control,
+        key_adapter=_ConstantHashAdapter(),
+    )
     key = BlockKey(b"k0")
     kvcr.submit_hint(_router_hint("tcp://source:1"), request_id="load")
+    no_reply = kvcr.probe((key,), request_id="load", expected_layout=[""])
+    assert list(kvcr.poll_completed()) == [
+        (no_reply, _op_entries({key: (OpEntryStatus.UNAVAILABLE, "hint_unavailable")}))
+    ]
+    assert not any(
+        _decode_control_message(raw)["type"] == "layout_probe"
+        for _, raw in control.sent
+    )
     handle = kvcr.deliver({key: [_mem_descriptor()]}, request_id="load")
     start_write = _start_write_sent(control)
     agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
@@ -2000,6 +2031,11 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     # A failed remote route must not silently switch to the partial local key.
     kvcr.submit_hint(_router_hint("tcp://different:1"), request_id="req-a")
     assert kvcr.query((key,), "req-a") == [(QueryStatus.MISS, None)]
+    failed_probe = kvcr.probe((key,), "req-a", expected_layout=[":a"])
+    assert (
+        dict(kvcr.poll_completed())[failed_probe][key].status
+        is OpEntryStatus.UNAVAILABLE
+    )
     failed = kvcr.deliver({key: [_mem_descriptor(0, ":a")]}, "req-a")
     assert (
         dict(_poll_until(kvcr, bool))[failed][key].status is OpEntryStatus.UNAVAILABLE
@@ -2017,19 +2053,67 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     deposit = kvcr.deposit({key: [_mem_descriptor(1, ":b")]})
     assert dict(_poll_until(kvcr, bool))[deposit][key].success
     assert kvcr.query([key], "req-b") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
+
+    def probe_b() -> int:
+        sent_before = len(control.sent)
+        handle = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
+        _wait_until(
+            lambda: any(
+                ep == "tcp://source-B:1"
+                and _decode_control_message(raw)["type"] == "layout_probe"
+                for ep, raw in control.sent[sent_before:]
+            )
+        )
+        return handle
+
+    # probe() follows the same remote preference as deliver() instead of
+    # returning a false local hit while req-b is still routed to source-B,
+    # and only encodes the preferred complete-local key once across submit+ack.
+    encode_spy = Mock(wraps=kvcr._core._key_adapter.encode_to_router)
+    kvcr._core._key_adapter.encode_to_router = encode_spy
+    remote_probe = probe_b()
+    assert encode_spy.call_count == 1
+    control.incoming.append(_layout_probe_ack_message(remote_probe, "tcp://source-B:1"))
+    assert _poll_until(kvcr, bool) == [
+        (remote_probe, _op_entries({key: (OpEntryStatus.UNAVAILABLE, "not_resident")}))
+    ]
+    assert encode_spy.call_count == 1
+    delayed_probe = None
     if fail_remote:
         kvcr.submit_hint(_router_hint("tcp://different:1"), request_id="req-b")
         assert kvcr.query([key], "req-b") == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        fallback_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
+        assert dict(kvcr.poll_completed())[fallback_probe] == _op_entries({key: True})
         framework[:] = b"\0" * 32
         delivered = kvcr.deliver(
             {key: [_mem_descriptor(0, ":a"), _mem_descriptor(1, ":b")]}, "req-b"
         )
         assert dict(_poll_until(kvcr, bool))[delivered][key].success
         assert framework.raw == b"a" * 16 + b"b" * 16
+    else:
+        # Record a layout preference, then leave a second probe in flight so
+        # fetch() clears the recorded preference and supersedes the pending ack.
+        recorded_probe = probe_b()
+        control.incoming.append(
+            _layout_probe_ack_message(recorded_probe, "tcp://source-B:1", (key,))
+        )
+        assert _poll_until(kvcr, bool) == [(recorded_probe, _op_entries({key: True}))]
+        assert key in kvcr._core._probed_remote_layouts["req-b"]
+        delayed_probe = probe_b()
     staged = kvcr.fetch([key], "req-b", expected_layout=[":a", ":b"])
     claim = dict(kvcr.poll_completed())[staged][key].release_handle
     assert claim is not None
+    assert key not in kvcr._core._probed_remote_layouts.get("req-b", ())
+    if delayed_probe is not None:
+        control.incoming.append(
+            _layout_probe_ack_message(delayed_probe, "tcp://source-B:1", (key,))
+        )
+        assert _poll_until(kvcr, bool) == [(delayed_probe, _op_entries({key: True}))]
     assert kvcr.query([key], "req-b") == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    sent_before_local = len(control.sent)
+    local_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
+    assert dict(kvcr.poll_completed())[local_probe] == _op_entries({key: True})
+    assert len(control.sent) == sent_before_local
     assert kvcr.release([claim]) == [(claim, True)]
 
 
@@ -2581,6 +2665,8 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     _invalidate(source.kvcr, (key,))
     assert source.kvcr.query((key,)) == [(QueryStatus.MISS, None)]
     assert source.kvcr._core._invalidation_handler.has_pending()
+    inv_probe = source.kvcr.probe((key,))
+    assert dict(source.kvcr.poll_completed())[inv_probe] == _op_entries({key: False})
     source.agent.state = "DONE"
     pair.until(lambda: copied in target.results and pair.idle())
     result = target.results[copied][key]
@@ -2590,3 +2676,373 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     assert target.kvcr.release((result.release_handle,)) == [
         (result.release_handle, True)
     ]
+
+
+def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
+    """probe() resolves local/remote layouts without transfer, mixes local and
+    remote hits in one completion, keeps misses scoped, and sets peer preference."""
+    source, target = pair.source, pair.target
+    local_only, partial_key, missing = (
+        BlockKey(b"local-only"),
+        BlockKey(b"partial-local"),
+        BlockKey(b"remote-no"),
+    )
+
+    def run_probe(*args, **kwargs):
+        handle = target.kvcr.probe(*args, **kwargs)
+        pair.until(lambda: handle in target.results and pair.idle())
+        return target.results[handle]
+
+    def deposit_layout(peer, key, refs):
+        handle = peer.kvcr.deposit({key: refs}, expected_layout=["", ":tail"])
+        pair.until(lambda: handle in peer.results)
+        assert peer.results[handle][key].success
+
+    def run_deliver(key, ref, request_id, expected_xfers):
+        handle = target.kvcr.deliver({key: [ref]}, request_id=request_id)
+        pair.until(lambda: handle in target.results and pair.idle())
+        assert target.results[handle] == _op_entries({key: True})
+        assert len(source.agent.xfers) == expected_xfers
+
+    # Seed source before target has a local copy to test remote mismatch directly.
+    target.agent.state = source.agent.state = "DONE"
+    deposit_layout(source, partial_key, [source.ref(0, ""), source.ref(1, ":tail")])
+
+    target.kvcr._core._key_adapter = _ConstantHashAdapter()
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="probe")
+    xfers_before = len(source.agent.xfers)
+
+    assert run_probe(
+        (partial_key, missing), request_id="probe", expected_layout=[":other"]
+    ) == _op_entries(
+        {
+            partial_key: (OpEntryStatus.FAILED, "layout_mismatch"),
+            missing: (OpEntryStatus.UNAVAILABLE, "not_resident"),
+        }
+    )
+    assert target.kvcr.query((missing,), "probe") == [
+        (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+    ]
+
+    # Local-only probes and a mixed batch (local hit + remote hit in one completion).
+    target.deposit(local_only)
+    target.agent.state = "DONE"
+    assert run_probe((local_only, missing)) == _op_entries(
+        {local_only: True, missing: (OpEntryStatus.UNAVAILABLE, "not_resident")}
+    )
+    assert run_probe(
+        (local_only,), request_id="probe", expected_layout=[":other"]
+    ) == _op_entries({local_only: (OpEntryStatus.FAILED, "layout_mismatch")})
+    assert run_probe(
+        (local_only, partial_key), request_id="probe", expected_layout=[""]
+    ) == _op_entries({local_only: True, partial_key: True})
+
+    # Partial local key: omitted layout misses locally; ":tail" hits remotely
+    # without transfer and stays layout-scoped across subsequent deliveries.
+    deposit_layout(target, partial_key, [target.ref(0, "")])
+    assert run_probe((partial_key,)) == _op_entries(
+        {partial_key: (OpEntryStatus.UNAVAILABLE, "not_resident")}
+    )
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="tail")
+    assert run_probe(
+        (partial_key, missing), request_id="tail", expected_layout=[":tail"]
+    ) == _op_entries(
+        {partial_key: True, missing: (OpEntryStatus.UNAVAILABLE, "not_resident")}
+    )
+    assert len(source.agent.xfers) == xfers_before
+    run_deliver(partial_key, target.ref(0, ""), "tail", xfers_before)
+    run_deliver(partial_key, target.ref(1, ":tail"), "tail", xfers_before + 1)
+    run_deliver(partial_key, target.ref(0, ""), "tail", xfers_before + 1)
+
+    # Omitted-layout remote probe verifies no pieces and installs no preference.
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="omitted")
+    assert run_probe((partial_key,), request_id="omitted") == _op_entries(
+        {partial_key: True}
+    )
+    assert partial_key not in target.kvcr._core._probed_remote_layouts.get(
+        "omitted", ()
+    )
+    run_deliver(partial_key, target.ref(0, ""), "omitted", xfers_before + 1)
+
+    # Probing "" while absent locally must not promote a probe-routed deliver("")
+    # into a whole-block preference (":tail" deposited locally must still serve
+    # locally after source eviction), while an independent deliver(":tail") still
+    # sets remote preference before "" arrives locally.
+    _invalidate(target.kvcr, (partial_key,))
+    scoped_key = BlockKey(b"scoped-remote")
+    deposit_layout(source, scoped_key, [source.ref(0, ""), source.ref(1, ":tail")])
+    scoped_xfers = len(source.agent.xfers)
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="scoped")
+    assert run_probe((scoped_key,), request_id="scoped", expected_layout=[""]) == (
+        _op_entries({scoped_key: True})
+    )
+    run_deliver(scoped_key, target.ref(0, ""), "scoped", scoped_xfers + 1)
+    deposit_layout(target, scoped_key, [target.ref(1, ":tail")])
+    _invalidate(source.kvcr, (scoped_key,))
+    assert run_probe((scoped_key,), request_id="scoped", expected_layout=[":tail"]) == (
+        _op_entries({scoped_key: True})
+    )
+    run_deliver(scoped_key, target.ref(1, ":tail"), "scoped", scoped_xfers + 1)
+    _invalidate(target.kvcr, (scoped_key,))
+
+    indep_key = BlockKey(b"indep-remote")
+    deposit_layout(source, indep_key, [source.ref(0, ""), source.ref(1, ":tail")])
+    indep_xfers = len(source.agent.xfers)
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint), request_id="indep")
+    assert run_probe((indep_key,), request_id="indep", expected_layout=[""]) == (
+        _op_entries({indep_key: True})
+    )
+    run_deliver(indep_key, target.ref(1, ":tail"), "indep", indep_xfers + 1)
+    deposit_layout(target, indep_key, [target.ref(0, "")])
+    run_deliver(indep_key, target.ref(1, ":tail"), "indep", indep_xfers + 2)
+
+
+def _submit_layout_probe(peer: _Peer, key: BlockKey, request_id: str = "r1") -> int:
+    peer.control.sent.clear()
+    handle = peer.kvcr.probe((key,), request_id=request_id, expected_layout=[""])
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "layout_probe"
+            for _, raw in peer.control.sent
+        )
+    )
+    return handle
+
+
+def test_probe_validates_replies_hints_and_peer_generation():
+    """Wrong-peer, stale-incarnation, peer-replacement, delayed Guard ack, and
+    replaced/discarded hint replies are handled without corrupting routing."""
+    peer = _Peer("target", key_adapter=_ConstantHashAdapter())
+    endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
+    backend = peer.kvcr._core._remote_fw_dram
+    in_flight = peer.kvcr._core._progress._in_flight_ops
+
+    def reset_r1() -> None:
+        peer.kvcr.discard_hint("r1")
+        peer.kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
+
+    def send_metadata_ack(incarnation: str) -> None:
+        peer.control.incoming.append(
+            msgspec.msgpack.encode(
+                {
+                    "type": "target_metadata_ack",
+                    "sender_control_endpoint": endpoint,
+                    "sender_incarnation": incarnation,
+                }
+            )
+        )
+        _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == incarnation)
+
+    def ack_and_poll(
+        handle: int,
+        probe_key: BlockKey,
+        incarnation: str,
+        *,
+        expected_count: int = 1,
+    ) -> None:
+        peer.control.incoming.append(
+            _layout_probe_ack_message(
+                handle, endpoint, (probe_key,), incarnation=incarnation
+            )
+        )
+        done = dict(_poll_until(peer.kvcr, lambda items: len(items) == expected_count))
+        assert done[handle] == _op_entries({probe_key: True})
+
+    try:
+        reset_r1()
+        backend._dangling_ops.sources[endpoint] = "inc-1"
+        backend._metadata_acked_sources.add(endpoint)
+
+        # Wrong-peer ack ignored; genuine ack marks freshness and invalidates on
+        # restart.
+        handle = _submit_layout_probe(peer, key)
+        peer.control.incoming.append(
+            _layout_probe_ack_message(handle, "tcp://impostor:9", incarnation="bad")
+        )
+        ack_and_poll(handle, key, "inc-2")
+        assert "tcp://impostor:9" not in backend._source_answered_at
+        assert endpoint in backend._source_answered_at
+        assert backend._dangling_ops.sources[endpoint] == "inc-2"
+        assert endpoint not in backend._metadata_acked_sources
+
+        # Delayed ack from an older incarnation does not roll back a newer
+        # metadata-acked incarnation or Guard takeover, or install a preference.
+        for new_inc, via_guard in (("inc-3", False), ("guard", True)):
+            reset_r1()
+            old_inc = backend._dangling_ops.sources[endpoint]
+            stale_probe = _submit_layout_probe(peer, key)
+            if via_guard:
+                peer.control.sent.clear()
+                dead_write = peer.kvcr.deliver({key: [peer.ref()]}, request_id="r1")
+                _start_write_sent(peer.control)
+                peer.control.incoming.append(
+                    _probe_ack(
+                        dead_write,
+                        endpoint,
+                        sender_incarnation=new_inc,
+                        dead_incarnation=old_inc,
+                    )
+                )
+                _wait_until(
+                    lambda: backend._dangling_ops.sources.get(endpoint) == new_inc
+                )
+            else:
+                send_metadata_ack(new_inc)
+            ack_and_poll(
+                stale_probe, key, old_inc, expected_count=2 if via_guard else 1
+            )
+            assert backend._dangling_ops.sources[endpoint] == new_inc
+            assert key not in peer.kvcr._core._probed_remote_layouts.get("r1", ())
+
+        # Delayed Guard probe_ack for an old write must terminate that write
+        # without advancing the generation past a newer Guard layout probe.
+        reset_r1()
+        send_metadata_ack("inc-3b")
+        peer.control.sent.clear()
+        old_write = peer.kvcr.deliver({key: [peer.ref()]}, request_id="r1")
+        _start_write_sent(peer.control)
+        peer.kvcr.submit_hint(_router_hint(endpoint), request_id="guard-ok")
+        guard_probe = _submit_layout_probe(peer, key, "guard-ok")
+        ack_and_poll(guard_probe, key, "guard")
+        peer.control.incoming.append(
+            _probe_ack(
+                old_write,
+                endpoint,
+                sender_incarnation="guard",
+                dead_incarnation="inc-3b",
+            )
+        )
+        assert _poll_until(peer.kvcr, bool) == [
+            (old_write, _op_entries({key: (OpEntryStatus.ABORTED, "source_restarted")}))
+        ]
+        peer.deposit(key)
+        peer.agent.state = "DONE"
+        guard_deliver = peer.kvcr.deliver({key: [peer.ref()]}, request_id="guard-ok")
+        sw = _start_write_sent(peer.control)
+        assert sw["source_incarnation"] == "guard"
+        peer.agent.notifs["source"] = [_write_done_notification(sw["op_handle"])]
+        assert _poll_until(peer.kvcr, bool) == [
+            (guard_deliver, _op_entries({key: True}))
+        ]
+        peer.kvcr.discard_hint("guard-ok")
+        _invalidate(peer.kvcr, (key,))
+
+        # Peer replacement learned before or after poll_completed() invalidates
+        # a recorded probe preference; deliver() serves from local DRAM.
+        for req_id, probe_key, old_inc, new_inc, replace_before_poll in (
+            ("replace-before", BlockKey(b"k-rep-before"), "guard", "inc-4", True),
+            ("replace-after", BlockKey(b"k-rep-after"), "inc-4", "inc-5", False),
+        ):
+            peer.kvcr.submit_hint(_router_hint(endpoint), request_id=req_id)
+            rep_probe = _submit_layout_probe(peer, probe_key, req_id)
+            if replace_before_poll:
+                peer.control.incoming.append(
+                    _layout_probe_ack_message(
+                        rep_probe, endpoint, (probe_key,), incarnation=old_inc
+                    )
+                )
+                _wait_until(lambda: ("layout_probe", rep_probe) not in in_flight)
+                send_metadata_ack(new_inc)
+                assert _poll_until(peer.kvcr, bool) == [
+                    (rep_probe, _op_entries({probe_key: True}))
+                ]
+            else:
+                ack_and_poll(rep_probe, probe_key, old_inc)
+            peer.deposit(probe_key)
+            peer.agent.state = "DONE"
+            if not replace_before_poll:
+                send_metadata_ack(new_inc)
+            peer.control.sent.clear()
+            local_deliver = peer.kvcr.deliver(
+                {probe_key: [peer.ref()]}, request_id=req_id
+            )
+            assert _poll_until(peer.kvcr, bool) == [
+                (local_deliver, _op_entries({probe_key: True}))
+            ]
+            assert peer.control.sent == []
+            peer.kvcr.discard_hint(req_id)
+            _invalidate(peer.kvcr, (probe_key,))
+
+        # Replacing or discarding the hint while probing skips installing a
+        # preference; replacing it after completion clears recorded preferences.
+        for replacement, discard in (
+            (_router_hint(endpoint, block_hashes=(999,)), False),
+            (_router_hint(endpoint), True),
+            (_router_hint("tcp://other:1"), True),
+        ):
+            reset_r1()
+            stale = _submit_layout_probe(peer, key)
+            if discard:
+                peer.kvcr.discard_hint("r1")
+            peer.kvcr.submit_hint(replacement, request_id="r1")
+            ack_and_poll(stale, key, "inc-5")
+            assert key not in peer.kvcr._core._probed_remote_layouts.get("r1", ())
+            assert key not in peer.kvcr._core._remote_delivery_keys.get("r1", ())
+
+        reset_r1()
+        recorded = _submit_layout_probe(peer, key)
+        ack_and_poll(recorded, key, "inc-5")
+        peer.deposit(key)
+        peer.agent.state = "DONE"
+        peer.kvcr.submit_hint(
+            _router_hint(
+                endpoint, block_hashes=(999,), action_type="kv.evict_on_fetch"
+            ),
+            request_id="r1",
+        )
+        peer.control.sent.clear()
+        local_probe = peer.kvcr.probe((key,), request_id="r1", expected_layout=[""])
+        assert dict(peer.kvcr.poll_completed())[local_probe] == _op_entries({key: True})
+        local_deliver = peer.kvcr.deliver({key: [peer.ref()]}, request_id="r1")
+        assert _poll_until(peer.kvcr, bool) == [
+            (local_deliver, _op_entries({key: True}))
+        ]
+        assert peer.control.sent == []
+        assert not _has_outstanding_operations(peer.kvcr)
+    finally:
+        peer.agent.state = "DONE"
+        peer.kvcr.close()
+
+
+def test_probe_timeout_send_error_and_shutdown():
+    """Late acks and pre-send expiry yield TIMEOUT without failing the hint;
+    control send failure yields control_error; close() drops active probes."""
+    peer = _Peer("target", key_adapter=_ConstantHashAdapter())
+    endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
+    in_flight = peer.kvcr._core._progress._in_flight_ops
+    timeout_s = peer.kvcr._core.config.operation_timeout_ms / 1000
+    try:
+        peer.kvcr.submit_hint(_router_hint(endpoint), request_id="r1")
+
+        late = _submit_layout_probe(peer, key)
+        peer.now += timeout_s
+        peer.control.incoming.append(_layout_probe_ack_message(late, endpoint, (key,)))
+        assert _poll_until(peer.kvcr, bool) == [
+            (late, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
+        ]
+        assert peer.kvcr.query((key,), "r1") == [
+            (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+        ]
+        assert not _has_outstanding_operations(peer.kvcr)
+
+        peer.control.sent.clear()
+        peer.control.send_result = False
+        times = iter((1.0,))
+        peer.kvcr._core._clock = lambda: next(times, 1.0 + timeout_s)
+        pre_expired = peer.kvcr.probe((key,), request_id="r1", expected_layout=[""])
+        assert _poll_until(peer.kvcr, bool) == [
+            (pre_expired, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
+        ]
+        assert peer.control.sent == []
+        peer.kvcr._core._clock = lambda: peer.now
+
+        send_err = peer.kvcr.probe((key,), request_id="r1", expected_layout=[""])
+        assert _poll_until(peer.kvcr, bool) == [
+            (send_err, _op_entries({key: (OpEntryStatus.FAILED, "control_error")}))
+        ]
+        peer.control.send_result = True
+        _submit_layout_probe(peer, key)
+        peer.kvcr.close()
+        assert not any(op_id[0] == "layout_probe" for op_id in in_flight)
+    finally:
+        peer.kvcr.close()

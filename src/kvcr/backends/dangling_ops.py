@@ -210,7 +210,8 @@ class _DanglingOps:
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
             # Guard verifies death of this process, not just an expired heartbeat.
-            self.sources[endpoint] = incarnation
+            if self.sources.get(endpoint) == expected:
+                self._backend._update_source_incarnation(endpoint, incarnation)
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,

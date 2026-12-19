@@ -160,6 +160,7 @@ kvcr = KVCR(
 
 kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # blocks: dict[BlockKey, list[MemoryRef]]; completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
+kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
 kvcr.deliver(destinations, request_id=None) -> OperationHandle # destinations: dict[BlockKey, list[MemoryRef]]
 kvcr.release(release_handle_list) -> list[Result[None, Error]]      # release fetch/no-evict claims
@@ -209,7 +210,9 @@ When the framework asks the KVCR whether a block is available, the KVCR responds
 
 These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
 
-`query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
+`query()` immediately reports availability based on local KVCR knowledge. `probe()` asynchronously verifies availability across applicable storage tiers, including remote sources. An optional `expected_layout` specifies which pieces of each block must be available.
+
+`probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key. Probing does not reserve memory, acquire pins, or transfer block data. Availability may change before a subsequent operation.
 
 **Data movement and framework pins**
 

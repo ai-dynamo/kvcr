@@ -39,6 +39,7 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
+    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -54,6 +55,7 @@ from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
+    _SUCCESS_RESULT,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -80,6 +82,12 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_NOT_RESIDENT_RESULT = OpEntryResult(
+    OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
+)
+_LAYOUT_MISMATCH_RESULT = OpEntryResult(
+    OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+)
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -262,6 +270,10 @@ class _KVCRCore:
         self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
+        # Probe-verified remote layouts: (endpoint, incarnation_epoch, layouts).
+        self._probed_remote_layouts: dict[
+            str, dict[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
+        ] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
         self._closed = False
@@ -469,6 +481,7 @@ class _KVCRCore:
 
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
+        self._probed_remote_layouts.pop(request_id, None)
         self._remote_fw_dram.discard_hint(request_id)
 
     def resolve_hashes(
@@ -637,15 +650,30 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
+    def _matches_probed_layout(
+        self,
+        verified: tuple[str, int, set[tuple[str, ...]]],
+        requested_layout: tuple[str, ...],
+    ) -> bool:
+        return self._remote_fw_dram.is_peer_generation_current(
+            verified[0], verified[1]
+        ) and (
+            requested_layout in verified[2]
+            or any(
+                _layout_indices(layout, requested_layout) is not None
+                for layout in verified[2]
+            )
+        )
+
     def deliver(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
         request_id: str | None = None,
     ) -> OpHandle:
+        local_dram = self._local_dram
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         deadline = self._operation_deadline()
-        local_dram = self._local_dram
         normalized = {
             key: self._normalize_descriptors(descriptors)
             for key, descriptors in blocks.items()
@@ -665,6 +693,8 @@ class _KVCRCore:
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
+                probed_layouts = self._probed_remote_layouts.get(request_id)
+                probe_routed_keys: set[BlockKey] | None = None
                 for key, destination in normalized.items():
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
@@ -674,6 +704,21 @@ class _KVCRCore:
                         or self._remote_fw_dram.query(key, request_id)
                     ):
                         remote_blocks[key] = destination
+                    elif (
+                        probed_layouts
+                        and (verified := probed_layouts.get(key)) is not None
+                        and self._matches_probed_layout(
+                            verified, tuple(ref.label for ref in destination)
+                        )
+                        and (
+                            not self._has_complete_local(key)
+                            or self._remote_fw_dram.query(key, request_id)
+                        )
+                    ):
+                        remote_blocks[key] = destination
+                        if probe_routed_keys is None:
+                            probe_routed_keys = set()
+                        probe_routed_keys.add(key)
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
                     elif self._g3 is not None and self._g3.is_ready(key):
@@ -707,7 +752,11 @@ class _KVCRCore:
                     )
                 if remote_blocks:
                     self._remote_fw_dram.deliver(
-                        op_handle, remote_blocks, request_id, deadline=deadline
+                        op_handle,
+                        remote_blocks,
+                        request_id,
+                        deadline=deadline,
+                        probe_routed_keys=probe_routed_keys or (),
                     )
                 elif not blocks:
                     self._complete(op_handle, {})
@@ -784,6 +833,100 @@ class _KVCRCore:
                     key_layout=declaration,
                 )
         return op_handle
+
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Asynchronously check block availability, optionally checking a layout."""
+        declaration = self._validate_expected_layout(expected_layout)
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        immediate_results: dict[BlockKey, OpEntryResult] | None = None
+        with self._state_lock:
+            if self._local_dram is not None:
+                self._local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            initial_results: dict[BlockKey, OpEntryResult] = {}
+            probe_keys: list[BlockKey] = []
+            remote_keys = self._remote_delivery_keys.get(request_id, ())
+            probed_layouts = self._probed_remote_layouts.get(request_id)
+            for key in dict.fromkeys(keys):
+                record = self._block_record_map.get(key)
+                if record is not None and record.pending_invalidation:
+                    initial_results[key] = _FAILED_RESULT
+                    continue
+                if key in remote_keys or (
+                    probed_layouts
+                    and declaration is not None
+                    and (verified := probed_layouts.get(key)) is not None
+                    and self._matches_probed_layout(verified, declaration)
+                ):
+                    if self._remote_fw_dram.query(key, request_id):
+                        probe_keys.append(key)
+                    elif self._has_complete_local(key):
+                        initial_results[key] = self._classify_local_probe_key(
+                            key, declaration
+                        )
+                    else:
+                        initial_results[key] = _NOT_RESIDENT_RESULT
+                    continue
+                local_result = self._classify_local_probe_key(key, declaration)
+                if (
+                    local_result is not _SUCCESS_RESULT
+                    and request_id is not None
+                    and self._remote_fw_dram.query(key, request_id)
+                ):
+                    if local_result is _LAYOUT_MISMATCH_RESULT:
+                        initial_results[key] = local_result
+                    probe_keys.append(key)
+                else:
+                    initial_results[key] = local_result
+            if not probe_keys:
+                immediate_results = initial_results
+            else:
+                immediate_results = self._remote_fw_dram.probe(
+                    op_handle,
+                    tuple(probe_keys),
+                    declaration or (),
+                    initial_results,
+                    request_id,
+                    deadline=self._operation_deadline(),
+                )
+        if immediate_results is not None:
+            self._complete(op_handle, immediate_results)
+        return op_handle
+
+    def _classify_local_probe_key(
+        self,
+        key: BlockKey,
+        declaration: tuple[str, ...] | None,
+    ) -> OpEntryResult:
+        """Classify local DRAM / G3 availability matching deliver() precedence."""
+        if self._is_local_resident(key):
+            residency = self._block_record_map[key].local_dram
+            if residency.state is not _LocalDramState.READY:
+                return _NOT_RESIDENT_RESULT
+            if declaration is None:
+                return (
+                    _SUCCESS_RESULT
+                    if self._has_complete_local(key)
+                    else _NOT_RESIDENT_RESULT
+                )
+            if not residency.can_wait_for_pieces(declaration):
+                return _LAYOUT_MISMATCH_RESULT
+            if not residency.pending_labels or residency.pending_labels.isdisjoint(
+                declaration
+            ):
+                return _SUCCESS_RESULT
+            return _NOT_RESIDENT_RESULT
+        if self._g3 is not None and self._g3.is_ready(key):
+            if self._g3.can_deliver(key, declaration):
+                return _SUCCESS_RESULT
+            return _LAYOUT_MISMATCH_RESULT
+        return _NOT_RESIDENT_RESULT
 
     def fetch(
         self,
@@ -1069,6 +1212,7 @@ class _KVCRCore:
 
     def _close_main_resources(self) -> None:
         self._remote_delivery_keys.clear()
+        self._probed_remote_layouts.clear()
         self._no_retain.clear()
         # Every stage runs even if an earlier one failed: skipping the rest
         # would leak files and pins for a failure that says nothing about them.
