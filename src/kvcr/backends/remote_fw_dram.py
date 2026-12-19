@@ -186,6 +186,8 @@ class _RemoteFWDram:
             previous = self._request_hints.get(request_id)
             if previous is not None and previous.source != src:
                 self._request_hints[request_id] = replace(previous, failed=True)
+                self._pending_probe_keys.pop(request_id, None)
+                kvcr._probed_remote_layouts.pop(request_id, None)
                 if previous.trace is not None:
                     previous.trace.mark(
                         "hint.rejected",
@@ -193,6 +195,12 @@ class _RemoteFWDram:
                         reason=Reason.HINT_CONFLICT,
                     )
                 return
+            if previous is not None and (
+                previous.block_hashes != block_hashes
+                or previous.evict_on_finish != evict_on_finish
+            ):
+                self._pending_probe_keys.pop(request_id, None)
+                kvcr._probed_remote_layouts.pop(request_id, None)
             if previous is not None and previous.evict_on_finish != evict_on_finish:
                 logger.debug(
                     "KV hint eviction change ignored by existing operations; "
@@ -287,7 +295,6 @@ class _RemoteFWDram:
             key_layout=key_layout,
             initial_results=initial_results,
             request_id=request_id,
-            submitted_hint=hint,
         )
         kvcr._progress.submit(op)
         kvcr._outstanding_operations += 1
@@ -703,22 +710,13 @@ class _RemoteFWDram:
             or hint.failed
         ):
             return
-        submitted_hint = op.submitted_hint
-        if (
-            submitted_hint is None
-            or hint.block_hashes != submitted_hint.block_hashes
-            or hint.evict_on_finish != submitted_hint.evict_on_finish
-        ):
-            return
-        candidates = [
-            key
-            for key in eligible_keys.intersection(op.present_keys)
-            if key not in hint.missing_keys
-        ]
-        if not candidates:
+        eligible_keys.intersection_update(op.present_keys)
+        if hint.missing_keys:
+            eligible_keys.difference_update(hint.missing_keys)
+        if not eligible_keys:
             return
         probed = self._kvcr._probed_remote_layouts.setdefault(op.request_id, {})
-        for key in candidates:
+        for key in eligible_keys:
             existing = probed.get(key)
             if (
                 existing is not None

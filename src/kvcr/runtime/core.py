@@ -650,47 +650,19 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
-    def _has_remote_preference(
+    def _matches_probed_layout(
         self,
-        key: BlockKey,
-        remote_keys: Collection[BlockKey],
-        probed_layouts: Mapping[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
-        | None = None,
-        requested_layout: tuple[str, ...] | None = None,
+        verified: tuple[str, int, set[tuple[str, ...]]],
+        requested_layout: tuple[str, ...],
     ) -> bool:
-        if key in remote_keys:
-            return True
-        return bool(
-            probed_layouts
-            and requested_layout is not None
-            and (verified := probed_layouts.get(key)) is not None
-            and self._remote_fw_dram.is_peer_generation_current(
-                verified[0], verified[1]
+        return self._remote_fw_dram.is_peer_generation_current(
+            verified[0], verified[1]
+        ) and (
+            requested_layout in verified[2]
+            or any(
+                _layout_indices(layout, requested_layout) is not None
+                for layout in verified[2]
             )
-            and (
-                requested_layout in verified[2]
-                or any(
-                    _layout_indices(layout, requested_layout) is not None
-                    for layout in verified[2]
-                )
-            )
-        )
-
-    def _prefers_remote_delivery(
-        self,
-        key: BlockKey,
-        request_id: str | None,
-        remote_keys: Collection[BlockKey],
-        probed_layouts: Mapping[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
-        | None = None,
-        requested_layout: tuple[str, ...] | None = None,
-    ) -> bool:
-        if not self._has_remote_preference(
-            key, remote_keys, probed_layouts, requested_layout
-        ):
-            return False
-        return not self._has_complete_local(key) or self._remote_fw_dram.query(
-            key, request_id
         )
 
     def deliver(
@@ -727,27 +699,26 @@ class _KVCRCore:
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
                         rejected[key] = _FAILED_RESULT
-                        continue
-                    requested_layout = (
-                        tuple(ref.label for ref in destination)
-                        if probed_layouts and key in probed_layouts
-                        else None
-                    )
-                    if self._prefers_remote_delivery(
-                        key,
-                        request_id,
-                        remote_keys,
-                        probed_layouts,
-                        requested_layout,
+                    elif key in remote_keys and (
+                        not self._has_complete_local(key)
+                        or self._remote_fw_dram.query(key, request_id)
                     ):
                         remote_blocks[key] = destination
-                        if key not in remote_keys and (
-                            self._is_local_resident(key)
-                            or (self._g3 is not None and self._g3.is_ready(key))
-                        ):
-                            if probe_routed_keys is None:
-                                probe_routed_keys = set()
-                            probe_routed_keys.add(key)
+                    elif (
+                        probed_layouts
+                        and (verified := probed_layouts.get(key)) is not None
+                        and self._matches_probed_layout(
+                            verified, tuple(ref.label for ref in destination)
+                        )
+                        and (
+                            not self._has_complete_local(key)
+                            or self._remote_fw_dram.query(key, request_id)
+                        )
+                    ):
+                        remote_blocks[key] = destination
+                        if probe_routed_keys is None:
+                            probe_routed_keys = set()
+                        probe_routed_keys.add(key)
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
                     elif self._g3 is not None and self._g3.is_ready(key):
@@ -887,8 +858,11 @@ class _KVCRCore:
                 if record is not None and record.pending_invalidation:
                     initial_results[key] = _FAILED_RESULT
                     continue
-                if self._has_remote_preference(
-                    key, remote_keys, probed_layouts, declaration
+                if key in remote_keys or (
+                    probed_layouts
+                    and declaration is not None
+                    and (verified := probed_layouts.get(key)) is not None
+                    and self._matches_probed_layout(verified, declaration)
                 ):
                     if self._remote_fw_dram.query(key, request_id):
                         probe_keys.append(key)

@@ -26,7 +26,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram, _RequestHint
+    from .remote_fw_dram import _RemoteFWDram
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -232,7 +232,6 @@ class _TargetLayoutProbeOp(_RemoteOp):
     key_layout: tuple[str, ...] = ()
     initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     request_id: str | None = None
-    submitted_hint: "_RequestHint | None" = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
     sent: bool = False
@@ -272,9 +271,6 @@ class _TargetLayoutProbeOp(_RemoteOp):
             self.failure_reason = Reason.DEADLINE
             return True, True
         return False, False
-
-    def close(self, progress: _KVCRProgress) -> bool:
-        return True
 
 
 @dataclass
