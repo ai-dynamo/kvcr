@@ -193,6 +193,9 @@ class _KVCRCore:
             raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
+        grace_ms = self.config.partial_delivery_grace_ms
+        if type(grace_ms) is not int or grace_ms < 0:
+            raise ValueError("partial_delivery_grace_ms must be a non-negative integer")
         startup_timeout_seconds = self.config.startup_timeout_seconds
         if startup_timeout_seconds is not None and (
             type(startup_timeout_seconds) is not int or startup_timeout_seconds <= 0
@@ -307,6 +310,11 @@ class _KVCRCore:
             if bindings.on_resilience_event is None
             else bindings.on_resilience_event
         )
+        self._schedule_poll_callback = bindings.schedule_poll
+        self._poll_schedule_lock = threading.Lock()
+        self._poll_schedule_enabled = False
+        self._poll_scheduled = False
+        self._in_poll = False
         self._local_dram = (
             _LocalDram(self, local_dram_config)
             if local_dram_config is not None
@@ -384,6 +392,9 @@ class _KVCRCore:
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
+            schedule_poll=(
+                self._request_poll if self._schedule_poll_callback is not None else None
+            ),
         )
 
     def start(self) -> None:
@@ -626,7 +637,6 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
-    # TODO: Add optional completion callbacks to movement APIs.
     def deliver(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
@@ -885,6 +895,20 @@ class _KVCRCore:
     # TODO: Expose individual entry completions as they become available.
     def poll_completed(self) -> Iterable[OpResult]:
         self._progress.raise_if_failed()
+        if self._schedule_poll_callback is None:
+            return self._poll_once()
+        with self._poll_schedule_lock:
+            self._poll_scheduled = False
+            self._in_poll = True
+        try:
+            return self._poll_once()
+        finally:
+            with self._poll_schedule_lock:
+                self._in_poll = False
+            if self._has_queued_poll_work():
+                self._request_poll()
+
+    def _poll_once(self) -> list[OpResult]:
         self._notify_transfer_errors(self._progress.take_completed())
         progress_items = self._pending_progress_items
         self._pending_progress_items = []
@@ -907,6 +931,44 @@ class _KVCRCore:
                 if trace is not None:
                     trace.returned()
         return completed
+
+    def enable_poll_scheduling(self) -> None:
+        if self._schedule_poll_callback is None:
+            return
+        with self._poll_schedule_lock:
+            if self._closed:
+                return
+            self._poll_schedule_enabled = True
+        if self._has_queued_poll_work():
+            self._request_poll()
+
+    def _has_queued_poll_work(self) -> bool:
+        return (
+            self._progress.has_poll_work()
+            or bool(self._pending_progress_items)
+            or bool(self._resilience_errors)
+            or bool(self._completion_queue)
+        )
+
+    # TODO: Wake the owner at the earliest actionable deadline for work waiting
+    # on the owner thread while preserving each operation's original deadline.
+    # TODO: Arrange an owner poll when a framework pin becomes ready (with a
+    # bounded retry while a pin or release is pending for polling adapters).
+    # TODO: Request an owner poll when source reader releases queue completions.
+    def _request_poll(self) -> None:
+        callback = self._schedule_poll_callback
+        if callback is None:
+            return
+        with self._poll_schedule_lock:
+            if not self._poll_schedule_enabled or self._in_poll or self._poll_scheduled:
+                return
+            self._poll_scheduled = True
+        try:
+            callback()
+        except Exception:
+            with self._poll_schedule_lock:
+                self._poll_scheduled = False
+            logger.warning("KVCR schedule_poll callback failed", exc_info=True)
 
     def _drain_invalidation(self) -> None:
         # Cheap when nothing is pending; otherwise a released or finished user
@@ -960,6 +1022,8 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
+        with self._poll_schedule_lock:
+            self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1358,12 +1422,16 @@ class _KVCRCore:
         keys: Collection[BlockKey] | None = None,
     ) -> None:
         sources = self._local_dram_sources_by_op.get(op_id)
-        if not sources:
+        if not sources or (keys is not None and not keys):
             return
         released = set(sources) if keys is None else set(keys) & sources.keys()
         if self._local_dram is None:
             raise RuntimeError("controller source exists without local DRAM")
-        self._local_dram._pools.release_sources(released)
+        pools = self._local_dram._pools
+        # Native completion settles served reads. Dropped or unsubmitted claims
+        # leave no grace deadline when the owner releases them here.
+        pools.finish_partial_reads(op_id, omitted=keys, success=False)
+        pools.release_sources(released)
         for key in released:
             sources.pop(key)
         if not sources:
@@ -1491,6 +1559,12 @@ class _KVCRCore:
         if trace is not None:
             trace.completed(entries)
         self._completion_queue.append((op_handle, entries))
+        if (
+            self._schedule_poll_callback is not None
+            and not self._in_poll
+            and not self._poll_scheduled
+        ):
+            self._request_poll()
 
     # Timing and telemetry helpers.
 

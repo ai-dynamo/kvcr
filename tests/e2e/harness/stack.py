@@ -447,8 +447,11 @@ class Stack:
         extra: dict[str, Any] = {"connectors": [kvcr_cfg, nixl]}
         # Dynamo reads dynamo_state_agent only from the top-level extra config;
         # nested in MultiConnector the state agent never attaches to a prefill
-        # worker. vLLM's MultiConnector ignores keys other than "connectors".
-        state_agent = kvcr_cfg["kv_connector_extra_config"].get("dynamo_state_agent")
+        # worker. vLLM's MultiConnector ignores keys other than "connectors",
+        # but its nested OffloadingConnector rejects keys it does not declare.
+        state_agent = kvcr_cfg["kv_connector_extra_config"].pop(
+            "dynamo_state_agent", None
+        )
         if state_agent is not None:
             extra["dynamo_state_agent"] = state_agent
         return {
@@ -678,7 +681,7 @@ class Stack:
         name = f"worker-{index}{tag}"
         save_json(
             self.evidence / f"{name}.kv-transfer-config.json",
-            self.transfer_config(index) if kvcr else None,
+            self.kv_transfer_config(index, kvcr=kvcr),
         )
         worker = self._spawn(name, self.worker_command(index, kvcr=kvcr), env)
         self.workers[index] = worker

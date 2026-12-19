@@ -388,7 +388,12 @@ def test_disagg_prefill_worker_attaches_the_state_agent(tmp_path, monkeypatch):
     assert transfer["kv_connector"] == "MultiConnector"
     extra = transfer["kv_connector_extra_config"]
     kvcr = extra["connectors"][0]["kv_connector_extra_config"]
-    assert extra["dynamo_state_agent"] == kvcr["dynamo_state_agent"]
+    assert extra["dynamo_state_agent"] == {
+        "raw_advertise_host": "10.0.0.5",
+        "cache_owner_ids": {"0": stack.Stack.cache_owner_id(0)},
+    }
+    # vLLM's OffloadingConnector rejects keys that it does not declare.
+    assert "dynamo_state_agent" not in kvcr
     off = stack.Settings(
         model="m",
         output=tmp_path,
@@ -399,6 +404,35 @@ def test_disagg_prefill_worker_attaches_the_state_agent(tmp_path, monkeypatch):
     command = stack.Stack(off, tmp_path / "o").worker_command(0, kvcr=True)
     transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
     assert set(transfer["kv_connector_extra_config"]) == {"connectors"}
+
+
+def test_worker_evidence_saves_the_launched_transfer_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(stack.Stack, "advertise_host", staticmethod(lambda: "10.0.0.5"))
+    launched = {}
+
+    def spawn(self, name, command, env):
+        launched[name] = command
+        return types.SimpleNamespace(name=name)
+
+    monkeypatch.setattr(stack.Stack, "_spawn", spawn)
+    flag = "--kv-transfer-config"
+    for topology, gpus in (("agg", (0, 1)), ("disagg", (0, 0, 1))):
+        settings = stack.Settings(
+            model="m", output=tmp_path, mode=stack.GUARD, topology=topology, gpus=gpus
+        )
+        run = stack.Stack(settings, tmp_path / topology)
+        for index in range(len(gpus)):
+            for kvcr in (True, False):
+                run.start_worker(index, kvcr=kvcr)
+                command = launched[f"worker-{index}"]
+                evidence = run.evidence / f"worker-{index}.kv-transfer-config.json"
+                expected = (
+                    json.loads(command[command.index(flag) + 1])
+                    if flag in command
+                    else None
+                )
+                assert json.loads(evidence.read_text()) == expected, (topology, index)
+        run.reset_discovery()
 
 
 # -- model fetch -------------------------------------------------------------

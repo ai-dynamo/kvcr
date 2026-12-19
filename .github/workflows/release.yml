@@ -137,10 +137,10 @@ jobs:
           echo "gate=${gate}" >> "${GITHUB_OUTPUT}"
           echo "KVCR ${label} (stage=${stage}, publish=${publish}, e2e=${e2e}, ops gate=${gate})"
       - if: steps.plan.outputs.stage == 'true'
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.6"
-          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
+          version: "0.13.16"
+          checksum: ${{ runner.arch == 'ARM64' && '749fd234af76f25cbcce0d2d2e9be86e3c0d66fbfe41d8154f29f29b9face1fe' || '26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806' }}
           enable-cache: false
       - name: Check the version against PyPI
         if: steps.plan.outputs.stage == 'true'
@@ -314,10 +314,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.6"
-          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
+          version: "0.13.16"
+          checksum: ${{ runner.arch == 'ARM64' && '749fd234af76f25cbcce0d2d2e9be86e3c0d66fbfe41d8154f29f29b9face1fe' || '26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806' }}
           enable-cache: false
       - name: Stamp the version
         run: |
@@ -439,10 +439,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.6"
-          checksum: ${{ runner.arch == 'ARM64' && 'd58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d' || '8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477' }}
+          version: "0.13.16"
+          checksum: ${{ runner.arch == 'ARM64' && '749fd234af76f25cbcce0d2d2e9be86e3c0d66fbfe41d8154f29f29b9face1fe' || '26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806' }}
           enable-cache: false
       - name: Fetch the staged wheel
         env:
@@ -486,7 +486,7 @@ jobs:
       stage_path: ${{ needs.prepare.outputs.stage_path }}
       # Release pins match the vLLM 0.35.0 quick-start stack.
       base_image: vllm/vllm-openai@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
-      dynamo_version: 1.8.0.dev20261203
+      dynamo_version: 1.8.0
 
   # Nightlies never wait for the GPU test, as in Dynamo; a failure only alerts.
   e2e-nightly:

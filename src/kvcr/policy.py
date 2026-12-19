@@ -17,7 +17,11 @@ logger = logging.getLogger(__name__)
 
 
 class KVCachePolicy:
-    """Policy decisions and lifecycle hooks invoked synchronously by KVCR."""
+    """Policy decisions and lifecycle hooks invoked synchronously by KVCR.
+
+    Methods may update the policy's own state. They must return promptly and
+    must not call back into the invoking KVCR instance (for example, via fetch).
+    """
 
     required_tiers: frozenset[CacheTier] = frozenset()
 
@@ -75,10 +79,7 @@ class KVCachePolicy:
         failure: PlacementFailure,
     ) -> PlacementDecision:
         """Choose recovery after a policy-requested placement fails."""
-        logger.warning(
-            "KVCR placement failed (%s); dropping the source residency",
-            failure.reason,
-        )
+        logger.warning("KVCR placement failed (%s)", failure.reason)
         return (PlacementAction.DROP, None)
 
 

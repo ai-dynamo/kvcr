@@ -146,11 +146,11 @@ def _use_nixl_agent(agent):
         yield
 
 
-def _invalidate(kvcr: KVCR, keys: Collection[BlockKey]) -> None:
-    """Exercise the internal invalidation mechanism under its owner lock."""
+def _invalidate(kvcr: KVCR, keys: Collection[BlockKey]) -> tuple[BlockKey, ...]:
+    """Return the keys the owner accepted for invalidation."""
     core = kvcr._core
     with core._state_lock:
-        core._invalidation_handler.submit(keys)
+        return core._invalidation_handler.submit(keys)
 
 
 def _poll_until(
@@ -464,8 +464,9 @@ class FakeBytesControl:
         return self.send_result
 
     def recv(self) -> list[tuple[bytes, float]]:
-        incoming = self.incoming
-        self.incoming = []
+        # Producers may already hold a reference to the list. Drain only this batch.
+        incoming = self.incoming.copy()
+        del self.incoming[: len(incoming)]
         return [(message, self._clock()) for message in incoming]
 
     def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
@@ -551,8 +552,7 @@ def _op_entries(
 
 def _start_write_message(
     op_handle: int,
-    key: bytes,
-    *,
+    *keys: bytes,
     target_agent: str | None = None,
     remaining_timeout_ms: float = 1000,
 ) -> bytes:
@@ -562,15 +562,10 @@ def _start_write_message(
         "remaining_timeout_ms": remaining_timeout_ms,
         "target_agent_metadata": b"target-md",
         "target_regions": ({"": RegionDescriptor(addr=128, size=16, count=1024)}, {}),
-        "keys": [key],
+        "keys": keys,
         "dst_descriptors": [
-            [
-                {
-                    "end_point_name": target_agent or "target",
-                    "label": "",
-                    "element_index": 0,
-                }
-            ]
+            [_mem_descriptor(index, end_point_name=target_agent or "target")]
+            for index in range(len(keys))
         ],
     }
     if target_agent is not None:
@@ -656,6 +651,7 @@ def _new_local_kvcr(
     local_dram_backend="UCX",
     framework_regions: list[RegionDescriptor] | None = None,
     on_resilience_event=None,
+    schedule_poll=None,
 ) -> KVCR:
     pinning = FakePrimaryPinning()
     with _use_nixl_agent(agent):
@@ -675,6 +671,7 @@ def _new_local_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
+                schedule_poll=schedule_poll,
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions or [],

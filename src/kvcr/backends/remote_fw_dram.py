@@ -1219,6 +1219,7 @@ class _RemoteFWDram:
                 key_layout,
                 allow_missing=not framework_pinning,
                 unserved=unserved,
+                op_id=source_write.op_id,
             )
         if selected is None:
             return None
@@ -1226,7 +1227,7 @@ class _RemoteFWDram:
             return False
         if source_write.evictions is not None:
             for i, r, _ in selected:
-                if key_layout or len(dst_descriptors[i]) == len(r.key_layout):
+                if not r.is_partial_delivery(key_layout, len(dst_descriptors[i])):
                     source_write.evictions.setdefault(r.key_layout, []).append(
                         ordered_keys[i]
                     )
@@ -1261,6 +1262,7 @@ class _RemoteFWDram:
             progress._in_flight_ops[source_write.op_id] = source_write
         except BaseException:
             if sources:
+                local._pools.finish_partial_reads(source_write.op_id, success=False)
                 local._pools.release_readers(ordered_keys, sources, success=False)
             raise
         done, _ = source_write.progress(progress, None)
@@ -1385,16 +1387,6 @@ class _RemoteFWDram:
             regions = payload.target_regions
             if regions is msgspec.UNSET:
                 regions = ({}, {})
-        if regions is not None:
-            if any(
-                name != region.label
-                for catalog in regions
-                for name, region in catalog.items()
-            ):
-                raise ValueError(
-                    "registration dictionary names must match region label"
-                )
-            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None and cached[1] in progress._disconnected_remote_agents:
             # A disconnect may drop NIXL's native metadata; reload only if it did.
@@ -1414,6 +1406,17 @@ class _RemoteFWDram:
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
+        if regions is not None:
+            if any(
+                name != region.label
+                for catalog in regions
+                for name, region in catalog.items()
+            ):
+                raise ValueError(
+                    "registration dictionary names must match region label"
+                )
+            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
+        if cached is not None:
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.
