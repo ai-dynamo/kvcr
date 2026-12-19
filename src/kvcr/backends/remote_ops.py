@@ -274,7 +274,6 @@ class _TargetLayoutProbeOp(_RemoteOp):
         return False, False
 
     def close(self, progress: _KVCRProgress) -> bool:
-        self.failure_reason = Reason.SHUTDOWN
         return True
 
 

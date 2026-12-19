@@ -650,20 +650,17 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
-    def _prefers_remote_delivery(
+    def _has_remote_preference(
         self,
         key: BlockKey,
-        request_id: str | None,
         remote_keys: Collection[BlockKey],
         probed_layouts: Mapping[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
         | None = None,
         requested_layout: tuple[str, ...] | None = None,
     ) -> bool:
         if key in remote_keys:
-            return not self._has_complete_local(key) or self._remote_fw_dram.query(
-                key, request_id
-            )
-        if (
+            return True
+        return bool(
             probed_layouts
             and requested_layout is not None
             and (verified := probed_layouts.get(key)) is not None
@@ -677,11 +674,24 @@ class _KVCRCore:
                     for layout in verified[2]
                 )
             )
+        )
+
+    def _prefers_remote_delivery(
+        self,
+        key: BlockKey,
+        request_id: str | None,
+        remote_keys: Collection[BlockKey],
+        probed_layouts: Mapping[BlockKey, tuple[str, int, set[tuple[str, ...]]]]
+        | None = None,
+        requested_layout: tuple[str, ...] | None = None,
+    ) -> bool:
+        if not self._has_remote_preference(
+            key, remote_keys, probed_layouts, requested_layout
         ):
-            return not self._has_complete_local(key) or self._remote_fw_dram.query(
-                key, request_id
-            )
-        return False
+            return False
+        return not self._has_complete_local(key) or self._remote_fw_dram.query(
+            key, request_id
+        )
 
     def deliver(
         self,
@@ -735,7 +745,7 @@ class _KVCRCore:
         rejected: dict[BlockKey, OpEntryResult] = {}
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         probed_layouts = self._probed_remote_layouts.get(request_id)
-        probe_routed_keys: set[BlockKey] = set()
+        probe_routed_keys: set[BlockKey] | None = None
         probe_route_epoch: int | None = None
         for key, destination in blocks.items():
             record = self._block_record_map.get(key)
@@ -778,6 +788,8 @@ class _KVCRCore:
                     self._is_local_resident(key)
                     or (self._g3 is not None and self._g3.is_ready(key))
                 ):
+                    if probe_routed_keys is None:
+                        probe_routed_keys = set()
                     probe_routed_keys.add(key)
                     if (
                         probed_layouts is not None
@@ -816,6 +828,7 @@ class _KVCRCore:
                 dict.fromkeys(g3_blocks, _FAILED_RESULT),
             )
         if remote_blocks:
+            routed_keys = probe_routed_keys or ()
             if isolate_errors:
                 try:
                     self._remote_fw_dram.deliver(
@@ -823,7 +836,7 @@ class _KVCRCore:
                         remote_blocks,
                         request_id,
                         deadline=deadline,
-                        probe_routed_keys=probe_routed_keys,
+                        probe_routed_keys=routed_keys,
                         probe_route_epoch=probe_route_epoch,
                     )
                 except Exception:
@@ -842,7 +855,7 @@ class _KVCRCore:
                     remote_blocks,
                     request_id,
                     deadline=deadline,
-                    probe_routed_keys=probe_routed_keys,
+                    probe_routed_keys=routed_keys,
                     probe_route_epoch=probe_route_epoch,
                 )
         elif not blocks:
@@ -936,11 +949,15 @@ class _KVCRCore:
                 if record is not None and record.pending_invalidation:
                     initial_results[key] = _FAILED_RESULT
                     continue
-                if self._prefers_remote_delivery(
-                    key, request_id, remote_keys, probed_layouts, declaration
+                if self._has_remote_preference(
+                    key, remote_keys, probed_layouts, declaration
                 ):
                     if self._remote_fw_dram.query(key, request_id):
                         probe_keys.append(key)
+                    elif self._has_complete_local(key):
+                        initial_results[key] = self._classify_local_probe_key(
+                            key, declaration
+                        )
                     else:
                         initial_results[key] = _NOT_RESIDENT_RESULT
                     continue

@@ -726,6 +726,63 @@ class _RemoteFWDram:
             if trace is not None:
                 trace.tracer.pop(pushed)
 
+    def _record_probed_layouts(
+        self, op: _TargetLayoutProbeOp, eligible_keys: set[BlockKey]
+    ) -> None:
+        if (
+            not op.present_keys
+            or op.request_id is None
+            or op.stale_incarnation
+            or not self.is_peer_generation_current(
+                op.remote_ctrl_ep, op.verified_incarnation_epoch
+            )
+            or (hint := self._request_hints.get(op.request_id)) is None
+            or hint.source != op.remote_ctrl_ep
+            or hint.failed
+        ):
+            return
+        candidates = [
+            key
+            for key in eligible_keys.intersection(op.present_keys)
+            if key not in hint.missing_keys
+        ]
+        if not candidates:
+            return
+        submitted_hint = op.submitted_hint
+        if (
+            submitted_hint is None
+            or hint.block_hashes != submitted_hint.block_hashes
+            or hint.evict_on_finish != submitted_hint.evict_on_finish
+        ):
+            try:
+                candidates = [
+                    key for key in candidates if self.query(key, op.request_id)
+                ]
+            except Exception:
+                logger.warning(
+                    "KVCR layout probe hint revalidation failed for %r",
+                    op.request_id,
+                    exc_info=True,
+                )
+                return
+        if not candidates:
+            return
+        probed = self._kvcr._probed_remote_layouts.setdefault(op.request_id, {})
+        for key in candidates:
+            existing = probed.get(key)
+            if (
+                existing is not None
+                and existing[0] == op.remote_ctrl_ep
+                and existing[1] == op.verified_incarnation_epoch
+            ):
+                existing[2].add(op.key_layout)
+            else:
+                probed[key] = (
+                    op.remote_ctrl_ep,
+                    op.verified_incarnation_epoch,
+                    {op.key_layout},
+                )
+
     def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
         kvcr = self._kvcr
         kvcr._outstanding_operations -= 1
@@ -761,59 +818,8 @@ class _RemoteFWDram:
                 else:
                     results[key] = missing
                     has_miss = True
-            if (
-                eligible_keys
-                and op.present_keys
-                and op.request_id is not None
-                and not op.stale_incarnation
-                and self.is_peer_generation_current(
-                    op.remote_ctrl_ep, op.verified_incarnation_epoch
-                )
-                and (hint := self._request_hints.get(op.request_id)) is not None
-                and hint.source == op.remote_ctrl_ep
-                and not hint.failed
-            ):
-                candidates = [
-                    key
-                    for key in eligible_keys.intersection(op.present_keys)
-                    if key not in hint.missing_keys
-                ]
-                submitted_hint = op.submitted_hint
-                needs_revalidate = (
-                    submitted_hint is None
-                    or hint.block_hashes != submitted_hint.block_hashes
-                    or hint.evict_on_finish != submitted_hint.evict_on_finish
-                )
-                if needs_revalidate:
-                    try:
-                        eligible = [
-                            key for key in candidates if self.query(key, op.request_id)
-                        ]
-                    except Exception:
-                        logger.warning(
-                            "KVCR layout probe hint revalidation failed for %r",
-                            op.request_id,
-                            exc_info=True,
-                        )
-                        eligible = []
-                else:
-                    eligible = candidates
-                if eligible:
-                    probed = kvcr._probed_remote_layouts.setdefault(op.request_id, {})
-                    for key in eligible:
-                        existing = probed.get(key)
-                        if (
-                            existing is not None
-                            and existing[0] == op.remote_ctrl_ep
-                            and existing[1] == op.verified_incarnation_epoch
-                        ):
-                            existing[2].add(op.key_layout)
-                        else:
-                            probed[key] = (
-                                op.remote_ctrl_ep,
-                                op.verified_incarnation_epoch,
-                                {op.key_layout},
-                            )
+            if eligible_keys:
+                self._record_probed_layouts(op, eligible_keys)
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op_handle, results)
