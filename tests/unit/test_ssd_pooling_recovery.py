@@ -2,14 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native SSD authority stays outside Guard's shared-pool recovery records."""
 
-import ctypes
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
 import pytest
-from _kvcr_test_utils import _PrefixAdapter
-from test_ssd_pooling_g3 import pooling_module
 from test_ssd_pooling_local import local_backend as local_backend
 from test_ssd_pooling_local import publish
 
@@ -222,127 +219,3 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
     received = build.call_args.args[2]
     assert received.ssd_pooling_g3 is selected and received.g3 is None
     assert received.local_dram is hold.local_dram
-
-
-@pytest.mark.parametrize("stage", ["registration"])
-@pytest.mark.parametrize("cleanup_owner", ["native", "common"])
-def test_guard_hold_survives_failed_startup_until_both_agents_stop(
-    monkeypatch, stage, cleanup_owner
-):
-    from _kvcr_test_utils import (
-        FakeBytesControl,
-        FakeNixlAgent,
-        FakePrimaryPinning,
-        _use_nixl_agent,
-    )
-    from test_ssd_pooling_g3 import AgentDouble, options
-
-    from kvcr import api
-    from kvcr.api import KVCR, KVCRBindings
-    from kvcr.config import (
-        KVCRBackendConfigs,
-        KVCRConfig,
-        KVCRGuardConfig,
-        LocalDramOptions,
-    )
-    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
-    from kvcr.service import recovery_journal as recovery
-    from kvcr.types import KVCRStartupError
-
-    backing = ctypes.create_string_buffer(4096)
-    selected = options()
-    hold = SimpleNamespace(
-        local_dram=LocalDramOptions([("", ctypes.addressof(backing), 4096)]),
-        _attachment=object(),
-        _incarnation=None,
-        hand_listener_to=Mock(),
-        release=Mock(),
-        backing=backing,
-    )
-    mirror = _RecoveryMirror(("",))
-    mirror.adopt({BlockKey(b"g2"): recovered()})
-    claimed = recovery.ClaimedPool(hold, mirror, Mock())
-    monkeypatch.setattr(recovery, "claim_guarded_pool", lambda *args: claimed)
-    monkeypatch.setattr(recovery, "RecoveryJournal", lambda attachment: object())
-    monkeypatch.setattr(recovery, "_attach_journal", Mock())
-    created = []
-
-    class FailingAgent(AgentDouble):
-        def __init__(self, config):
-            super().__init__(config)
-            self.fail_close = cleanup_owner == "native"
-            created.append(self)
-            config["key_change_callback"](
-                [
-                    {
-                        "kind": "STORED",
-                        "namespace": selected.namespace,
-                        "key": b"737364",
-                        "owner": config["name"],
-                        "sequence": 1,
-                    }
-                ]
-            )
-
-        def register_memory(self, regions):
-            super().register_memory(regions)
-            if stage == "registration" and cleanup_owner == "native":
-                raise RuntimeError("partial native registration")
-
-        def get_results(self, handle):
-            result = super().get_results(handle)
-            if stage == "replay":
-                result["status"] = "ERROR"
-            return result
-
-    monkeypatch.setattr(
-        ssd_pooling, "import_module", lambda name: pooling_module(FailingAgent)
-    )
-    common = FakeNixlAgent()
-    original_register = common.register_memory
-    original_deregister = common.deregister_memory
-    if cleanup_owner == "common":
-        common.deregister_memory = lambda *args: False
-        if stage == "registration":
-            common.register_memory = Mock(
-                side_effect=RuntimeError("partial common registration")
-            )
-    pinning = FakePrimaryPinning()
-    before = len(api._NONQUIESCENT_STARTUP_RESOURCES)
-    with _use_nixl_agent(common), pytest.raises(KVCRStartupError):
-        KVCR(
-            KVCRConfig(
-                "replacement",
-                [("", 4096)],
-                nixl_listen_port=1,
-                startup_timeout_seconds=1,
-            ),
-            KVCRBindings(
-                pinning.request_pin,
-                pinning.poll_pin_results,
-                pinning.release_pin,
-                framework_control=FakeBytesControl(),
-                key_adapter=_PrefixAdapter(),
-            ),
-            KVCRBackendConfigs(ssd_pooling_g3=selected),
-            KVCRGuardConfig("socket", 0, "digest"),
-        )
-    assert len(api._NONQUIESCENT_STARTUP_RESOURCES) == before + 1
-    core, retained_hold = api._NONQUIESCENT_STARTUP_RESOURCES[-1]
-    assert retained_hold is hold and hold.backing is backing
-    assert not core.is_quiescent()
-    assert core._g3._staging._mapping is not None
-    assert created[0].register_calls == 1
-    hold.release.assert_not_called()
-    # Repair teardown explicitly for the fixture. The failed public constructor
-    # keeps its hold until process exit rather than exposing uncertain pool bytes.
-    created[0].fail_close = False
-    common.register_memory = original_register
-    common.deregister_memory = original_deregister
-    with pytest.raises(RuntimeError, match="startup/registration failed"):
-        core.close()
-    assert core.is_quiescent()
-    hold.release.assert_not_called()
-    hold.release(activated=False)
-    assert core._g3._staging._mapping is None
-    assert api._NONQUIESCENT_STARTUP_RESOURCES.pop() == (core, hold)

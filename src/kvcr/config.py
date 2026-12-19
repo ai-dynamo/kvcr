@@ -189,5 +189,3 @@ class KVCRGuardConfig(msgspec.Struct, frozen=True):
     def __post_init__(self) -> None:
         if self.ssd_mode not in (None, "disk", "shared"):
             raise ValueError("invalid Guard SSD mode")
-        if (self.ssd_mode is None) != (self.ssd_assignment is None):
-            raise ValueError("Guard SSD mode requires an explicit SSD assignment")

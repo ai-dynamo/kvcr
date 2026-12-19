@@ -404,24 +404,53 @@ def test_deliver_deadline_holds_memory_until_terminal(local_backend):
     core._complete.assert_called_once()
 
 
-def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "effective_mode", "compatibility_digest"),
+    [(None, "shared", "example-model-layout"), ("disk", "disk", "64" * 32)],
+)
+def test_guard_claim_derives_ordered_ssd_assignment(
+    monkeypatch, mode, effective_mode, compatibility_digest
+):
     from test_ssd_pooling_g3 import options
 
     from kvcr import api
     from kvcr.api import KVCR
     from kvcr.config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+    from kvcr.guard_ssd import SSDDevice, ssd_compatibility_digest
 
     claim = Mock(side_effect=RuntimeError("claim reached"))
     monkeypatch.setattr(api._recovery, "claim_guarded_pool", claim)
     monkeypatch.setattr(api, "_check_g3_backend", lambda config: None)
+    disks = [{"path": "/test/ssd1"}, {"path": "/test/ssd0"}]
+    devices = {
+        path: SSDDevice(
+            bytes([i]) * 32, b"i" * 16, 65536, 4096, 4096, 256, 7, 4096, 4096
+        )
+        for i, path in enumerate(("/test/ssd0", "/test/ssd1"), 1)
+    }
+    monkeypatch.setattr("kvcr.guard_ssd.read_ssd_device", devices.__getitem__)
+    backend_config = options(agent_config={"disks": disks})
     with pytest.raises(RuntimeError, match="claim reached"):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
             SimpleNamespace(key_adapter=_PrefixAdapter()),
-            KVCRBackendConfigs(ssd_pooling_g3=options()),
-            guard_config=KVCRGuardConfig("/unused.sock", 0, "digest"),
+            KVCRBackendConfigs(ssd_pooling_g3=backend_config),
+            guard_config=KVCRGuardConfig(
+                "/unused.sock", 3, compatibility_digest, ssd_mode=mode
+            ),
         )
     claim.assert_called_once()
+    guard = claim.call_args.args[1]
+    assert guard.ssd_mode == effective_mode
+    assert guard.ssd_assignment.group == b"pool_3"
+    assert guard.ssd_assignment.namespace == backend_config.namespace.encode()
+    assert guard.ssd_assignment.compatibility_digest == ssd_compatibility_digest(
+        compatibility_digest
+    )
+    assert guard.ssd_assignment.devices == (
+        devices["/test/ssd1"],
+        devices["/test/ssd0"],
+    )
 
 
 def test_abandoned_large_request_retains_handle_until_terminal(local_backend):

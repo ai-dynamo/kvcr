@@ -24,6 +24,7 @@ from ..backends.local_dram_pools import (
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..g3_adapters.file.backend import _G3Residency
+from ..guard_ssd import ssd_compatibility_digest
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
@@ -519,13 +520,10 @@ def claim_guarded_pool(
             raise ValueError("SSD assignment group does not match Guard")
         if assignment.namespace != options.namespace.encode():
             raise ValueError("SSD assignment namespace does not match SSD Pooling")
-        try:
-            digest = bytes.fromhex(guard_config.compatibility_digest)
-        except ValueError as error:
-            raise ValueError(
-                "Guard SSD compatibility digest must be hexadecimal"
-            ) from error
-        if digest != assignment.compatibility_digest:
+        if (
+            ssd_compatibility_digest(guard_config.compatibility_digest)
+            != assignment.compatibility_digest
+        ):
             raise ValueError("SSD assignment compatibility digest does not match Guard")
         if any(
             disk.get("create", False) for disk in options.agent_config.get("disks", ())

@@ -18,12 +18,10 @@ from pathlib import Path
 
 import pytest
 from test_disk_recovery_baseline import KEYS, PAYLOADS, authority, hint, receive
-from test_guard_ssd_grant import device
 from test_ssd_pooling_migration import (
     BLOCK,
     G3,
     MISS,
-    NAMESPACE,
     SENTINEL,
     Primary,
     complete,
@@ -33,7 +31,6 @@ from test_ssd_pooling_migration import (
 )
 
 from kvcr.config import KVCRGuardConfig
-from kvcr.guard_ssd import SSDAssignment
 from kvcr.service.protocol import KVCRPoolHold
 from kvcr.service.server import _KVCRService
 from kvcr.types import BlockKey, CacheTier, QueryStatus
@@ -47,13 +44,10 @@ DIGEST = hashlib.sha256(b"native SSD promotion").hexdigest()
 COMMIT_OFFSET = 16
 
 
-def guarded_primary(disk, socket_path, port, scenario, *, assignment=None):
+def guarded_primary(
+    disk, socket_path, port, scenario, *, assignment=None, compatibility_digest=DIGEST
+):
     path = Path(disk)
-    shared = scenario != "disk"
-    if assignment is None:
-        assignment = SSDAssignment(
-            b"pool_0", NAMESPACE.encode(), bytes.fromhex(DIGEST), (device(path),)
-        )
     return Primary(
         path,
         create=False,
@@ -64,15 +58,15 @@ def guarded_primary(disk, socket_path, port, scenario, *, assignment=None):
         guard_config=KVCRGuardConfig(
             socket_path,
             0,
-            DIGEST,
-            ssd_mode="shared" if shared else "disk",
+            compatibility_digest,
+            ssd_mode="disk" if scenario == "disk" else None,
             ssd_assignment=assignment,
         ),
         agent_settings={"log_level": "debug", "log_target": "stderr"},
     )
 
 
-def claimant(pipe, disk, socket_path, port, scenario):
+def claimant(pipe, disk, socket_path, port, scenario, *, compatibility_digest=DIGEST):
     if scenario == "first-grant":
 
         def hold_grant(*args, **kwargs):
@@ -81,7 +75,9 @@ def claimant(pipe, disk, socket_path, port, scenario):
             raise RuntimeError("first grant barrier expired")
 
         KVCRPoolHold.claim_ssd = hold_grant
-    owner = guarded_primary(disk, socket_path, port, scenario)
+    owner = guarded_primary(
+        disk, socket_path, port, scenario, compatibility_digest=compatibility_digest
+    )
     try:
         native_owner = None
         if scenario == "first-grant":
@@ -190,6 +186,61 @@ def observe_guard_agent(monkeypatch, calls):
     monkeypatch.setattr(Agent, "register_memory", observed_register)
     monkeypatch.setattr(Agent, "batch_store", observed_store)
     monkeypatch.setattr(Agent, "batch_delete", observed_delete)
+
+
+@pytest.mark.parametrize("scenario", ["clean", "disk"])
+def test_derived_assignment_survives_takeover_and_handback(tmp_path, scenario):
+    disk = tmp_path / "reopen.v2"
+    seed = Primary(
+        disk, create=True, name="assignment-format", remote=False, capacity_blocks=8
+    )
+    seed.runner.close()
+    pools = tmp_path / "pools"
+    pools.mkdir()
+    digest = "example-model-layout"
+    service = _KVCRService(
+        tmp_path / "guard.sock", pools, 1, (BLOCK,), digest, journal_bytes=2 * BLOCK
+    )
+    server = threading.Thread(target=service.serve_forever)
+    server.start()
+    guard = service._registry._guards[0]
+    context = mp.get_context("spawn")
+    pipe, child = context.Pipe()
+    port = free_port()
+    args = (str(disk), str(service.socket_path), port, scenario)
+    process = context.Process(
+        target=claimant, args=(child, *args), kwargs={"compatibility_digest": digest}
+    )
+    try:
+        process.start()
+        child.close()
+        receive(pipe, process)
+        process.kill()
+        process.join(10)
+        assert process.exitcode == -signal.SIGKILL
+
+        promoted = wait(lambda: guard._core and guard._core._g3)
+        names = ["A", "B"]
+        hits = {"A", "B"} if scenario == "clean" else {"A"}
+        for name in names:
+            assert promoted.local_contains(KEYS[name]) is (name in hits)
+
+        successor = guarded_primary(*args, compatibility_digest=digest)
+        try:
+            wait(lambda: successor.runner._core._g3, successor)
+            serve(successor, None, names, hits)
+        finally:
+            successor.runner.close()
+    finally:
+        if process.pid is not None and process.is_alive():
+            process.kill()
+            process.join(10)
+        child.close()
+        pipe.close()
+        service.shutdown()
+        server.join(10)
+        service.close()
+        assert not server.is_alive()
 
 
 @pytest.mark.parametrize(

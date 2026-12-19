@@ -409,50 +409,67 @@ class SSDLeaseManager:
             self._closed = True
 
 
+def ssd_compatibility_digest(guard_digest: str) -> bytes:
+    """Encode the Guard layout identifier for the native SSD descriptor."""
+    try:
+        raw = bytes.fromhex(guard_digest)
+    except ValueError:
+        raw = b""
+    if len(raw) == 32:
+        return raw
+    return hashlib.sha256(b"kvcr-ssd-layout-v1\0" + guard_digest.encode()).digest()
+
+
+def read_ssd_device(path: str) -> SSDDevice:
+    """Read a provisioned device's identity and v2 geometry."""
+    import stat
+    import struct
+
+    fd = os.open(
+        os.path.realpath(path),
+        os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+    )
+    try:
+        details = os.fstat(fd)
+        if stat.S_ISREG(details.st_mode):
+            identity = struct.pack(
+                "<8sB7xQQ", b"G3DVID01", 1, details.st_dev, details.st_ino
+            )
+        elif stat.S_ISBLK(details.st_mode):
+            identity = struct.pack("<8sB7xQQ", b"G3DVID01", 2, details.st_rdev, 0)
+        else:
+            raise ValueError("unsupported SSD device type")
+        header = os.pread(fd, 4096, 0)
+    finally:
+        os.close(fd)
+    if len(header) != 4096 or header[:8] != b"NIXLG3F2":
+        raise ValueError("SSD device is not v2 media")
+    capacity, unit, minimum = struct.unpack_from("<QQQ", header, 40)
+    (maximum_key,) = struct.unpack_from("<I", header, 72)
+    units, snapshot, offset = struct.unpack_from("<QQQ", header, 88)
+    return SSDDevice(
+        identity,
+        header[16:32],
+        capacity,
+        unit,
+        minimum,
+        maximum_key,
+        units,
+        offset,
+        snapshot,
+    )
+
+
 def verify_assignment(assignment: SSDAssignment, disks: object) -> None:
     """Check ordered opened-media identities and v2 geometry under the SSD fence.
 
     Native Agent independently validates v2 integrity and, for shared mode,
     validates the same fields against the region descriptor during attachment.
     """
-    import stat
-    import struct
-
     if not isinstance(disks, (tuple, list)) or len(disks) != len(assignment.devices):
         raise ValueError("SSD assignment does not match configured disks")
     for disk, expected in zip(disks, assignment.devices, strict=True):
-        fd = os.open(
-            os.path.realpath(disk["path"]), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-        )
-        try:
-            details = os.fstat(fd)
-            if stat.S_ISREG(details.st_mode):
-                identity = struct.pack(
-                    "<8sB7xQQ", b"G3DVID01", 1, details.st_dev, details.st_ino
-                )
-            elif stat.S_ISBLK(details.st_mode):
-                identity = struct.pack("<8sB7xQQ", b"G3DVID01", 2, details.st_rdev, 0)
-            else:
-                raise ValueError("unsupported SSD device type")
-            header = os.pread(fd, 4096, 0)
-        finally:
-            os.close(fd)
-        if len(header) != 4096 or header[:8] != b"NIXLG3F2":
-            raise ValueError("SSD device is not v2 media")
-        capacity, unit, minimum = struct.unpack_from("<QQQ", header, 40)
-        (maximum_key,) = struct.unpack_from("<I", header, 72)
-        units, snapshot, offset = struct.unpack_from("<QQQ", header, 88)
-        actual = SSDDevice(
-            identity,
-            header[16:32],
-            capacity,
-            unit,
-            minimum,
-            maximum_key,
-            units,
-            offset,
-            snapshot,
-        )
+        actual = read_ssd_device(disk["path"])
         if actual != expected:
             raise ValueError(
                 "SSD device identity or geometry does not match assignment"

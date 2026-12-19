@@ -20,6 +20,7 @@ from kvcr.config import (
     SsdPoolingG3Options,
 )
 from kvcr.g3_adapters import placement
+from kvcr.guard_ssd import SSDDevice
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 
 SIZE = 8192
@@ -277,6 +278,30 @@ def test_resolves_before_guard_claim(topology, monkeypatch):
             file_config(raw),
             KVCRGuardConfig("unused", 0, "test"),
         )
+
+
+def test_guard_derives_ssd_assignment_from_resolved_placement(topology, monkeypatch):
+    raw = config(topology)
+    expected = Path(topology[2][0].path) / f"kvcr-test/port-{PORT}.g3"
+    device = SSDDevice(b"d" * 32, b"i" * 16, 65536, 4096, 4096, 256, 7, 4096, 4096)
+    read = Mock(return_value=device)
+    claim = Mock(side_effect=RuntimeError("claim reached"))
+    monkeypatch.setattr("kvcr.api._check_g3_backend", Mock())
+    monkeypatch.setattr("kvcr.guard_ssd.read_ssd_device", read)
+    monkeypatch.setattr(_recovery, "claim_guarded_pool", claim)
+
+    with pytest.raises(RuntimeError, match="claim reached"):
+        KVCR(
+            KVCRConfig("test", POOL_LAYOUTS),
+            KVCRBindings(framework_control=control(), key_adapter=_PrefixAdapter()),
+            ssd_pooling_config(raw, create=False),
+            KVCRGuardConfig("unused", 0, "test"),
+        )
+
+    read.assert_called_once_with(str(expected))
+    guard = claim.call_args.args[1]
+    assert guard.ssd_mode == "shared"
+    assert guard.ssd_assignment.devices == (device,)
 
 
 def test_multipath_nodes_must_agree(monkeypatch, tmp_path):

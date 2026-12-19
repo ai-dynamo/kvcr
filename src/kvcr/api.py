@@ -97,24 +97,47 @@ class KVCR:
             raise ValueError(
                 "KVCR primary requires a callable key_adapter.encode_to_router()"
             )
-        if guard_config is None or guard_config.ssd_mode is None:
-            _check_g3_backend(backend_configs._selected_g3)
         g3 = backend_configs._selected_g3
-        if (
-            guard_config is not None
-            and guard_config.ssd_mode is not None
-            and g3 is not None
-            and g3.placement is not None
-        ):
-            raise ValueError(
-                "Guard SSD requires explicit resolved disk paths; "
-                "placement is unsupported"
-            )
+        if guard_config is None or guard_config.ssd_assignment is None:
+            _check_g3_backend(g3)
         if g3 is not None and g3.placement is not None:
             from .g3_adapters.placement import resolve_g3_placement
 
             backend_configs = resolve_g3_placement(
                 backend_configs, bindings.framework_control, config.pool_layouts
+            )
+        options = backend_configs.ssd_pooling_g3
+        if guard_config is not None and options is not None:
+            from .guard_ssd import (
+                SSDAssignment,
+                read_ssd_device,
+                ssd_compatibility_digest,
+            )
+
+            disks = options.agent_config.get("disks", ())
+            if not isinstance(disks, (tuple, list)) or not 1 <= len(disks) <= 128:
+                raise ValueError("Guard SSD requires 1-128 provisioned disks")
+            if any(
+                not isinstance(disk, Mapping)
+                or not isinstance(disk.get("path"), str)
+                or not disk["path"]
+                for disk in disks
+            ):
+                raise ValueError("Guard SSD requires explicit disk paths")
+            if any(disk.get("create", False) for disk in disks):
+                raise ValueError("Guard SSD requires existing v2 media")
+            assignment = guard_config.ssd_assignment
+            if assignment is None:
+                assignment = SSDAssignment(
+                    f"pool_{guard_config.guard_index}".encode(),
+                    options.namespace.encode(),
+                    ssd_compatibility_digest(guard_config.compatibility_digest),
+                    tuple(read_ssd_device(disk["path"]) for disk in disks),
+                )
+            guard_config = msgspec.structs.replace(
+                guard_config,
+                ssd_mode=guard_config.ssd_mode or "shared",
+                ssd_assignment=assignment,
             )
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None

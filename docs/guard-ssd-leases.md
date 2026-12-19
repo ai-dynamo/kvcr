@@ -97,12 +97,18 @@ takeover assumptions for those deployments.
 
 ### Guarded SSD Pooling startup configuration
 
-Set `KVCRGuardConfig.ssd_mode` to `"shared"` or `"disk"` and provide an
-`SSDAssignment` in `ssd_assignment`. Both modes acquire the same exclusive
-SSD grant; shared mode supplies the granted region to the Agent, while disk
-mode reopens from the v2 snapshot. The assignment names the Guard pool, SSD Pooling
-namespace, compatibility digest and ordered device identities and geometries.
-Media must already be provisioned as v2, and the Agent configuration must use
-explicit resolved paths rather than a placement resolver. A retained group
-rejects a mode or assignment change. G2 starts before asynchronous G3 recovery;
-a failed or unavailable G3 remains unavailable through the control endpoint.
+Passing `KVCRGuardConfig` enables takeover for G2 and for configured NIXL SSD
+Pooling G3. Configure the disks once in the SSD Pooling backend. The disks must
+already be provisioned as v2. KVCR resolves placement if configured and derives
+the assignment from the Guard pool, SSD Pooling namespace, layout compatibility
+digest, and the identities and geometries of all configured disks in order.
+
+The default `"shared"` mode supplies the granted live-index region to the Agent.
+Set `KVCRGuardConfig.ssd_mode` to `"disk"` to reopen from the v2 snapshot. Both
+modes acquire the same exclusive SSD grant. A retained group rejects a mode or
+assignment change. G2 starts before asynchronous G3 recovery. A failed or
+unavailable G3 remains unavailable through the control endpoint.
+
+Restart the Guard service and its workers together when upgrading a group that
+previously ran SSD Pooling only in the primary. The first claim after the restart
+establishes the group's guarded SSD assignment.

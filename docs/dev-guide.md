@@ -289,7 +289,7 @@ Recovered blocks have no claims or old access timestamps and enter the eviction 
   drops its mirrored state; the service continues. The journal is fixed at
   100 MiB, so larger blocks, shorter pool names, or fewer pool locations per
   key can reduce pressure.
-- Guards do not serve G3. For the original file G3 adapter, a replacement
+- For the original file G3 adapter, Guard serves G2 and a replacement
   primary reopens its files, but inherited G3 records are not verified against
   them. These files remain unlocked
   while the Guard serves. Sharing G3 paths is unsupported and undetected. Missing
@@ -502,13 +502,15 @@ without a self peer connection. Remote GPU loads use the same bounded private
 host staging and existing GPU copy as local SSD delivery. A successful remote
 read does not advertise a local SSD copy.
 
-Guarded primaries can select NIXL SSD Pooling while the Guard retains its existing
-G2-only configuration. The primary keeps its native configuration locally; the
-Guard neither opens SSD storage nor creates a NIXL SSD Pooling Agent or advertises a
-usable G3 capability. Shared-pool journal updates and handback snapshots use the
-same projection: complete G2 survives, and native G3 observations have no file-slot
-representation. Retiring G2 still writes a tombstone so the Guard cannot serve a
-slot that has been reused. Original file-G3 recovery records are unchanged.
+When Guard is enabled, NIXL SSD Pooling participates in failover by default.
+KVCR derives the SSD assignment from the configured G3 storage and shares the
+live index. See [Guarded SSD Pooling startup configuration](guard-ssd-leases.md#guarded-ssd-pooling-startup-configuration).
+The original file G3 adapter continues serving G3 from the primary.
+
+The shared-pool journal and handback snapshots preserve G2 records. Retiring
+G2 writes a tombstone so the Guard cannot serve a reused slot. SSD Pooling
+recovers its own index, and the original file G3 adapter keeps its file-slot
+recovery records.
 
 A replacement adopts recovered G2 and takes exclusive ownership of its assigned
 SSD paths. A clean native index reopen permits local lookups and loads without
@@ -519,10 +521,9 @@ publish ordered changes. A fresh router learns recovered keys through later
 live events, and retained hints can still reach a replacement after a fresh peer handshake. The
 Phase 1 restart fixture observed no fresh hint from replay because its placeholder
 lacked block geometry. Native crash recovery depends on the installed build; an
-empty index after an unclean restart leaves recovered G2 usable. During primary
-absence, a stale SSD hint cannot make the G2-only Guard read SSD bytes. A Guard
-without an advertised capability endpoint may leave SSD capability unresolved
-until the request deadline. Startup or cleanup failure retains the Guard pool
+empty index after an unclean restart leaves recovered G2 usable. A promoted
+Guard advertises G3 capability after SSD recovery and registration complete.
+Startup or cleanup failure retains the Guard pool
 hold and backing memory whenever native access has not been proven stopped for
 both Agents.
 

@@ -22,7 +22,12 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..guard_ssd import SSDLeaseBusyError, SSDLeaseError, SSDLeaseManager
+from ..guard_ssd import (
+    SSDLeaseBusyError,
+    SSDLeaseError,
+    SSDLeaseManager,
+    ssd_compatibility_digest,
+)
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -673,14 +678,11 @@ class _ThreadingUnixServer(
         if request.tier_config.ssd_pooling_g3 is not None:
             assignment = request.tier_config.ssd_assignment
             options = request.tier_config.ssd_pooling_g3
-            try:
-                digest = bytes.fromhex(request.compatibility_digest)
-            except ValueError as error:
-                raise KVCRServiceError("invalid SSD compatibility digest") from error
             if (
                 assignment.group != f"pool_{request.guard_index}".encode()
                 or assignment.namespace != options.namespace.encode()
-                or assignment.compatibility_digest != digest
+                or assignment.compatibility_digest
+                != ssd_compatibility_digest(request.compatibility_digest)
             ):
                 raise KVCRServiceError("SSD assignment does not match Guard claim")
             if any(

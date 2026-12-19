@@ -106,6 +106,12 @@ A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or 
 
 If the engine or GPU fails, KVCR-Guard verifies that the owning process has died before activating its backup KVCR; a timeout alone is not sufficient. A replacement in-process KVCR can attach to the preserved pool, recover the committed state, resynchronize inventory if needed, and assume ownership through a fenced handoff. Partial writes, in-flight operations, and framework-owned GPU or host memory are not recovered. Recovery and handoff must preserve committed-data integrity and prevent concurrent ownership.
 
+Enabling Guard also enables failover for configured NIXL SSD Pooling storage.
+KVCR derives the SSD assignment from the configured devices, and Guard retains
+the shared live index by default. An exclusive SSD lease fences G3 takeover and
+handback independently of G2 progress. G3 backends without takeover support
+continue serving from the primary.
+
 ### State Model
 
 The memory, routing, and policy flows share a node-local state and operation model. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.

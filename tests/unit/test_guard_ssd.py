@@ -9,7 +9,7 @@ from types import ModuleType
 import msgspec
 import pytest
 
-from kvcr.guard_ssd import SSDAssignment, SSDDevice, SSDRegion
+from kvcr.guard_ssd import SSDAssignment, SSDDevice, SSDRegion, read_ssd_device
 
 
 def device(identity: bytes) -> SSDDevice:
@@ -49,6 +49,20 @@ def test_assignment_order_is_part_of_digest_and_duplicate_identity_is_rejected()
             },
             type=SSDAssignment,
         )
+
+
+def test_provisioned_media_reader_rejects_fifo(tmp_path, monkeypatch):
+    path = tmp_path / "not-a-disk"
+    os.mkfifo(path)
+    open_path = os.open
+
+    def open_nonblocking(path, flags):
+        assert flags & os.O_NONBLOCK
+        return open_path(path, flags)
+
+    monkeypatch.setattr("kvcr.guard_ssd.os.open", open_nonblocking)
+    with pytest.raises(ValueError, match="unsupported SSD device type"):
+        read_ssd_device(str(path))
 
 
 def test_sealed_regions_are_isolated_and_duplicates_survive_owner_close(monkeypatch):
