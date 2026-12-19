@@ -661,6 +661,7 @@ class _RemoteFWDram:
                     reroute_blocks,
                     op.request_id,
                     op.deadline,
+                    isolate_errors=True,
                 )
                 return
             caller_trace = kvcr._nvtx_operations.get(op.op_id[1])
@@ -1216,11 +1217,20 @@ class _RemoteFWDram:
         # drop the snapshot and let the next request republish it.
         self._invalidate_control_peer(endpoint)
         # Refresh the generation for future writes, not already in-flight ones.
-        # A delayed refusal must not evict a generation learned after this op.
+        # A delayed refusal must not evict a generation learned after this op,
+        # and a same-incarnation metadata refresh does not indicate a restart.
         refused_incarnation = op.source_incarnation
-        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._update_source_incarnation(endpoint, None)
         incarnation = payload.sender_incarnation
+        same_incarnation_metadata = (
+            payload.reason == Reason.METADATA_REQUIRED.value
+            and bool(incarnation)
+            and refused_incarnation == incarnation
+        )
+        if (
+            not same_incarnation_metadata
+            and self._dangling_ops.sources.get(endpoint) == refused_incarnation
+        ):
+            self._update_source_incarnation(endpoint, None)
         if (
             payload.reason
             in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)

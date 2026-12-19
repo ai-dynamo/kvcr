@@ -722,6 +722,7 @@ class _KVCRCore:
         deadline: float,
         *,
         trace: Any = None,
+        isolate_errors: bool = False,
     ) -> None:
         local_dram = self._local_dram
         local_blocks: dict[BlockKey, list[_TransferRef]] = {}
@@ -737,15 +738,38 @@ class _KVCRCore:
             record = self._block_record_map.get(key)
             if record is not None and record.pending_invalidation:
                 rejected[key] = _FAILED_RESULT
-            elif self._prefers_remote_delivery(
-                key,
-                request_id,
-                remote_keys,
-                probed_layouts,
+                continue
+            requested_layout = (
                 tuple(ref.label for ref in destination)
                 if probed_layouts and key in probed_layouts
-                else None,
-            ):
+                else None
+            )
+            if isolate_errors:
+                try:
+                    prefer_remote = self._prefers_remote_delivery(
+                        key,
+                        request_id,
+                        remote_keys,
+                        probed_layouts,
+                        requested_layout,
+                    )
+                except Exception:
+                    logger.warning(
+                        "KVCR reroute key check failed for %r",
+                        request_id,
+                        exc_info=True,
+                    )
+                    rejected[key] = _FAILED_RESULT
+                    continue
+            else:
+                prefer_remote = self._prefers_remote_delivery(
+                    key,
+                    request_id,
+                    remote_keys,
+                    probed_layouts,
+                    requested_layout,
+                )
+            if prefer_remote:
                 remote_blocks[key] = destination
                 if key not in remote_keys and (
                     self._is_local_resident(key)
@@ -789,14 +813,35 @@ class _KVCRCore:
                 dict.fromkeys(g3_blocks, _FAILED_RESULT),
             )
         if remote_blocks:
-            self._remote_fw_dram.deliver(
-                op_handle,
-                remote_blocks,
-                request_id,
-                deadline=deadline,
-                probe_routed_keys=probe_routed_keys,
-                probe_route_epoch=probe_route_epoch,
-            )
+            if isolate_errors:
+                try:
+                    self._remote_fw_dram.deliver(
+                        op_handle,
+                        remote_blocks,
+                        request_id,
+                        deadline=deadline,
+                        probe_routed_keys=probe_routed_keys,
+                        probe_route_epoch=probe_route_epoch,
+                    )
+                except Exception:
+                    logger.warning(
+                        "KVCR reroute remote delivery failed for %r",
+                        request_id,
+                        exc_info=True,
+                    )
+                    self._complete(
+                        op_handle,
+                        dict.fromkeys(remote_blocks, _FAILED_RESULT),
+                    )
+            else:
+                self._remote_fw_dram.deliver(
+                    op_handle,
+                    remote_blocks,
+                    request_id,
+                    deadline=deadline,
+                    probe_routed_keys=probe_routed_keys,
+                    probe_route_epoch=probe_route_epoch,
+                )
         elif not blocks:
             self._complete(op_handle, {})
 

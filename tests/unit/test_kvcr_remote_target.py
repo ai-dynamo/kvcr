@@ -2992,14 +2992,15 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
         kvcr.discard_hint(req_id)
 
     # Probe-routed deliveries revalidate peer generation before sending a write:
-    # both quiet-peer metadata refresh and pre-submit refusal reroute back to a
-    # ready local copy when a replacement peer answers, while a stable peer
-    # still proceeds remotely after a quiet handshake.
+    # quiet-peer metadata refresh and replacement-peer refusal reroute back to
+    # local, while a stable peer (quiet handshake or same-incarnation
+    # METADATA_REQUIRED refresh) preserves the verified remote route.
     quiet_gap = backend._options.metadata_retry_interval_ms / 1000 + 0.1
     for req_id, probe_key, old_inc, new_inc, mode in (
         ("quiet-replace", BlockKey(b"k-quiet-rep"), "inc-5", "inc-6", "quiet"),
         ("refuse-replace", BlockKey(b"k-refuse-rep"), "inc-6", "inc-7", "refuse"),
         ("quiet-stable", BlockKey(b"k-quiet-ok"), "inc-7", "inc-7", "stable"),
+        ("meta-same", BlockKey(b"k-meta-same"), "inc-7", "inc-7", "meta_same"),
     ):
         kvcr.submit_hint(_router_hint(endpoint), request_id=req_id)
         control.sent.clear()
@@ -3051,6 +3052,11 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             sw = _start_write_sent(control)
             assert sw["source_incarnation"] == old_inc
             control.sent.clear()
+            refusal_reason = (
+                Reason.METADATA_REQUIRED.value
+                if mode == "meta_same"
+                else Reason.SOURCE_RESTARTED.value
+            )
             control.incoming.append(
                 msgspec.msgpack.encode(
                     {
@@ -3058,17 +3064,94 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
                         "sender_control_endpoint": endpoint,
                         "sender_incarnation": new_inc,
                         "op_handle": sw["op_handle"],
-                        "reason": Reason.SOURCE_RESTARTED.value,
+                        "reason": refusal_reason,
                     }
                 )
             )
+            if mode == "meta_same":
+                retry_sw = _start_write_sent(control)
+                assert retry_sw["source_incarnation"] == new_inc
+                assert retry_sw["target_agent_metadata"] == b"target-md"
+                agent.notifs["source"] = [
+                    _write_done_notification(retry_sw["op_handle"])
+                ]
         assert _poll_until(kvcr, bool) == [(d_handle, _op_entries({probe_key: True}))]
-        if mode != "stable":
+        if mode in ("quiet", "refuse"):
             assert not any(
                 _decode_control_message(raw)["type"] == "start_write"
                 for _, raw in control.sent
             )
         kvcr.discard_hint(req_id)
+
+    # A key-adapter error during mixed-batch rerouting must fail only the
+    # affected key and continue draining sibling completions in the same poll.
+    k_probe, k_indep = BlockKey(b"k-reroute-ok"), BlockKey(b"k-reroute-err")
+    kvcr.submit_hint(_router_hint(endpoint), request_id="reroute-err")
+    control.sent.clear()
+    p_mix = kvcr.probe((k_probe,), request_id="reroute-err", expected_layout=[""])
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "layout_probe"
+            for _, raw in control.sent
+        )
+    )
+    control.incoming.append(
+        _layout_probe_ack_message(p_mix, endpoint, (k_probe,), incarnation="inc-7")
+    )
+    assert _poll_until(kvcr, bool) == [(p_mix, _op_entries({k_probe: True}))]
+    agent.state = "DONE"
+    dep_mix = kvcr.deposit({k_probe: [_mem_descriptor()], k_indep: [_mem_descriptor()]})
+    assert _poll_until(kvcr, bool) == [
+        (dep_mix, _op_entries({k_probe: True, k_indep: True}))
+    ]
+    kvcr._core._remote_delivery_keys["reroute-err"] = {k_indep}
+    now[0] += quiet_gap
+    control.sent.clear()
+    mix_deliver = kvcr.deliver(
+        {k_probe: [_mem_descriptor()], k_indep: [_mem_descriptor()]},
+        request_id="reroute-err",
+    )
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "target_metadata"
+            for _, raw in control.sent
+        )
+    )
+    sibling_probe = submit_probe()
+    kvcr._core._key_adapter.encode_to_router = Mock(side_effect=RuntimeError("boom"))
+    control.incoming.extend(
+        (
+            msgspec.msgpack.encode(
+                {
+                    "type": "target_metadata_ack",
+                    "sender_control_endpoint": endpoint,
+                    "sender_incarnation": "inc-8",
+                }
+            ),
+            _layout_probe_ack_message(
+                sibling_probe, endpoint, (key,), incarnation="inc-8"
+            ),
+        )
+    )
+    _wait_until(
+        lambda: (
+            ("target", mix_deliver) not in kvcr._core._progress._in_flight_ops
+            and sibling_probe not in backend._active_layout_probes
+        )
+    )
+    reroute_done: dict[int, object] = {}
+    _wait_until(
+        lambda: (
+            reroute_done.update(kvcr.poll_completed()),
+            len(reroute_done) == 2,
+        )[1]
+    )
+    assert reroute_done == {
+        sibling_probe: _op_entries({key: True}),
+        mix_deliver: _op_entries({k_probe: True, k_indep: False}),
+    }
+    kvcr._core._key_adapter.encode_to_router = encode_spy
+    kvcr.discard_hint("reroute-err")
 
     # 2. Replacing or discarding the hint prevents a delayed ack from recording
     # remote delivery preference; adapter errors during revalidation never lose
@@ -3085,7 +3168,7 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
             kvcr.discard_hint("r1")
         kvcr.submit_hint(replacement, request_id="r1")
         control.incoming.append(
-            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-7")
+            _layout_probe_ack_message(stale, endpoint, (key,), incarnation="inc-8")
         )
         assert _poll_until(kvcr, bool) == [(stale, _op_entries({key: True}))]
         assert key not in kvcr._core._probed_remote_layouts.get("r1", ())
@@ -3102,9 +3185,9 @@ def test_probe_ignores_wrong_peer_and_enforces_deadline():
     control.incoming.extend(
         (
             _layout_probe_ack_message(
-                reval_fail, endpoint, (key,), incarnation="inc-7"
+                reval_fail, endpoint, (key,), incarnation="inc-8"
             ),
-            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-7"),
+            _layout_probe_ack_message(sibling, endpoint, (key,), incarnation="inc-8"),
         )
     )
     batch: dict[int, object] = {}
