@@ -121,30 +121,6 @@ class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
     mismatched_keys: tuple[BlockKey, ...] = ()
 
 
-@dataclass
-class _TargetLayoutProbeOp:
-    """In-flight metadata-only remote layout probe owned by target progress."""
-
-    op_handle: OpHandle
-    request_id: str | None
-    remote_ctrl_ep: str
-    probe_keys: tuple[BlockKey, ...]
-    key_layout: tuple[str, ...]
-    initial_results: dict[BlockKey, OpEntryResult]
-    deadline: float
-    started_at: float | None = None
-    probe_key_set: frozenset[BlockKey] = frozenset()
-    submitted_hint: "_RequestHint | None" = None
-    present_keys: frozenset[BlockKey] = frozenset()
-    mismatched_keys: frozenset[BlockKey] = frozenset()
-    superseded_keys: set[BlockKey] = field(default_factory=set)
-    discarded: bool = False
-    sent_incarnation_epoch: int = 0
-    verified_incarnation_epoch: int = 0
-    stale_incarnation: bool = False
-    failure_reason: Reason | None = None
-
-
 _ControlMessage = (
     _StartWrite
     | _Invalidate
@@ -244,6 +220,62 @@ class _RemoteOp(_ProgressOp):
 
     started_at: float | None
     deadline: float
+
+
+@dataclass
+class _TargetLayoutProbeOp(_RemoteOp):
+    """In-flight metadata-only remote layout probe owned by target progress."""
+
+    remote_ctrl_ep: str
+    _backend: "_RemoteFWDram" = field(repr=False, compare=False)
+    ordered_keys: tuple[BlockKey, ...] = ()
+    key_layout: tuple[str, ...] = ()
+    initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
+    request_id: str | None = None
+    submitted_hint: "_RequestHint | None" = None
+    present_keys: frozenset[BlockKey] = frozenset()
+    mismatched_keys: frozenset[BlockKey] = frozenset()
+    sent: bool = False
+    acked: bool = False
+    sent_incarnation_epoch: int = 0
+    verified_incarnation_epoch: int = 0
+    stale_incarnation: bool = False
+    failure_reason: Reason | None = None
+
+    def progress(
+        self, progress: _KVCRProgress, event: object | None
+    ) -> tuple[bool, bool]:
+        backend = self._backend
+        if not self.sent:
+            if backend._kvcr._clock() >= self.deadline:
+                self.failure_reason = Reason.DEADLINE
+                return True, True
+            self.sent_incarnation_epoch = backend._source_incarnation_epoch.get(
+                self.remote_ctrl_ep, 0
+            )
+            if not backend._send_control(
+                progress,
+                self.remote_ctrl_ep,
+                _LayoutProbe(
+                    op_handle=self.op_id[1],
+                    keys=self.ordered_keys,
+                    key_layout=self.key_layout,
+                ),
+            ):
+                self.failure_reason = Reason.CONTROL_ERROR
+                return True, True
+            self.sent = True
+            return False, True
+        if self.acked:
+            return True, True
+        if backend._kvcr._clock() >= self.deadline:
+            self.failure_reason = Reason.DEADLINE
+            return True, True
+        return False, False
+
+    def close(self, progress: _KVCRProgress) -> bool:
+        self.failure_reason = Reason.SHUTDOWN
+        return True
 
 
 @dataclass

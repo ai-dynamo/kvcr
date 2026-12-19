@@ -144,9 +144,7 @@ class _RemoteFWDram:
         # Main-thread state: request hints, source ownership, and progress state.
         self._closed = False
         self._request_hints: dict[str, _RequestHint] = {}
-        self._pending_layout_probes_by_request: dict[
-            str, dict[OpHandle, _TargetLayoutProbeOp]
-        ] = {}
+        self._pending_probe_keys: dict[str, dict[OpHandle, set[BlockKey]]] = {}
         self._connected_remote_count = 0
         self._sources = _RemoteSources(self, kvcr)
 
@@ -167,7 +165,6 @@ class _RemoteFWDram:
         self._source_answered_at: dict[str, float] = {}
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
-        self._active_layout_probes: dict[OpHandle, _TargetLayoutProbeOp] = {}
         self._source_incarnation_epoch: dict[str, int] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
@@ -281,23 +278,25 @@ class _RemoteFWDram:
             kvcr._record_duration("remote_layout_probe", started_at, _outcome(reason))
             return initial_results
         op = _TargetLayoutProbeOp(
-            op_handle=op_handle,
-            request_id=request_id,
+            op_id=("layout_probe", op_handle),
+            keys=frozenset(probe_keys),
+            started_at=started_at,
+            deadline=deadline,
             remote_ctrl_ep=hint.source,
-            probe_keys=probe_keys,
+            _backend=self,
+            ordered_keys=probe_keys,
             key_layout=key_layout,
             initial_results=initial_results,
-            deadline=deadline,
-            started_at=started_at,
-            probe_key_set=frozenset(probe_keys),
+            request_id=request_id,
             submitted_hint=hint,
         )
         kvcr._progress.submit(op)
         kvcr._outstanding_operations += 1
-        assert request_id is not None
-        self._pending_layout_probes_by_request.setdefault(request_id, {})[op_handle] = (
-            op
-        )
+        if key_layout:
+            assert request_id is not None
+            self._pending_probe_keys.setdefault(request_id, {})[op_handle] = set(
+                probe_keys
+            )
         return None
 
     def _start_target_pull(
@@ -590,27 +589,21 @@ class _RemoteFWDram:
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
-        probes = self._pending_layout_probes_by_request.pop(request_id, None)
-        if probes:
-            for probe in probes.values():
-                probe.discarded = True
+        self._pending_probe_keys.pop(request_id, None)
 
     def has_pending_layout_probes(self, request_id: str) -> bool:
-        return bool(self._pending_layout_probes_by_request.get(request_id))
+        return bool(self._pending_probe_keys.get(request_id))
 
     def supersede_layout_probes(
         self, request_id: str | None, keys: Collection[BlockKey]
     ) -> None:
         if request_id is None:
             return
-        probes = self._pending_layout_probes_by_request.get(request_id)
-        if not probes:
+        by_request = self._pending_probe_keys.get(request_id)
+        if not by_request:
             return
-        key_set = keys if isinstance(keys, (set, frozenset)) else set(keys)
-        for probe in probes.values():
-            overlap = key_set.intersection(probe.probe_key_set)
-            if overlap:
-                probe.superseded_keys.update(overlap)
+        for eligible in by_request.values():
+            eligible.difference_update(keys)
 
     def _fail_request_hint(self, request_id: str | None) -> None:
         if request_id is None:
@@ -627,7 +620,7 @@ class _RemoteFWDram:
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
         self._request_hints.clear()
-        self._pending_layout_probes_by_request.clear()
+        self._pending_probe_keys.clear()
         self._sources.close()
 
     # -------------------------------------------------------------------------
@@ -736,16 +729,18 @@ class _RemoteFWDram:
     def _finish_layout_probe(self, op: _TargetLayoutProbeOp) -> None:
         kvcr = self._kvcr
         kvcr._outstanding_operations -= 1
+        op_handle = cast(OpHandle, op.op_id[1])
+        eligible_keys: set[BlockKey] | None = None
         if op.request_id is not None:
-            by_request = self._pending_layout_probes_by_request.get(op.request_id)
+            by_request = self._pending_probe_keys.get(op.request_id)
             if by_request is not None:
-                by_request.pop(op.op_handle, None)
+                eligible_keys = by_request.pop(op_handle, None)
                 if not by_request:
-                    del self._pending_layout_probes_by_request[op.request_id]
+                    del self._pending_probe_keys[op.request_id]
         results = op.initial_results
         if op.failure_reason is not None:
             failed = _failed_result(op.failure_reason.value)
-            for key in op.probe_keys:
+            for key in op.ordered_keys:
                 results[key] = failed
             kvcr._record_duration(
                 "remote_layout_probe", op.started_at, _outcome(op.failure_reason.value)
@@ -755,7 +750,7 @@ class _RemoteFWDram:
             mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
             has_miss = False
             has_mismatch = False
-            for key in op.probe_keys:
+            for key in op.ordered_keys:
                 if key in op.present_keys:
                     results[key] = _SUCCESS_RESULT
                 elif key in op.mismatched_keys:
@@ -767,10 +762,9 @@ class _RemoteFWDram:
                     results[key] = missing
                     has_miss = True
             if (
-                op.present_keys
-                and op.key_layout
+                eligible_keys
+                and op.present_keys
                 and op.request_id is not None
-                and not op.discarded
                 and not op.stale_incarnation
                 and self.is_peer_generation_current(
                     op.remote_ctrl_ep, op.verified_incarnation_epoch
@@ -781,8 +775,8 @@ class _RemoteFWDram:
             ):
                 candidates = [
                     key
-                    for key in op.present_keys
-                    if key not in op.superseded_keys and key not in hint.missing_keys
+                    for key in eligible_keys.intersection(op.present_keys)
+                    if key not in hint.missing_keys
                 ]
                 submitted_hint = op.submitted_hint
                 needs_revalidate = (
@@ -822,7 +816,7 @@ class _RemoteFWDram:
                             )
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
             kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
-        kvcr._complete(op.op_handle, results)
+        kvcr._complete(op_handle, results)
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
         if op.local_fill:
@@ -866,41 +860,12 @@ class _RemoteFWDram:
                         item.__struct_config__.tag,
                         item.source_control_endpoint,
                     )
-            elif isinstance(item, _TargetLayoutProbeOp):
-                if self._kvcr._clock() >= item.deadline:
-                    item.failure_reason = Reason.DEADLINE
-                    self._progress_outbound.append(item)
-                else:
-                    item.sent_incarnation_epoch = self._source_incarnation_epoch.get(
-                        item.remote_ctrl_ep, 0
-                    )
-                    if not self._send_control(
-                        progress,
-                        item.remote_ctrl_ep,
-                        _LayoutProbe(
-                            op_handle=item.op_handle,
-                            keys=item.probe_keys,
-                            key_layout=item.key_layout,
-                        ),
-                    ):
-                        item.failure_reason = Reason.CONTROL_ERROR
-                        self._progress_outbound.append(item)
-                    else:
-                        self._active_layout_probes[item.op_handle] = item
             else:
                 raise TypeError(f"unsupported KVCR progress item: {type(item)!r}")
 
         # Warning suppression can be added if persistent backend faults
         # cause excessive polling logs.
         observed_work |= self._process_control_messages(progress)
-        if self._active_layout_probes:
-            now = self._kvcr._clock()
-            for handle, probe in list(self._active_layout_probes.items()):
-                if now >= probe.deadline:
-                    self._active_layout_probes.pop(handle, None)
-                    probe.failure_reason = Reason.DEADLINE
-                    self._progress_outbound.append(probe)
-                    observed_work = True
         if self._pending_local_sources and not progress._stop_requested:
             observed_work |= self._retry_local_sources(progress)
         # Only terminal notifications outrank a refusal for the same operation.
@@ -922,16 +887,10 @@ class _RemoteFWDram:
 
     def needs_progress_poll(self) -> bool:
         # A source waiting out reader contention retries only when polled: releasing
-        # the reader lock does not wake the progress thread. Active metadata probes
-        # also need timer polling to enforce deadlines if a peer goes silent.
-        return bool(self._pending_local_sources or self._active_layout_probes)
+        # the reader lock does not wake the progress thread.
+        return bool(self._pending_local_sources)
 
     def flush_progress(self) -> list[object]:
-        if self._kvcr._progress._stop_requested and self._active_layout_probes:
-            for probe in self._active_layout_probes.values():
-                probe.failure_reason = Reason.SHUTDOWN
-                self._progress_outbound.append(probe)
-            self._active_layout_probes.clear()
         remote_count = len(self._remote_agents_by_target)
         if self._progress_metrics or remote_count != self._published_remote_count:
             self._progress_outbound.insert(
@@ -1015,7 +974,7 @@ class _RemoteFWDram:
             elif isinstance(payload, _LayoutProbe):
                 self._handle_layout_probe(progress, payload)
             elif isinstance(payload, _LayoutProbeAck):
-                self._handle_layout_probe_ack(payload)
+                self._handle_layout_probe_ack(progress, payload)
             handled = True
             if handled_at is not None:
                 self._record_progress_duration(
@@ -1160,9 +1119,11 @@ class _RemoteFWDram:
             self._source_incarnation_epoch.get(endpoint, 0) + 1
         )
 
-    def _handle_layout_probe_ack(self, payload: _LayoutProbeAck) -> None:
-        probe = self._active_layout_probes.get(payload.op_handle)
-        if probe is None:
+    def _handle_layout_probe_ack(
+        self, progress: _KVCRProgress, payload: _LayoutProbeAck
+    ) -> None:
+        probe = progress._in_flight_ops.get(("layout_probe", payload.op_handle))
+        if not isinstance(probe, _TargetLayoutProbeOp) or not probe.sent or probe.acked:
             return
         if payload.sender_control_endpoint != probe.remote_ctrl_ep:
             return
@@ -1183,14 +1144,13 @@ class _RemoteFWDram:
             if current is not None:
                 self._invalidate_control_peer(probe.remote_ctrl_ep)
             self._update_source_incarnation(probe.remote_ctrl_ep, incarnation)
-        self._active_layout_probes.pop(payload.op_handle, None)
         probe.stale_incarnation = stale_incarnation
         probe.verified_incarnation_epoch = self._source_incarnation_epoch.get(
             probe.remote_ctrl_ep, 0
         )
-        probe.present_keys = probe.probe_key_set.intersection(payload.present_keys)
+        probe.present_keys = probe.keys.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
-        self._progress_outbound.append(probe)
+        probe.acked = True
 
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata

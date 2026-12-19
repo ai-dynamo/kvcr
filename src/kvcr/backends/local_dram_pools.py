@@ -340,12 +340,7 @@ class _LocalDramPools:
                 if (
                     expected_layout
                     and residency.layout != expected_layout
-                    and _layout_indices(
-                        residency.layout,
-                        expected_layout,
-                        indices_by_label=residency.indices_by_label,
-                    )
-                    is None
+                    and not residency.can_wait_for_pieces(expected_layout)
                 ):
                     mismatched.append(key)
                 else:

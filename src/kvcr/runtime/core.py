@@ -670,9 +670,12 @@ class _KVCRCore:
             and self._remote_fw_dram.is_peer_generation_current(
                 verified[0], verified[1]
             )
-            and any(
-                _layout_indices(layout, requested_layout) is not None
-                for layout in verified[2]
+            and (
+                requested_layout in verified[2]
+                or any(
+                    _layout_indices(layout, requested_layout) is not None
+                    for layout in verified[2]
+                )
             )
         ):
             return not self._has_complete_local(key) or self._remote_fw_dram.query(
