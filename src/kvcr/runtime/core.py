@@ -992,7 +992,7 @@ class _KVCRCore:
         key: BlockKey,
         declaration: tuple[str, ...] | None,
     ) -> OpEntryResult:
-        """Classify local DRAM / G3 availability matching deliver() precedence."""
+        """Classify local DRAM availability for probe()."""
         if self._is_local_resident(key):
             residency = self._block_record_map[key].local_dram
             if residency.state is not _LocalDramState.READY:
@@ -1010,10 +1010,7 @@ class _KVCRCore:
             ):
                 return _SUCCESS_RESULT
             return _NOT_RESIDENT_RESULT
-        if self._g3 is not None and self._g3.is_ready(key):
-            if self._g3.can_deliver(key, declaration):
-                return _SUCCESS_RESULT
-            return _LAYOUT_MISMATCH_RESULT
+        # TODO: Support local G3 layout probing.
         return _NOT_RESIDENT_RESULT
 
     def fetch(
