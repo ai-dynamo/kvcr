@@ -114,7 +114,6 @@ class _PendingResidencyOp(_Op):
 class _PendingDeliverOp(_Op):
     deadline: float
     destinations: Mapping[BlockKey, list[_TransferRef]]
-    completion_handle: OpHandle | None = None
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
@@ -653,16 +652,11 @@ class _LocalDram:
         *,
         deadline: float,
     ) -> None:
-        op_id: _OpId = ("local_deliver", op_handle)
-        if op_id in self._pending_deliver_ops:
-            op_id = ("local_deliver", self._kvcr._next_fill_handle)
-            self._kvcr._next_fill_handle -= 1
         op = _PendingDeliverOp(
-            op_id=op_id,
+            op_id=("local_deliver", op_handle),
             keys=frozenset(blocks),
             deadline=deadline,
             destinations=blocks,
-            completion_handle=op_handle,
         )
         self._pending_deliver_ops[op.op_id] = op
         self._kvcr._add_block_dependencies(op, new_operation=True)
@@ -1170,12 +1164,7 @@ class _LocalDram:
         self._pools.release_sources(op.claimed_keys - op.active_keys)
         op.claimed_keys.clear()
         self._kvcr._remove_block_dependencies(op)
-        handle = (
-            op.completion_handle
-            if op.completion_handle is not None
-            else cast(OpHandle, op.op_id[1])
-        )
-        self._kvcr._complete(handle, op.results)
+        self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
     def _expire_pending_ops(self, now: float) -> None:
         pending = list(self._pending_residency_ops.values())

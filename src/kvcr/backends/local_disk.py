@@ -87,7 +87,6 @@ class _G3TransferOp(_ProgressOp):
     claims: tuple[_Claim, ...] = ()
     memory_refs: tuple[_TransferRef, ...] = ()
     lifecycle_handle: OpHandle | None = None
-    completion_handle: OpHandle | None = None
     abandon_deadline: float | None = None
     uncertain: bool = False
     transfer_id: int | None = None
@@ -372,6 +371,16 @@ class _G3:
             and (layout is None or record.g3.layout == layout)
         )
 
+    def can_deliver(self, key: BlockKey, layout: tuple[str, ...] | None = None) -> bool:
+        record = self._kvcr._block_record_map.get(key)
+        return (
+            record is not None
+            and record.g3 is not None
+            and (
+                layout is None or _layout_indices(record.g3.layout, layout) is not None
+            )
+        )
+
     def telemetry_state(self) -> dict[str, int]:
         total_slots = self._total_slots
         return {
@@ -451,9 +460,7 @@ class _G3:
                     raise RuntimeError(f"unknown uncertain G3 operation {item.op_id!r}")
                 self._record_transfer(item)
                 self._kvcr._complete(
-                    item.completion_handle
-                    if item.completion_handle is not None
-                    else item.op_id[1],
+                    item.op_id[1],
                     dict.fromkeys(item.ordered_keys, _FAILED_RESULT),
                 )
                 continue
@@ -562,12 +569,8 @@ class _G3:
                 deadline
                 + (config.abandon_timeout_ms - config.operation_timeout_ms) / 1000
             )
-        op_id: _OpId = (f"g3_{kind}", op_handle)
-        if kind == "deliver" and op_id in self._active:
-            op_id = (f"g3_{kind}", self._kvcr._next_fill_handle)
-            self._kvcr._next_fill_handle -= 1
         op = _G3TransferOp(
-            op_id=op_id,
+            op_id=(f"g3_{kind}", op_handle),
             keys=frozenset(item.key for item in claims),
             kind=kind,
             ordered_keys=tuple(item.key for item in claims),
@@ -584,7 +587,6 @@ class _G3:
                 else ()
             ),
             lifecycle_handle=lifecycle_handle,
-            completion_handle=op_handle,
             abandon_deadline=abandon_deadline,
         )
         self._submit(op)
@@ -647,7 +649,7 @@ class _G3:
         if op.uncertain:
             return
         self._kvcr._complete(
-            op.completion_handle if op.completion_handle is not None else op.op_id[1],
+            op.op_id[1],
             dict.fromkeys(
                 op.ordered_keys, _SUCCESS_RESULT if op.success else _FAILED_RESULT
             ),

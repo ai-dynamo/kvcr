@@ -66,7 +66,6 @@ from .remote_ops import (
     _TargetMetadataAck,
     _TargetPullOp,
     _TargetPullState,
-    _unserved_result,
     _write_done_notif,
     _WriteAccepted,
     _WriteProbe,
@@ -310,7 +309,6 @@ class _RemoteFWDram:
         evict_on_finish: bool,
         named_source: "_NamedSource | None" = None,
         probe_routed_keys: Collection[BlockKey] = (),
-        probe_route_epoch: int | None = None,
     ) -> str | None:
         """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
@@ -374,11 +372,6 @@ class _RemoteFWDram:
                     "hint_wait", current_hint.submitted_at, "complete"
                 )
 
-        has_probe_routed = (
-            not local_fill
-            and probe_route_epoch is not None
-            and any(key in probe_routed_keys for key in keys)
-        )
         op = _TargetPullOp(
             state=_TargetPullState.START_WRITE,
             local_fill=local_fill,
@@ -396,10 +389,6 @@ class _RemoteFWDram:
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
             unserved=unserved,
-            probe_route_epoch=probe_route_epoch if has_probe_routed else None,
-            reroute_blocks=(
-                {key: blocks[key] for key in keys} if has_probe_routed else None
-            ),
             key_layout=(
                 kvcr._block_record_map[keys[0]].local_dram.key_layout
                 if local_fill
@@ -490,7 +479,6 @@ class _RemoteFWDram:
         *,
         deadline: float,
         probe_routed_keys: Collection[BlockKey] = (),
-        probe_route_epoch: int | None = None,
     ) -> None:
         kvcr = self._kvcr
         if not blocks:
@@ -505,7 +493,6 @@ class _RemoteFWDram:
             local_fill=False,
             evict_on_finish=evict,
             probe_routed_keys=probe_routed_keys,
-            probe_route_epoch=probe_route_epoch,
         )
         if reason is None:
             return
@@ -632,31 +619,6 @@ class _RemoteFWDram:
         pushed = trace.push("target.main.consume") if trace is not None else False
         try:
             kvcr = self._kvcr
-            if op.reroute:
-                self._release_target_dependencies(op)
-                op_handle = cast(OpHandle, op.op_id[1])
-                reroute_blocks = op.reroute_blocks or {}
-                if op.unserved:
-                    if op_handle not in kvcr._joined_completions:
-                        kvcr._joined_completions[op_handle] = (
-                            set(reroute_blocks) | set(op.unserved),
-                            {},
-                        )
-                    kvcr._complete(
-                        op_handle,
-                        {
-                            key: _unserved_result(reason)
-                            for key, reason in op.unserved.items()
-                        },
-                    )
-                kvcr._dispatch_deliver(
-                    op_handle,
-                    reroute_blocks,
-                    op.request_id,
-                    op.deadline,
-                    isolate_errors=True,
-                )
-                return
             caller_trace = kvcr._nvtx_operations.get(op.op_id[1])
             if caller_trace is not None and op.trace is not None:
                 caller_trace.failure_reason = op.trace.failure_reason
@@ -741,30 +703,18 @@ class _RemoteFWDram:
             or hint.failed
         ):
             return
-        candidates = [
-            key
-            for key in eligible_keys.intersection(op.present_keys)
-            if key not in hint.missing_keys
-        ]
-        if not candidates:
-            return
         submitted_hint = op.submitted_hint
         if (
             submitted_hint is None
             or hint.block_hashes != submitted_hint.block_hashes
             or hint.evict_on_finish != submitted_hint.evict_on_finish
         ):
-            try:
-                candidates = [
-                    key for key in candidates if self.query(key, op.request_id)
-                ]
-            except Exception:
-                logger.warning(
-                    "KVCR layout probe hint revalidation failed for %r",
-                    op.request_id,
-                    exc_info=True,
-                )
-                return
+            return
+        candidates = [
+            key
+            for key in eligible_keys.intersection(op.present_keys)
+            if key not in hint.missing_keys
+        ]
         if not candidates:
             return
         probed = self._kvcr._probed_remote_layouts.setdefault(op.request_id, {})

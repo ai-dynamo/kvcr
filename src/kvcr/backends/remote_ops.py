@@ -303,11 +303,6 @@ class _TargetPullOp(_RemoteOp):
     failure_reason: str | None = None
     unserved: dict[BlockKey, str] = field(default_factory=dict)
     awaiting_source: bool = False
-    probe_route_epoch: int | None = None
-    reroute_blocks: Mapping[BlockKey, list[_TransferRef]] | None = field(
-        default=None, repr=False, compare=False
-    )
-    reroute: bool = False
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
 
     def progress(
@@ -390,15 +385,6 @@ class _TargetPullOp(_RemoteOp):
                     "source_unresponsive" if self.awaiting_source else "timeout",
                 )
                 self._record_unserved(scope)
-                return True, True
-            if (
-                self.probe_route_epoch is not None
-                and not backend.is_peer_generation_current(
-                    self.remote_ctrl_ep, self.probe_route_epoch
-                )
-            ):
-                self.reroute = True
-                self.state = _TargetPullState.FINISHED
                 return True, True
             sent = False
             # start_write lets the source write into the destinations, so a source
