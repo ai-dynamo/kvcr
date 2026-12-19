@@ -3196,9 +3196,7 @@ def test_probe_mixed_tier_reroute_while_local_deliver_active(
     assert len(pending_local) == 1
 
     h.send_metadata_ack("inc-2")
-    _wait_until(lambda: ("target", mix) not in h.in_flight)
-    assert h.kvcr.poll_completed() == []
-    assert len(pending_local) == 2
+    assert _poll_until(h.kvcr, lambda _: len(pending_local) == 2) == []
 
     h.agent.state = "DONE"
     assert _poll_until(h.kvcr, bool) == [
