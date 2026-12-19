@@ -203,13 +203,7 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Asynchronously check block availability, optionally checking a layout.
-
-        Checks local G2/G3 and KVCR-owned G2 memory on the hinted remote peer
-        (not remote G3 or framework-owned memory). During mixed-version
-        rollouts, peers that do not support layout probes ignore the message
-        and remote probes time out.
-        """
+        """Asynchronously check block availability, optionally checking a layout."""
         return self._core.probe(keys, request_id, expected_layout)
 
     def release(
