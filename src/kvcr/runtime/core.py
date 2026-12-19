@@ -73,7 +73,7 @@ from .progress import (
 if TYPE_CHECKING:
     from ..api import KVCRBindings
     from ..backends.remote_sources import _FwMemResidency
-    from ..g3_adapters.nixlmosaic.backend import _NativeResidency
+    from ..g3_adapters.ssd_pooling.backend import _NativeResidency
     from ..hints.hint_handler import _HintFetch
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ class _KVCRCore:
         bindings: "KVCRBindings",
         backend_configs: KVCRBackendConfigs,
         *,
-        defer_mosaic: bool = False,
+        defer_ssd_pooling: bool = False,
     ) -> None:
         self.config = config
         self.pool_layouts = list(config.pool_layouts)
@@ -274,8 +274,8 @@ class _KVCRCore:
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
         g3_config = backend_configs._selected_g3
-        if backend_configs.nixlmosaic_g3 is not None and len(self.pool_layouts) != 1:
-            raise ValueError("NIXL Mosaic G3 requires one pool")
+        if backend_configs.ssd_pooling_g3 is not None and len(self.pool_layouts) != 1:
+            raise ValueError("NIXL SSD Pooling G3 requires one pool")
         policy = bindings.policy
         if policy is None:
             policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
@@ -378,7 +378,7 @@ class _KVCRCore:
         self._nvtx_operations = {}
         self._g3 = (
             None
-            if defer_mosaic
+            if defer_ssd_pooling
             else _create_g3_backend(
                 self, g3_config, gcd(*(size for _, size in self.pool_layouts))
             )
@@ -388,7 +388,7 @@ class _KVCRCore:
         self._hints_dispatcher = HintDispatcher(self)
         if self._control_dispatcher is not None:
             self._remote_fw_dram._control = self._control_dispatcher.dram
-        self._deferred_mosaic = None
+        self._deferred_ssd_pooling = None
         kvcr_regions = (
             {region.label: region for region in self._local_dram._pools.memory_regions}
             if self._local_dram is not None
@@ -444,12 +444,12 @@ class _KVCRCore:
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        deferred = self._deferred_mosaic
+        deferred = self._deferred_ssd_pooling
         return (
             self._progress.is_quiescent()
-            and (not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent())
+            and (not isinstance(self._g3, _SsdPoolingG3) or self._g3.is_quiescent())
             and (
                 deferred is None
                 or (
@@ -473,15 +473,15 @@ class _KVCRCore:
         g3 = self._g3
         if g3 is None and any(record.g3 is not None for record in records.values()):
             raise RecoveryMirrorError("recovered G3 residency has no configured G3")
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        native_g3 = isinstance(g3, _NixlMosaicG3)
+        native_g3 = isinstance(g3, _SsdPoolingG3)
         recovered_keys = set(records) if native_g3 else None
-        if isinstance(g3, _NixlMosaicG3):
+        if isinstance(g3, _SsdPoolingG3):
             g3.adopt_recovery_records(records)
         admitted_before_recovery: set[BlockKey] = set()
         if self._block_record_map:
-            if not isinstance(g3, _NixlMosaicG3):
+            if not isinstance(g3, _SsdPoolingG3):
                 raise RecoveryMirrorError(
                     "recovered records need a core that holds none"
                 )
@@ -561,9 +561,9 @@ class _KVCRCore:
         self._hints_dispatcher.submit(hints, request_id)
 
     def _record_g3_hint(self, source, hashes, request_id):
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        native = isinstance(self._g3, _NixlMosaicG3)
+        native = isinstance(self._g3, _SsdPoolingG3)
         self_source = native and source == getattr(
             self.framework_control, "endpoint", None
         )
@@ -1164,8 +1164,8 @@ class _KVCRCore:
         with self._poll_schedule_lock:
             self._poll_schedule_enabled = False
         # Keep the SSD grant until startup has stopped and the Agent closes.
-        if self._deferred_mosaic is not None:
-            self._deferred_mosaic.stop()
+        if self._deferred_ssd_pooling is not None:
+            self._deferred_ssd_pooling.stop()
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1183,12 +1183,12 @@ class _KVCRCore:
         # a stopped thread does not prove they are done with it. The caller
         # unmaps the pool as soon as close() returns, so anything short of a
         # quiescent loop must leave the resources alone and raise.
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        deferred = self._deferred_mosaic
+        deferred = self._deferred_ssd_pooling
         native_quiescent = (
             self._progress.is_quiescent()
-            and (not isinstance(self._g3, _NixlMosaicG3) or self._g3.is_quiescent())
+            and (not isinstance(self._g3, _SsdPoolingG3) or self._g3.is_quiescent())
             and (
                 deferred is None
                 or (
@@ -1215,9 +1215,9 @@ class _KVCRCore:
         except BaseException as error:
             # The progress failure came first and explains this one.
             raise error from progress_error
-        if self._deferred_mosaic is not None:
-            self._deferred_mosaic.finish()
-            self._deferred_mosaic = None
+        if self._deferred_ssd_pooling is not None:
+            self._deferred_ssd_pooling.finish()
+            self._deferred_ssd_pooling = None
         self._closed = True
         if progress_error is not None:
             raise progress_error
@@ -1482,9 +1482,9 @@ class _KVCRCore:
         return self._ownership_hints.get(request_id) if request_id is not None else None
 
     def _query_remote(self, key: BlockKey, request_id: str | None) -> bool:
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        if not isinstance(self._g3, _NixlMosaicG3):
+        if not isinstance(self._g3, _SsdPoolingG3):
             return self._remote_fw_dram.query(key, request_id)
         hint = self._read_hint(request_id)
         if hint is not None and hint.source == getattr(
@@ -1541,10 +1541,10 @@ class _KVCRCore:
             dict(blocks), deadline, self._read_hint(request_id), local_fill
         )
         self._remote_reads[("target", handle)] = context
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
         own_source = (
-            isinstance(self._g3, _NixlMosaicG3)
+            isinstance(self._g3, _SsdPoolingG3)
             and context.hint is not None
             and context.hint.source == getattr(self.framework_control, "endpoint", None)
         )
@@ -1642,24 +1642,24 @@ class _KVCRCore:
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
         from ..backends.remote_ops import _TargetPullOp, _TargetPullState
-        from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
         work = self._control_dispatcher.poll() if self._control_dispatcher else False
-        from ..guard_mosaic import _DetachMosaic, _InstallMosaic
+        from ..guard_ssd_pooling import _DetachSsdPooling, _InstallSsdPooling
 
         dram_items = []
         for item in submissions:
-            if isinstance(item, (_InstallMosaic, _DetachMosaic)):
+            if isinstance(item, (_InstallSsdPooling, _DetachSsdPooling)):
                 item.install(progress)
                 continue
             if isinstance(item, _PeerMetadataRequest):
-                if isinstance(self._g3, _NixlMosaicG3):
+                if isinstance(self._g3, _SsdPoolingG3):
                     self._g3.request_peer(item.endpoint, refresh=item.refresh)
             else:
                 dram_items.append(item)
         if self._g3_control is not None:
             messages = self._g3_control.recv()
-            if isinstance(self._g3, _NixlMosaicG3):
+            if isinstance(self._g3, _SsdPoolingG3):
                 work |= self._g3.poll_peer_control(messages)
             else:
                 # A current KVCR without native G3 explicitly declines capability.

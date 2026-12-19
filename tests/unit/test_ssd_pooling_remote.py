@@ -7,10 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_nixlmosaic_g3 import pooling_module
-from test_nixlmosaic_local import finish, publish
-from test_nixlmosaic_local import local_backend as local_backend
-from test_nixlmosaic_peers import directory
+from test_ssd_pooling_g3 import pooling_module
+from test_ssd_pooling_local import finish, publish
+from test_ssd_pooling_local import local_backend as local_backend
+from test_ssd_pooling_peers import directory
 
 from kvcr.backends.remote_fw_dram import (
     _RemoteFWDram,
@@ -18,10 +18,10 @@ from kvcr.backends.remote_fw_dram import (
     _TargetPullOp,
     _TargetPullState,
 )
-from kvcr.config import NixlMosaicG3Options, RemoteFWDramOptions
+from kvcr.config import RemoteFWDramOptions, SsdPoolingG3Options
 from kvcr.g3_adapters.backend import _OwnershipHint
-from kvcr.g3_adapters.nixlmosaic.backend import _NativeTransferOp
-from kvcr.g3_adapters.nixlmosaic.peers import _Peer
+from kvcr.g3_adapters.ssd_pooling.backend import _NativeTransferOp
+from kvcr.g3_adapters.ssd_pooling.peers import _Peer
 from kvcr.runtime.core import _KVCRCore, _RemoteReadContext, _StoppedRemoteRead
 from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import BlockKey
@@ -312,7 +312,7 @@ def test_query_stays_hint_only_and_source_order_option_is_removed(remote):
     assert backend.query(BlockKey(b"key"), "req")
     assert len(agent.submitted) == 0 and len(submitted) == before
     with pytest.raises(TypeError, match="remote_source_order"):
-        NixlMosaicG3Options(
+        SsdPoolingG3Options(
             agent_config={}, namespace="x.hex-v1", remote_source_order="g3_then_dram"
         )
 
@@ -330,15 +330,15 @@ def test_actual_local_dram_quarantine_retains_slot_until_terminal(monkeypatch):
         _wait_until,
         _write_done_notification,
     )
-    from test_nixlmosaic_g3 import AgentDouble, options
+    from test_ssd_pooling_g3 import AgentDouble, options
 
     from kvcr import KVCR, KVCRBindings
     from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
     from kvcr.types import MemoryRef, RegionDescriptor
 
     monkeypatch.setattr(
-        mosaic, "import_module", lambda name: pooling_module(AgentDouble)
+        ssd_pooling, "import_module", lambda name: pooling_module(AgentDouble)
     )
     primary, local = (
         ctypes.create_string_buffer(4096),
@@ -367,7 +367,7 @@ def test_actual_local_dram_quarantine_retains_slot_until_terminal(monkeypatch):
                     RegionDescriptor(addr=ctypes.addressof(primary), size=4096)
                 ],
                 local_dram=LocalDramOptions([("", ctypes.addressof(local), 4096)]),
-                nixlmosaic_g3=options(),
+                ssd_pooling_g3=options(),
             ),
         )
     clock = [0.0]

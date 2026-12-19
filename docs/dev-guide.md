@@ -310,7 +310,7 @@ uv run pytest \
 
 ### G3 backend selection
 
-The default `KVCRBackendConfigs()` disables G3 (both `g3` and `nixlmosaic_g3`
+The default `KVCRBackendConfigs()` disables G3 (both `g3` and `ssd_pooling_g3`
 are `None`). Existing `G3Options` selects the
 original file backend; its `backend` field still names a NIXL plugin and
 continues to default to `GDS_MT`.
@@ -337,8 +337,11 @@ Each path names a cache file with its own capacity budget (8 GiB in this
 example). Use one pool with page-aligned block sizes; per-file capacity is
 rounded down to whole blocks and must fit at least one block.
 
-`KVCRBackendConfigs.nixlmosaic_g3` accepts `NixlMosaicG3Options` (exported
+`KVCRBackendConfigs.ssd_pooling_g3` accepts `SsdPoolingG3Options` (exported
 from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
+Update integration imports and backend configuration to these names. Restart
+KVCR clients and their Guard service together when upgrading: the SSD Guard
+configuration field is also named `ssd_pooling_g3`.
 The backend creates a `nixl.ssd_pooling.Agent` on KVCR's progress thread with
 a unique owner name for that lifetime. KVCR supplies explicit peer hints,
 `ALWAYS_LOCAL` placement, and live callbacks with startup replay disabled.
@@ -346,12 +349,12 @@ Stores omit location hints. SSD Pooling owns local eviction and sends live
 removal notifications to KVCR.
 
 ```python
-from kvcr import NixlMosaicG3Options
+from kvcr import SsdPoolingG3Options
 from kvcr.config import KVCRBackendConfigs, LocalDramOptions
 
 backends = KVCRBackendConfigs(
     local_dram=LocalDramOptions(pools=[("", pool_address, pool_bytes)]),
-    nixlmosaic_g3=NixlMosaicG3Options(
+    ssd_pooling_g3=SsdPoolingG3Options(
         namespace="my-model.layout-1.hex-v1",
         agent_config={
             "name": "worker-0-ssd",
@@ -542,7 +545,7 @@ from the KVCR checkout with the matching wheel and its required runtime
 libraries available.
 
 ```bash
-KVCR_RUN_SSD_POOLING_NATIVE=1 PYTHONPATH=src .venv/bin/python -m pytest -q tests/native/test_nixlmosaic_migration.py
+KVCR_RUN_SSD_POOLING_NATIVE=1 PYTHONPATH=src .venv/bin/python -m pytest -q tests/native/test_ssd_pooling_migration.py
 ```
 
 The smoke tests exercise real local spills, SSD LRU eviction with live
@@ -552,7 +555,7 @@ peer read.
 ### Automatic G3 placement
 
 For a single host with multiple replicas, put an optional `placement` mapping
-inside `g3` or `nixlmosaic_g3`. KVCR uses the port on the supplied framework
+inside `g3` or `ssd_pooling_g3`. KVCR uses the port on the supplied framework
 control channel as the replica identifier. The launcher must provide the
 complete map from control ports to the physical GPU UUIDs assigned to each
 replica after any visibility remapping. Use the complete UUIDs from
@@ -583,12 +586,12 @@ Substitute the actual UUIDs and mount paths for your launch.
 }
 ```
 
-File G3 uses an empty `paths` list with placement. For Mosaic, put the same
-mapping alongside `agent_config` and `namespace` in `nixlmosaic_g3`. Supply one
+File G3 uses an empty `paths` list with placement. For SSD Pooling, put the same
+mapping alongside `agent_config` and `namespace` in `ssd_pooling_g3`. Supply one
 disk template with `capacity_bytes` equal to `bytes_per_replica`. KVCR supplies
 the disk path and its discovered NUMA node. Use the normal supported backend
 recovery settings when reopening existing data, including `create: false` for
-a clean Mosaic reopen.
+a clean SSD Pooling reopen.
 
 Mount entries must refer to distinct physical NVMe devices. Their capacities
 are operator-assigned budgets for the deployment. KVCR checks the whole

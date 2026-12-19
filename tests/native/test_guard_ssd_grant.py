@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_nixlmosaic_migration import BLOCK, free_port
+from test_ssd_pooling_migration import BLOCK, free_port
 
 from kvcr.guard_ssd import SSDAssignment, SSDDevice
 from kvcr.service.protocol import KVCRClient

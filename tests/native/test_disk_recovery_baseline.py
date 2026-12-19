@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_nixlmosaic_migration import (
+from test_ssd_pooling_migration import (
     BLOCK,
     G3,
     MISS,

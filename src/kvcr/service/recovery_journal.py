@@ -448,9 +448,9 @@ def _attach_journal(
             with suppress(Exception):
                 journal.invalidate()
 
-    from ..g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+    from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-    if g3 is not None and not isinstance(g3, _NixlMosaicG3):
+    if g3 is not None and not isinstance(g3, _SsdPoolingG3):
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)
@@ -483,7 +483,7 @@ class ClaimedPool:
     hold: KVCRPoolHold
     recovered: _RecoveryMirror
     adopt_listener: Callable[[int], None]
-    defer_mosaic: bool = False
+    defer_ssd_pooling: bool = False
 
 
 def claim_guarded_pool(
@@ -510,15 +510,15 @@ def claim_guarded_pool(
             "guard_config needs a framework control that can share its control "
             "endpoint, so that a Guard can answer on it after this worker dies"
         )
-    if guard_config.ssd_mode is not None and backend_configs.nixlmosaic_g3 is None:
-        raise ValueError("Guard SSD mode requires NIXL Mosaic G3")
+    if guard_config.ssd_mode is not None and backend_configs.ssd_pooling_g3 is None:
+        raise ValueError("Guard SSD mode requires NIXL SSD Pooling G3")
     if guard_config.ssd_mode is not None:
         assignment = guard_config.ssd_assignment
-        options = backend_configs.nixlmosaic_g3
+        options = backend_configs.ssd_pooling_g3
         if assignment.group != f"pool_{guard_config.guard_index}".encode():
             raise ValueError("SSD assignment group does not match Guard")
         if assignment.namespace != options.namespace.encode():
-            raise ValueError("SSD assignment namespace does not match Mosaic")
+            raise ValueError("SSD assignment namespace does not match SSD Pooling")
         try:
             digest = bytes.fromhex(guard_config.compatibility_digest)
         except ValueError as error:
@@ -541,7 +541,7 @@ def claim_guarded_pool(
         **(
             {
                 "shared_ssd": True,
-                "mosaic_g3": backend_configs.nixlmosaic_g3,
+                "ssd_pooling_g3": backend_configs.ssd_pooling_g3,
                 "ssd_mode": guard_config.ssd_mode,
                 "ssd_assignment": guard_config.ssd_assignment,
             }
@@ -584,7 +584,7 @@ def claimed_core(
         config,
         bindings,
         msgspec.structs.replace(backend_configs, local_dram=claimed.hold.local_dram),
-        **({"defer_mosaic": True} if claimed.defer_mosaic else {}),
+        **({"defer_ssd_pooling": True} if claimed.defer_ssd_pooling else {}),
     )
 
 

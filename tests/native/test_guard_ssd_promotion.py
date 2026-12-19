@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from test_disk_recovery_baseline import KEYS, PAYLOADS, authority, hint, receive
 from test_guard_ssd_grant import device
-from test_nixlmosaic_migration import (
+from test_ssd_pooling_migration import (
     BLOCK,
     G3,
     MISS,

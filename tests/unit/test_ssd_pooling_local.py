@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 from _kvcr_test_utils import _PrefixAdapter
-from test_nixlmosaic_g3 import backend, event
+from test_ssd_pooling_g3 import backend, event
 
-from kvcr.g3_adapters.nixlmosaic.backend import _CallbackBatch
+from kvcr.g3_adapters.ssd_pooling.backend import _CallbackBatch
 from kvcr.runtime.core import _KVCRCore
 from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import (
@@ -405,7 +405,7 @@ def test_deliver_deadline_holds_memory_until_terminal(local_backend):
 
 
 def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
-    from test_nixlmosaic_g3 import options
+    from test_ssd_pooling_g3 import options
 
     from kvcr import api
     from kvcr.api import KVCR
@@ -418,7 +418,7 @@ def test_guarded_native_selection_reaches_guard_claim(monkeypatch):
         KVCR(
             KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
             SimpleNamespace(key_adapter=_PrefixAdapter()),
-            KVCRBackendConfigs(nixlmosaic_g3=options()),
+            KVCRBackendConfigs(ssd_pooling_g3=options()),
             guard_config=KVCRGuardConfig("/unused.sock", 0, "digest"),
         )
     claim.assert_called_once()

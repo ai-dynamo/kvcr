@@ -3,12 +3,12 @@
 """Controlled stage completion proves scratch ownership and per-key joining."""
 
 import pytest
-from test_nixlmosaic_g3 import backend, options, pooling_module
-from test_nixlmosaic_local import local_backend as local_backend
-from test_nixlmosaic_local import publish
+from test_ssd_pooling_g3 import backend, options, pooling_module
+from test_ssd_pooling_local import local_backend as local_backend
+from test_ssd_pooling_local import publish
 
-from kvcr.g3_adapters.nixlmosaic.backend import _StagedDeliveryOp
-from kvcr.g3_adapters.nixlmosaic.staging import _StagingPool
+from kvcr.g3_adapters.ssd_pooling.backend import _StagedDeliveryOp
+from kvcr.g3_adapters.ssd_pooling.staging import _StagingPool
 from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import BlockKey, OpEntryStatus, TransferError
 
@@ -284,13 +284,13 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
 ):
     from _kvcr_test_utils import FakeNixlAgent
 
-    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
     from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
     adapter.close_main()
-    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
+    adapter = ssd_pooling._create_backend(adapter._kvcr, options(), 4096)
     native = FakeNixlAgent()
     progress = _KVCRProgress(
         adapter.initialize_progress,
@@ -318,13 +318,13 @@ def test_private_registration_owned_by_both_agents_but_not_catalogs(
 def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
     from _kvcr_test_utils import FakeNixlAgent
 
-    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
     from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
     adapter.close_progress()
     adapter.close_main()
-    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
+    adapter = ssd_pooling._create_backend(adapter._kvcr, options(), 4096)
     native = FakeNixlAgent()
     original = native.deregister_memory
     native.deregister_memory = lambda registration: False
@@ -355,9 +355,9 @@ def test_failed_common_deregistration_keeps_staging_mapping(monkeypatch):
 def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner):
 
     from _kvcr_test_utils import FakeNixlAgent
-    from test_nixlmosaic_g3 import AgentDouble
+    from test_ssd_pooling_g3 import AgentDouble
 
-    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
     from kvcr.runtime.progress import _KVCRProgress
 
     adapter, _ = backend(monkeypatch)
@@ -372,8 +372,10 @@ def test_failed_private_registration_retains_mapping(monkeypatch, cleanup_owner)
         return native
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
-    adapter = mosaic._create_backend(adapter._kvcr, options(), 4096)
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
+    adapter = ssd_pooling._create_backend(adapter._kvcr, options(), 4096)
     common = FakeNixlAgent()
 
     def fail_registration(*args, **kwargs):

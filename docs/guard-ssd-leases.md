@@ -95,12 +95,12 @@ claim. Uncoordinated opens in another service or outside Guard are outside
 the lease authority. The protocol uses the existing claimant liveness and
 takeover assumptions for those deployments.
 
-### Guarded Mosaic startup configuration
+### Guarded SSD Pooling startup configuration
 
 Set `KVCRGuardConfig.ssd_mode` to `"shared"` or `"disk"` and provide an
 `SSDAssignment` in `ssd_assignment`. Both modes acquire the same exclusive
 SSD grant; shared mode supplies the granted region to the Agent, while disk
-mode reopens from the v2 snapshot. The assignment names the Guard pool, Mosaic
+mode reopens from the v2 snapshot. The assignment names the Guard pool, SSD Pooling
 namespace, compatibility digest and ordered device identities and geometries.
 Media must already be provisioned as v2, and the Agent configuration must use
 explicit resolved paths rather than a placement resolver. A retained group

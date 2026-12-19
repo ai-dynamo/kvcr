@@ -17,7 +17,7 @@ from kvcr.config import (
     KVCRBackendConfigs,
     KVCRConfig,
     KVCRGuardConfig,
-    NixlMosaicG3Options,
+    SsdPoolingG3Options,
 )
 from kvcr.g3_adapters import placement
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
@@ -81,9 +81,9 @@ def file_config(raw, **changes):
     )
 
 
-def mosaic_config(raw, *, create=True, namespace="model.hex-v1"):
+def ssd_pooling_config(raw, *, create=True, namespace="model.hex-v1"):
     return KVCRBackendConfigs(
-        nixlmosaic_g3=NixlMosaicG3Options(
+        ssd_pooling_g3=SsdPoolingG3Options(
             namespace=namespace,
             placement=raw,
             agent_config={
@@ -226,10 +226,10 @@ def test_manifest_concurrency_and_replan(topology):
     assert manifest(raw).read_bytes() == before
 
 
-def test_mosaic_options_reopen_and_backend_switch(topology):
+def test_ssd_pooling_options_reopen_and_backend_switch(topology):
     raw = config(topology)
-    backends = mosaic_config(raw)
-    resolved = resolve(backends, PORT + 5).nixlmosaic_g3
+    backends = ssd_pooling_config(raw)
+    resolved = resolve(backends, PORT + 5).ssd_pooling_g3
     assert resolved.placement is None
     assert resolved.agent_config["disks"] == [
         {
@@ -240,13 +240,13 @@ def test_mosaic_options_reopen_and_backend_switch(topology):
             "numa_node": 1,
         }
     ]
-    assert "path" not in backends.nixlmosaic_g3.agent_config["disks"][0]
-    reopened = resolve(mosaic_config(raw, create=False), PORT + 5).nixlmosaic_g3
+    assert "path" not in backends.ssd_pooling_g3.agent_config["disks"][0]
+    reopened = resolve(ssd_pooling_config(raw, create=False), PORT + 5).ssd_pooling_g3
     assert not reopened.agent_config["disks"][0]["create"]
     with pytest.raises(ValueError, match="G3 placement changed"):
         resolve(file_config(raw))
     with pytest.raises(ValueError, match="G3 placement changed"):
-        resolve(mosaic_config(raw, namespace="other.hex-v1"))
+        resolve(ssd_pooling_config(raw, namespace="other.hex-v1"))
 
 
 def test_resolves_before_guard_claim(topology, monkeypatch):

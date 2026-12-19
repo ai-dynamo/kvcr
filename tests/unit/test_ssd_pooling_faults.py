@@ -6,11 +6,11 @@ import threading
 from unittest.mock import Mock
 
 import pytest
-from test_nixlmosaic_g3 import backend, event, options
-from test_nixlmosaic_local import finish, publish
-from test_nixlmosaic_local import local_backend as local_backend
+from test_ssd_pooling_g3 import backend, event, options
+from test_ssd_pooling_local import finish, publish
+from test_ssd_pooling_local import local_backend as local_backend
 
-from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
 from kvcr.runtime.core import _KVCRCore
 from kvcr.types import BlockKey
 
@@ -21,12 +21,12 @@ def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waitin
     adapter, agent = backend(monkeypatch)
     now = [0.0]
     objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
-    op = mosaic._NativeBatchOp(
+    op = ssd_pooling._NativeBatchOp(
         ("queued", 1), frozenset(), adapter, kind, objects, 1.0, clock=lambda: now[0]
     )
     holder = None
     if waiting == "handles":
-        holder = mosaic._NativeBatchOp(
+        holder = ssd_pooling._NativeBatchOp(
             ("holder", 1),
             frozenset(),
             adapter,
@@ -57,7 +57,7 @@ def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waitin
 def test_poll_and_cancel_faults_keep_accepted_handle_until_terminal(monkeypatch):
     adapter, agent = backend(monkeypatch)
     objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
-    op = mosaic._NativeBatchOp(
+    op = ssd_pooling._NativeBatchOp(
         ("fault", 1), frozenset(), adapter, "load", objects, 10.0, clock=lambda: 0.0
     )
     op.progress(None, None)

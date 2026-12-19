@@ -378,7 +378,7 @@ class _PeerDirectory:
 
     def release(self, peer: _Peer) -> None:
         if peer.users <= 0:
-            raise RuntimeError("NIXL Mosaic peer released more than once")
+            raise RuntimeError("NIXL SSD Pooling peer released more than once")
         if peer.users == 1 and self.retired.get(peer.owner) is peer:
             # Retain the last lease if native removal fails, so cleanup can
             # retry without losing ownership or decrementing the count twice.
@@ -389,7 +389,7 @@ class _PeerDirectory:
 
     def clear(self) -> None:
         if any(peer.users for peer in (*self.current.values(), *self.retired.values())):
-            raise RuntimeError("NIXL Mosaic peers still have accepted users")
+            raise RuntimeError("NIXL SSD Pooling peers still have accepted users")
         self.current.clear()
         self.retired.clear()
         self.outgoing.clear()

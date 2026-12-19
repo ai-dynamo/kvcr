@@ -9,13 +9,13 @@ from unittest.mock import Mock
 import msgspec
 import pytest
 from _kvcr_test_utils import _PrefixAdapter
-from test_nixlmosaic_g3 import pooling_module
-from test_nixlmosaic_local import local_backend as local_backend
-from test_nixlmosaic_local import publish
+from test_ssd_pooling_g3 import pooling_module
+from test_ssd_pooling_local import local_backend as local_backend
+from test_ssd_pooling_local import publish
 
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.g3_adapters.file.backend import _G3Residency
-from kvcr.g3_adapters.nixlmosaic.backend import _NativeResidency
+from kvcr.g3_adapters.ssd_pooling.backend import _NativeResidency
 from kvcr.runtime.core import _BlockRecord, _KVCRCore
 from kvcr.service.recovery_journal import (
     _attach_journal,
@@ -137,7 +137,7 @@ def test_authoritative_callbacks_merge_g2_without_duplicate_policy_admission(
             callbacks()
         )
     elif arrival == "queued":
-        from test_nixlmosaic_g3 import event
+        from test_ssd_pooling_g3 import event
 
         for sequence, key in enumerate((overlap, ssd_only), 1):
             callback = event(adapter, sequence=sequence)
@@ -188,7 +188,7 @@ def test_empty_native_index_never_interprets_old_file_slots(local_backend):
 
 
 def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypatch):
-    from test_nixlmosaic_g3 import options
+    from test_ssd_pooling_g3 import options
 
     from kvcr.config import (
         KVCRBackendConfigs,
@@ -200,7 +200,7 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
 
     selected = options()
     config = KVCRConfig("primary", [("", 4096)])
-    backend = KVCRBackendConfigs(nixlmosaic_g3=selected)
+    backend = KVCRBackendConfigs(ssd_pooling_g3=selected)
     hold = SimpleNamespace(
         _attachment=object(), _pools=(), local_dram=LocalDramOptions([("", 4096, 4096)])
     )
@@ -220,7 +220,7 @@ def test_claim_uses_existing_g2_configuration_and_keeps_native_options(monkeypat
     monkeypatch.setattr(recovery, "_KVCRCore", build)
     recovery.claimed_core(config, bindings, backend, claimed)
     received = build.call_args.args[2]
-    assert received.nixlmosaic_g3 is selected and received.g3 is None
+    assert received.ssd_pooling_g3 is selected and received.g3 is None
     assert received.local_dram is hold.local_dram
 
 
@@ -235,7 +235,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
         FakePrimaryPinning,
         _use_nixl_agent,
     )
-    from test_nixlmosaic_g3 import AgentDouble, options
+    from test_ssd_pooling_g3 import AgentDouble, options
 
     from kvcr import api
     from kvcr.api import KVCR, KVCRBindings
@@ -245,7 +245,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
         KVCRGuardConfig,
         LocalDramOptions,
     )
-    from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
     from kvcr.service import recovery_journal as recovery
     from kvcr.types import KVCRStartupError
 
@@ -296,7 +296,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
             return result
 
     monkeypatch.setattr(
-        mosaic, "import_module", lambda name: pooling_module(FailingAgent)
+        ssd_pooling, "import_module", lambda name: pooling_module(FailingAgent)
     )
     common = FakeNixlAgent()
     original_register = common.register_memory
@@ -324,7 +324,7 @@ def test_guard_hold_survives_failed_startup_until_both_agents_stop(
                 framework_control=FakeBytesControl(),
                 key_adapter=_PrefixAdapter(),
             ),
-            KVCRBackendConfigs(nixlmosaic_g3=selected),
+            KVCRBackendConfigs(ssd_pooling_g3=selected),
             KVCRGuardConfig("socket", 0, "digest"),
         )
     assert len(api._NONQUIESCENT_STARTUP_RESOURCES) == before + 1

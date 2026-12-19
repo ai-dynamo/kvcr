@@ -18,7 +18,7 @@ import pytest
 from test_disk_recovery_baseline import KEYS, hint, receive
 from test_guard_ssd_grant import device
 from test_guard_ssd_promotion import DIGEST, claimant, guarded_primary, serve
-from test_nixlmosaic_migration import (
+from test_ssd_pooling_migration import (
     BLOCK,
     NAMESPACE,
     SENTINEL,
@@ -28,7 +28,7 @@ from test_nixlmosaic_migration import (
     wait,
 )
 
-from kvcr.g3_adapters.nixlmosaic.backend import _encode_key
+from kvcr.g3_adapters.ssd_pooling.backend import _encode_key
 from kvcr.guard_ssd import SSDAssignment
 from kvcr.service.protocol import KVCRPoolHold
 from kvcr.service.server import _KVCRService

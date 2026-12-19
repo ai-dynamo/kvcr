@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import pytest
 
-from kvcr.g3_adapters.nixlmosaic.peers import _PeerDirectory
+from kvcr.g3_adapters.ssd_pooling.peers import _PeerDirectory
 
 _FINGERPRINT = "f" * 64
 
@@ -355,12 +355,12 @@ def test_handshake_reflects_inherited_endpoint_through_all_four_messages():
 
     import msgspec
 
-    from kvcr.g3_adapters.nixlmosaic.backend import _NixlMosaicG3
+    from kvcr.g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
     messages = []
 
     def adapter(number, endpoint):
-        instance = _NixlMosaicG3.__new__(_NixlMosaicG3)
+        instance = _SsdPoolingG3.__new__(_SsdPoolingG3)
         instance._peers = directory(number)
         instance.lifetime = instance._peers.capability["lifetime"]
         control = SimpleNamespace(

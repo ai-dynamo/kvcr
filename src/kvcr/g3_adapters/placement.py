@@ -20,7 +20,7 @@ from ..config import (
     FrameworkControl,
     G3Options,
     KVCRBackendConfigs,
-    NixlMosaicG3Options,
+    SsdPoolingG3Options,
 )
 from ..types import PoolBlockLayouts
 
@@ -400,10 +400,12 @@ def resolve_g3_placement(
             or disks[0].get("capacity_bytes") != size
         ):
             raise ValueError(
-                "Mosaic G3 placement requires one disk template of matching capacity"
+                "SSD Pooling G3 placement requires one disk template "
+                "of matching capacity"
             )
         disk = dict(disks[0])
         layout = {
+            # Preserve the persisted token so existing manifests still reopen.
             "backend": "mosaic",
             "namespace": g3.namespace,
             "disk": {
@@ -431,10 +433,10 @@ def resolve_g3_placement(
         )
         return msgspec.structs.replace(backends, g3=resolved)
 
-    assert isinstance(g3, NixlMosaicG3Options)
+    assert isinstance(g3, SsdPoolingG3Options)
     disk["path"] = selected.path
     if selected.mount.node is not None:
         disk["numa_node"] = selected.mount.node
     agent = dict(g3.agent_config, disks=[disk])
     resolved = msgspec.structs.replace(g3, agent_config=agent, placement=None)
-    return msgspec.structs.replace(backends, nixlmosaic_g3=resolved)
+    return msgspec.structs.replace(backends, ssd_pooling_g3=resolved)

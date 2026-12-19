@@ -17,8 +17,8 @@ from kvcr.config import (
     KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
-    NixlMosaicG3Options,
     RemoteFWDramOptions,
+    SsdPoolingG3Options,
 )
 from kvcr.policy import G3FIFOPolicy
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
@@ -171,7 +171,7 @@ class Primary:
                     else None
                 ),
                 remote_fw_dram=RemoteFWDramOptions(),
-                nixlmosaic_g3=NixlMosaicG3Options(
+                ssd_pooling_g3=SsdPoolingG3Options(
                     namespace=NAMESPACE,
                     agent_config={
                         "name": name,

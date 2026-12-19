@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Start a fenced Guard Mosaic Agent without blocking G2 progress."""
+"""Start a fenced Guard SSD Pooling Agent without blocking G2 progress."""
 
 import logging
 import os
@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .g3_adapters.nixlmosaic.backend import _check_available, _NixlMosaicG3
+from .g3_adapters.ssd_pooling.backend import _check_available, _SsdPoolingG3
 
 logger = logging.getLogger(__name__)
 
@@ -19,8 +19,8 @@ _drains_lock = threading.Lock()
 
 
 @dataclass
-class _InstallMosaic:
-    owner: "_DeferredMosaic"
+class _InstallSsdPooling:
+    owner: "_DeferredSsdPooling"
     done: threading.Event = field(default_factory=threading.Event)
 
     def install(self, progress) -> None:
@@ -33,17 +33,18 @@ class _InstallMosaic:
                 self.owner.core._g3 = backend
                 self.owner.installed = True
                 logger.info(
-                    "KVCR_EVENT guard_mosaic_ready monotonic_ns=%d", time.monotonic_ns()
+                    "KVCR_EVENT guard_ssd_pooling_ready monotonic_ns=%d",
+                    time.monotonic_ns(),
                 )
         except Exception:
-            logger.exception("Guard Mosaic registration with KVCR failed")
+            logger.exception("Guard SSD Pooling registration with KVCR failed")
         finally:
             self.done.set()
 
 
 @dataclass
-class _DetachMosaic:
-    owner: "_DeferredMosaic"
+class _DetachSsdPooling:
+    owner: "_DeferredSsdPooling"
     done: threading.Event = field(default_factory=threading.Event)
 
     def install(self, progress) -> None:
@@ -51,37 +52,38 @@ class _DetachMosaic:
         with self.owner.lock:
             if core._g3 is self.owner.backend:
                 core._g3 = None
-            core._deferred_mosaic = None
+            core._deferred_ssd_pooling = None
         self.done.set()
 
 
 def drain_for_handback(core):
     """Withdraw on the progress thread; retain SSD ownership through close."""
-    owner = core._deferred_mosaic
+    owner = core._deferred_ssd_pooling
     if owner is None:
         return None
     with owner.lock:
         owner.stopping = True
         owner.stop_event.set()
-    event = _DetachMosaic(owner)
+    event = _DetachSsdPooling(owner)
     with _drains_lock:
         _drains.add(owner)
     core._progress.submit(event)
     if not event.done.wait(10):
-        raise RuntimeError("Guard Mosaic withdrawal timed out; SSD fence retained")
+        raise RuntimeError("Guard SSD Pooling withdrawal timed out; SSD fence retained")
     g2_closed = threading.Event()
 
     def drain():
         try:
             logger.info(
-                "KVCR_EVENT guard_mosaic_drain_start monotonic_ns=%d",
+                "KVCR_EVENT guard_ssd_pooling_drain_start monotonic_ns=%d",
                 time.monotonic_ns(),
             )
             owner.stop(timeout=None)
             if owner.backend is not None and owner.installed:
                 owner.backend.close_progress()
             logger.info(
-                "KVCR_EVENT guard_mosaic_closed monotonic_ns=%d", time.monotonic_ns()
+                "KVCR_EVENT guard_ssd_pooling_closed monotonic_ns=%d",
+                time.monotonic_ns(),
             )
             # close_main may inspect the old G2 progress registration.
             g2_closed.wait()
@@ -89,11 +91,12 @@ def drain_for_handback(core):
                 owner.backend.close_main()
             owner.finish()
             logger.info(
-                "KVCR_EVENT guard_mosaic_released monotonic_ns=%d", time.monotonic_ns()
+                "KVCR_EVENT guard_ssd_pooling_released monotonic_ns=%d",
+                time.monotonic_ns(),
             )
         except BaseException:
             logger.exception(
-                "Guard Mosaic drain failed; SSD fence and resources retained"
+                "Guard SSD Pooling drain failed; SSD fence and resources retained"
             )
             return
         with _drains_lock:
@@ -101,16 +104,16 @@ def drain_for_handback(core):
 
     try:
         threading.Thread(
-            target=drain, name="kvcr-guard-mosaic-drain", daemon=True
+            target=drain, name="kvcr-guard-ssd-pooling-drain", daemon=True
         ).start()
     except RuntimeError:
         logger.exception(
-            "Guard Mosaic drain worker could not start; SSD fence retained"
+            "Guard SSD Pooling drain worker could not start; SSD fence retained"
         )
     return g2_closed
 
 
-class _DeferredMosaic:
+class _DeferredSsdPooling:
     def __init__(
         self,
         core,
@@ -139,7 +142,7 @@ class _DeferredMosaic:
         self.token = None
         self.fd = None
         self.thread = threading.Thread(
-            target=self._run, name="kvcr-guard-mosaic", daemon=True
+            target=self._run, name="kvcr-guard-ssd-pooling", daemon=True
         )
 
     def start(self):
@@ -147,13 +150,13 @@ class _DeferredMosaic:
             self.thread.start()
         except Exception:
             logger.exception(
-                "Guard Mosaic thread failed to start; G2 remains available"
+                "Guard SSD Pooling thread failed to start; G2 remains available"
             )
             if self.thread.ident is None and self.on_start_failure is not None:
                 try:
                     self.on_start_failure()
                 except Exception:
-                    logger.exception("Guard Mosaic startup cleanup failed")
+                    logger.exception("Guard SSD Pooling startup cleanup failed")
 
     def _run(self):
         try:
@@ -163,10 +166,11 @@ class _DeferredMosaic:
                 if self.stopping:
                     return
             logger.info(
-                "KVCR_EVENT guard_mosaic_granted monotonic_ns=%d", time.monotonic_ns()
+                "KVCR_EVENT guard_ssd_pooling_granted monotonic_ns=%d",
+                time.monotonic_ns(),
             )
             _check_available()
-            self.backend = _NixlMosaicG3(
+            self.backend = _SsdPoolingG3(
                 self.core,
                 self.options,
                 self.core.pool_layouts[0][1],
@@ -176,16 +180,17 @@ class _DeferredMosaic:
             )
             self.backend.initialize_progress(None)
             logger.info(
-                "KVCR_EVENT guard_mosaic_opened monotonic_ns=%d", time.monotonic_ns()
+                "KVCR_EVENT guard_ssd_pooling_opened monotonic_ns=%d",
+                time.monotonic_ns(),
             )
-            event = _InstallMosaic(self)
+            event = _InstallSsdPooling(self)
             self.core._progress.submit(event)
             while not event.done.wait(0.05):
                 with self.lock:
                     if self.stopping:
                         return
         except Exception:
-            logger.exception("Guard Mosaic startup failed; G2 remains available")
+            logger.exception("Guard SSD Pooling startup failed; G2 remains available")
 
     def stop(self, timeout=10):
         with self.lock:
@@ -195,7 +200,7 @@ class _DeferredMosaic:
             self.thread.join(timeout=timeout)
         if self.thread.is_alive():
             raise RuntimeError(
-                "Guard Mosaic startup has not stopped; SSD fence retained"
+                "Guard SSD Pooling startup has not stopped; SSD fence retained"
             )
         if self.backend is not None and not self.installed:
             self.backend.close_progress()

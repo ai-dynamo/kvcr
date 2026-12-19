@@ -134,11 +134,11 @@ class KVCR:
             core.start()
             _recovery.commit_claimed_pool(claimed)
             if guard_config is not None and guard_config.ssd_mode is not None:
-                from .guard_mosaic import _DeferredMosaic
+                from .guard_ssd_pooling import _DeferredSsdPooling
 
-                deferred = _DeferredMosaic(
+                deferred = _DeferredSsdPooling(
                     core,
-                    backend_configs.nixlmosaic_g3,
+                    backend_configs.ssd_pooling_g3,
                     guard_config.ssd_assignment,
                     guard_config.ssd_mode,
                     lambda: pool_hold.claim_ssd(
@@ -146,7 +146,7 @@ class KVCR:
                     ),
                     pool_hold.release_ssd,
                 )
-                core._deferred_mosaic = deferred
+                core._deferred_ssd_pooling = deferred
                 deferred.start()
         except BaseException as exc:
             close_failed = False

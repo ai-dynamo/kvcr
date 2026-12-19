@@ -19,11 +19,11 @@ from _kvcr_test_utils import (
     _wait_until,
 )
 from test_g3 import _FakeG3Agent
-from test_nixlmosaic_g3 import AgentDouble, options, pooling_module
+from test_ssd_pooling_g3 import AgentDouble, options, pooling_module
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import G3Options, KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
 from kvcr.types import BlockKey, CacheTier, MemoryRef, QueryStatus
 
 
@@ -46,7 +46,9 @@ def runner(request, tmp_path, monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     events, sink_failure = [], [False]
 
     def inventory(event):
@@ -78,7 +80,7 @@ def runner(request, tmp_path, monkeypatch):
                 )
                 if selection == "file"
                 else None,
-                nixlmosaic_g3=options() if selection == "native" else None,
+                ssd_pooling_g3=options() if selection == "native" else None,
             ),
         )
     cache._core._clock = lambda: 0.0
@@ -218,7 +220,9 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     primary, local = (
         ctypes.create_string_buffer(4096 * 129),
         ctypes.create_string_buffer(4096),
@@ -238,7 +242,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
             KVCRBackendConfigs(
                 framework_regions=[_buffer_region(primary, 4096)],
                 local_dram=LocalDramOptions([("", ctypes.addressof(local), 4096)]),
-                nixlmosaic_g3=options(),
+                ssd_pooling_g3=options(),
             ),
         )
     cache._core._clock = lambda: 0.0

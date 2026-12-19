@@ -926,7 +926,7 @@ class _Guard:
     def _promote_for(self, lease: "_Lease") -> None:
         """Take the pool over from the primary that just died."""
         pidfd = None
-        if self._configured is not None and self._configured.mosaic_g3 is not None:
+        if self._configured is not None and self._configured.ssd_pooling_g3 is not None:
             try:
                 pidfd = os.dup(lease.fileno())
             except (OSError, ValueError):
@@ -944,20 +944,20 @@ class _Guard:
                 self._pool_lease.clear_if_current(lease)
         with self._phase_lock:
             self._phase = _Phase.STANDBY
-        self._start_promoted_mosaic(pidfd)
+        self._start_promoted_ssd_pooling(pidfd)
 
-    def _start_promoted_mosaic(self, pidfd: int | None) -> None:
+    def _start_promoted_ssd_pooling(self, pidfd: int | None) -> None:
         if (
             pidfd is None
             or self._ssd_manager is None
             or self._configured is None
-            or self._configured.mosaic_g3 is None
+            or self._configured.ssd_pooling_g3 is None
             or self._core is None
         ):
             if pidfd is not None:
                 os.close(pidfd)
             return
-        from ..guard_mosaic import _DeferredMosaic
+        from ..guard_ssd_pooling import _DeferredSsdPooling
 
         core = self._core
 
@@ -973,7 +973,7 @@ class _Guard:
                         raise RuntimeError("Guard SSD claimant pidfd failed")
                     with deferred.lock:
                         if deferred.stopping:
-                            raise RuntimeError("Guard Mosaic startup cancelled")
+                            raise RuntimeError("Guard SSD Pooling startup cancelled")
                 return acquire_after_death()
             finally:
                 os.close(pidfd)
@@ -982,14 +982,14 @@ class _Guard:
             while True:
                 with deferred.lock:
                     if deferred.stopping:
-                        raise RuntimeError("Guard Mosaic startup cancelled")
+                        raise RuntimeError("Guard SSD Pooling startup cancelled")
                 candidate = self._ssd_manager.prepare(
                     self._guard_index, self._configured.ssd_assignment
                 )
                 try:
                     with deferred.lock:
                         if deferred.stopping:
-                            raise RuntimeError("Guard Mosaic startup cancelled")
+                            raise RuntimeError("Guard SSD Pooling startup cancelled")
                         result = self.take_ssd(self._ssd_manager, candidate)
                     candidate = (
                         None  # Manager owns a new region after a successful grant.
@@ -1001,9 +1001,9 @@ class _Guard:
                     if candidate is not None:
                         candidate.close()
 
-        deferred = _DeferredMosaic(
+        deferred = _DeferredSsdPooling(
             core,
-            self._configured.mosaic_g3,
+            self._configured.ssd_pooling_g3,
             self._configured.ssd_assignment,
             self._configured.ssd_mode,
             acquire,
@@ -1011,7 +1011,7 @@ class _Guard:
             source_only=True,
             on_start_failure=lambda: os.close(pidfd),
         )
-        core._deferred_mosaic = deferred
+        core._deferred_ssd_pooling = deferred
         deferred.start()
 
     def _escalate(self, error: BaseException) -> None:
@@ -1102,7 +1102,7 @@ class _Guard:
         def comparable(config):
             value = msgspec.to_builtins(config)
             if value.get("ssd") is not None:
-                value["ssd"]["mosaic_g3"]["agent_config"].pop("name", None)
+                value["ssd"]["ssd_pooling_g3"]["agent_config"].pop("name", None)
             return value
 
         if self._configured is not None and comparable(self._configured) != comparable(
@@ -1241,13 +1241,15 @@ class _Guard:
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,
-                nixlmosaic_g3=self._configured.mosaic_g3,
+                ssd_pooling_g3=self._configured.ssd_pooling_g3,
                 remote_fw_dram=RemoteFWDramOptions(
                     backend=self._configured.remote_fw_dram_backend
                 ),
             ),
             **(
-                {"defer_mosaic": True} if self._configured.mosaic_g3 is not None else {}
+                {"defer_ssd_pooling": True}
+                if self._configured.ssd_pooling_g3 is not None
+                else {}
             ),
         )
         self._core = core
@@ -1267,10 +1269,10 @@ class _Guard:
         drain_done = None
         if (
             self._configured is not None
-            and self._configured.mosaic_g3 is not None
-            and core._deferred_mosaic is not None
+            and self._configured.ssd_pooling_g3 is not None
+            and core._deferred_ssd_pooling is not None
         ):
-            from ..guard_mosaic import drain_for_handback
+            from ..guard_ssd_pooling import drain_for_handback
 
             drain_done = drain_for_handback(core)
         core.close()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Fencing and publication tests for independently started Guard Mosaic."""
+"""Fencing and publication tests for independently started Guard SSD Pooling."""
 
 import os
 import queue
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kvcr import guard_mosaic
+from kvcr import guard_ssd_pooling
 
 
 class Backend:
@@ -37,8 +37,8 @@ class Backend:
 
 
 def test_delayed_grant_publishes_only_on_progress_and_releases_after_close(monkeypatch):
-    monkeypatch.setattr(guard_mosaic, "_check_available", lambda: None)
-    monkeypatch.setattr(guard_mosaic, "_NixlMosaicG3", Backend)
+    monkeypatch.setattr(guard_ssd_pooling, "_check_available", lambda: None)
+    monkeypatch.setattr(guard_ssd_pooling, "_SsdPoolingG3", Backend)
     submissions = queue.Queue()
     core = SimpleNamespace(
         pool_layouts=[("", 4096)],
@@ -53,7 +53,7 @@ def test_delayed_grant_publishes_only_on_progress_and_releases_after_close(monke
         gate.wait()
         return "fence", fd, {"fd": fd}
 
-    owner = guard_mosaic._DeferredMosaic(
+    owner = guard_ssd_pooling._DeferredSsdPooling(
         core, object(), object(), "shared", acquire, released.append
     )
     owner.start()
@@ -72,8 +72,8 @@ def test_delayed_grant_publishes_only_on_progress_and_releases_after_close(monke
 
 
 def test_failed_unpublished_agent_close_keeps_fence(monkeypatch):
-    monkeypatch.setattr(guard_mosaic, "_check_available", lambda: None)
-    monkeypatch.setattr(guard_mosaic, "_NixlMosaicG3", Backend)
+    monkeypatch.setattr(guard_ssd_pooling, "_check_available", lambda: None)
+    monkeypatch.setattr(guard_ssd_pooling, "_SsdPoolingG3", Backend)
     submissions = queue.Queue()
     core = SimpleNamespace(
         pool_layouts=[("", 4096)],
@@ -82,7 +82,7 @@ def test_failed_unpublished_agent_close_keeps_fence(monkeypatch):
     )
     fd = os.open(os.devnull, os.O_RDONLY)
     released = []
-    owner = guard_mosaic._DeferredMosaic(
+    owner = guard_ssd_pooling._DeferredSsdPooling(
         core,
         object(),
         object(),
@@ -109,18 +109,18 @@ def test_pidfd_dup_failure_does_not_block_g2_promotion(monkeypatch):
     from kvcr.service.guard import _Guard, _Phase
 
     guard = _Guard.__new__(_Guard)
-    guard._configured = SimpleNamespace(mosaic_g3=object())
+    guard._configured = SimpleNamespace(ssd_pooling_g3=object())
     guard._serving = False
     guard._promote = Mock()
     guard._phase_lock = threading.Lock()
     guard._pool_lease = SimpleNamespace(clear_if_current=Mock())
-    guard._start_promoted_mosaic = Mock()
+    guard._start_promoted_ssd_pooling = Mock()
     lease = SimpleNamespace(fileno=lambda: 123, close=Mock())
     monkeypatch.setattr(os, "dup", Mock(side_effect=OSError("no descriptors")))
     guard._promote_for(lease)
     guard._promote.assert_called_once()
     lease.close.assert_called_once()
-    guard._start_promoted_mosaic.assert_called_once_with(None)
+    guard._start_promoted_ssd_pooling.assert_called_once_with(None)
     assert guard._phase is _Phase.STANDBY
 
 
@@ -141,13 +141,13 @@ def test_non_pollin_pidfd_event_never_grants_ssd(monkeypatch):
     guard = _Guard.__new__(_Guard)
     guard._ssd_manager = SimpleNamespace(prepare=Mock())
     guard._configured = SimpleNamespace(
-        mosaic_g3=object(), ssd_assignment=object(), ssd_mode="shared"
+        ssd_pooling_g3=object(), ssd_assignment=object(), ssd_mode="shared"
     )
     guard._core = SimpleNamespace(pool_layouts=[("", 4096)])
     fd = os.open(os.devnull, os.O_RDONLY)
-    guard._start_promoted_mosaic(fd)
-    guard._core._deferred_mosaic.thread.join(timeout=3)
-    assert not guard._core._deferred_mosaic.thread.is_alive()
+    guard._start_promoted_ssd_pooling(fd)
+    guard._core._deferred_ssd_pooling.thread.join(timeout=3)
+    assert not guard._core._deferred_ssd_pooling.thread.is_alive()
     guard._ssd_manager.prepare.assert_not_called()
 
 
@@ -159,15 +159,15 @@ def test_thread_start_failure_retains_g2_and_closes_guard_pidfd(monkeypatch):
     guard = _Guard.__new__(_Guard)
     guard._ssd_manager = object()
     guard._configured = SimpleNamespace(
-        mosaic_g3=object(), ssd_assignment=object(), ssd_mode="shared"
+        ssd_pooling_g3=object(), ssd_assignment=object(), ssd_mode="shared"
     )
     guard._core = SimpleNamespace(pool_layouts=[("", 4096)])
     fd = os.open(os.devnull, os.O_RDONLY)
     monkeypatch.setattr(
         threading.Thread, "start", Mock(side_effect=RuntimeError("busy"))
     )
-    guard._start_promoted_mosaic(fd)
-    deferred = guard._core._deferred_mosaic
+    guard._start_promoted_ssd_pooling(fd)
+    deferred = guard._core._deferred_ssd_pooling
     assert not deferred.thread.is_alive()
     with pytest.raises(OSError):
         os.fstat(fd)
@@ -179,7 +179,7 @@ def test_handback_detaches_before_blocked_native_close_and_releases_after_g2():
     gate = threading.Event()
     entered = threading.Event()
     released = threading.Event()
-    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+    core = SimpleNamespace(_g3=None, _deferred_ssd_pooling=None)
 
     class BlockingBackend(Backend):
         def close_progress(self):
@@ -189,17 +189,17 @@ def test_handback_detaches_before_blocked_native_close_and_releases_after_g2():
 
     backend = BlockingBackend()
     core._progress = SimpleNamespace(submit=lambda event: event.install(None))
-    owner = guard_mosaic._DeferredMosaic(
+    owner = guard_ssd_pooling._DeferredSsdPooling(
         core, None, None, "shared", lambda: None, lambda token: released.set()
     )
     owner.backend = backend
     owner.installed = True
     owner.token = "fence"
     core._g3 = backend
-    core._deferred_mosaic = owner
-    g2_closed = guard_mosaic.drain_for_handback(core)
+    core._deferred_ssd_pooling = owner
+    g2_closed = guard_ssd_pooling.drain_for_handback(core)
     assert entered.wait(2)
-    assert core._g3 is None and core._deferred_mosaic is None
+    assert core._g3 is None and core._deferred_ssd_pooling is None
     assert not released.is_set()
     g2_closed.set()
     assert not released.is_set()
@@ -210,7 +210,7 @@ def test_handback_detaches_before_blocked_native_close_and_releases_after_g2():
 
 def test_handback_failed_native_close_retains_fence_and_backend():
     attempted = threading.Event()
-    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+    core = SimpleNamespace(_g3=None, _deferred_ssd_pooling=None)
     core._progress = SimpleNamespace(submit=lambda event: event.install(None))
 
     class FailedBackend(Backend):
@@ -218,23 +218,25 @@ def test_handback_failed_native_close_retains_fence_and_backend():
             attempted.set()
             raise RuntimeError("close failed")
 
-    owner = guard_mosaic._DeferredMosaic(core, None, None, "shared", None, None)
+    owner = guard_ssd_pooling._DeferredSsdPooling(
+        core, None, None, "shared", None, None
+    )
     owner.backend = FailedBackend()
     owner.installed = True
     owner.token = "fence"
     core._g3 = owner.backend
-    core._deferred_mosaic = owner
-    done = guard_mosaic.drain_for_handback(core)
+    core._deferred_ssd_pooling = owner
+    done = guard_ssd_pooling.drain_for_handback(core)
     done.set()
     assert attempted.wait(2)
     assert owner.token == "fence"
-    assert owner in guard_mosaic._drains
+    assert owner in guard_ssd_pooling._drains
     assert core._g3 is None
 
 
 def test_handback_cancels_delayed_start_before_publication(monkeypatch):
-    monkeypatch.setattr(guard_mosaic, "_check_available", lambda: None)
-    monkeypatch.setattr(guard_mosaic, "_NixlMosaicG3", Backend)
+    monkeypatch.setattr(guard_ssd_pooling, "_check_available", lambda: None)
+    monkeypatch.setattr(guard_ssd_pooling, "_SsdPoolingG3", Backend)
     gate = threading.Event()
     acquiring = threading.Event()
     released = threading.Event()
@@ -247,13 +249,13 @@ def test_handback_cancels_delayed_start_before_publication(monkeypatch):
         assert gate.wait(5)
         return "fence", fd, {"fd": fd}
 
-    owner = guard_mosaic._DeferredMosaic(
+    owner = guard_ssd_pooling._DeferredSsdPooling(
         core, None, None, "shared", acquire, lambda token: released.set()
     )
-    core._deferred_mosaic = owner
+    core._deferred_ssd_pooling = owner
     owner.start()
     assert acquiring.wait(2)
-    done = guard_mosaic.drain_for_handback(core)
+    done = guard_ssd_pooling.drain_for_handback(core)
     done.set()
     assert not released.is_set()
     gate.set()
@@ -264,19 +266,21 @@ def test_handback_cancels_delayed_start_before_publication(monkeypatch):
 def test_late_install_from_old_generation_cannot_publish_or_release_new_owner():
     released_event = threading.Event()
     released = []
-    core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+    core = SimpleNamespace(_g3=None, _deferred_ssd_pooling=None)
     core._progress = SimpleNamespace(submit=lambda event: event.install(None))
 
     def release(token):
         released.append(token)
         released_event.set()
 
-    old = guard_mosaic._DeferredMosaic(core, None, None, "shared", None, release)
+    old = guard_ssd_pooling._DeferredSsdPooling(
+        core, None, None, "shared", None, release
+    )
     old.backend = Backend()
     old.token = "old"
-    core._deferred_mosaic = old
-    late = guard_mosaic._InstallMosaic(old)
-    done = guard_mosaic.drain_for_handback(core)
+    core._deferred_ssd_pooling = old
+    late = guard_ssd_pooling._InstallSsdPooling(old)
+    done = guard_ssd_pooling.drain_for_handback(core)
     done.set()
     new_backend = Backend()
     core._g3 = new_backend
@@ -291,9 +295,9 @@ def test_late_install_from_old_generation_cannot_publish_or_release_new_owner():
 def test_repeated_handbacks_close_each_grant_descriptor():
     for _ in range(8):
         released = threading.Event()
-        core = SimpleNamespace(_g3=None, _deferred_mosaic=None)
+        core = SimpleNamespace(_g3=None, _deferred_ssd_pooling=None)
         core._progress = SimpleNamespace(submit=lambda event: event.install(None))
-        owner = guard_mosaic._DeferredMosaic(
+        owner = guard_ssd_pooling._DeferredSsdPooling(
             core, None, None, "shared", None, lambda token: released.set()
         )
         owner.backend = Backend()
@@ -302,8 +306,8 @@ def test_repeated_handbacks_close_each_grant_descriptor():
         owner.fd = os.open(os.devnull, os.O_RDONLY)
         fd = owner.fd
         core._g3 = owner.backend
-        core._deferred_mosaic = owner
-        done = guard_mosaic.drain_for_handback(core)
+        core._deferred_ssd_pooling = owner
+        done = guard_ssd_pooling.drain_for_handback(core)
         done.set()
         assert released.wait(2)
         # release precedes descriptor close by a few instructions.

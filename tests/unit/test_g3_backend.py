@@ -12,7 +12,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import FakePrimaryPinning, _PrefixAdapter
 
-from kvcr import KVCR, KVCRBindings, NixlMosaicG3Options
+from kvcr import KVCR, KVCRBindings, SsdPoolingG3Options
 from kvcr.config import (
     G3Options,
     KVCRBackendConfigs,
@@ -42,20 +42,20 @@ def test_existing_options_select_the_original_backend_with_identical_defaults(
         backend.close_main()
 
 
-@pytest.mark.parametrize("selection", ["disabled", "file", "nixlmosaic"])
+@pytest.mark.parametrize("selection", ["disabled", "file", "ssd_pooling"])
 def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> None:
     from kvcr.g3_adapters.file import backend as local_disk
-    from kvcr.g3_adapters.nixlmosaic import backend as nixlmosaic_g3
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling_g3
 
     file_backend = Mock()
-    mosaic_backend = Mock()
+    ssd_pooling_backend = Mock()
     monkeypatch.setattr(local_disk, "_G3", file_backend)
-    monkeypatch.setattr(nixlmosaic_g3, "_create_backend", mosaic_backend)
+    monkeypatch.setattr(ssd_pooling_g3, "_create_backend", ssd_pooling_backend)
     config = (
         G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096)
         if selection == "file"
-        else NixlMosaicG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
-        if selection == "nixlmosaic"
+        else SsdPoolingG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+        if selection == "ssd_pooling"
         else None
     )
     core = object()
@@ -63,18 +63,18 @@ def test_factory_selects_only_one_backend(tmp_path, monkeypatch, selection) -> N
     if selection == "disabled":
         assert backend is None
         file_backend.assert_not_called()
-        mosaic_backend.assert_not_called()
+        ssd_pooling_backend.assert_not_called()
     else:
-        selected = file_backend if selection == "file" else mosaic_backend
-        other = mosaic_backend if selection == "file" else file_backend
+        selected = file_backend if selection == "file" else ssd_pooling_backend
+        other = ssd_pooling_backend if selection == "file" else file_backend
         selected.assert_called_once_with(core, config, 4096)
         other.assert_not_called()
         assert backend is selected.return_value
 
 
-def test_nixlmosaic_options_have_bounded_defaults() -> None:
-    options = NixlMosaicG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
-    assert KVCRBackendConfigs(nixlmosaic_g3=options)._selected_g3 is options
+def test_ssd_pooling_options_have_bounded_defaults() -> None:
+    options = SsdPoolingG3Options(agent_config={"name": "owner"}, namespace="kv.hex-v1")
+    assert KVCRBackendConfigs(ssd_pooling_g3=options)._selected_g3 is options
     assert not hasattr(options, "remote_source_order")
     assert options.gpu_staging_slots == 2
     assert options.callback_queue_capacity == 256
@@ -86,7 +86,7 @@ def test_nixlmosaic_options_have_bounded_defaults() -> None:
 def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     monkeypatch, guarded, dependency
 ) -> None:
-    from kvcr.g3_adapters.nixlmosaic import backend as nixlmosaic_g3
+    from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling_g3
 
     def import_dependency(name):
         assert name == "nixl.ssd_pooling"
@@ -101,7 +101,7 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
     def native_work(*args, **kwargs):
         pytest.fail("unavailable selection started a Guard claim or native work")
 
-    monkeypatch.setattr(nixlmosaic_g3, "import_module", import_dependency)
+    monkeypatch.setattr(ssd_pooling_g3, "import_module", import_dependency)
     monkeypatch.setattr(kvcr_progress, "nixl_agent", native_work)
     monkeypatch.setattr(recovery, "claim_guarded_pool", native_work)
     pinning = FakePrimaryPinning()
@@ -124,7 +124,7 @@ def test_unavailable_selection_fails_before_guard_claim_or_native_work(
                 key_adapter=_PrefixAdapter(),
             ),
             KVCRBackendConfigs(
-                nixlmosaic_g3=NixlMosaicG3Options(
+                ssd_pooling_g3=SsdPoolingG3Options(
                     agent_config={"name": "owner"}, namespace="kv.hex-v1"
                 )
             ),
@@ -194,11 +194,11 @@ def test_existing_configuration_decoding_remains_compatible(codec, payload) -> N
 
 def test_optional_configuration_decodes_without_native_dependency() -> None:
     config = msgspec.json.decode(
-        b'{"nixlmosaic_g3":{"agent_config":{"name":"owner"},"namespace":"kv.hex-v1"}}',
+        b'{"ssd_pooling_g3":{"agent_config":{"name":"owner"},"namespace":"kv.hex-v1"}}',
         type=KVCRBackendConfigs,
     )
-    assert isinstance(config.nixlmosaic_g3, NixlMosaicG3Options)
-    assert config._selected_g3 is config.nixlmosaic_g3
+    assert isinstance(config.ssd_pooling_g3, SsdPoolingG3Options)
+    assert config._selected_g3 is config.ssd_pooling_g3
     assert config.g3 is None
 
 
@@ -206,7 +206,7 @@ def test_configuration_rejects_two_selected_backends(tmp_path) -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
         KVCRBackendConfigs(
             g3=G3Options(paths=(tmp_path / "g3.data",), capacity_bytes_per_file=4096),
-            nixlmosaic_g3=NixlMosaicG3Options(
+            ssd_pooling_g3=SsdPoolingG3Options(
                 agent_config={"name": "owner"}, namespace="kv.hex-v1"
             ),
         )
@@ -238,4 +238,4 @@ def test_existing_backend_configuration_positional_arguments_are_unchanged() -> 
     config = KVCRBackendConfigs([], None, options, remote)
     assert config.g3 is options
     assert config.remote_fw_dram is remote
-    assert config.nixlmosaic_g3 is None
+    assert config.ssd_pooling_g3 is None

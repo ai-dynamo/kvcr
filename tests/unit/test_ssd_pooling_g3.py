@@ -15,8 +15,8 @@ from unittest.mock import Mock
 import pytest
 from _kvcr_test_utils import _PrefixAdapter
 
-from kvcr.config import NixlMosaicG3Options
-from kvcr.g3_adapters.nixlmosaic import backend as mosaic
+from kvcr.config import SsdPoolingG3Options
+from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.types import BlockKey, RegionDescriptor
 
@@ -134,7 +134,7 @@ def options(**kwargs):
     }
     native.update(kwargs.pop("agent_config", {}))
     namespace = kwargs.pop("namespace", "model.layout.hex-v1")
-    return NixlMosaicG3Options(agent_config=native, namespace=namespace, **kwargs)
+    return SsdPoolingG3Options(agent_config=native, namespace=namespace, **kwargs)
 
 
 def staging_region(adapter):
@@ -155,7 +155,9 @@ def backend(monkeypatch, config=None, regions=None):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=regions or ({}, {}),
@@ -173,26 +175,26 @@ def backend(monkeypatch, config=None, regions=None):
     core._on_ingest = lambda *args: None
     core._on_remove = lambda *args: None
     core._publish_inventory = lambda *args, **kwargs: True
-    result = mosaic._create_backend(core, config or options(), 4096)
+    result = ssd_pooling._create_backend(core, config or options(), 4096)
     result.initialize_progress(None)
     return result, created[0]
 
 
 @pytest.mark.parametrize("raw", [b"\x00", b"\x00\xff\x80binary", bytes(range(128))])
 def test_full_binary_codec_round_trip(raw):
-    encoded = mosaic._encode_key(BlockKey(raw))
-    assert mosaic._decode_key(encoded) == raw
+    encoded = ssd_pooling._encode_key(BlockKey(raw))
+    assert ssd_pooling._decode_key(encoded) == raw
 
 
 @pytest.mark.parametrize("raw", [b"", b"x" * 129])
 def test_ineligible_keys_do_not_alias(raw):
-    assert mosaic._encode_key(BlockKey(raw)) is None
+    assert ssd_pooling._encode_key(BlockKey(raw)) is None
 
 
 @pytest.mark.parametrize("encoded", [b"00FF", b"0", b"", b"gg", b"00 "])
 def test_noncanonical_callback_key_is_rejected(encoded):
     with pytest.raises(ValueError, match="canonical"):
-        mosaic._decode_key(encoded)
+        ssd_pooling._decode_key(encoded)
 
 
 @pytest.mark.parametrize(
@@ -224,7 +226,7 @@ def test_noncanonical_callback_key_is_rejected(encoded):
 )
 def test_configuration_validation(kwargs):
     with pytest.raises(ValueError):
-        mosaic._validate_options(options(**kwargs), 4096)
+        ssd_pooling._validate_options(options(**kwargs), 4096)
 
 
 def test_query_close_race_returns_unknown(monkeypatch):
@@ -295,7 +297,7 @@ def test_callbacks_only_enqueue_and_owner_consumes(monkeypatch):
         adapter.poll_main(())
         assert adapter.is_ready(BlockKey(b"\x00\xff"))
         adapter._handoff.queue.put(
-            mosaic._CallbackBatch("old-lifetime", (event(adapter, 2),))
+            ssd_pooling._CallbackBatch("old-lifetime", (event(adapter, 2),))
         )
         adapter.poll_main(())
         assert adapter._sequence == 1
@@ -328,7 +330,7 @@ def test_native_request_is_submitted_whole_and_released(monkeypatch, count, kind
     adapter, agent = backend(monkeypatch)
     agent.submitted.clear()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(count))
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("test", 1), frozenset(), adapter, kind, objects, time.monotonic() + 10
     )
     try:
@@ -347,7 +349,7 @@ def test_native_request_is_submitted_whole_and_released(monkeypatch, count, kind
 
 def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    first = mosaic._NativeBatchOp(
+    first = ssd_pooling._NativeBatchOp(
         ("test", 1),
         frozenset(),
         adapter,
@@ -355,7 +357,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
-    second = mosaic._NativeBatchOp(
+    second = ssd_pooling._NativeBatchOp(
         ("test", 2),
         frozenset(),
         adapter,
@@ -432,7 +434,7 @@ def test_startup_pump_runs_while_progress_initializes():
 def test_partial_success_and_deadline_preserve_results(monkeypatch, kind, expired):
     adapter, agent = backend(monkeypatch)
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("test", 3), frozenset(), adapter, kind, objects, time.monotonic() + 10
     )
     original = agent.get_results
@@ -461,7 +463,7 @@ def test_partial_success_and_deadline_preserve_results(monkeypatch, kind, expire
 
 def test_terminal_result_conversion_failure_still_releases(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("test", 3),
         frozenset(),
         adapter,
@@ -482,7 +484,7 @@ def test_terminal_result_conversion_failure_still_releases(monkeypatch):
 
 def test_release_failure_retains_handle_for_retry(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("test", 3),
         frozenset(),
         adapter,
@@ -511,7 +513,7 @@ def test_release_failure_retains_handle_for_retry(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failure_stage", ["construct", "mosaic_register", "kvcr_register"]
+    "failure_stage", ["construct", "ssd_pooling_register", "kvcr_register"]
 )
 def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage):
     from _kvcr_test_utils import FakeNixlAgent, FakePrimaryPinning, _use_nixl_agent
@@ -528,14 +530,16 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
             raise RuntimeError("construct failed")
         agent = AgentDouble(config)
         created.append(agent)
-        if failure_stage == "mosaic_register":
+        if failure_stage == "ssd_pooling_register":
             agent.register_memory = lambda *args, **kwargs: (_ for _ in ()).throw(
                 RuntimeError("register failed")
             )
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     if failure_stage == "kvcr_register":
         native.register_memory = lambda *args, **kwargs: (_ for _ in ()).throw(
             RuntimeError("register failed")
@@ -552,7 +556,7 @@ def test_public_startup_registration_failures_unwind(monkeypatch, failure_stage)
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlmosaic_g3=options(),
+                ssd_pooling_g3=options(),
             ),
         )
     assert all(agent.closed and not agent.registrations for agent in created)
@@ -573,7 +577,9 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     allocation = ctypes.create_string_buffer(4096)
     pinning = FakePrimaryPinning()
     with _use_nixl_agent(FakeNixlAgent()):
@@ -587,7 +593,7 @@ def test_public_startup_and_g2_accept_ineligible_keys(monkeypatch):
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlmosaic_g3=options(),
+                ssd_pooling_g3=options(),
             ),
         )
     try:
@@ -619,7 +625,9 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     allocation = ctypes.create_string_buffer(4096)
     native = FakeNixlAgent()
 
@@ -640,7 +648,7 @@ def test_failed_startup_cleanup_retains_core_and_caller_memory(monkeypatch):
             ),
             KVCRBackendConfigs(
                 local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
-                nixlmosaic_g3=options(),
+                ssd_pooling_g3=options(),
             ),
         )
     assert len(_NONQUIESCENT_STARTUP_RESOURCES) == initial + 1
@@ -687,11 +695,13 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1), _memory_regions=({}, {})
     )
-    adapter = mosaic._create_backend(core, options(), 4096)
+    adapter = ssd_pooling._create_backend(core, options(), 4096)
     progress = _KVCRProgress(
         adapter.initialize_progress,
         lambda p, items: ({}, False),
@@ -703,7 +713,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     progress._nixl_agent = FakeNixlAgent()
     progress.start()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("native", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
     )
     try:
@@ -735,7 +745,7 @@ def test_agent_initialization_occurs_once_per_lifetime(monkeypatch, closed):
 
 def test_native_work_cannot_start_after_close_begins(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("close-gated", 1),
         frozenset(),
         adapter,
@@ -760,7 +770,7 @@ def test_bulk_host_registration_preserves_extents_numa_and_deduplicates(
     )
     config = options(agent_config={"numa_node": node})
     if node is None:
-        config = NixlMosaicG3Options(
+        config = SsdPoolingG3Options(
             agent_config={
                 k: v for k, v in config.agent_config.items() if k != "numa_node"
             },
@@ -841,7 +851,9 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
         return agent
 
     create.local_contains = AgentDouble.local_contains
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=(
@@ -852,7 +864,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
             },
         ),
     )
-    adapter = mosaic._create_backend(core, options(), 4096)
+    adapter = ssd_pooling._create_backend(core, options(), 4096)
     with pytest.raises(RuntimeError, match="startup/registration"):
         adapter.initialize_progress(None)
     agent = created[0]
@@ -878,7 +890,7 @@ def test_failed_bulk_registration_retains_possible_partial_resources(
 
 def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
     adapter, agent = backend(monkeypatch)
-    operation = mosaic._NativeBatchOp(
+    operation = ssd_pooling._NativeBatchOp(
         ("drain", 1),
         frozenset(),
         adapter,
@@ -914,7 +926,7 @@ def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
 )
 def test_native_result_identity_must_be_complete_and_unambiguous(objects):
     with pytest.raises(RuntimeError, match="identity"):
-        mosaic._normalize_results(
+        ssd_pooling._normalize_results(
             {"status": "SUCCESS", "objects": objects}, [("", b"01")]
         )
 
@@ -954,7 +966,9 @@ def test_source_only_agent_registers_no_kvcr_memory(monkeypatch):
         created.append(agent)
         return agent
 
-    monkeypatch.setattr(mosaic, "import_module", lambda name: pooling_module(create))
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
     core = SimpleNamespace(
         config=SimpleNamespace(startup_timeout_seconds=1),
         _memory_regions=({"region": object()},),
@@ -964,7 +978,7 @@ def test_source_only_agent_registers_no_kvcr_memory(monkeypatch):
     disk = config.agent_config["disks"][0]
     Path(disk["path"]).touch()
     disk["create"] = False
-    adapter = mosaic._NixlMosaicG3(
+    adapter = ssd_pooling._SsdPoolingG3(
         core, config, 4096, source_only=True, index_region=descriptor
     )
     adapter.initialize_progress(None)

@@ -64,10 +64,10 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     placement: Mapping[str, object] | None = None
 
 
-class NixlMosaicG3Options(msgspec.Struct, frozen=True, kw_only=True):
-    """Opt into the optional NIXL Mosaic G3 adapter.
+class SsdPoolingG3Options(msgspec.Struct, frozen=True, kw_only=True):
+    """Opt into the optional NIXL SSD Pooling G3 adapter.
 
-    Agent options follow NIXL Mosaic's AgentConfig; KVCR owns callbacks,
+    Agent options follow NIXL SSD Pooling's AgentConfig; KVCR owns callbacks,
     metadata mode, local placement and disabled migration. The namespace must
     identify the model/layout and end in .hex-v1. Raw keys of 1-128 bytes are
     eligible for this backend; other keys remain valid for ordinary G2 use.
@@ -91,15 +91,15 @@ class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     )
     # Keep g3's original untagged msgspec schema decodable. A union of two
     # untagged Structs is unsupported, even when decoding an omitted field.
-    nixlmosaic_g3: NixlMosaicG3Options | None = None
+    ssd_pooling_g3: SsdPoolingG3Options | None = None
 
     def __post_init__(self) -> None:
-        if self.g3 is not None and self.nixlmosaic_g3 is not None:
-            raise ValueError("g3 and nixlmosaic_g3 are mutually exclusive")
+        if self.g3 is not None and self.ssd_pooling_g3 is not None:
+            raise ValueError("g3 and ssd_pooling_g3 are mutually exclusive")
 
     @property
-    def _selected_g3(self) -> G3Options | NixlMosaicG3Options | None:
-        return self.nixlmosaic_g3 if self.nixlmosaic_g3 is not None else self.g3
+    def _selected_g3(self) -> G3Options | SsdPoolingG3Options | None:
+        return self.ssd_pooling_g3 if self.ssd_pooling_g3 is not None else self.g3
 
 
 class TelemetryStats(Protocol):

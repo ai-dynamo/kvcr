@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from ..config import G3Options, NixlMosaicG3Options
+from ..config import G3Options, SsdPoolingG3Options
 from ..types import BlockKey, BlockMeta, CacheTier, OpHandle, PlacementDecision
 
 if TYPE_CHECKING:
@@ -90,12 +90,12 @@ class _G3Backend(Protocol):
     def rank_recovered(self, records: Mapping[BlockKey, "_BlockRecord"]) -> None: ...
 
 
-def _check_g3_backend(config: G3Options | NixlMosaicG3Options | None) -> None:
+def _check_g3_backend(config: G3Options | SsdPoolingG3Options | None) -> None:
     """Reject unavailable selections before a Guard claim or native startup."""
     if config is None or isinstance(config, G3Options):
         return
-    if isinstance(config, NixlMosaicG3Options):
-        from .nixlmosaic.backend import _check_available
+    if isinstance(config, SsdPoolingG3Options):
+        from .ssd_pooling.backend import _check_available
 
         _check_available()
     else:
@@ -104,7 +104,7 @@ def _check_g3_backend(config: G3Options | NixlMosaicG3Options | None) -> None:
 
 def _create_g3_backend(
     kvcr: "_KVCRCore",
-    config: G3Options | NixlMosaicG3Options | None,
+    config: G3Options | SsdPoolingG3Options | None,
     block_size_bytes: int,
 ) -> _G3Backend | None:
     if config is None:
@@ -113,8 +113,8 @@ def _create_g3_backend(
         from .file.backend import _G3
 
         return _G3(kvcr, config, block_size_bytes)
-    if isinstance(config, NixlMosaicG3Options):
-        from .nixlmosaic.backend import _create_backend
+    if isinstance(config, SsdPoolingG3Options):
+        from .ssd_pooling.backend import _create_backend
 
         return _create_backend(kvcr, config, block_size_bytes)
     raise TypeError(f"unsupported G3 configuration: {type(config).__name__}")

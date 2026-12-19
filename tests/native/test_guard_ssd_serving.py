@@ -20,7 +20,7 @@ import pytest
 from test_disk_recovery_baseline import authority, receive
 from test_guard_ssd_grant import device
 from test_guard_ssd_promotion import COMMIT_OFFSET, DIGEST, observe_guard_agent
-from test_nixlmosaic_migration import (
+from test_ssd_pooling_migration import (
     G3,
     MISS,
     NAMESPACE,
