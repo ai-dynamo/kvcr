@@ -14,7 +14,7 @@ on:
       ready_timeout_minutes:
         required: false
         type: number
-        default: 30
+        default: 60
   workflow_dispatch:
     inputs:
       image:
@@ -23,10 +23,10 @@ on:
         type: string
         default: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest
       ready_timeout_minutes:
-        description: Minutes to wait for the DGD to become ready (1 to 30)
+        description: Minutes to wait for the DGD to become ready (1 to 60)
         required: true
         type: number
-        default: 30
+        default: 60
 
 permissions:
   contents: read
@@ -64,8 +64,8 @@ jobs:
           READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
         run: |
           set -euo pipefail
-          if [[ ! "$READY_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || (( READY_TIMEOUT_MINUTES < 1 || READY_TIMEOUT_MINUTES > 30 )); then
-            echo "::error::Enter a ready timeout from 1 to 30 minutes."
+          if [[ ! "$READY_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || (( READY_TIMEOUT_MINUTES < 1 || READY_TIMEOUT_MINUTES > 60 )); then
+            echo "::error::Enter a ready timeout from 1 to 60 minutes."
             exit 1
           fi
       - name: Install crane
@@ -171,9 +171,9 @@ jobs:
     runs-on:
       group: ai-dynamo-cpu
       labels: dynamo-cpu-4gi-amd64
-    # Below the cluster login's certificate TTL, which the bot's Teleport role caps at 2 hours: up to
-    # 30 minutes for the DGD to become ready and 60 for AIPerf.
-    timeout-minutes: 115
+    # Up to 60 minutes for the DGD to become ready, then up to 60 for AIPerf. The bot's Teleport role
+    # caps each cluster login at 2 hours, so the job logs in again before AIPerf.
+    timeout-minutes: 150
     env:
       # The names of the case's objects and pods begin with it, which keeps the cases apart in the
       # shared namespace. Beyond 36 characters the operator truncates it.
@@ -280,6 +280,13 @@ jobs:
             fi
             sleep 15
           done
+      - name: Connect to dynamo-aws-gb300 again
+        # The first login's certificate can expire during AIPerf, so AIPerf and the steps after it
+        # use a fresh one.
+        uses: ai-dynamo/.github/.github/actions/teleport-k8s-login@04e4bb9c87d15132360b6131bd2b4428b0408d83
+        with:
+          cluster: dynamo-aws-gb300
+          certificate-ttl: 2h
       - name: Run the AIPerf Job
         id: aiperf
         run: |
