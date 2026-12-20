@@ -894,7 +894,7 @@ class _KVCRCore:
             else:
                 self._local_dram._pools._drain_source_completions()
                 self._drain_invalidation()
-                if self._g3 is not None:
+                if isinstance(self._g3, _G3):
                     for key, refs in blocks.items():
                         if self._g3.is_ready(key):
                             record = self._block_record_map[key]

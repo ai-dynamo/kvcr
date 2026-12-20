@@ -978,3 +978,61 @@ def test_source_only_agent_registers_no_kvcr_memory(monkeypatch):
     assert created[0].submitted == []
     adapter.close_progress()
     adapter.close_main()
+
+
+def test_public_deposit_of_ssd_resident_key(monkeypatch):
+    from _kvcr_test_utils import (
+        FakeNixlAgent,
+        FakePrimaryPinning,
+        _mem_descriptor,
+        _poll_until,
+        _use_nixl_agent,
+    )
+
+    from kvcr import KVCR, KVCRBindings
+    from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
+
+    created = []
+
+    def create(config):
+        agent = AgentDouble(config)
+        created.append(agent)
+        return agent
+
+    create.local_contains = AgentDouble.local_contains
+    monkeypatch.setattr(
+        ssd_pooling, "import_module", lambda name: pooling_module(create)
+    )
+    primary = ctypes.create_string_buffer(4096)
+    allocation = ctypes.create_string_buffer(4096)
+    pinning = FakePrimaryPinning()
+    native = FakeNixlAgent()
+    native.state = "DONE"
+    with _use_nixl_agent(native):
+        runner = KVCR(
+            KVCRConfig("target", [("", 4096)], nixl_listen_port=1),
+            KVCRBindings(
+                pinning.request_pin,
+                pinning.poll_pin_results,
+                pinning.release_pin,
+                key_adapter=_PrefixAdapter(),
+            ),
+            KVCRBackendConfigs(
+                framework_regions=[
+                    RegionDescriptor(addr=ctypes.addressof(primary), size=4096)
+                ],
+                local_dram=LocalDramOptions([("", ctypes.addressof(allocation), 4096)]),
+                ssd_pooling_g3=options(),
+            ),
+        )
+    try:
+        adapter = runner._core._g3
+        key = BlockKey(b"\x00\xff")
+        created[0].local_keys.add((adapter._config.namespace, b"00ff"))
+        created[0].config["key_change_callback"]([event(adapter)])
+        adapter.poll_main(())
+        assert adapter.is_ready(key)
+        handle = runner.deposit({key: [_mem_descriptor()]})
+        assert dict(_poll_until(runner, bool))[handle][key].success
+    finally:
+        runner.close()
