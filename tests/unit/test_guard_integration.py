@@ -446,9 +446,12 @@ def test_promoted_guard_serves_real_nixl_transfers(
         assert primary.returncode == -signal.SIGKILL
         _wait_until(lambda: guard._serving, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
         guard_ready_ns = time.monotonic_ns()
-        assert set(guard._core._block_record_map) == {BlockKey(b"resident-b")}
-
         served_key = BlockKey(b"resident-b")
+        assert guard._core.query((BlockKey(b"resident-a"), served_key)) == [
+            (QueryStatus.MISS, None),
+            (QueryStatus.HIT, CacheTier.LOCAL_G2),
+        ]
+
         target.submit_hint(_router_hint(source_endpoint, (ord("b"),)), "from-guard")
         submitted_ns = time.monotonic_ns()
         operation = target.deliver(
