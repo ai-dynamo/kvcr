@@ -156,7 +156,8 @@ jobs:
     strategy:
       fail-fast: false
       # The cluster's KVCR queue holds 8 GPUs, which one N-03 case fills, and a case that waits for
-      # GPUs longer than the ready timeout fails.
+      # GPUs longer than the ready timeout fails. Each case also deletes any DGD that an earlier case
+      # left.
       max-parallel: 1
       matrix:
         # Each case deploys its DGD in the run's namespace, then runs its AIPerf Job against it.
@@ -177,6 +178,8 @@ jobs:
       # The names of the case's objects and pods begin with it, which keeps the cases apart in the
       # shared namespace. Beyond 36 characters the operator truncates it.
       DGD_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      # Every case name in the matrix above, for deleting the DGDs that earlier cases left.
+      CASES: n01-native n01-guard n02-native n02-guard n03-native n03-guard
       DGD_TEMPLATE: ${{ matrix.dgd }}
       AIPERF_TEMPLATE: ${{ matrix.aiperf }}
       MODE: ${{ matrix.mode }}
@@ -215,8 +218,6 @@ jobs:
           certificate-ttl: 2h
       - name: Create the test namespace
         id: namespace
-        env:
-          CASE: ${{ matrix.name }}
         run: |
           set -euo pipefail
           # The first case creates it. A rerun waits until the earlier attempt's cleanup job has
@@ -240,11 +241,16 @@ jobs:
             exit 1
           fi
           echo 'created=true' >> "$GITHUB_OUTPUT"
-          # If the earlier attempt's cleanup job failed too, the DGD of a case whose runner died
-          # keeps its GPUs until GPU Reaper v2 deletes it after 4 idle hours.
-          for (( attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++ )); do
-            kubectl -n "$TEST_NAMESPACE" delete dynamographdeployment "kvcr-$GITHUB_RUN_ID-$attempt-$CASE" --ignore-not-found --wait=false --request-timeout=30s
+          # Cases run one at a time, so a DGD here is one that an earlier case or attempt could not
+          # delete, and it holds GPUs this case needs. The KVCR identity cannot list DGDs, so this
+          # deletes every name a case of this run could have used.
+          names=()
+          for (( attempt = 1; attempt <= GITHUB_RUN_ATTEMPT; attempt++ )); do
+            for name in $CASES; do
+              names+=("kvcr-$GITHUB_RUN_ID-$attempt-$name")
+            done
           done
+          kubectl -n "$TEST_NAMESPACE" delete dynamographdeployment "${names[@]}" --ignore-not-found --wait=false --request-timeout=30s
       - name: Deploy the DGD
         run: kubectl -n "$TEST_NAMESPACE" create -f e2e-artifacts/dgd.yaml -o name --request-timeout=60s
       - name: Wait for the DGD to become ready
