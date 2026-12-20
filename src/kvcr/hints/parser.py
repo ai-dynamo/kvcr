@@ -128,7 +128,10 @@ def _parse_payload(
     if peer is None:
         return hint_factory(action_id, hashes, no_retain)
     if peer == "source":
-        return hint_factory(action_id, endpoint, hashes, no_retain)
+        tier = payload.get("source_tier")
+        if hint_factory.ACTION_TYPE != "kv.fetch" or tier not in ("dram", "ssd"):
+            tier = None
+        return hint_factory(action_id, endpoint, hashes, no_retain, tier)
     if no_retain is not None:
         raise ValueError("no_retain is not supported by this hint")
     return hint_factory(action_id, endpoint, hashes)

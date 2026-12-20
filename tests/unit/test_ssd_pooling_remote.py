@@ -43,6 +43,7 @@ def remote(local_backend):
     core.framework_control = SimpleNamespace(endpoint="local")
     core._remote_delivery_keys = {}
     core._record_duration = Mock()
+    core._record_transfer_counters = Mock()
     core._request_pin_callback = None
     core._poll_pin_results_callback = None
     core._release_pin_callback = None
@@ -53,6 +54,7 @@ def remote(local_backend):
     core._key_history_enabled = False
     core._joined_completions = {}
     core._completion_queue = []
+    core._schedule_poll_callback = None
     core._complete = lambda handle, entries: _KVCRCore._complete(core, handle, entries)
     core._start_g3_read = lambda *args, **kwargs: _KVCRCore._start_g3_read(
         core, *args, **kwargs
@@ -689,3 +691,172 @@ def test_unobserved_local_and_transient_reads_preserve_peer_routing(remote):
     native_done(remote, operation=transient_op)
     assert len(core._completion_queue) == 1
     assert not core._completion_queue[0][1][transient].success
+
+
+def preferred_read(remote, keys, *, handle=7):
+    adapter, _, core, _, _, _ = remote
+    core._ownership_hints["req"] = _OwnershipHint(
+        "source", frozenset((1,)), source_tier="ssd"
+    )
+    core._preferred_ssd_hint = lambda request_id: _KVCRCore._preferred_ssd_hint(
+        core, request_id
+    )
+    core._ssd_advertises = lambda hint, key: _KVCRCore._ssd_advertises(core, hint, key)
+    core._start_preferred_ssd_read = lambda *a, **kw: (
+        _KVCRCore._start_preferred_ssd_read(core, *a, **kw)
+    )
+    blocks = {key: [_TransferRef("target", index)] for index, key in enumerate(keys)}
+    _KVCRCore._start_remote_read(core, handle, blocks, "req", 10.0, local_fill=False)
+    return blocks
+
+
+def test_preferred_ssd_partial_miss_retries_dram_with_distinct_handle(remote):
+    _, _, core, backend, submitted, _ = remote
+    hit, miss = BlockKey(b"hit"), BlockKey(b"miss")
+    preferred_read(remote, [hit, miss])
+    assert not any(isinstance(op, _TargetPullOp) for op in submitted)
+    native_done(remote, statuses={miss: "NOT_FOUND"})
+    retry = next(op for op in submitted if isinstance(op, _TargetPullOp))
+    assert retry.keys == {miss}
+    assert retry.op_id != ("target", 7)
+    assert retry.completion_handle == 7 and retry.deadline == 10.0
+    assert not core._completion_queue
+    dram_done(remote, retry, [miss])
+    assert len(core._completion_queue) == 1
+    handle, results = core._completion_queue[0]
+    assert handle == 7 and results[hit].success and results[miss].success
+    assert not core._joined_completions
+
+
+@pytest.mark.parametrize("change", ["discard", "replace", "deadline"])
+def test_preferred_ssd_miss_does_not_retry_stale_advice(remote, change):
+    _, _, core, _, submitted, clock = remote
+    key = BlockKey(b"stale")
+    preferred_read(remote, [key])
+    if change == "discard":
+        core._ownership_hints.pop("req")
+    elif change == "replace":
+        core._ownership_hints["req"] = _OwnershipHint(
+            "other", frozenset((1,)), source_tier="ssd"
+        )
+    else:
+        clock[0] = 10.0
+    native_done(remote, statuses={key: "NOT_FOUND"})
+    assert not any(isinstance(op, _TargetPullOp) for op in submitted)
+    assert len(core._completion_queue) == 1
+    assert not core._completion_queue[0][1][key].success
+
+
+def test_preferred_ssd_uncertain_snapshot_never_retries(remote):
+    adapter, agent, core, _, submitted, clock = remote
+    key = BlockKey(b"uncertain")
+    preferred_read(remote, [key])
+    op = next(op for op in submitted if isinstance(op, _NativeTransferOp))
+    backlog = SimpleNamespace(_completed_backlog=[])
+    agent.pending = True
+    assert not op.progress(backlog, None)[0]
+    clock[0] = op.abandon_deadline
+    assert not op.progress(backlog, None)[0]
+    snapshot = next(
+        item
+        for item in backlog._completed_backlog
+        if isinstance(item, _NativeTransferOp)
+    )
+    adapter.poll_main([snapshot])
+    assert len(core._completion_queue) == 1
+    agent.pending = False
+    assert op.progress(backlog, None)[0]
+    adapter.poll_main([op])
+    assert not any(isinstance(item, _TargetPullOp) for item in submitted)
+    assert len(core._completion_queue) == 1
+
+
+def test_only_advertised_keys_take_preferred_ssd_path(remote):
+    _, _, core, _, submitted, _ = remote
+    preferred, other = BlockKey(b"preferred"), BlockKey(b"outside")
+    core._hint_key_adapter = SimpleNamespace(
+        encode_to_router=lambda key: 1 if key == preferred else 2
+    )
+    preferred_read(remote, [preferred, other])
+    native = next(op for op in submitted if isinstance(op, _NativeTransferOp))
+    dram = next(op for op in submitted if isinstance(op, _TargetPullOp))
+    assert native.keys == {preferred}
+    assert dram.keys == {other}
+    native_done(remote, operation=native)
+    assert not core._completion_queue
+    dram_done(remote, dram, [other])
+    assert len(core._completion_queue) == 1
+    assert all(result.success for result in core._completion_queue[0][1].values())
+
+
+def test_preferred_fill_deadline_reports_failure_before_native_retires(remote):
+    adapter, agent, core, _, submitted, clock = remote
+    key = BlockKey(b"stalled-fill")
+    hint = _OwnershipHint("source", frozenset((1,)), source_tier="ssd")
+    core._ownership_hints["req"] = hint
+    core._start_preferred_ssd_read = lambda *a, **kw: (
+        _KVCRCore._start_preferred_ssd_read(core, *a, **kw)
+    )
+    _KVCRCore._start_preferred_ssd_read(
+        core,
+        adapter,
+        7,
+        {key: [_TransferRef("target", 0)]},
+        "req",
+        10.0,
+        hint=hint,
+        local_fill=True,
+    )
+    op = next(item for item in submitted if isinstance(item, _NativeTransferOp))
+    backlog = SimpleNamespace(_completed_backlog=[])
+    agent.pending = True
+    assert not op.progress(backlog, None)[0]
+    clock[0] = 10.0
+    assert not op.progress(backlog, None)[0]
+    adapter.poll_main(backlog._completed_backlog)
+    core._discard_local_dram_fill.assert_called_once()
+    assert op.op_id in adapter._active
+    core._complete_local_dram_fill.assert_not_called()
+    agent.pending = False
+    assert op.progress(backlog, None)[0]
+    adapter.poll_main([op])
+    core._complete_local_dram_fill.assert_called_once()
+    assert not any(isinstance(item, _TargetPullOp) for item in submitted)
+
+
+def test_local_only_mosaic_keeps_peer_dram_first(remote):
+    adapter, _, core, _, submitted, _ = remote
+    adapter._peers.capability = None
+    key = BlockKey(b"local-only")
+    preferred_read(remote, [key])
+    assert not any(isinstance(item, _NativeTransferOp) for item in submitted)
+    op = next(item for item in submitted if isinstance(item, _TargetPullOp))
+    dram_done(remote, op, [key])
+    assert core._completion_queue[0][1][key].success
+
+
+def test_preferred_retry_success_at_deadline_fails(remote):
+    _, _, core, _, submitted, clock = remote
+    key = BlockKey(b"deadline")
+    preferred_read(remote, [key])
+    native_done(remote, statuses={key: "NOT_FOUND"})
+    op = next(item for item in submitted if isinstance(item, _TargetPullOp))
+    op.state = _TargetPullState.WAITING_WRITE_DONE
+    clock[0] = op.deadline
+    done, _ = op.progress(None, {"success": True, "terminal": True})
+    assert done and not op.success and not op.completed_keys
+    dram_done(remote, op)
+    assert not core._completion_queue[0][1][key].success
+
+
+def test_identical_ssd_advice_refresh_preserves_retry(remote):
+    _, _, core, _, submitted, _ = remote
+    key = BlockKey(b"refreshed")
+    preferred_read(remote, [key])
+    original = core._ownership_hints["req"]
+    _KVCRCore._record_g3_hint(core, "source", frozenset((1,)), "req", "ssd")
+    assert core._ownership_hints["req"] is original
+    native_done(remote, statuses={key: "NOT_FOUND"})
+    retry = next(item for item in submitted if isinstance(item, _TargetPullOp))
+    dram_done(remote, retry, [key])
+    assert core._completion_queue[0][1][key].success

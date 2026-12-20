@@ -19,6 +19,7 @@ class _OwnershipHint:
     source: str | None
     block_hashes: frozenset[int] = frozenset()
     failed: bool = False
+    source_tier: str | None = None
 
 
 @dataclass(frozen=True)

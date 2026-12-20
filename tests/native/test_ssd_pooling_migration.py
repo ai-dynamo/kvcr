@@ -20,6 +20,7 @@ from kvcr.config import (
     RemoteFWDramOptions,
     SsdPoolingG3Options,
 )
+from kvcr.hints.hint_types import KvHintsEnvelope, _HintAction
 from kvcr.policy import G3FIFOPolicy
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.types import BlockKey, CacheTier, MemoryRef, QueryStatus, RegionDescriptor
@@ -70,7 +71,7 @@ class Control:
     def recv(self):
         messages = []
         while self.input.poll(0):
-            messages.append(self.input.recv(flags=zmq.DONTWAIT))
+            messages.append((self.input.recv(flags=zmq.DONTWAIT), time.monotonic()))
         return messages
 
     def wait_for_input(self, wake_fd, timeout):
@@ -346,21 +347,21 @@ def test_native_peer_read(tmp_path):
 
         adapter.agent.get_results = observe_results
         reader.runner.submit_hint(
-            {
-                "protocol_version": "0.1",
-                "message_id": "migration-peer",
-                "actions": [
-                    {
-                        "action_id": "read",
-                        "action_type": "kv.fetch",
-                        "action_version": "1.0",
-                        "payload": {
+            KvHintsEnvelope(
+                "0.1",
+                "migration-peer",
+                [
+                    _HintAction(
+                        "read",
+                        "kv.fetch",
+                        "1.0",
+                        {
                             "source_control_endpoint": source.control.endpoint,
                             "block_hashes": [37, 38],
                         },
-                    }
+                    )
                 ],
-            },
+            ),
             request_id="peer-read",
         )
         reader.write(1, SENTINEL)
@@ -373,3 +374,101 @@ def test_native_peer_read(tmp_path):
         assert not result[absent].success and reader.read(2) == SENTINEL
         assert source.runner._core._g3.owner in load_owners
         assert not reader.saw(key)
+
+
+def test_typed_peer_fetch_timeout_holds_g2_slot_until_native_retirement(tmp_path):
+    from kvcr.backends.local_dram_pools import _LocalDramState
+
+    key = BlockKey((37).to_bytes(8, "big"))
+    with (
+        primary(tmp_path / "source.v2", name="stall-source", remote=True) as source,
+        primary(tmp_path / "reader.v2", name="stall-reader", remote=True) as reader,
+    ):
+        deposit(source, key, b"a" * BLOCK, reader)
+        deposit(source, BlockKey(b"later"), b"b" * BLOCK, reader)
+        wait(lambda: source.saw(key), source, reader)
+        core = reader.runner._core
+        adapter = core._g3
+        agent = adapter.agent
+        batch_load, poll, cancel = agent.batch_load, agent.poll, agent.cancel
+        parked = set()
+        holding = [True]
+        offset = [0.0]
+        core._clock = lambda: time.monotonic() + offset[0]
+
+        def park_load(objects):
+            handle = batch_load(objects)
+            parked.add(handle)
+            return handle
+
+        def park_poll(handle):
+            if holding[0] and handle in parked:
+                return "IN_PROG"
+            return poll(handle)
+
+        def park_cancel(handle):
+            if not holding[0] or handle not in parked:
+                return cancel(handle)
+
+        agent.batch_load, agent.poll, agent.cancel = park_load, park_poll, park_cancel
+        try:
+            reader.runner.submit_hint(
+                KvHintsEnvelope(
+                    "0.1",
+                    "stalled",
+                    [
+                        _HintAction(
+                            "read",
+                            "kv.fetch",
+                            "1.0",
+                            {
+                                "source_control_endpoint": source.control.endpoint,
+                                "block_hashes": [37],
+                                "source_tier": "ssd",
+                            },
+                        )
+                    ],
+                ),
+                request_id="stalled",
+            )
+            handle = reader.runner.fetch((key,), request_id="stalled")
+            wait(lambda: parked, source, reader)
+            native = next(op for op in adapter._active.values() if key in op.keys)
+            assert native.handle in parked
+            offset[0] = 9.0
+            result = complete(reader, handle, source)
+            assert not result[key].success
+            residency = core._block_record_map[key].local_dram
+            assert residency.state is _LocalDramState.DISCARDING
+            assert native.op_id in adapter._active and native.handle in parked
+            # Another fill cannot acquire the one slot while native access persists.
+            existing_handles = set(parked)
+            retry = reader.runner.fetch((key,), request_id="stalled")
+            assert retry not in dict(reader.runner.poll_completed())
+            assert core._block_record_map[key].local_dram is residency
+            assert set(parked) == existing_handles
+            holding[0] = False
+            completions = []
+            deadline = time.monotonic() + 12
+            while (
+                native.op_id in adapter._active or retry not in dict(completions)
+            ) and time.monotonic() < deadline:
+                source.runner.poll_completed()
+                completions.extend(reader.runner.poll_completed())
+                time.sleep(0.001)
+            assert native.op_id not in adapter._active
+            completions.extend(reader.runner.poll_completed())
+            assert handle not in dict(completions)
+            fetched = dict(completions)[retry][key]
+            assert fetched.success and fetched.release_handle is not None
+            reader.write(1, SENTINEL)
+            delivered = complete(
+                reader, reader.runner.deliver({key: [reader.ref(1)]}), source
+            )
+            assert delivered[key].success and reader.read(1) == b"a" * BLOCK
+            assert reader.runner.release([fetched.release_handle]) == [
+                (fetched.release_handle, True)
+            ]
+        finally:
+            holding[0] = False
+            agent.batch_load, agent.poll, agent.cancel = batch_load, poll, cancel

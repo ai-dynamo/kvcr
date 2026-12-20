@@ -221,3 +221,27 @@ def test_supplied_hint_type_is_parsed():
     hints, rejected = parse_hints(hint, types)
     assert hints == [_Stub("s", 3)]
     assert [(r.action_id, r.reason) for r in rejected] == [("t", "missing n")]
+
+
+@pytest.mark.parametrize("tier", ["ssd", "dram", "future", None, 17, {"bad": 1}])
+def test_fetch_accepts_source_tier_wire_values(tier):
+    # Unsupported values retain the legacy read order.
+    hint = _HintEnvelope(
+        "0.1", "m", [_fetch_hint("a", "tcp://source:1", (1, 2), source_tier=tier)]
+    )
+    wire = msgspec.msgpack.encode(hint)
+    decoded = msgspec.msgpack.decode(wire, type=_HintEnvelope)
+    hints, rejected = parse_hints(decoded, _types())
+    expected = tier if tier in ("ssd", "dram") else None
+    assert hints == [
+        _KVFetchHint("a", "tcp://source:1", frozenset({1, 2}), source_tier=expected)
+    ]
+    assert rejected == []
+
+
+def test_legacy_fetch_accepts_untyped_wire_fixture():
+    hint = _HintEnvelope("0.1", "m", [_fetch_hint("a", "tcp://source:1", (1, 2))])
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(hint), type=_HintEnvelope)
+    hints, rejected = parse_hints(decoded, _types())
+    assert hints == [_KVFetchHint("a", "tcp://source:1", frozenset({1, 2}))]
+    assert rejected == []

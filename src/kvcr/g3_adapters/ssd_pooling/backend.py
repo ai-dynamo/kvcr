@@ -16,6 +16,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from kvcr.runtime.progress import (
+    _TIMEOUT_RESULT,
     _KVCRProgress,
     _MemDescriptor,
     _OpId,
@@ -410,6 +411,9 @@ class _NativeTransferOp(_NativeBatchOp):
     completion_snapshot: bool = False
     completion_handle: OpHandle | None = None
     store_observed: bool = False
+    retry_misses: Callable[[Collection[BlockKey]], Collection[BlockKey]] | None = field(
+        default=None, repr=False, compare=False
+    )
     source_sequences: dict[BlockKey, int] = field(default_factory=dict)
     removed_keys: set[BlockKey] = field(default_factory=set)
     remote_endpoint: str | None = None
@@ -471,7 +475,8 @@ class _NativeTransferOp(_NativeBatchOp):
             and not self.uncertain
         ):
             self.uncertain = True
-            self._report_memory(progress, "uncertain")
+            if self.transfer_kind == "deliver":
+                self._report_memory(progress, "uncertain")
             progress._completed_backlog.append(
                 replace(
                     self,
@@ -483,7 +488,7 @@ class _NativeTransferOp(_NativeBatchOp):
             work = True
         if done:
             self._release_remote()
-            if self.uncertain:
+            if self.uncertain and self.transfer_kind == "deliver":
                 self._report_memory(progress, "quiesced")
         return done, work
 
@@ -1014,6 +1019,14 @@ class _SsdPoolingG3:
     ) -> frozenset[BlockKey]:
         return self._start_read("deliver", op_handle, blocks, deadline, hint=hint)
 
+    @property
+    def supports_peer_reads(self) -> bool:
+        return (
+            self._peers.capability is not None
+            and not self._source_only
+            and not self._closing
+        )
+
     def _hint_endpoint(self, hint: "_OwnershipHint | None") -> str | None:
         if hint is None or hint.failed or hint.source is None:
             return None
@@ -1101,6 +1114,8 @@ class _SsdPoolingG3:
         deadline: float,
         *,
         hint: "_OwnershipHint | None" = None,
+        retry_misses: Callable[[Collection[BlockKey]], Collection[BlockKey]]
+        | None = None,
     ) -> frozenset[BlockKey]:
         if self._source_only:
             return frozenset()
@@ -1148,6 +1163,7 @@ class _SsdPoolingG3:
                     deadline,
                     remote_endpoint=remote_endpoint,
                     known_local=batch is local,
+                    retry_misses=retry_misses,
                 )
             except (ValueError, RuntimeError):
                 logger.warning(
@@ -1166,6 +1182,8 @@ class _SsdPoolingG3:
         *,
         remote_endpoint: str | None = None,
         known_local: bool = False,
+        retry_misses: Callable[[Collection[BlockKey]], Collection[BlockKey]]
+        | None = None,
     ) -> None:
         if remote_endpoint is not None:
             from ..backend import _PeerMetadataRequest
@@ -1220,6 +1238,7 @@ class _SsdPoolingG3:
             started_at=self._kvcr._timer(),
             remote_endpoint=remote_endpoint,
             known_local=known_local,
+            retry_misses=retry_misses,
             source_sequences={
                 key: residency.sequence
                 for key in blocks
@@ -1250,6 +1269,9 @@ class _SsdPoolingG3:
                 deadline
                 + (config.abandon_timeout_ms - config.operation_timeout_ms) / 1000
             )
+        elif kind == "fill" and retry_misses is not None:
+            # The caller can fail at its deadline while the fill still owns its slot.
+            op.abandon_deadline = deadline
         if op.op_id in self._active:
             raise RuntimeError("duplicate native G3 operation")
         self._active[op.op_id] = op
@@ -1286,6 +1308,19 @@ class _SsdPoolingG3:
             len(successful),
             len(successful) * self.block_size_bytes,
         )
+        if op.retry_misses is not None and not op.uncertain:
+            if len(successful) == len(op.keys):
+                outcome = "success"
+            elif successful:
+                outcome = "partial"
+                self._kvcr._record_transfer_counters(
+                    f"g3_{op.transfer_kind}",
+                    len(successful),
+                    len(successful) * self.block_size_bytes,
+                )
+            else:
+                outcome = "failed"
+            self._kvcr._record_duration("hint_ssd_read", op.started_at, outcome)
         if op.transfer_kind == "store":
             stream_incomplete = self._handoff.incomplete.is_set()
             if stream_incomplete or (successful and not op.store_observed):
@@ -1327,8 +1362,18 @@ class _SsdPoolingG3:
                     and residency.sequence == op.source_sequences.get(key)
                 ):
                     self._remove_observation(key)
+        retried = ()
+        if op.retry_misses is not None and not op.canceled and not op.uncertain:
+            # Terminal native results have released the handle and any staging.
+            misses = [
+                key
+                for key, status in op.native_statuses.items()
+                if status == "NOT_FOUND"
+            ]
+            if misses:
+                retried = op.retry_misses(misses)
         if op.transfer_kind == "fill":
-            for key in op.keys:
+            for key in op.keys.difference(retried):
                 self._kvcr._complete_local_dram_fill((key,), success=key in successful)
         else:
             if successful:
@@ -1338,7 +1383,17 @@ class _SsdPoolingG3:
                     raise RuntimeError(
                         "NIXL SSD Pooling delivery lost its completion handle"
                     )
-                self._kvcr._complete(op.completion_handle, op.results)
+                results = (
+                    {
+                        key: result
+                        for key, result in op.results.items()
+                        if key not in retried
+                    }
+                    if retried
+                    else op.results
+                )
+                if results:
+                    self._kvcr._complete(op.completion_handle, results)
 
     def _admit_g3(self, key: BlockKey, record: "_BlockRecord") -> None:
         from ...backends.local_dram_pools import _LocalDramState
@@ -1473,6 +1528,15 @@ class _SsdPoolingG3:
                 unhandled.append(item)
                 continue
             if item.completion_snapshot:
+                if item.retry_misses is not None:
+                    self._kvcr._record_duration(
+                        "hint_ssd_read", item.started_at, "uncertain"
+                    )
+                if item.transfer_kind == "fill":
+                    self._kvcr._discard_local_dram_fill(
+                        item.keys, failures=dict.fromkeys(item.keys, _TIMEOUT_RESULT)
+                    )
+                    continue
                 if item.completion_handle is None:
                     raise RuntimeError(
                         "NIXL SSD Pooling delivery lost its completion handle"

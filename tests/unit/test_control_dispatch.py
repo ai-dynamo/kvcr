@@ -13,12 +13,12 @@ def test_control_channels_preserve_dram_bytes_and_own_transport_once():
     dram = msgspec.msgpack.encode({"type": "target_metadata", "body": b"unchanged"})
     g3 = msgspec.msgpack.encode({"type": "kvcr_g3", "g3_request": {"token": "x"}})
     transport = Mock(endpoint="tcp://local:1")
-    transport.recv.return_value = [dram, g3, b"invalid"]
+    transport.recv.return_value = [(dram, 1.0), (g3, 2.0), (b"invalid", 3.0)]
     dispatcher = _ControlDispatcher(transport)
     dispatcher.dram.initialize()
     dispatcher.g3.initialize()
     assert dispatcher.poll()
-    assert dispatcher.dram.recv() == [dram, b"invalid"]
+    assert dispatcher.dram.recv() == [(dram, 1.0), (b"invalid", 3.0)]
     assert dispatcher.g3.recv() == [g3]
     assert dispatcher.g3.recv() == []
     dispatcher.g3.send("tcp://peer:2", g3)
@@ -34,11 +34,11 @@ def test_g3_inbox_bound_does_not_drop_dram_messages():
     g3 = msgspec.msgpack.encode({"type": "kvcr_g3"})
     dram = msgspec.msgpack.encode({"type": "start_write"})
     transport = Mock()
-    transport.recv.return_value = [g3, g3, dram, g3]
+    transport.recv.return_value = [(g3, 1.0), (g3, 2.0), (dram, 3.0), (g3, 4.0)]
     dispatcher = _ControlDispatcher(transport, g3_capacity=2)
     dispatcher.poll()
     assert dispatcher.g3.recv() == [g3, g3]
-    assert dispatcher.dram.recv() == [dram]
+    assert dispatcher.dram.recv() == [(dram, 3.0)]
 
 
 def test_transport_without_optional_lifecycle_hooks():

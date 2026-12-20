@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class _ControlChannel:
     def __init__(self, dispatcher: "_ControlDispatcher") -> None:
         self._dispatcher = dispatcher
-        self._messages: deque[bytes] = deque()
+        self._messages: deque[bytes | tuple[bytes, float]] = deque()
 
     @property
     def endpoint(self) -> str | None:
@@ -30,7 +30,7 @@ class _ControlChannel:
     def send(self, endpoint: str, message: bytes) -> bool:
         return self._dispatcher.transport.send(endpoint, message)
 
-    def recv(self) -> list[bytes]:
+    def recv(self) -> list[bytes | tuple[bytes, float]]:
         messages = list(self._messages)
         self._messages.clear()
         return messages
@@ -67,7 +67,7 @@ class _ControlDispatcher:
         except Exception:
             logger.warning("KVCR control receive failed", exc_info=True)
             return False
-        for message in messages:
+        for message, received_at in messages:
             try:
                 payload = msgspec.msgpack.decode(message)
             except (TypeError, msgspec.DecodeError):
@@ -76,5 +76,5 @@ class _ControlDispatcher:
                 if len(self.g3._messages) < self.g3_capacity:
                     self.g3._messages.append(message)
             else:
-                self.dram._messages.append(message)
+                self.dram._messages.append((message, received_at))
         return bool(messages)

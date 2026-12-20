@@ -66,7 +66,7 @@ class _FetchHintHandler(_HintHandler):
         # replaces the request's hashes, a different source fails the request).
         self._core._remote_fw_dram.submit_hint(
             self._core._record_g3_hint(
-                hint.source_endpoint, hint.block_hashes, request_id
+                hint.source_endpoint, hint.block_hashes, request_id, hint.source_tier
             ),
             hint.block_hashes,
             request_id,
