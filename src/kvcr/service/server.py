@@ -22,6 +22,12 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..guard_ssd import (
+    SSDLeaseBusyError,
+    SSDLeaseError,
+    SSDLeaseManager,
+    ssd_compatibility_digest,
+)
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -44,6 +50,7 @@ from .memory import (
 from .protocol import (
     _CLAIM_DECODER,
     _HOLD_DECODER,
+    _LEGACY_HOLD_DECODER,
     _MIN_HEARTBEAT_TIMEOUT_SECONDS,
     _PROTOCOL_VERSION,
     PidfdLiveness,
@@ -54,6 +61,15 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _SSDAck,
+    _SSDAcked,
+    _SSDCancel,
+    _SSDCancelled,
+    _SSDClaim,
+    _SSDGranted,
+    _SSDPending,
+    _SSDRelease,
+    _SSDReleased,
     _TierConfig,
 )
 
@@ -92,6 +108,7 @@ class _PoolRegistry:
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
         self._guard_count = guard_count
         self._guards: dict[int, _Guard] = {}
+        self.ssd_leases = SSDLeaseManager()
         self._refusing = threading.Event()
         # Stand-in until the owning server takes over; only it can stop the service.
         self.on_uncontained_failure = functools.partial(
@@ -120,6 +137,7 @@ class _PoolRegistry:
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
+                        ssd_manager=self.ssd_leases,
                     )
                 except BaseException:
                     # Nothing has recorded this pool group yet, so the sweep
@@ -277,6 +295,11 @@ class _PoolRegistry:
                 kept.add(guard_index)
         for guard_index in [index for index in self._guards if index not in kept]:
             del self._guards[guard_index]
+        if not self._guards:
+            try:
+                self.ssd_leases.close()
+            except SSDLeaseError as error:
+                failure = failure or error
         if failure is not None:
             raise failure
         if wedged:
@@ -382,21 +405,202 @@ class _RequestHandler(socketserver.BaseRequestHandler):
         The Guard actor watches the pidfd, not this thread. EOF only ends the
         connection; the lease outlives it, and a death still promotes.
         """
-        while True:
-            try:
-                message = self.channel.receive(_HOLD_DECODER)
-            except (EOFError, OSError):
+        pending_ack = None
+        preparation = None
+        try:
+            while True:
+                try:
+                    if getattr(lease, "shared_ssd", False):
+                        message, _ = self.channel.receive_with_fd(
+                            _HOLD_DECODER, lambda _: (0,)
+                        )
+                    else:
+                        message = self.channel.receive(_LEGACY_HOLD_DECODER)
+                except (EOFError, OSError):
+                    return
+                except (KVCRGuardProtocolError, KVCRMsgFramingError) as error:
+                    self._send_error(error)
+                    continue
+                if isinstance(message, _SSDClaim):
+                    if preparation is None:
+                        done = threading.Event()
+                        results = []
+                        cancelled = threading.Event()
+                        preparation_lock = threading.Lock()
+
+                        def prepare(
+                            assignment=message.assignment,
+                            done=done,
+                            results=results,
+                            cancelled=cancelled,
+                            preparation_lock=preparation_lock,
+                        ):
+                            try:
+                                candidate = self.server.registry.ssd_leases.prepare(
+                                    guard_index, assignment
+                                )
+                                with preparation_lock:
+                                    if cancelled.is_set():
+                                        if candidate is not None:
+                                            candidate.close()
+                                    else:
+                                        results.append(candidate)
+                            except Exception as error:
+                                results.append(error)
+                            finally:
+                                done.set()
+
+                        preparation = (
+                            message.assignment,
+                            done,
+                            results,
+                            cancelled,
+                            preparation_lock,
+                            message.nonce,
+                        )
+                        threading.Thread(target=prepare, daemon=True).start()
+                    (
+                        assignment,
+                        done,
+                        results,
+                        cancelled,
+                        preparation_lock,
+                        prep_nonce,
+                    ) = preparation
+                    if message.assignment != assignment or message.nonce != prep_nonce:
+                        self._send_error(
+                            KVCRServiceError(
+                                "SSD assignment changed during preparation"
+                            )
+                        )
+                        continue
+                    if not done.is_set():
+                        self.channel.send(_SSDPending(2, message.nonce))
+                        continue
+                    if isinstance(results[0], Exception):
+                        self._send_error(KVCRServiceError(str(results[0])))
+                        preparation = None
+                        continue
+                    fd = None
+                    try:
+                        guard = self.server.registry._guards[guard_index]
+                        token, fd, descriptor, consumed = guard.grant_ssd(
+                            self.server.registry.ssd_leases,
+                            message.assignment,
+                            lease,
+                            results[0],
+                        )
+                        if not consumed and results[0] is not None:
+                            results[0].close()
+                        preparation = None
+                    except SSDLeaseBusyError:
+                        # Keep the prepared candidate and nonce. Every retry goes
+                        # through grant_ssd, which revalidates the live claimant.
+                        self.channel.send(_SSDPending(2, message.nonce))
+                        continue
+                    except (
+                        SSDLeaseError,
+                        KVCRServiceError,
+                        ValueError,
+                        ImportError,
+                        OSError,
+                    ) as error:
+                        if results[0] is not None:
+                            results[0].close()
+                        preparation = None
+                        self._send_error(error)
+                        continue
+                    pending_ack = (token, message.nonce)
+                    try:
+                        self.channel.send_with_fd(
+                            _SSDGranted(
+                                2,
+                                token,
+                                message.nonce,
+                                message.assignment,
+                                message.assignment.digest(),
+                                descriptor["length"],
+                            ),
+                            fd,
+                        )
+                    except OSError:
+                        return
+                    finally:
+                        os.close(fd)
+                    continue
+                if isinstance(message, _SSDCancel):
+                    if preparation is None or preparation[5] != message.nonce:
+                        self._send_error(KVCRServiceError("stale SSD preparation"))
+                        continue
+                    _, _, results, cancelled, preparation_lock, _ = preparation
+                    with preparation_lock:
+                        cancelled.set()
+                        if (
+                            results
+                            and results[0] is not None
+                            and not isinstance(results[0], Exception)
+                        ):
+                            results[0].close()
+                    preparation = None
+                    self.channel.send(_SSDCancelled(2, message.nonce))
+                    continue
+                if isinstance(message, _SSDAck):
+                    try:
+                        if pending_ack != (message.token, message.nonce):
+                            raise KVCRServiceError("stale SSD acknowledgement")
+                        guard = self.server.registry._guards[guard_index]
+                        guard.acknowledge_ssd(
+                            self.server.registry.ssd_leases, lease, message.token
+                        )
+                        pending_ack = None
+                        self.channel.send(_SSDAcked(2, message.token, message.nonce))
+                    except (KVCRServiceError, KeyError) as error:
+                        self._send_error(error)
+                    continue
+                if isinstance(message, _SSDRelease):
+                    try:
+                        if pending_ack is not None and pending_ack[0] == message.token:
+                            self.server.registry._guards[guard_index].cancel_ssd(
+                                self.server.registry.ssd_leases, lease, message.token
+                            )
+                            pending_ack = None
+                        else:
+                            self.server.registry.ssd_leases.release(
+                                guard_index, lease, message.token
+                            )
+                        self.channel.send(_SSDReleased(2))
+                    except (SSDLeaseError, KeyError) as error:
+                        self._send_error(error)
+                    continue
+                if isinstance(message, _Heartbeat):
+                    self.server.registry.heartbeat(guard_index, lease)
+                    continue
+                if self._release_or_fail(guard_index, lease, message.activated):
+                    with contextlib.suppress(OSError):
+                        self.channel.send(_Released(_PROTOCOL_VERSION))
                 return
-            except (KVCRGuardProtocolError, KVCRMsgFramingError) as error:
-                self._send_error(error)
-                continue
-            if isinstance(message, _Heartbeat):
-                self.server.registry.heartbeat(guard_index, lease)
-                continue
-            if self._release_or_fail(guard_index, lease, message.activated):
-                with contextlib.suppress(OSError):
-                    self.channel.send(_Released(_PROTOCOL_VERSION))
-            return
+        finally:
+            if preparation is not None:
+                _, done, results, cancelled, preparation_lock, _ = preparation
+                with preparation_lock:
+                    cancelled.set()
+                    if (
+                        results
+                        and results[0] is not None
+                        and not isinstance(results[0], Exception)
+                    ):
+                        results[0].close()
+            if pending_ack is not None:
+                with contextlib.suppress(SSDLeaseError, KeyError):
+                    guard = self.server.registry._guards.get(guard_index)
+                    if guard is not None:
+                        guard.cancel_ssd(
+                            self.server.registry.ssd_leases, lease, pending_ack[0]
+                        )
+                    else:
+                        self.server.registry.ssd_leases.cancel(
+                            guard_index, lease, pending_ack[0]
+                        )
 
     def _release_or_fail(
         self, guard_index: int, lease: "_Lease", activated: bool = True
@@ -471,7 +675,27 @@ class _ThreadingUnixServer(
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
+        if request.tier_config.ssd_pooling_g3 is not None:
+            assignment = request.tier_config.ssd_assignment
+            options = request.tier_config.ssd_pooling_g3
+            if (
+                assignment.group != f"pool_{request.guard_index}".encode()
+                or assignment.namespace != options.namespace.encode()
+                or assignment.compatibility_digest
+                != ssd_compatibility_digest(request.compatibility_digest)
+            ):
+                raise KVCRServiceError("SSD assignment does not match Guard claim")
+            if any(
+                disk.get("create", False)
+                for disk in options.agent_config.get("disks", ())
+            ):
+                raise KVCRServiceError("Guard SSD must reopen existing v2 media")
+        if request.tier_config.ssd_pooling_g3 is not None and not request.shared_ssd:
+            raise KVCRServiceError("Guard SSD Pooling requires an SSD fence")
+        if request.shared_ssd and request.tier_config.g3 is not None:
+            raise KVCRServiceError("shared SSD cannot be combined with file G3")
         liveness.incarnation = request.incarnation
+        liveness.shared_ssd = request.shared_ssd
         # Retain the Guard across a concurrent close; claim validates the request.
         guard = self.registry._guards.get(request.guard_index)
         spec, pools, listener_fd, lease = self.registry.claim(

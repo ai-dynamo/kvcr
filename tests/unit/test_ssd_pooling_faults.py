@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Faults must preserve native ownership and the original admission budget."""
+
+import threading
+from unittest.mock import Mock
+
+import pytest
+from test_ssd_pooling_g3 import backend, event, options
+from test_ssd_pooling_local import finish, publish
+from test_ssd_pooling_local import local_backend as local_backend
+
+from kvcr.g3_adapters.ssd_pooling import backend as ssd_pooling
+from kvcr.runtime.core import _KVCRCore
+from kvcr.types import BlockKey
+
+
+@pytest.mark.parametrize("kind", ["store", "load"])
+@pytest.mark.parametrize("waiting", ["handles", "native-busy"])
+def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waiting):
+    adapter, agent = backend(monkeypatch)
+    now = [0.0]
+    objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
+    op = ssd_pooling._NativeBatchOp(
+        ("queued", 1), frozenset(), adapter, kind, objects, 1.0, clock=lambda: now[0]
+    )
+    holder = None
+    if waiting == "handles":
+        holder = ssd_pooling._NativeBatchOp(
+            ("holder", 1),
+            frozenset(),
+            adapter,
+            "load",
+            ({"key": b"ffff"},),
+            10.0,
+            clock=lambda: now[0],
+        )
+        holder.progress(None, None)
+    else:
+        setattr(agent, "batch_" + kind, Mock(side_effect=RuntimeError("native busy")))
+    submitted = len(agent.submitted)
+    try:
+        assert not op.progress(None, None)[0]
+        assert op.deadline == 1.0 and not op.results
+        now[0] = 1.0
+        assert op.progress(None, None)[0]
+        assert op.deadline == 1.0 and len(op.results) == 129
+        assert not any(entry.success for entry in op.results.values())
+        assert len(agent.submitted) == submitted and op.handle is None
+    finally:
+        if holder is not None:
+            finish(holder)
+        adapter.close_progress()
+        adapter.close_main()
+
+
+def test_poll_and_cancel_faults_keep_accepted_handle_until_terminal(monkeypatch):
+    adapter, agent = backend(monkeypatch)
+    objects = tuple({"key": f"{i:04x}".encode()} for i in range(129))
+    op = ssd_pooling._NativeBatchOp(
+        ("fault", 1), frozenset(), adapter, "load", objects, 10.0, clock=lambda: 0.0
+    )
+    op.progress(None, None)
+    handle = op.handle
+    poll, cancel = agent.poll, agent.cancel
+    agent.poll = Mock(side_effect=RuntimeError("transport poll failed"))
+    try:
+        with pytest.raises(RuntimeError, match="transport poll failed"):
+            op.progress(None, None)
+        assert (
+            op.handle == handle
+            and handle in agent.handles
+            and handle in adapter._handles
+        )
+        assert handle not in agent.released
+        agent.cancel = Mock(side_effect=RuntimeError("cancel failed"))
+        with pytest.raises(RuntimeError, match="cancel failed"):
+            op.close(None)
+        assert op.handle == handle and handle in agent.handles
+        agent.poll, agent.cancel = poll, cancel
+        agent.pending = True
+        assert not op.close(None) and not op.progress(None, None)[0]
+        agent.pending = False
+        finish(op)
+        assert agent.released.count(handle) == 1
+        assert not adapter._handles and not agent.handles
+        assert len(agent.submitted) == 1  # Complete request.
+        assert agent.submitted[-1] == list(objects)
+        assert op.failed and all(not result.success for result in op.results.values())
+    finally:
+        agent.poll, agent.cancel = poll, cancel
+        adapter.close_progress()
+        adapter.close_main()
+
+
+def test_inventory_sink_exception_does_not_drop_later_native_callbacks(local_backend):
+    adapter, _, core, _ = local_backend
+    core._inventory_sink_callback = Mock(side_effect=RuntimeError("sink unavailable"))
+    core._key_history_enabled = False
+    core._publish_inventory = lambda *args, **kwargs: _KVCRCore._publish_inventory(
+        core, *args, **kwargs
+    )
+    first, second = BlockKey(b"first"), BlockKey(b"second")
+    publish(adapter, first)
+    publish(adapter, second)
+    publish(adapter, first, "REMOVED")
+    assert not adapter.is_ready(first) and adapter.is_ready(second)
+    assert not adapter._handoff.incomplete.is_set()
+    assert adapter._sequence == 3
+    assert core._inventory_sink_callback.call_count == 3
+
+
+def test_callback_burst_during_close_is_bounded_and_discarded(monkeypatch):
+    adapter, agent = backend(
+        monkeypatch, options(callback_queue_capacity=1, callback_enqueue_timeout_ms=1)
+    )
+    close = agent.close
+
+    def close_with_callbacks():
+        def produce():
+            for sequence in range(1, 20):
+                agent.config["key_change_callback"]([event(adapter, sequence=sequence)])
+
+        thread = threading.Thread(target=produce)
+        thread.start()
+        thread.join(timeout=1)
+        assert not thread.is_alive(), "callback delivery deadlocked native close"
+        close()
+
+    agent.close = close_with_callbacks
+    adapter.close_progress()
+    adapter.close_main()
+    assert agent.closed and adapter.is_quiescent()
+    assert adapter._handoff.queue.empty()

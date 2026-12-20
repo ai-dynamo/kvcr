@@ -7,7 +7,7 @@ import gc
 import hashlib
 import heapq
 import logging
-from contextlib import closing, suppress
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1631,7 +1631,7 @@ def test_close_retains_pending_local_copy_resources(monkeypatch) -> None:
         }
         residency = kvcr._core._block_record_map[key].local_dram
 
-        with pytest.raises(RuntimeError, match="active transfers"):
+        with pytest.raises(RuntimeError, match="operations did not close"):
             kvcr.close()
         assert not progress._thread.is_alive()
         assert not kvcr._core.is_quiescent() and not kvcr._core._closed
@@ -1641,14 +1641,11 @@ def test_close_retains_pending_local_copy_resources(monkeypatch) -> None:
         assert progress._prepared == prepared
         assert kvcr._core._block_record_map[key].local_dram is residency
     finally:
-        # Fake-only cleanup: the stopped thread cannot observe late completion.
+        # Public close transfers cleanup ownership to a new progress worker.
         agent.state = "DONE"
-        with suppress(RuntimeError):
-            progress.close()
-        progress._close_progress_ops()
-        progress._close_nixl()
-        with suppress(RuntimeError):
-            kvcr.close()  # Re-raises the saved failure after completing teardown.
+        kvcr.close()
+        assert kvcr._core.is_quiescent()
+        assert not progress._active_transfers and not progress._memory_registrations
 
 
 def test_local_initialize_failure_completes_without_failing_progress() -> None:

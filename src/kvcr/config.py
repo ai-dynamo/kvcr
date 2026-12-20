@@ -4,10 +4,11 @@
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import msgspec
 
+from .guard_ssd import SSDAssignment
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -60,6 +61,25 @@ class G3Options(msgspec.Struct, frozen=True, kw_only=True):
     capacity_bytes_per_file: int
     backend: str = "GDS_MT"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+    placement: Mapping[str, object] | None = None
+
+
+class SsdPoolingG3Options(msgspec.Struct, frozen=True, kw_only=True):
+    """Opt into the optional NIXL SSD Pooling G3 adapter.
+
+    Agent options follow NIXL SSD Pooling's AgentConfig; KVCR owns callbacks,
+    metadata mode, local placement and disabled migration. The namespace must
+    identify the model/layout and end in .hex-v1. Raw keys of 1-128 bytes are
+    eligible for this backend; other keys remain valid for ordinary G2 use.
+    """
+
+    agent_config: Mapping[str, object]
+    namespace: str
+    gpu_staging_slots: int = 2
+    remote_peer_capacity: int = 64
+    callback_queue_capacity: int = 256
+    callback_enqueue_timeout_ms: int = 10
+    placement: Mapping[str, object] | None = None
 
 
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):
@@ -69,6 +89,17 @@ class KVCRBackendConfigs(msgspec.Struct, frozen=True):
     remote_fw_dram: RemoteFWDramOptions = msgspec.field(
         default_factory=RemoteFWDramOptions
     )
+    # Keep g3's original untagged msgspec schema decodable. A union of two
+    # untagged Structs is unsupported, even when decoding an omitted field.
+    ssd_pooling_g3: SsdPoolingG3Options | None = None
+
+    def __post_init__(self) -> None:
+        if self.g3 is not None and self.ssd_pooling_g3 is not None:
+            raise ValueError("g3 and ssd_pooling_g3 are mutually exclusive")
+
+    @property
+    def _selected_g3(self) -> G3Options | SsdPoolingG3Options | None:
+        return self.ssd_pooling_g3 if self.ssd_pooling_g3 is not None else self.g3
 
 
 class TelemetryStats(Protocol):
@@ -152,3 +183,9 @@ class KVCRGuardConfig(msgspec.Struct, frozen=True):
     kvcr_service_socket_path: str
     guard_index: int
     compatibility_digest: str
+    ssd_mode: Literal["disk", "shared"] | None = None
+    ssd_assignment: SSDAssignment | None = None
+
+    def __post_init__(self) -> None:
+        if self.ssd_mode not in (None, "disk", "shared"):
+            raise ValueError("invalid Guard SSD mode")

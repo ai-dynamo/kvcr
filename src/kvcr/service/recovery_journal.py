@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
 
-from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram_pools import (
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+from ..g3_adapters.file.backend import _G3Residency
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
@@ -31,6 +31,8 @@ from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
+    from ..g3_adapters.file.backend import _G3
+    from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
 logger = logging.getLogger(__name__)
 
@@ -118,16 +120,12 @@ def _is_recoverable(record: _BlockRecord) -> bool:
     handback region and the records a standing-down Guard keeps -- so that the
     two cannot come to describe different pools.
     """
-    local_dram = record.local_dram
-    return record.g3 is not None or (
-        local_dram is not None
-        and local_dram.state is _LocalDramState.READY
-        and not local_dram.pending_labels
-    )
+    projected = _project_recovery_record(record)
+    return projected.g2 is not None or projected.g3 is not None
 
 
 def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
-    disk = record.g3
+    disk = record.g3 if isinstance(record.g3, _G3Residency) else None
     local_dram = record.local_dram
     complete = (
         local_dram is not None
@@ -400,8 +398,10 @@ class _RecoveryMirror:
                     local_dram.retention_claims = 0
                     # References name the previous agent, unlike the slot layout.
                     local_dram.refs = {}
-            if record.g3 is not None:
+            if isinstance(record.g3, _G3Residency):
                 record.g3.claim_count = 0
+            else:
+                record.g3 = None
             record.pending_invalidation = False
             record.fw_mem = None
             record.in_flight_ops = None
@@ -425,7 +425,9 @@ class _RecoveryMirror:
 
 
 def _attach_journal(
-    local_dram: _LocalDramPools, journal: RecoveryJournal, g3: _G3 | None = None
+    local_dram: _LocalDramPools,
+    journal: RecoveryJournal,
+    g3: "_G3 | _SsdPoolingG3 | None" = None,
 ) -> None:
     """Attach stable G2/G3 residency publication to one journal."""
     enabled = True
@@ -447,7 +449,9 @@ def _attach_journal(
             with suppress(Exception):
                 journal.invalidate()
 
-    if g3 is not None:
+    from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+    if g3 is not None and not isinstance(g3, _SsdPoolingG3):
 
         def preflight(key: BlockKey, record: _BlockRecord, disk: _G3Residency) -> bool:
             candidate = msgspec.structs.replace(record, g3=disk)
@@ -480,6 +484,7 @@ class ClaimedPool:
     hold: KVCRPoolHold
     recovered: _RecoveryMirror
     adopt_listener: Callable[[int], None]
+    defer_ssd_pooling: bool = False
 
 
 def claim_guarded_pool(
@@ -506,6 +511,8 @@ def claim_guarded_pool(
             "guard_config needs a framework control that can share its control "
             "endpoint, so that a Guard can answer on it after this worker dies"
         )
+    if guard_config.ssd_mode is not None and backend_configs.ssd_pooling_g3 is None:
+        raise ValueError("Guard SSD mode requires NIXL SSD Pooling G3")
     hold = KVCRClient(guard_config.kvcr_service_socket_path).claim(
         guard_config.guard_index,
         config.pool_layouts,
@@ -513,6 +520,16 @@ def claim_guarded_pool(
         bind_address(),
         backend_configs.g3,
         backend_configs.remote_fw_dram.backend,
+        **(
+            {
+                "shared_ssd": True,
+                "ssd_pooling_g3": backend_configs.ssd_pooling_g3,
+                "ssd_mode": guard_config.ssd_mode,
+                "ssd_assignment": guard_config.ssd_assignment,
+            }
+            if guard_config.ssd_mode is not None
+            else {}
+        ),
     )
     # The lease is live from here, and the caller cannot release what it has not
     # been handed yet: anything that fails before this returns has to give the pool
@@ -528,7 +545,9 @@ def claim_guarded_pool(
         with suppress(BaseException):
             hold.release(activated=False)
         raise
-    return ClaimedPool(hold, recovered, adopt_listener)
+    return ClaimedPool(
+        hold, recovered, adopt_listener, guard_config.ssd_mode is not None
+    )
 
 
 def claimed_core(
@@ -547,6 +566,7 @@ def claimed_core(
         config,
         bindings,
         msgspec.structs.replace(backend_configs, local_dram=claimed.hold.local_dram),
+        **({"defer_ssd_pooling": True} if claimed.defer_ssd_pooling else {}),
     )
 
 

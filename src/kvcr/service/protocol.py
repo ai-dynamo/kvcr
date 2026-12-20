@@ -10,6 +10,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,8 +19,14 @@ from typing import Annotated, Literal
 
 import msgspec
 
-from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
+from ..config import (
+    G3Options,
+    LocalDramOptions,
+    SsdPoolingG3Options,
+    _validate_pool_layouts,
+)
+from ..g3_adapters.file.backend import _normalize_g3_backend_options
+from ..guard_ssd import SSDAssignment
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -70,13 +77,36 @@ class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         _compute_pool_geometry(self.size_bytes, self.block_size_bytes)
 
 
+class _SSDConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    ssd_pooling_g3: SsdPoolingG3Options
+    ssd_mode: Literal["disk", "shared"]
+    ssd_assignment: SSDAssignment
+
+
 class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
+    ssd: _SSDConfig | msgspec.UnsetType = msgspec.UNSET
+
+    @property
+    def ssd_pooling_g3(self) -> SsdPoolingG3Options | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.ssd_pooling_g3
+
+    @property
+    def ssd_mode(self) -> Literal["disk", "shared"] | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.ssd_mode
+
+    @property
+    def ssd_assignment(self) -> SSDAssignment | None:
+        return None if self.ssd is msgspec.UNSET else self.ssd.ssd_assignment
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
+        if self.ssd_pooling_g3 is not None and (
+            self.g3 is not None or len(self.pool_layouts) != 1
+        ):
+            raise ValueError("Guard SSD Pooling requires one pool and no file G3")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -87,7 +117,7 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 )
 
 
-class _Claim(msgspec.Struct, frozen=True, tag="claim"):
+class _Claim(msgspec.Struct, frozen=True, tag="claim", omit_defaults=True):
     guard_index: Annotated[int, msgspec.Meta(ge=0)]
     compatibility_digest: str
     tier_config: _TierConfig
@@ -95,6 +125,7 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     control_port: Annotated[int, msgspec.Meta(ge=1, le=65535)]
     version: ProtocolVersion
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
+    shared_ssd: bool = False
 
     def __post_init__(self) -> None:
         # A literal address, because the service binds this holding the lock
@@ -130,6 +161,61 @@ class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     heartbeat_enabled: bool = False
 
 
+class _SSDClaim(
+    msgspec.Struct, frozen=True, tag="ssd_claim", forbid_unknown_fields=True
+):
+    version: Literal[2]
+    assignment: SSDAssignment
+    nonce: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+
+
+class _SSDPending(msgspec.Struct, frozen=True, tag="ssd_pending"):
+    version: Literal[2]
+    nonce: str
+
+
+class _SSDCancel(
+    msgspec.Struct, frozen=True, tag="ssd_cancel", forbid_unknown_fields=True
+):
+    version: Literal[2]
+    nonce: str
+
+
+class _SSDCancelled(msgspec.Struct, frozen=True, tag="ssd_cancelled"):
+    version: Literal[2]
+    nonce: str
+
+
+class _SSDGranted(msgspec.Struct, frozen=True, tag="ssd_granted"):
+    version: Literal[2]
+    token: str
+    nonce: str
+    assignment: SSDAssignment
+    digest: bytes
+    length: int
+
+
+class _SSDAck(msgspec.Struct, frozen=True, tag="ssd_ack"):
+    version: Literal[2]
+    token: str
+    nonce: str
+
+
+class _SSDAcked(msgspec.Struct, frozen=True, tag="ssd_acked"):
+    version: Literal[2]
+    token: str
+    nonce: str
+
+
+class _SSDRelease(msgspec.Struct, frozen=True, tag="ssd_release"):
+    version: Literal[2]
+    token: str
+
+
+class _SSDReleased(msgspec.Struct, frozen=True, tag="ssd_released"):
+    version: Literal[2]
+
+
 class _Released(msgspec.Struct, frozen=True, tag="released"):
     version: ProtocolVersion
 
@@ -149,8 +235,20 @@ def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
 
 
 _CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
-_HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
+_LEGACY_HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
+_HOLD_DECODER = msgspec.msgpack.Decoder(
+    _Heartbeat | _Release | _SSDClaim | _SSDRelease | _SSDAck | _SSDCancel
+)
 _CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+
+
+def _ssd_response_fd_counts(response: object) -> tuple[int, ...]:
+    return (1,) if isinstance(response, _SSDGranted) else (0,)
+
+
+_SSD_RESPONSE_DECODER = msgspec.msgpack.Decoder(
+    _SSDGranted | _SSDPending | _SSDCancelled | _SSDReleased | _SSDAcked | _Error
+)
 _RELEASE_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Released | _Error)
 
 
@@ -185,6 +283,7 @@ class PidfdLiveness:
     def __init__(self, pidfd: int) -> None:
         self._pidfd = pidfd
         self.incarnation: str | None = None
+        self.shared_ssd = False
         self._close_lock = threading.Lock()
 
     @classmethod
@@ -248,6 +347,9 @@ class KVCRPoolHold:
         default_factory=threading.Event, init=False
     )
     _send_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _transaction_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False
+    )
 
     def __post_init__(self) -> None:
         if self._heartbeat_enabled:
@@ -263,6 +365,118 @@ class KVCRPoolHold:
                 except OSError:
                     return
 
+    def claim_ssd(
+        self, assignment: SSDAssignment, *, cancel_event: threading.Event | None = None
+    ) -> tuple[str, int, dict[str, object]]:
+        """Acquire the independent SSD fence and its shared index descriptor."""
+        with self._transaction_lock:
+            return self._claim_ssd(assignment, cancel_event=cancel_event)
+
+    def _claim_ssd(
+        self, assignment: SSDAssignment, *, cancel_event: threading.Event | None = None
+    ) -> tuple[str, int, dict[str, object]]:
+        deadline = time.monotonic() + 60.0 if cancel_event is None else None
+        nonce = uuid.uuid4().hex
+        while True:
+            with self._send_lock:
+                self._connection.send(_SSDClaim(2, assignment, nonce))
+            response, descriptors = self._connection.receive_with_fd(
+                _SSD_RESPONSE_DECODER, _ssd_response_fd_counts
+            )
+            fd = descriptors[0] if descriptors else None
+            if not isinstance(response, _SSDPending):
+                break
+            if fd is not None:
+                os.close(fd)
+                raise KVCRGuardProtocolError(
+                    "SSD pending response included a descriptor"
+                )
+            if response.nonce != nonce:
+                raise KVCRGuardProtocolError("SSD pending nonce mismatch")
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            if cancelled or (deadline is not None and time.monotonic() >= deadline):
+                with self._send_lock:
+                    self._connection.send(_SSDCancel(2, nonce))
+                self._connection.receive(_SSD_RESPONSE_DECODER)
+                if cancelled:
+                    raise KVCRServiceError("SSD claim cancelled")
+                raise KVCRServiceError("SSD region preparation timed out")
+            if cancel_event is None:
+                time.sleep(0.01)
+            else:
+                cancel_event.wait(0.01)
+        try:
+            if isinstance(response, _Error):
+                raise KVCRServiceError(response.message)
+            if (
+                not isinstance(response, _SSDGranted)
+                or fd is None
+                or response.nonce != nonce
+                or not response.token
+                or response.assignment != assignment
+                or response.digest != assignment.digest()
+                or response.length != os.fstat(fd).st_size
+            ):
+                raise KVCRGuardProtocolError("invalid SSD grant")
+            import fcntl
+
+            from nixl.ssd_pooling import live_index_region_bytes
+
+            seals = fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034))
+            required = getattr(fcntl, "F_SEAL_SHRINK", 2) | getattr(
+                fcntl, "F_SEAL_GROW", 4
+            )
+            if (
+                seals & required != required
+                or response.length
+                != live_index_region_bytes(
+                    [device.data_units for device in assignment.devices]
+                )
+            ):
+                raise KVCRGuardProtocolError("invalid SSD region seals or size")
+            with self._send_lock:
+                self._connection.send(_SSDAck(2, response.token, nonce))
+            ack = self._connection.receive(_SSD_RESPONSE_DECODER)
+            if not isinstance(ack, _SSDAcked) or (ack.token, ack.nonce) != (
+                response.token,
+                nonce,
+            ):
+                raise KVCRGuardProtocolError("invalid SSD grant acknowledgement")
+            descriptor = {
+                "fd": fd,
+                "offset": 0,
+                "length": response.length,
+                "group": assignment.group,
+                "namespace": assignment.namespace,
+                "compatibility_digest": assignment.compatibility_digest,
+                "devices": [
+                    msgspec.to_builtins(d, builtin_types=(bytes,))
+                    for d in assignment.devices
+                ],
+            }
+            return response.token, fd, descriptor
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            if isinstance(response, _SSDGranted) and response.nonce == nonce:
+                with contextlib.suppress(BaseException):
+                    self.release_ssd(response.token)
+            raise
+
+    def release_ssd(self, token: str) -> None:
+        """Release after the native Agent and all SSD access have stopped."""
+        with self._transaction_lock:
+            self._release_ssd(token)
+
+    def _release_ssd(self, token: str) -> None:
+        with self._send_lock:
+            self._connection.send(_SSDRelease(2, token))
+        response = self._connection.receive(_SSD_RESPONSE_DECODER)
+        if isinstance(response, _Error):
+            raise KVCRServiceError(response.message)
+        if not isinstance(response, _SSDReleased):
+            raise KVCRGuardProtocolError("invalid SSD release response")
+
     def hand_listener_to(self, adopt: Callable[[int], None]) -> None:
         """Adopt-then-disown: a failed adoption leaves this hold owning the fd,
         which is what closes it on release."""
@@ -277,6 +491,10 @@ class KVCRPoolHold:
         ``activated=False`` tells the service this lease never served: the
         Guard it stood down may resume instead of leaving the pool group idle.
         """
+        with self._transaction_lock:
+            self._release(activated=activated)
+
+    def _release(self, *, activated: bool) -> None:
         if self._release_attempted:
             return
         self._attachment.close()
@@ -314,8 +532,25 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        *,
+        shared_ssd: bool = False,
+        ssd_pooling_g3: SsdPoolingG3Options | None = None,
+        ssd_mode: Literal["disk", "shared"] | None = None,
+        ssd_assignment: SSDAssignment | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
+        if not (
+            (ssd_pooling_g3 is None and ssd_mode is None and ssd_assignment is None)
+            or (
+                ssd_pooling_g3 is not None
+                and ssd_mode is not None
+                and ssd_assignment is not None
+                and shared_ssd
+            )
+        ):
+            raise ValueError(
+                "Guard SSD Pooling requires configuration, mode, assignment and fence"
+            )
         g3_config = g3 and {
             "paths": [str(path.expanduser().resolve()) for path in g3.paths],
             "capacity_bytes_per_file": g3.capacity_bytes_per_file,
@@ -332,11 +567,23 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
+                    **(
+                        {
+                            "ssd": {
+                                "ssd_pooling_g3": ssd_pooling_g3,
+                                "ssd_mode": ssd_mode,
+                                "ssd_assignment": ssd_assignment,
+                            }
+                        }
+                        if ssd_pooling_g3 is not None
+                        else {}
+                    ),
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],
                 "version": _PROTOCOL_VERSION,
                 "incarnation": uuid.uuid4().hex,
+                "shared_ssd": shared_ssd,
             },
             type=_Claim,
         )

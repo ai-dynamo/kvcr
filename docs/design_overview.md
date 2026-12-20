@@ -106,6 +106,12 @@ A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or 
 
 If the engine or GPU fails, KVCR-Guard verifies that the owning process has died before activating its backup KVCR; a timeout alone is not sufficient. A replacement in-process KVCR can attach to the preserved pool, recover the committed state, resynchronize inventory if needed, and assume ownership through a fenced handoff. Partial writes, in-flight operations, and framework-owned GPU or host memory are not recovered. Recovery and handoff must preserve committed-data integrity and prevent concurrent ownership.
 
+Enabling Guard also enables failover for configured NIXL SSD Pooling storage.
+KVCR derives the SSD assignment from the configured devices, and Guard retains
+the shared live index by default. An exclusive SSD lease fences G3 takeover and
+handback independently of G2 progress. G3 backends without takeover support
+continue serving from the primary.
+
 ### State Model
 
 The memory, routing, and policy flows share a node-local state and operation model. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
@@ -203,13 +209,13 @@ The tradeoff is backpressure: when policy cannot free enough capacity - for exam
 
 When the framework asks the KVCR whether a block is available, the KVCR responds with one of:
 - `HIT(tier)` - locally available at the reported tier at the time of the query (with partial deposits, some pieces may still be pending)
-- `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
+- `FETCHING(destination_tier)` - a fetch into the reported tier is in progress, or, for G3, authoritative local membership is temporarily unavailable; retry the query
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - not found in any tier the KVCR currently knows about
 
 These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
 
-`query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
+`query` is fast and non-blocking because it reads local KVCR knowledge and the G3 backend's local membership index rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
 **Data movement and framework pins**
 
@@ -269,6 +275,10 @@ The router may choose not to send a hint based on its internal cost model. The r
 #### Request-scoped hints
 
 KVCR-to-KVCR movement is destination-initiated for request-scoped hints. A request-scoped `kv.fetch` gives the destination the source node, KVCR control endpoint, and advertised hashes. It provides advice for copying and does not request source removal. When the hint has no source control endpoint, the destination uses its local storage information or checks object storage when enabled. The router does not need object-store inventory for locality decisions, but may track object presence to issue source hints.
+
+The optional `source_tier` field on `kv.fetch@1.0` expresses a read preference for the advertised source and hashes. With a valid hint and source endpoint, `ssd` prefers the supported NIXL SSD Pooling peer path for eligible advertised keys. KVCR applies its usual local and own-source selection and backend eligibility checks. A `dram` hint, or a hint with an absent, unknown, or malformed tier, uses the legacy DRAM-first order with G3 fallback where configured. Legacy consumers ignore the field.
+
+A selected Disk route can advertise `ssd` when its range joins Device or HostPinned coverage. Actual per-key read results determine which keys were served. Local hits remain eligible when the destination's prefix changes after hint issue. When SSD admission rejects a key or a terminal read confirms a miss, KVCR can try peer DRAM once for the unresolved key while the same advice and deadline still apply. It preserves successful results and holds any uncertain destination until the native transfer retires.
 
 `submit_hint` may establish the peer connection, but does not start data movement or remote pinning yet. The framework initiates copying through `fetch()` or `deliver()` with the same request ID; the configured key adapter matches its full `BlockKey` values against the hint hashes.
 

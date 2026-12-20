@@ -49,6 +49,7 @@ from .remote_ops import (
     _ControlMessage,
     _decode_notif,
     _failed_result,
+    _G3Control,
     _Invalidate,
     _KeysToFetch,
     _known_reason,
@@ -162,6 +163,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._control_closed = False
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -254,6 +256,7 @@ class _RemoteFWDram:
         local_fill: bool,
         evict_on_finish: bool,
         named_source: "_NamedSource | None" = None,
+        completion_handle: OpHandle | None = None,
     ) -> str | None:
         """Start the pull, or return why it cannot start."""
         kvcr = self._kvcr
@@ -330,6 +333,7 @@ class _RemoteFWDram:
             dst_descriptors=tuple(tuple(blocks[key]) for key in keys),
             # Explicit operations have no request advice to update on completion.
             request_id=request_id if current_hint is not None else None,
+            completion_handle=completion_handle,
             move=evict_on_finish,
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
@@ -536,7 +540,12 @@ class _RemoteFWDram:
         pushed = trace.push("target.main.consume") if trace is not None else False
         try:
             kvcr = self._kvcr
-            caller_trace = kvcr._nvtx_operations.get(op.op_id[1])
+            handle = (
+                op.completion_handle
+                if op.completion_handle is not None
+                else cast(OpHandle, op.op_id[1])
+            )
+            caller_trace = kvcr._nvtx_operations.get(handle)
             if caller_trace is not None and op.trace is not None:
                 caller_trace.failure_reason = op.trace.failure_reason
             if op.state is not _TargetPullState.QUARANTINED:
@@ -550,8 +559,17 @@ class _RemoteFWDram:
                     (key for key in op.ordered_keys if key in completed_keys),
                     CacheTier.REMOTE_G2,
                     request_id=op.request_id,
-                    op_handle=cast(OpHandle, op.op_id[1]),
+                    op_handle=handle,
                 )
+            if op.completion_handle is not None:
+                outcome = (
+                    "success"
+                    if len(completed_keys) == len(op.keys)
+                    else "partial"
+                    if completed_keys
+                    else "failed"
+                )
+                kvcr._record_duration("hint_ssd_retry", op.started_at, outcome)
             if not op.success:
                 self._fail_request_hint(op.request_id)
             elif (
@@ -589,7 +607,7 @@ class _RemoteFWDram:
                     accepted_keys = [k for k in accepted_keys if index.get(k)]
             else:
                 accepted_keys = completed_keys
-                kvcr._complete(cast(OpHandle, op.op_id[1]), op.key_results())
+                kvcr._complete(handle, op.key_results())
             if op.move:
                 kvcr._progress.submit(
                     _WriteAccepted(
@@ -706,9 +724,11 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
-        close_control = getattr(self._control, "close", None)
-        if close_control is not None:
-            close_control()
+        if not self._control_closed:
+            close_control = getattr(self._control, "close", None)
+            if close_control is not None:
+                close_control()
+            self._control_closed = True
 
     def _process_control_messages(self, progress: _KVCRProgress) -> bool:
         if self._control is None:
@@ -717,7 +737,8 @@ class _RemoteFWDram:
             messages = self._control.recv()
         except Exception:
             logger.warning("KVCR control receive failed", exc_info=True)
-            return False
+            messages = []
+        g3_messages: list[_G3Control] = []
         handled = False
         for message, received_at in messages:
             try:
@@ -726,6 +747,10 @@ class _RemoteFWDram:
                 handled |= self._handle_malformed_start_write(progress, message, error)
                 continue
             except (TypeError, msgspec.DecodeError):
+                continue
+            if isinstance(payload, _G3Control):
+                if len(g3_messages) < 256:
+                    g3_messages.append(payload)
                 continue
             handled_at = self._kvcr._timer()
             if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
@@ -763,7 +788,8 @@ class _RemoteFWDram:
                 self._record_progress_duration(
                     f"control_{payload.__struct_config__.tag}", handled_at, "handled"
                 )
-        return handled
+        g3_work = self._kvcr._poll_g3_control(g3_messages)
+        return handled or g3_work or bool(messages)
 
     def _send_control(
         self,

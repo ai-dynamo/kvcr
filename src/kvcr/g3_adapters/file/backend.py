@@ -12,9 +12,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..config import G3Options
-from ..runtime.policy_runtime import _EvictionQueue
-from ..runtime.progress import (
+from ...backends.local_dram_pools import _layout_indices
+from ...config import G3Options
+from ...runtime.policy_runtime import _EvictionQueue
+from ...runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
     _KVCRProgress,
@@ -23,7 +24,7 @@ from ..runtime.progress import (
     _ProgressOp,
     _TransferRef,
 )
-from ..types import (
+from ...types import (
     BlockKey,
     BlockMeta,
     CacheTier,
@@ -34,10 +35,10 @@ from ..types import (
     PlacementFailure,
     TransferError,
 )
-from .local_dram_pools import _layout_indices
 
 if TYPE_CHECKING:
-    from ..runtime.core import _BlockRecord, _KVCRCore
+    from ...runtime.core import _BlockRecord, _KVCRCore
+    from ..backend import _OwnershipHint
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ class _G3TransferOp(_ProgressOp):
     transfer_id: int | None = None
     failure_latched: bool = False
     success: bool = False
+    completion_handle: OpHandle | None = None
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -215,6 +217,7 @@ class _G3:
         self._unscored: set[BlockKey] = set()
         self._pending_keys: set[BlockKey] = set()
         self._active: dict[_OpId, _G3TransferOp] = {}
+        self._next_read_id = 0
         self._file_registration: Any | None = None
         self._nixl_agent: Any | None = None
         # A no-op until something attaches: the tiers publish residency
@@ -237,6 +240,21 @@ class _G3:
     ) -> None:
         self._residency_observer = observer
         self._recovery_preflight = recovery_preflight
+
+    @property
+    def block_size_bytes(self) -> int:
+        return self._slot_size
+
+    def notify_residency(self, key: BlockKey, record: "_BlockRecord") -> None:
+        self._residency_observer(key, record)
+
+    def refresh_recency(self, key: BlockKey) -> None:
+        self._make_evictable(key)
+
+    def adopt_recovery_records(
+        self, records: Mapping[BlockKey, "_BlockRecord"]
+    ) -> None:
+        self.adopt_recovery_slots(records)
 
     @property
     def _total_slots(self) -> int:
@@ -363,6 +381,9 @@ class _G3:
         self._active.clear()
         self._close_files()
 
+    def local_contains(self, key: BlockKey) -> bool | None:
+        return self.is_ready(key)
+
     def is_ready(self, key: BlockKey, layout: tuple[str, ...] | None = None) -> bool:
         record = self._kvcr._block_record_map.get(key)
         return (
@@ -425,16 +446,28 @@ class _G3:
         op_handle: OpHandle,
         blocks: Mapping[BlockKey, list[_TransferRef]],
         deadline: float,
-    ) -> bool:
-        return self._start_read("fill", op_handle, blocks, deadline)
+        *,
+        hint: "_OwnershipHint | None" = None,
+    ) -> frozenset[BlockKey]:
+        return (
+            frozenset(blocks)
+            if self._start_read("fill", op_handle, blocks, deadline)
+            else frozenset()
+        )
 
     def start_deliver(
         self,
         op_handle: OpHandle,
         blocks: Mapping[BlockKey, list[_TransferRef]],
         deadline: float,
-    ) -> bool:
-        return self._start_read("deliver", op_handle, blocks, deadline)
+        *,
+        hint: "_OwnershipHint | None" = None,
+    ) -> frozenset[BlockKey]:
+        return (
+            frozenset(blocks)
+            if self._start_read("deliver", op_handle, blocks, deadline)
+            else frozenset()
+        )
 
     def poll_main(self, items: Collection[object]) -> list[object]:
         unhandled: list[object] = []
@@ -449,8 +482,10 @@ class _G3:
                 if item.op_id not in self._active:
                     raise RuntimeError(f"unknown uncertain G3 operation {item.op_id!r}")
                 self._record_transfer(item)
+                if item.completion_handle is None:
+                    raise RuntimeError("G3 delivery lost its completion handle")
                 self._kvcr._complete(
-                    item.op_id[1],
+                    item.completion_handle,
                     dict.fromkeys(item.ordered_keys, _FAILED_RESULT),
                 )
                 continue
@@ -516,6 +551,10 @@ class _G3:
         blocks: Mapping[BlockKey, list[_TransferRef]],
         deadline: float,
     ) -> bool:
+        blocks = {
+            key: [refs] if isinstance(refs, _TransferRef) else refs
+            for key, refs in blocks.items()
+        }
         claims, rejected = self._claim(tuple(blocks))
         accepted = []
         memory_descriptors = []
@@ -559,9 +598,11 @@ class _G3:
                 deadline
                 + (config.abandon_timeout_ms - config.operation_timeout_ms) / 1000
             )
+        self._next_read_id += 1
         op = _G3TransferOp(
-            op_id=(f"g3_{kind}", op_handle),
-            keys=frozenset(item.key for item in claims),
+            op_id=(f"g3_{kind}", self._next_read_id),
+            completion_handle=op_handle,
+            keys=frozenset(blocks),
             kind=kind,
             ordered_keys=tuple(item.key for item in claims),
             memory_descriptors=tuple(memory_descriptors),
@@ -638,8 +679,10 @@ class _G3:
             self._release_claims(op.claims)
         if op.uncertain:
             return
+        if op.completion_handle is None:
+            raise RuntimeError("G3 delivery lost its completion handle")
         self._kvcr._complete(
-            op.op_id[1],
+            op.completion_handle,
             dict.fromkeys(
                 op.ordered_keys, _SUCCESS_RESULT if op.success else _FAILED_RESULT
             ),

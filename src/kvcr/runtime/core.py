@@ -10,13 +10,15 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, replace
 from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
 import msgspec
 
-from ..backends.local_disk import _G3, _G3Residency
+from kvcr.g3_adapters.file.backend import _G3, _G3Residency
+
 from ..backends.local_dram import _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _layout_indices,
@@ -28,6 +30,11 @@ from ..config import (
     KVCRConfig,
     TelemetryStats,
     _validate_pool_layouts,
+)
+from ..g3_adapters.backend import (
+    _create_g3_backend,
+    _OwnershipHint,
+    _PeerMetadataRequest,
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
@@ -65,7 +72,9 @@ from .progress import (
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
+    from ..backends.remote_ops import _G3Control
     from ..backends.remote_sources import _FwMemResidency
+    from ..g3_adapters.ssd_pooling.backend import _NativeResidency, _SsdPoolingG3
     from ..hints.hint_handler import _HintFetch
 
 logger = logging.getLogger(__name__)
@@ -139,7 +148,7 @@ class _BlockRecord(msgspec.Struct, gc=False):
     # KVCR residency and exists only while KVCR controls the pin.
     fw_mem: "_FwMemResidency | None" = None
     local_dram: _LocalDramResidency | None = None
-    g3: _G3Residency | None = None
+    g3: "_G3Residency | _NativeResidency | None" = None
     in_flight_ops: set[_OpId] | None = None
     access_count: int = 0
     last_access: float | None = None
@@ -168,6 +177,19 @@ class _BlockRecord(msgspec.Struct, gc=False):
         return () if ops is None else tuple(ops)
 
 
+@dataclass(frozen=True)
+class _RemoteReadContext:
+    blocks: dict[BlockKey, list[_TransferRef]]
+    deadline: float
+    hint: _OwnershipHint | None
+    local_fill: bool
+
+
+@dataclass(frozen=True)
+class _StoppedRemoteRead:
+    op_id: _OpId
+
+
 class _KVCRCore:
     """KVCR lifecycle/state coordinator for memory-path backends."""
 
@@ -176,6 +198,8 @@ class _KVCRCore:
         config: KVCRConfig,
         bindings: "KVCRBindings",
         backend_configs: KVCRBackendConfigs,
+        *,
+        defer_ssd_pooling: bool = False,
     ) -> None:
         self.config = config
         self.pool_layouts = list(config.pool_layouts)
@@ -230,11 +254,18 @@ class _KVCRCore:
         self._cancel_pin_request_callback = bindings.cancel_pin_request
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
+        self._ownership_hints: dict[str, _OwnershipHint] = {}
+        self._remote_reads: dict[_OpId, _RemoteReadContext] = {}
+        self._read_progress_events: list[object] = []
+        self._stopped_read_ids: set[_OpId] = set()
+        self._hint_opportunistic = backend_configs.remote_fw_dram.opportunistic_query
         self._inventory_sink_callback = bindings.inventory_sink
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
-        g3_config = backend_configs.g3
+        g3_config = backend_configs._selected_g3
+        if backend_configs.ssd_pooling_g3 is not None and len(self.pool_layouts) != 1:
+            raise ValueError("NIXL SSD Pooling G3 requires one pool")
         policy = bindings.policy
         if policy is None:
             policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
@@ -336,17 +367,16 @@ class _KVCRCore:
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
         self._g3 = (
-            _G3(
-                self,
-                g3_config,
-                gcd(*(size for _, size in self.pool_layouts)),
+            None
+            if defer_ssd_pooling
+            else _create_g3_backend(
+                self, g3_config, gcd(*(size for _, size in self.pool_layouts))
             )
-            if g3_config is not None and local_dram_config is not None
-            else None
         )
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
+        self._deferred_ssd_pooling = None
         kvcr_regions = (
             {region.label: region for region in self._local_dram._pools.memory_regions}
             if self._local_dram is not None
@@ -382,8 +412,8 @@ class _KVCRCore:
 
         self._progress = _KVCRProgress(
             initialize_progress,
-            self._remote_fw_dram.poll_progress,
-            self._remote_fw_dram.flush_progress,
+            self._poll_progress,
+            self._flush_progress,
             close_progress,
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
@@ -401,8 +431,27 @@ class _KVCRCore:
         self._progress.start()
 
     def is_quiescent(self) -> bool:
-        """Report whether native progress can still access backend resources."""
-        return self._progress.is_quiescent()
+        """Report whether native work and deferred SSD lease cleanup have finished."""
+        deferred = self._deferred_ssd_pooling
+        return self._is_native_quiescent() and (
+            deferred is None or deferred.token is None
+        )
+
+    def _is_native_quiescent(self) -> bool:
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        deferred = self._deferred_ssd_pooling
+        return (
+            self._progress.is_quiescent()
+            and (not isinstance(self._g3, _SsdPoolingG3) or self._g3.is_quiescent())
+            and (
+                deferred is None
+                or (
+                    not deferred.thread.is_alive()
+                    and (deferred.backend is None or deferred.backend.is_quiescent())
+                )
+            )
+        )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
         """Seed a core that has not started with recovered residencies.
@@ -417,15 +466,38 @@ class _KVCRCore:
         g3 = self._g3
         if g3 is None and any(record.g3 is not None for record in records.values()):
             raise RecoveryMirrorError("recovered G3 residency has no configured G3")
-        if self._block_record_map:
-            raise RecoveryMirrorError("recovered records need a core that holds none")
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
-        # Transfer, not copy: rebuilding costs a second population of the set.
-        self._block_record_map = records
+        native_g3 = isinstance(g3, _SsdPoolingG3)
+        recovered_keys = set(records) if native_g3 else None
+        if isinstance(g3, _SsdPoolingG3):
+            g3.adopt_recovery_records(records)
+        admitted_before_recovery: set[BlockKey] = set()
+        if self._block_record_map:
+            if not isinstance(g3, _SsdPoolingG3):
+                raise RecoveryMirrorError(
+                    "recovered records need a core that holds none"
+                )
+            # Preserve any already-admitted records while adding recovered G2.
+            admitted_before_recovery = {
+                key
+                for key, record in self._block_record_map.items()
+                if record.g3 is not None or record.local_dram is not None
+            }
+            for key, record in records.items():
+                self._block_record_map[key] = record
+            records = self._block_record_map
+        else:
+            # Transfer, not copy: avoid a second population at normal handover.
+            self._block_record_map = records
 
         local_dram._pools.adopt_recovery_slots(records)
-        if g3 is not None:
-            g3.adopt_recovery_slots(records)
+        if g3 is not None and not native_g3:
+            g3.adopt_recovery_records(records)
+        if native_g3:
+            for key in tuple(records):
+                # A stale file slot is not proof of native SSD readability.
+                self._prune_block_record(key)
 
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
@@ -439,14 +511,28 @@ class _KVCRCore:
             ):
                 record.block_hash = block_hash
                 tier = local_dram._pools if record.local_dram is not None else g3
-                tier._residency_observer(key, record)
+                if tier is g3:
+                    g3.notify_residency(key, record)
+                else:
+                    tier._residency_observer(key, record)
             if record.block_hash is not None:
                 self._update_block_hash_index(key, record)
+            if key in admitted_before_recovery or (
+                recovered_keys is not None and key not in recovered_keys
+            ):
+                continue
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
                 slot_size = local_dram._pools._size_bytes(record.local_dram)
             else:
-                source, slot_size = CacheTier.G3, g3._size_bytes(record.g3)
+                source, slot_size = (
+                    CacheTier.G3,
+                    (
+                        g3._size_bytes(record.g3)
+                        if isinstance(g3, _G3)
+                        else g3.block_size_bytes
+                    ),
+                )
             self._policy.on_ingest(self._block_meta(key, record, slot_size), source)
 
         # After every admission: a block resident in both tiers must not be
@@ -467,8 +553,27 @@ class _KVCRCore:
     ) -> None:
         self._hints_dispatcher.submit(hints, request_id)
 
+    def _record_g3_hint(self, source, hashes, request_id, source_tier=None):
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        native = isinstance(self._g3, _SsdPoolingG3)
+        self_source = native and source == getattr(
+            self.framework_control, "endpoint", None
+        )
+        if request_id is not None:
+            previous = self._ownership_hints.get(request_id)
+            hint = _OwnershipHint(source, hashes, source_tier=source_tier)
+            if previous is not None and previous.source != source:
+                hint = replace(previous, failed=True)
+            if hint != previous:
+                self._ownership_hints[request_id] = hint
+        if native and source is not None and not self_source:
+            self._progress.submit(_PeerMetadataRequest(source, refresh=True))
+        return None if self_source else source
+
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
+        self._ownership_hints.pop(request_id, None)
         self._remote_fw_dram.discard_hint(request_id)
 
     def resolve_hashes(
@@ -517,8 +622,6 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
-    # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
-    # operation can fall back between both sources.
     def query(
         self,
         keys: Collection[BlockKey],
@@ -532,13 +635,16 @@ class _KVCRCore:
         """
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
+        ssd_hint = self._preferred_ssd_hint(request_id) if remote_keys else None
         for key in keys:
             record = self._block_record_map.get(key)
             if record is not None and record.pending_invalidation:
                 statuses.append((QueryStatus.MISS, None))
                 continue
             residency = record.local_dram if record is not None else None
-            if key in remote_keys:
+            if key in remote_keys and not (
+                self._ssd_advertises(ssd_hint, key) and self._has_complete_local(key)
+            ):
                 fetching_locally = (
                     residency is not None
                     and residency.state is _LocalDramState.FILLING
@@ -552,26 +658,30 @@ class _KVCRCore:
                     )
                 )
                 if not fetching_locally:
-                    if self._remote_fw_dram.query(key, request_id):
+                    if self._query_remote(key, request_id):
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
                     if not self._has_complete_local(key):
-                        statuses.append((QueryStatus.MISS, None))
-                        continue
+                        residency = None
             if residency is not None and residency.state is _LocalDramState.READY:
                 statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
             elif residency is not None and residency.state is _LocalDramState.FILLING:
                 statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
-            elif record is not None and record.g3 is not None:
+            elif (
+                self._g3 is not None
+                and (membership := self._g3.local_contains(key)) is True
+            ):
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
             # Remote hints are request-scoped and advisory, not block residency.
-            elif request_id is not None and self._remote_fw_dram.query(key, request_id):
+            elif request_id is not None and self._query_remote(key, request_id):
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                 if not remote_keys:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
                 remote_keys.add(key)
+            elif self._g3 is not None and membership is None:
+                statuses.append((QueryStatus.FETCHING, CacheTier.G3))
             else:
                 statuses.append((QueryStatus.MISS, None))
         if self._query_diagnostics is not None:
@@ -620,12 +730,18 @@ class _KVCRCore:
                     if record.g3 is not None or (
                         residency is not None and not residency.pending_labels
                     ):
-                        tier = local_dram._pools if residency is not None else g3
-                        tier._residency_observer(key, record)
+                        if residency is not None:
+                            local_dram._pools._residency_observer(key, record)
+                        else:
+                            g3.notify_residency(key, record)
                 size_bytes = (
                     local_dram._pools._size_bytes(record.local_dram)
                     if record.local_dram is not None
-                    else g3._size_bytes(record.g3)
+                    else (
+                        g3._size_bytes(record.g3)
+                        if isinstance(g3, _G3)
+                        else g3.block_size_bytes
+                    )
                 )
                 blocks.append(self._block_meta(key, record, size_bytes))
             self._policy.on_align_sequence(blocks, use_current_time)
@@ -633,7 +749,7 @@ class _KVCRCore:
                 if local_dram is not None:
                     local_dram._pools._make_evictable(key)
                 if g3 is not None:
-                    g3._make_evictable(key)
+                    g3.refresh_recency(key)
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
@@ -665,19 +781,30 @@ class _KVCRCore:
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
+                ssd_hint = self._preferred_ssd_hint(request_id) if remote_keys else None
                 for key, destination in normalized.items():
                     record = self._block_record_map.get(key)
                     if record is not None and record.pending_invalidation:
                         rejected[key] = _FAILED_RESULT
                     elif key in remote_keys and (
                         not self._has_complete_local(key)
-                        or self._remote_fw_dram.query(key, request_id)
+                        or (
+                            not self._ssd_advertises(ssd_hint, key)
+                            and self._query_remote(key, request_id)
+                        )
                     ):
                         remote_blocks[key] = destination
                     elif self._is_local_resident(key):
                         local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
+                    elif self._g3 is not None:
+                        membership = self._g3.local_contains(key)
+                        if membership is True or (
+                            membership is None
+                            and not self._query_remote(key, request_id)
+                        ):
+                            g3_blocks[key] = destination
+                        else:
+                            remote_blocks[key] = destination
                     else:
                         remote_blocks[key] = destination
 
@@ -689,7 +816,8 @@ class _KVCRCore:
                         g3_blocks=len(g3_blocks),
                     )
                 if (
-                    sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
+                    bool(g3_blocks)
+                    + sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
                     > 1
                 ):
                     self._joined_completions[op_handle] = (set(blocks), {})
@@ -697,17 +825,21 @@ class _KVCRCore:
                     self._complete(op_handle, rejected)
                 if local_dram is not None and local_blocks:
                     local_dram.deliver(op_handle, local_blocks, deadline=deadline)
-                if g3_blocks and (
-                    self._g3 is None
-                    or not self._g3.start_deliver(op_handle, g3_blocks, deadline)
-                ):
-                    self._complete(
+                if g3_blocks:
+                    admitted = self._g3.start_deliver(
                         op_handle,
-                        dict.fromkeys(g3_blocks, _FAILED_RESULT),
+                        g3_blocks,
+                        deadline,
+                        hint=self._read_hint(request_id),
                     )
+                    rejected_g3 = g3_blocks.keys() - admitted
+                    if rejected_g3:
+                        self._complete(
+                            op_handle, dict.fromkeys(rejected_g3, _FAILED_RESULT)
+                        )
                 if remote_blocks:
-                    self._remote_fw_dram.deliver(
-                        op_handle, remote_blocks, request_id, deadline=deadline
+                    self._start_remote_read(
+                        op_handle, remote_blocks, request_id, deadline, local_fill=False
                     )
                 elif not blocks:
                     self._complete(op_handle, {})
@@ -762,7 +894,7 @@ class _KVCRCore:
             else:
                 self._local_dram._pools._drain_source_completions()
                 self._drain_invalidation()
-                if self._g3 is not None:
+                if isinstance(self._g3, _G3):
                     for key, refs in blocks.items():
                         if self._g3.is_ready(key):
                             record = self._block_record_map[key]
@@ -840,18 +972,23 @@ class _KVCRCore:
                     and residency.ready_indices(requested) is not None
                 ):
                     continue
+                membership = (
+                    self._g3.local_contains(key) if self._g3 is not None else False
+                )
                 if named_source is not None:
                     sources[key] = CacheTier.REMOTE_G2
-                elif self._g3 is not None and self._g3.is_ready(key):
-                    if not self._g3.is_ready(key, declaration):
+                elif membership is True:
+                    if isinstance(self._g3, _G3) and not self._g3.is_ready(
+                        key, declaration
+                    ):
                         raise ValueError(
                             "fetch layout must match existing G3 key layout"
                         )
                     sources[key] = CacheTier.G3
-                elif request_id is not None and self._remote_fw_dram.query(
-                    key, request_id
-                ):
+                elif request_id is not None and self._query_remote(key, request_id):
                     sources[key] = CacheTier.REMOTE_G2
+                elif membership is None:
+                    sources[key] = CacheTier.G3
             evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
             if hint_fetch is not None:
@@ -918,7 +1055,9 @@ class _KVCRCore:
                     progress_items = self._g3.poll_main(progress_items)
                 if self._local_dram is not None:
                     progress_items = self._local_dram.poll_main(progress_items)
-                self._remote_fw_dram.poll_main(progress_items)
+                self._remote_fw_dram.poll_main(
+                    self._finish_remote_reads(progress_items)
+                )
                 self._drain_invalidation()
         self._independent_hint_handler.poll()
         completed = self._completion_queue
@@ -1024,6 +1163,9 @@ class _KVCRCore:
             return
         with self._poll_schedule_lock:
             self._poll_schedule_enabled = False
+        # Keep the SSD grant until startup has stopped and the Agent closes.
+        if self._deferred_ssd_pooling is not None:
+            self._deferred_ssd_pooling.stop()
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1041,7 +1183,8 @@ class _KVCRCore:
         # a stopped thread does not prove they are done with it. The caller
         # unmaps the pool as soon as close() returns, so anything short of a
         # quiescent loop must leave the resources alone and raise.
-        if not self.is_quiescent():
+        # The deferred lease still fences SSD access until finish() releases it.
+        if not self._is_native_quiescent():
             logger.error(
                 "KVCR progress loop is not quiescent after close; leaving "
                 "backend resources in place to avoid racing native transfers, "
@@ -1051,7 +1194,6 @@ class _KVCRCore:
                 "KVCR progress loop is not quiescent after close"
             )
 
-        self._closed = True
         for trace in self._nvtx_operations.values():
             trace.shutdown_unresolved("op.shutdown_unreturned")
         self._nvtx_operations.clear()
@@ -1060,6 +1202,10 @@ class _KVCRCore:
         except BaseException as error:
             # The progress failure came first and explains this one.
             raise error from progress_error
+        if self._deferred_ssd_pooling is not None:
+            self._deferred_ssd_pooling.finish()
+            self._deferred_ssd_pooling = None
+        self._closed = True
         if progress_error is not None:
             raise progress_error
 
@@ -1070,6 +1216,9 @@ class _KVCRCore:
     def _close_main_resources(self) -> None:
         self._remote_delivery_keys.clear()
         self._no_retain.clear()
+        self._remote_reads.clear()
+        self._ownership_hints.clear()
+        self._stopped_read_ids.clear()
         # Every stage runs even if an earlier one failed: skipping the rest
         # would leak files and pins for a failure that says nothing about them.
         first_error: BaseException | None = None
@@ -1119,7 +1268,7 @@ class _KVCRCore:
                 logger.debug(
                     "KVCR_EVENT query_decision request_id=%s agent=%s keys=%d "
                     "query_ordinal=%d sample_cap=4 sample_scope=request_lru128 "
-                    "local_ready=%d local_filling=%d g3_fetchable=%d "
+                    "local_ready=%d local_filling=%d g3_fetchable=%d g3_retry=%d "
                     "remote_fetchable=%d misses=%d opportunistic=%s "
                     "hint_present=%s hint_invalidated=%s",
                     request_id,
@@ -1129,6 +1278,7 @@ class _KVCRCore:
                     statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
                     statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
                     statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
+                    statuses.count((QueryStatus.FETCHING, CacheTier.G3)),
                     statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
                     statuses.count((QueryStatus.MISS, None)),
                     remote._options.opportunistic_query,
@@ -1287,30 +1437,420 @@ class _KVCRCore:
             return
         fill_handle = self._next_fill_handle
         self._next_fill_handle -= 1
-        failure: OpEntryResult | None = _FAILED_RESULT
         if source is CacheTier.G3:
-            if self._g3 is not None and self._g3.start_fill(
-                fill_handle,
-                blocks,
-                deadline,
-            ):
-                failure = None
+            admitted = (
+                self._g3.start_fill(
+                    fill_handle,
+                    blocks,
+                    deadline,
+                    hint=self._read_hint(request_id),
+                )
+                if self._g3 is not None
+                else frozenset()
+            )
         elif source is CacheTier.REMOTE_G2:
-            # Independent operations retain their named source across deferral.
-            failure = self._remote_fw_dram.fetch(
+            self._start_remote_read(
+                fill_handle,
                 blocks,
                 request_id,
                 deadline,
-                op_handle=fill_handle,
+                local_fill=True,
                 evict_on_finish=evict_on_finish,
                 named_source=named_source,
             )
+            admitted = frozenset(blocks)
         else:
             raise ValueError(f"unsupported local fill source {source.value}")
-        if failure is not None:
-            self._complete_local_dram_fill(
-                blocks, success=False, failures=dict.fromkeys(blocks, failure)
+        rejected = blocks.keys() - admitted
+        if rejected:
+            self._complete_local_dram_fill(rejected, success=False)
+
+    def _read_hint(self, request_id: str | None) -> _OwnershipHint | None:
+        return self._ownership_hints.get(request_id) if request_id is not None else None
+
+    def _query_remote(self, key: BlockKey, request_id: str | None) -> bool:
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        if not isinstance(self._g3, _SsdPoolingG3):
+            return self._remote_fw_dram.query(key, request_id)
+        hint = self._read_hint(request_id)
+        if hint is not None and hint.source == getattr(
+            self.framework_control, "endpoint", None
+        ):
+            return False
+        if self._remote_fw_dram.query(key, request_id):
+            return True
+        if hint is None or hint.failed or hint.source is None:
+            return False
+        return bool(
+            self._key_adapter is not None
+            and (
+                self._hint_opportunistic
+                or self._key_adapter.encode_to_router(key) in hint.block_hashes
             )
+        )
+
+    def _preferred_ssd_hint(self, request_id: str | None) -> _OwnershipHint | None:
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        hint = self._read_hint(request_id)
+        if (
+            hint is not None
+            and hint.source_tier == "ssd"
+            and not hint.failed
+            and hint.source is not None
+            and isinstance(self._g3, _SsdPoolingG3)
+            and self._g3.supports_peer_reads
+            and hint.source != getattr(self.framework_control, "endpoint", None)
+        ):
+            return hint
+        return None
+
+    def _ssd_advertises(self, hint: _OwnershipHint | None, key: BlockKey) -> bool:
+        adapter = self._key_adapter
+        return (
+            hint is not None
+            and adapter is not None
+            and adapter.encode_to_router(key) in hint.block_hashes
+        )
+
+    def _start_preferred_ssd_read(
+        self,
+        backend: "_SsdPoolingG3",
+        handle: OpHandle,
+        blocks: Mapping[BlockKey, list[_TransferRef]],
+        request_id: str | None,
+        deadline: float,
+        *,
+        hint: _OwnershipHint,
+        local_fill: bool,
+    ) -> None:
+        def retry(keys: Collection[BlockKey], cause: str) -> Collection[BlockKey]:
+            started_at = self._timer()
+            outcome = "unavailable"
+            if self._clock() < deadline and self._read_hint(request_id) is hint:
+                retry_blocks = {}
+                for key in keys:
+                    record = self._block_record_map.get(key)
+                    if record is not None and record.pending_invalidation:
+                        continue
+                    if local_fill and (
+                        record is None
+                        or record.local_dram is None
+                        or record.local_dram.state is not _LocalDramState.FILLING
+                    ):
+                        continue
+                    retry_blocks[key] = blocks[key]
+                if retry_blocks:
+                    # The legacy subset may still own ("target", handle).
+                    retry_handle = self._next_fill_handle
+                    self._next_fill_handle -= 1
+                    reason = self._remote_fw_dram._start_target_pull(
+                        retry_blocks,
+                        request_id,
+                        deadline,
+                        retry_handle,
+                        local_fill=local_fill,
+                        evict_on_finish=False,
+                        completion_handle=handle,
+                    )
+                    if reason is None:
+                        self._record_duration("hint_ssd_fallback", started_at, cause)
+                        return retry_blocks.keys()
+                    outcome = "rejected"
+            self._record_duration("hint_ssd_fallback", started_at, outcome)
+            return ()
+
+        started_at = self._timer()
+        admitted = backend._start_read(
+            "fill" if local_fill else "deliver",
+            handle,
+            blocks,
+            deadline,
+            hint=hint,
+            retry_misses=lambda keys: retry(keys, "miss"),
+        )
+        self._record_duration(
+            "hint_read_path", started_at, "ssd" if admitted else "ssd_rejected"
+        )
+        rejected = blocks.keys() - admitted
+        if rejected:
+            failed = rejected.difference(retry(rejected, "admission"))
+            if failed:
+                if local_fill:
+                    self._complete_local_dram_fill(failed, success=False)
+                else:
+                    self._complete(handle, dict.fromkeys(failed, _FAILED_RESULT))
+
+    def _start_remote_read(
+        self,
+        handle: OpHandle,
+        blocks: Mapping[BlockKey, list[_TransferRef]],
+        request_id: str | None,
+        deadline: float,
+        *,
+        local_fill: bool,
+        evict_on_finish: bool | None = None,
+        named_source: _NamedSource | None = None,
+    ) -> None:
+        if evict_on_finish is None:
+            evict_on_finish = self._remote_fw_dram.evicts_on_finish(
+                request_id, named_source
+            )
+        if self._g3 is None or named_source is not None:
+            if local_fill:
+                failure = self._remote_fw_dram.fetch(
+                    blocks,
+                    request_id,
+                    deadline,
+                    op_handle=handle,
+                    evict_on_finish=evict_on_finish,
+                    named_source=named_source,
+                )
+                if failure is not None:
+                    self._complete_local_dram_fill(
+                        blocks, success=False, failures=dict.fromkeys(blocks, failure)
+                    )
+            else:
+                self._remote_fw_dram.deliver(
+                    handle, blocks, request_id, deadline=deadline
+                )
+            return
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        hint = self._read_hint(request_id)
+        if (
+            isinstance(self._g3, _SsdPoolingG3)
+            and not evict_on_finish
+            and (ssd_hint := self._preferred_ssd_hint(request_id)) is not None
+        ):
+            preferred = {
+                key: refs
+                for key, refs in blocks.items()
+                if self._ssd_advertises(ssd_hint, key)
+            }
+            if preferred:
+                if not local_fill:
+                    self._joined_completions.setdefault(handle, (set(blocks), {}))
+                self._start_preferred_ssd_read(
+                    self._g3,
+                    handle,
+                    preferred,
+                    request_id,
+                    deadline,
+                    hint=ssd_hint,
+                    local_fill=local_fill,
+                )
+                blocks = {
+                    key: refs for key, refs in blocks.items() if key not in preferred
+                }
+                if not blocks:
+                    return
+        context = _RemoteReadContext(dict(blocks), deadline, hint, local_fill)
+        self._remote_reads[("target", handle)] = context
+        own_source = (
+            isinstance(self._g3, _SsdPoolingG3)
+            and context.hint is not None
+            and context.hint.source == getattr(self.framework_control, "endpoint", None)
+        )
+        if isinstance(self._g3, _SsdPoolingG3) and hint is not None and not own_source:
+            path = "dram" if hint.source_tier == "dram" else "legacy"
+            self._record_duration("hint_read_path", self._timer(), path)
+        if (
+            not own_source
+            and self._remote_fw_dram._start_target_pull(
+                blocks,
+                request_id,
+                deadline,
+                handle,
+                local_fill=local_fill,
+                evict_on_finish=evict_on_finish,
+            )
+            is None
+        ):
+            return
+        self._remote_reads.pop(("target", handle), None)
+        admitted = self._start_g3_read(
+            handle, blocks, blocks, deadline, hint=context.hint, local_fill=local_fill
+        )
+        rejected = blocks.keys() - admitted
+        if local_fill:
+            if rejected:
+                self._complete_local_dram_fill(rejected, success=False)
+        else:
+            self._complete(handle, dict.fromkeys(rejected, _FAILED_RESULT))
+
+    def _finish_remote_reads(self, items: list[object]) -> list[object]:
+        from ..backends.remote_ops import _TargetPullOp, _TargetPullState
+
+        remaining = []
+        for item in items:
+            if isinstance(item, _StoppedRemoteRead):
+                self._remote_reads.pop(item.op_id, None)
+                continue
+            if not isinstance(item, _TargetPullOp):
+                remaining.append(item)
+                continue
+            context = self._remote_reads.pop(item.op_id, None)
+            if (
+                context is None
+                or item.state is not _TargetPullState.FINISHED
+                or item.uncertain
+            ):
+                remaining.append(item)
+                continue
+            successful = item.completed_keys if item.success else set()
+            admitted = self._start_g3_read(
+                item.op_id[1],
+                {
+                    key: refs
+                    for key, refs in context.blocks.items()
+                    if key not in successful
+                },
+                item.keys,
+                context.deadline,
+                hint=context.hint,
+                local_fill=context.local_fill,
+            )
+            if not admitted:
+                remaining.append(item)
+                continue
+            # Core owns this terminal result now. Original DRAM processing is
+            # unchanged for every operation without an admitted G3 continuation.
+            self._remove_block_dependencies(item)
+            if self._key_history_enabled:
+                self._log_key_history(
+                    "remote_fetch_completed"
+                    if item.local_fill
+                    else "remote_deliver_completed",
+                    successful,
+                    CacheTier.REMOTE_G2,
+                    request_id=item.request_id,
+                    op_handle=item.op_id[1],
+                )
+            if item.local_fill:
+                if successful:
+                    self._complete_local_dram_fill(successful, success=True)
+                failed = item.keys - successful - admitted
+                if failed:
+                    self._complete_local_dram_fill(failed, success=False)
+            else:
+                from .progress import _SUCCESS_RESULT
+
+                self._complete(
+                    item.op_id[1],
+                    {
+                        key: _SUCCESS_RESULT if key in successful else _FAILED_RESULT
+                        for key in item.keys - admitted
+                    },
+                )
+        return remaining
+
+    def _poll_progress(
+        self, progress: _KVCRProgress, submissions: list[object]
+    ) -> tuple[dict[object, object], bool]:
+        from ..backends.remote_ops import _TargetPullOp, _TargetPullState
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+        from ..guard_ssd_pooling import _DetachSsdPooling, _InstallSsdPooling
+
+        dram_items = []
+        for item in submissions:
+            if isinstance(item, (_InstallSsdPooling, _DetachSsdPooling)):
+                item.install(progress)
+                continue
+            if isinstance(item, _PeerMetadataRequest):
+                if isinstance(self._g3, _SsdPoolingG3):
+                    self._g3.request_peer(item.endpoint, refresh=item.refresh)
+            else:
+                dram_items.append(item)
+        events, observed = self._remote_fw_dram.poll_progress(progress, dram_items)
+        self._stopped_read_ids.intersection_update(progress._in_flight_ops)
+        for op_id, op in progress._in_flight_ops.items():
+            if (
+                op_id not in self._stopped_read_ids
+                and isinstance(op, _TargetPullOp)
+                and (
+                    progress._stop_requested
+                    or op.state
+                    in (_TargetPullState.WAITING_TERMINAL, _TargetPullState.QUARANTINED)
+                    or isinstance(events.get(op_id), Mapping)
+                    and (
+                        events[op_id].get("terminal", True) is not True
+                        or events[op_id].get("success") is True
+                        and events[op_id].get("cancelled", False)
+                    )
+                )
+            ):
+                self._stopped_read_ids.add(op_id)
+                self._read_progress_events.append(_StoppedRemoteRead(op_id))
+        return events, observed
+
+    def _poll_g3_control(self, messages: list["_G3Control"]) -> bool:
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        if isinstance(self._g3, _SsdPoolingG3):
+            return self._g3.poll_peer_control(messages)
+
+        # Without SSD Pooling, explicitly decline peer capability.
+        control = self.framework_control
+        for message in messages:
+            request = message.g3_request
+            endpoint = message.sender_control_endpoint
+            local_endpoint = message.source_control_endpoint
+            if local_endpoint is not None and (
+                not isinstance(local_endpoint, str)
+                or not 1 <= len(local_endpoint) <= 2048
+            ):
+                continue
+            if isinstance(request, dict) and isinstance(endpoint, str):
+                control.send(
+                    endpoint,
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "kvcr_g3",
+                            "sender_control_endpoint": local_endpoint
+                            or getattr(control, "endpoint", None),
+                            "source_control_endpoint": endpoint,
+                            "sender_incarnation": "0" * 32,
+                            "g3_reply": {
+                                "token": request.get("token"),
+                                "capability": None,
+                            },
+                        }
+                    ),
+                )
+        return bool(messages)
+
+    def _flush_progress(self) -> list[object]:
+        events = self._read_progress_events
+        self._read_progress_events = []
+        return [*events, *self._remote_fw_dram.flush_progress()]
+
+    def _start_g3_read(
+        self,
+        op_handle: OpHandle,
+        blocks: Mapping[BlockKey, list[_TransferRef]],
+        expected: Collection[BlockKey],
+        deadline: float,
+        *,
+        hint: _OwnershipHint | None,
+        local_fill: bool,
+    ) -> frozenset[BlockKey]:
+        """Hand quiescent DRAM misses to G3 without reusing successful destinations."""
+        if not blocks or self._g3 is None or self._clock() >= deadline:
+            return frozenset()
+        created_join = not local_fill and op_handle not in self._joined_completions
+        if created_join:
+            self._joined_completions[op_handle] = (set(expected), {})
+        destinations = blocks
+        admitted = (
+            self._g3.start_fill(op_handle, destinations, deadline, hint=hint)
+            if local_fill
+            else self._g3.start_deliver(op_handle, destinations, deadline, hint=hint)
+        )
+        if created_join and not admitted:
+            self._joined_completions.pop(op_handle)
+        return admitted
 
     def _claim_local_dram_sources(
         self,
@@ -1592,7 +2132,13 @@ class _KVCRCore:
         self._record_duration_enabled(
             scope, started_at, "success" if success else "failed"
         )
+        if success:
+            self._record_transfer_counters(scope, block_count, byte_count)
+
+    def _record_transfer_counters(
+        self, scope: str, block_count: int, byte_count: int
+    ) -> None:
         stats = self._stats
-        if success and stats is not None:
+        if stats is not None:
             stats.increase_counter(TRANSFER_BLOCKS_METRIC, block_count, (scope,))
             stats.increase_counter(TRANSFER_BYTES_METRIC, byte_count, (scope,))

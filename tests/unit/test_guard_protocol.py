@@ -560,3 +560,77 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+@pytest.mark.parametrize("corruption", ["nonce", "assignment", "digest", "length"])
+def test_ssd_client_discards_invalid_grant_and_closes_received_fd(
+    monkeypatch: pytest.MonkeyPatch, corruption: str
+) -> None:
+    from kvcr.guard_ssd import SSDAssignment, SSDDevice
+
+    device = SSDDevice(b"a" * 32, b"b" * 16, 32768, 4096, 4096, 32, 4, 4096, 4096)
+    assignment = SSDAssignment(b"pool_3", b"namespace", b"d" * 32, (device,))
+    nonce = "3" * 32
+    monkeypatch.setattr(protocol_module.uuid, "uuid4", lambda: Mock(hex=nonce))
+
+    connection = _RecordingConnection([])
+    os.close(connection.received_fds.pop())
+    fd = connection.received_fds[0]
+    assert fd is not None
+    grant = protocol_module._SSDGranted(
+        2, "4" * 32, nonce, assignment, assignment.digest(), os.fstat(fd).st_size
+    )
+    changes = {
+        "nonce": {"nonce": "5" * 32},
+        "assignment": {
+            "assignment": msgspec.structs.replace(assignment, group=b"pool_4")
+        },
+        "digest": {"digest": b"e" * 32},
+        "length": {"length": 4096},
+    }
+    connection.responses = [
+        msgspec.structs.replace(grant, **changes[corruption]),
+        protocol_module._SSDReleased(2),
+    ]
+    hold = KVCRPoolHold(_local_dram(), _WIRE_POOLS, _Attachment(), connection)
+
+    with pytest.raises(KVCRGuardProtocolError, match="invalid SSD grant"):
+        hold.claim_ssd(assignment)
+
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+    assert connection.sent[0] == protocol_module._SSDClaim(2, assignment, nonce)
+    assert not any(
+        isinstance(message, protocol_module._SSDAck) for message in connection.sent
+    )
+
+
+def test_ssd_claim_decoder_rejects_an_unsupported_version() -> None:
+    wire = msgspec.msgpack.encode(
+        {"type": "ssd_claim", "version": 3, "assignment": {}, "nonce": "3" * 32}
+    )
+    with pytest.raises(msgspec.ValidationError, match="version"):
+        protocol_module._HOLD_DECODER.decode(wire)
+
+
+def test_deferred_ssd_claim_cancels_pending_request(monkeypatch):
+    from kvcr.guard_ssd import SSDAssignment, SSDDevice
+
+    device = SSDDevice(b"a" * 32, b"b" * 16, 32768, 4096, 4096, 32, 4, 4096, 4096)
+    assignment = SSDAssignment(b"pool_3", b"namespace", b"d" * 32, (device,))
+    nonce = "3" * 32
+    monkeypatch.setattr(protocol_module.uuid, "uuid4", lambda: Mock(hex=nonce))
+    connection = _RecordingConnection(
+        [protocol_module._SSDPending(2, nonce), protocol_module._SSDCancelled(2, nonce)]
+    )
+    connection._close_received()
+    hold = KVCRPoolHold(_local_dram(), _WIRE_POOLS, _Attachment(), connection)
+    cancel = protocol_module.threading.Event()
+    cancel.set()
+    with pytest.raises(KVCRServiceError, match="cancelled"):
+        hold.claim_ssd(assignment, cancel_event=cancel)
+    assert connection.sent == [
+        protocol_module._SSDClaim(2, assignment, nonce),
+        protocol_module._SSDCancel(2, nonce),
+    ]

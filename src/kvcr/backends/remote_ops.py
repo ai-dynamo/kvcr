@@ -105,6 +105,16 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
     dead_incarnation: str | None = None
 
 
+class _G3Control(msgspec.Struct, tag="kvcr_g3", tag_field="type"):
+    sender_control_endpoint: Any = None
+    source_control_endpoint: Any = None
+    sender_incarnation: Any = None
+    g3_request: Any = msgspec.UNSET
+    g3_reply: Any = None
+    g3_confirm: Any = None
+    g3_ready: Any = None
+
+
 _ControlMessage = (
     _StartWrite
     | _Invalidate
@@ -116,7 +126,7 @@ _ControlMessage = (
     | _WriteProbe
     | _WriteProbeAck
 )
-_CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
+_CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage | _G3Control)
 
 
 # Known reasons map identically for whole-write failures and unserved blocks.
@@ -216,6 +226,8 @@ class _TargetPullOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     request_id: str | None = None
+    # A retry uses its own wire ID and completes the caller's original read.
+    completion_handle: OpHandle | None = None
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
@@ -370,11 +382,12 @@ class _TargetPullOp(_RemoteOp):
             # After cancellation, native success only permits cleanup.
             if isinstance(incarnation := event.get("source_incarnation"), str):
                 self.source_incarnation = incarnation
+            enforce_deadline = self.local_fill or self.completion_handle is not None
             success = (
                 event.get("success") is True
                 and not cancelled
                 and self.state is _TargetPullState.WAITING_WRITE_DONE
-                and (not self.local_fill or now < self.deadline)
+                and (not enforce_deadline or now < self.deadline)
             )
             if trace is not None:
                 reason = Reason.NONE
@@ -383,7 +396,7 @@ class _TargetPullOp(_RemoteOp):
                     if reason is Reason.UNKNOWN:
                         reason = Reason.REMOTE_FAILURE
                         if (
-                            self.local_fill
+                            enforce_deadline
                             and not cancelled
                             and self.state is _TargetPullState.WAITING_WRITE_DONE
                             and event.get("success") is True

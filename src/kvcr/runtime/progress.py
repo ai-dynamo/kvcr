@@ -201,6 +201,9 @@ class _KVCRProgress:
             name="kvcr-progress",
         )
         self._failure: BaseException | None = None
+        self._cleanup_error: BaseException | None = None
+        self._cleanup_pending = False
+        self._backends_closed = False
         self._stop_requested = False
         self._startup_stage = "thread startup"
         self._startup_timeout_seconds = startup_timeout_seconds
@@ -308,11 +311,14 @@ class _KVCRProgress:
             if not isinstance(remote_side_agent, str) or not remote_side_agent:
                 raise ValueError("NIXL remote-side agent must be non-empty")
             agent = self.nixl_agent
-            if any(
-                isinstance(descriptors[0], _MemDescriptor)
-                and descriptors[0].mem_type == "FILE"
-                for descriptors in (local_descriptors, remote_descriptors)
-            ):
+            raw_local = isinstance(local_descriptors[0], _MemDescriptor)
+            raw_remote = isinstance(remote_descriptors[0], _MemDescriptor)
+            if raw_local != raw_remote:
+                raise ValueError(
+                    "NIXL transfer requires two _TransferRef lists "
+                    "or two raw descriptor lists"
+                )
+            if raw_local:
                 handle = agent.initialize_xfer(
                     operation,
                     self._make_transfer_descriptors(local_descriptors),
@@ -558,7 +564,6 @@ class _KVCRProgress:
             self._activate.set()
             self._thread.start()
         else:
-            # Wait out a background preparation, then activate on its own budget.
             self._wait_prepared()
             self._activate.set()
         timeout = self._startup_budget()
@@ -610,35 +615,54 @@ class _KVCRProgress:
         return completed
 
     def has_poll_work(self) -> bool:
-        return self._failure is not None or not self._completed.empty()
+        return (
+            self._failure is not None
+            or self._cleanup_error is not None
+            or not self._completed.empty()
+        )
 
     def raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
+        if self._cleanup_error is not None:
+            raise self._cleanup_error
 
     def is_quiescent(self) -> bool:
         """Report whether nothing native can still touch backend resources.
 
         A stopped thread is not enough: teardown leaves the loop as soon as a
-        transfer, prepared catalog or registration will not release.
+        transfer, prepared catalog or registration will not release. A pending
+        backend/control retirement also retains ownership until cleanup succeeds.
         """
         if self._thread.is_alive():
             return False
         return not (
-            self._active_transfers
+            self._cleanup_pending
+            or self._active_transfers
             or self._in_flight_ops
             or self._prepared
             or self._memory_registrations
         )
 
     def close(self) -> None:
+        retry_cleanup = not self._thread.is_alive()
         if self._thread.is_alive():
             self._close_requested = True
             self._activate.set()
             self._submissions.put(_STOP)
             self._signal_wake()
-            # An interrupt can cut join() short, so the recheck below is
-            # what callers rely on, not that join() returned.
+            self._thread.join(timeout=_JOIN_TIMEOUT_SECONDS)
+            if self._thread.is_alive():
+                raise RuntimeError("KVCR progress thread did not stop")
+        if self._cleanup_pending and (retry_cleanup or self._failure is not None):
+            # A startup failure can still be retiring when close begins. Join
+            # that owner before deciding whether a cleanup successor is needed.
+            if self._thread.ident is not None:
+                self._thread.join()
+            self._thread = threading.Thread(
+                target=self._retry_cleanup, daemon=True, name="kvcr-progress-cleanup"
+            )
+            self._thread.start()
             self._thread.join(timeout=_JOIN_TIMEOUT_SECONDS)
             if self._thread.is_alive():
                 raise RuntimeError("KVCR progress thread did not stop")
@@ -715,23 +739,12 @@ class _KVCRProgress:
             self._prepare_ready.set()
             self._log_startup_stage("cleanup")
             try:
-                try:
-                    self._close_progress_ops()
-                finally:
-                    try:
-                        self._completed_backlog.extend(self._flush())
-                        self._publish_completed(sys.maxsize)
-                    finally:
-                        try:
-                            self._close()
-                        finally:
-                            self._close_nixl()
+                self._cleanup_progress()
             except BaseException as error:
-                if self._failure is None:
-                    self._failure = error
+                self._cleanup_error = error
             if (
                 self._ready.is_set()
-                and self._failure is not None
+                and (self._failure is not None or self._cleanup_error is not None)
                 and not self._close_requested
                 and self._schedule_poll is not None
             ):
@@ -760,6 +773,31 @@ class _KVCRProgress:
                 pass
         except BlockingIOError:
             pass
+
+    def _cleanup_progress(self) -> None:
+        self._cleanup_pending = True
+        try:
+            self._close_progress_ops()
+        finally:
+            self._completed_backlog.extend(self._flush())
+            self._publish_completed(sys.maxsize)
+        # Failed operation drain must leave its control transport available for
+        # a retry. Once operations stop, the two resource owners can retire
+        # independently, including after one owner's retirement raises.
+        try:
+            if not self._backends_closed:
+                self._close()
+                self._backends_closed = True
+        finally:
+            self._close_nixl()
+        self._cleanup_pending = False
+
+    def _retry_cleanup(self) -> None:
+        self._cleanup_error = None
+        try:
+            self._cleanup_progress()
+        except BaseException as error:
+            self._cleanup_error = error
 
     def _close_progress_ops(self) -> None:
         self._stop_requested = True

@@ -642,12 +642,8 @@ def test_progress_preparation_failure_is_fatal(release_failures) -> None:
     with pytest.raises(RuntimeError, match="prepar"):
         progress.close()
 
-    assert bool(agent.prepared) == bool(release_failures)
-    if release_failures:
-        assert agent.deregistered == []
-        assert progress.nixl_agent is agent
-        assert not progress.is_quiescent()
-        progress._close_nixl()
+    # close retries a failed startup retirement, but must preserve the
+    # original preparation failure even after all resources become quiescent.
     assert not agent.prepared
     assert agent.deregistered == [8, 7]
     assert progress.is_quiescent()
@@ -696,7 +692,7 @@ def test_progress_quiescence_tracks_native_state(attribute: str) -> None:
     assert progress.is_quiescent()
 
 
-def test_progress_cleanup_continues_after_operation_close_failure(
+def test_progress_cleanup_retains_transport_after_operation_close_failure(
     monkeypatch,
 ) -> None:
     cleaned = []
@@ -717,7 +713,8 @@ def test_progress_cleanup_continues_after_operation_close_failure(
 
     progress._run()
 
-    assert cleaned == ["backend", "nixl"]
+    assert cleaned == []
+    assert progress._cleanup_pending
 
 
 def test_progress_does_not_deregister_memory_with_an_active_transfer() -> None:
@@ -1101,3 +1098,108 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_cleanup_retry_drains_operations_before_closing_transport():
+    initialized = []
+    closed = []
+    admitted = threading.Event()
+    blocked = [True]
+
+    class Pending(_ProgressOp):
+        def progress(self, progress, event):
+            admitted.set()
+            return False, False
+
+        def close(self, progress):
+            if blocked[0]:
+                raise RuntimeError("drain failed")
+            return True
+
+    progress = _KVCRProgress(
+        lambda _: initialized.append(threading.current_thread()),
+        lambda _, items: ({}, False),
+        list,
+        lambda: closed.append(threading.current_thread()),
+    )
+    progress.start()
+    operation = Pending(op_id=("pending", 1), keys=frozenset())
+    progress.submit(operation)
+    assert admitted.wait(1)
+    original_worker = progress._thread
+    try:
+        with pytest.raises(RuntimeError, match="drain failed"):
+            progress.close()
+        assert not original_worker.is_alive()
+        assert not closed and not progress.is_quiescent()
+        assert operation.op_id in progress._in_flight_ops
+    finally:
+        blocked[0] = False
+    progress.close()
+    assert progress.is_quiescent() and len(initialized) == len(closed) == 1
+    assert initialized[0] is original_worker and closed[0] is progress._thread
+    assert closed[0] is not original_worker
+
+
+@pytest.mark.parametrize("same_error", [False, True])
+def test_cleanup_retry_preserves_original_work_failure(same_error):
+    original = RuntimeError("original work failure")
+    fail_cleanup = [True]
+    attempts = []
+    initialized = []
+
+    def poll(progress, items):
+        if items:
+            raise original
+        return {}, False
+
+    def close():
+        attempts.append(threading.current_thread())
+        if fail_cleanup[0]:
+            raise original if same_error else RuntimeError("cleanup failed")
+
+    progress = _KVCRProgress(lambda _: initialized.append(True), poll, list, close)
+    progress.start()
+    progress.submit(object())
+    progress._thread.join(1)
+    assert not progress._thread.is_alive()
+    fail_cleanup[0] = False
+    with pytest.raises(RuntimeError, match="original work failure") as error:
+        progress.close()
+    assert error.value is original
+    assert progress.is_quiescent() and not progress._cleanup_pending
+    assert len(attempts) == 2 and len(initialized) == 1
+    with pytest.raises(RuntimeError, match="original work failure"):
+        progress.close()
+    assert len(attempts) == 2
+
+
+def test_close_never_starts_cleanup_successor_while_previous_worker_is_alive(
+    monkeypatch,
+):
+    import kvcr.runtime.progress as module
+
+    entered, resume = threading.Event(), threading.Event()
+    closed = []
+
+    def poll(progress, items):
+        entered.set()
+        assert resume.wait(2)
+        return {}, False
+
+    progress = _KVCRProgress(lambda _: None, poll, list, lambda: closed.append(True))
+    monkeypatch.setattr(module, "_JOIN_TIMEOUT_SECONDS", 0.01)
+    progress.start()
+    assert entered.wait(1)
+    original = progress._thread
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="thread did not stop"):
+                progress.close()
+            assert progress._thread is original and original.is_alive()
+            assert not closed
+    finally:
+        resume.set()
+        original.join(1)
+    progress.close()
+    assert progress._thread is original and closed == [True]

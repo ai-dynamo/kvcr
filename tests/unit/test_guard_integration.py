@@ -3,8 +3,12 @@
 """Real-process Guard promotion through the journal and peer G2 path."""
 
 import ctypes
+import json
+import logging
 import os
 import queue
+import resource
+import signal
 import subprocess
 import sys
 import threading
@@ -350,6 +354,15 @@ def live_service(
     assert not server_thread.is_alive()
 
 
+def _claimant_pid(guard: _Guard) -> int:
+    lease = guard._pool_lease.current
+    assert lease is not None
+    for line in Path(f"/proc/self/fdinfo/{lease.fileno()}").read_text().splitlines():
+        if line.startswith("Pid:"):
+            return int(line.split()[1])
+    raise AssertionError("claimant pidfd has no Pid field")
+
+
 @pytest.mark.parametrize(
     ("live_service", "multi_pool"), [(1, False), (2, True)], indirect=["live_service"]
 )
@@ -358,6 +371,7 @@ def test_promoted_guard_serves_real_nixl_transfers(
     live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
     multi_pool: bool,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """With nothing faked, a promoted Guard serves a real UCX read then stands down."""
     # Native startup on CI can exceed the production thread timeout.
@@ -367,6 +381,9 @@ def test_promoted_guard_serves_real_nixl_transfers(
     # Not a decorator: children import this module, and NIXL logs to their stdout.
     if not _real_nixl_available():
         pytest.skip("no runnable NIXL agent on this machine")
+    sample_path = os.environ.get("KVCR_GUARD_BASELINE_SAMPLES")
+    if sample_path:
+        caplog.set_level(logging.DEBUG, logger="kvcr.service.guard")
     page_size = os.sysconf("SC_PAGE_SIZE")
     layout = _real_nixl_layout(multi_pool)
     second_payload = b"".join(
@@ -386,16 +403,12 @@ def test_promoted_guard_serves_real_nixl_transfers(
     _await_marker(primary, "ready", _REAL_NIXL_TIMEOUT_SECONDS)
     guard = service._registry._guards[0]
 
-    primary.kill()
-    primary.wait(timeout=_TIMEOUT_SECONDS)
-    # Promotion activates the prepared agent over the same pool.
-    _wait_until(lambda: guard._serving, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
-    assert guard._core.query((BlockKey(b"resident-a"), BlockKey(b"resident-b"))) == [
-        (QueryStatus.MISS, None),
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
-    ]
+    if sample_path:
+        primary_pid = _claimant_pid(guard)
+        assert primary_pid == primary.pid
+        assert guard._pool_lease.bind_address == ("127.0.0.1", control_port)
 
-    # A real UCX read through the Guard's separately registered mapping.
+    # Prepare the reader before SIGKILL so its startup stays outside the gap.
     source_endpoint = f"tcp://127.0.0.1:{control_port}"
     target_memory = ctypes.create_string_buffer(len(second_payload))
     target_pinning = FakePrimaryPinning()
@@ -426,18 +439,27 @@ def test_promoted_guard_serves_real_nixl_transfers(
         ),
     )
     try:
+        killed_ns = time.monotonic_ns()
+        primary.kill()
+        primary.wait(timeout=_TIMEOUT_SECONDS)
+        exited_ns = time.monotonic_ns()
+        assert primary.returncode == -signal.SIGKILL
+        _wait_until(lambda: guard._serving, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
+        guard_ready_ns = time.monotonic_ns()
         served_key = BlockKey(b"resident-b")
+        assert guard._core.query((BlockKey(b"resident-a"), served_key)) == [
+            (QueryStatus.MISS, None),
+            (QueryStatus.HIT, CacheTier.LOCAL_G2),
+        ]
+
         target.submit_hint(_router_hint(source_endpoint, (ord("b"),)), "from-guard")
+        submitted_ns = time.monotonic_ns()
         operation = target.deliver(
             {served_key: _real_nixl_refs("real-target", layout)},
             request_id="from-guard",
         )
-        deadline = time.monotonic() + _REAL_NIXL_TIMEOUT_SECONDS
-        results: dict = {}
-        while time.monotonic() < deadline and not results:
-            results = dict(target.poll_completed())
-            time.sleep(0.01)
-        assert results, "the Guard never answered the target"
+        results = dict(_poll_until(target, bool, timeout=_REAL_NIXL_TIMEOUT_SECONDS))
+        first_guard_read_ns = time.monotonic_ns()
         assert results[operation][served_key].success
         assert target_memory.raw == second_payload
         # _serving stands for "answering peers": a served read must not end it.
@@ -453,6 +475,7 @@ def test_promoted_guard_serves_real_nixl_transfers(
     allocation = ctypes.create_string_buffer(framework_size + page_size - 1)
     offset = -ctypes.addressof(allocation) % page_size
     framework = (ctypes.c_char * framework_size).from_buffer(allocation, offset)
+    replacement_claim_ns = time.monotonic_ns()
     replacement = _make_kvcr(
         str(service.socket_path),
         None if multi_pool else str(g3_path),
@@ -462,6 +485,11 @@ def test_promoted_guard_serves_real_nixl_transfers(
         pool_layouts=layout,
     )
     try:
+        replacement_ready_ns = time.monotonic_ns()
+        if sample_path:
+            replacement_pid = _claimant_pid(guard)
+            assert replacement_pid == os.getpid() and replacement_pid != primary_pid
+            assert guard._pool_lease.bind_address == ("127.0.0.1", control_port)
         destination = ctypes.addressof(framework) + len(second_payload)
         recovered = [(BlockKey(b"resident-b"), second_payload)]
         if not multi_pool:
@@ -476,7 +504,51 @@ def test_promoted_guard_serves_real_nixl_transfers(
             )[operation][key]
             assert result.success, key
             assert ctypes.string_at(destination, len(payload)) == payload, key
+            if key == BlockKey(b"resident-b"):
+                replacement_g2_read_ns = time.monotonic_ns()
         assert guard._serving is False
+        if sample_path:
+            stages = [
+                {"stage": record.args[0], "monotonic_ns": record.args[4]}
+                for record in caplog.records
+                if record.name == "kvcr.service.guard"
+                and record.msg.startswith("KVCR_EVENT guard_promotion_stage ")
+            ]
+            stage_times = {stage["stage"]: stage["monotonic_ns"] for stage in stages}
+            assert killed_ns <= stage_times["serving"] <= first_guard_read_ns
+            assert (
+                replacement_claim_ns
+                <= stage_times["handback_start"]
+                <= stage_times["core_closed"]
+                <= stage_times["handback_done"]
+                <= replacement_ready_ns
+                <= replacement_g2_read_ns
+            )
+            row = {
+                "control": "grouped_g2" if multi_pool else "file_g3",
+                "primary_pid": primary_pid,
+                "replacement_pid": replacement_pid,
+                "guard_service_pid": os.getpid(),
+                "endpoint": source_endpoint,
+                "block_bytes": len(second_payload),
+                "guard_concurrency": 1,
+                "warmup_reads": 0,
+                "sigkill_ns": killed_ns,
+                "exit_observed_ns": exited_ns,
+                "guard_ready_observed_ns": guard_ready_ns,
+                "guard_serving_ns": stage_times["serving"],
+                "guard_read_submitted_ns": submitted_ns,
+                "first_guard_read_ns": first_guard_read_ns,
+                "replacement_claim_ns": replacement_claim_ns,
+                "replacement_ready_ns": replacement_ready_ns,
+                "replacement_g2_read_ns": replacement_g2_read_ns,
+                "pytest_process_peak_rss_kib": resource.getrusage(
+                    resource.RUSAGE_SELF
+                ).ru_maxrss,
+                "stages": stages,
+            }
+            with Path(sample_path).open("a") as log:
+                log.write(json.dumps(row) + "\n")
     finally:
         replacement.close()
 

@@ -284,8 +284,17 @@ Both are off by default and uncapped in volume. Fingerprints are unsalted and re
 Recovered blocks have no claims or old access timestamps and enter the eviction list. Reuse gives them a new timestamp under the configured policy. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
 
 - Any Guard failure stops the service.
-- Journal overflow disables warm recovery for that group. Watch for `KVCR pool recovery disabled`. The primary stops publishing and the Guard drops its mirrored state; the service continues. The journal is fixed at 100 MiB, so larger blocks, shorter pool names, or fewer pool locations per key can reduce pressure.
-- Currently, Guards do not serve G3. A replacement primary reopens it, but inherited G3 records are not verified against the files, which remain unlocked while the Guard serves. Sharing G3 paths is unsupported and undetected. Missing files are recreated with zeros, so deleting them can silently produce zero-filled cache hits. To discard a disk cache, restart the service.
+- Journal overflow disables warm recovery for that group. Watch for
+  `KVCR pool recovery disabled`. The primary stops publishing and the Guard
+  drops its mirrored state; the service continues. The journal is fixed at
+  100 MiB, so larger blocks, shorter pool names, or fewer pool locations per
+  key can reduce pressure.
+- For the original file G3 adapter, Guard serves G2 and a replacement
+  primary reopens its files, but inherited G3 records are not verified against
+  them. These files remain unlocked
+  while the Guard serves. Sharing G3 paths is unsupported and undetected. Missing
+  files are recreated with zeros, so deleting them can silently produce zero-filled
+  cache hits. To discard a disk cache, restart the service.
 
 Service shutdown closes and removes its pool files. Startup reclaims files orphaned by a crashed service; file locks protect pools still used by a live service or attached worker.
 
@@ -298,6 +307,308 @@ uv run pytest \
   tests/unit/test_kvcr_service_workflow.py \
   -q
 ```
+
+### G3 backend selection
+
+The default `KVCRBackendConfigs()` disables G3 (both `g3` and `ssd_pooling_g3`
+are `None`). Existing `G3Options` selects the
+original file backend; its `backend` field still names a NIXL plugin and
+continues to default to `GDS_MT`.
+
+For the original file backend, configure `g3` with `G3Options`:
+
+```python
+from pathlib import Path
+
+from kvcr.config import G3Options, KVCRBackendConfigs, LocalDramOptions
+
+backends = KVCRBackendConfigs(
+    local_dram=LocalDramOptions(pools=[("", pool_address, pool_bytes)]),
+    g3=G3Options(
+        paths=(Path("/mnt/nvme/kvcr/g3.data"),),
+        capacity_bytes_per_file=8 << 30,
+        backend="GDS_MT",
+    ),
+)
+```
+
+Here `pool_address` and `pool_bytes` describe the existing host DRAM pool.
+Each path names a cache file with its own capacity budget (8 GiB in this
+example). Use one pool with page-aligned block sizes; per-file capacity is
+rounded down to whole blocks and must fit at least one block.
+
+`KVCRBackendConfigs.ssd_pooling_g3` accepts `SsdPoolingG3Options` (exported
+from `kvcr` and `kvcr.config`) and is mutually exclusive with `g3`.
+Update integration imports and backend configuration to these names. Restart
+KVCR clients and their Guard service together when upgrading: the SSD Guard
+configuration field is also named `ssd_pooling_g3`.
+The backend creates a `nixl.ssd_pooling.Agent` on KVCR's progress thread with
+a unique owner name for that lifetime. KVCR supplies explicit peer hints,
+`ALWAYS_LOCAL` placement, and live callbacks with startup replay disabled.
+Stores omit location hints. SSD Pooling owns local eviction and sends live
+removal notifications to KVCR.
+
+```python
+from kvcr import SsdPoolingG3Options
+from kvcr.config import KVCRBackendConfigs, LocalDramOptions
+
+backends = KVCRBackendConfigs(
+    local_dram=LocalDramOptions(pools=[("", pool_address, pool_bytes)]),
+    ssd_pooling_g3=SsdPoolingG3Options(
+        namespace="my-model.layout-1.hex-v1",
+        agent_config={
+            "name": "worker-0-ssd",
+            "max_inflight": 64,
+            "staging_slot_bytes": 1048576,
+            "disks": [{"path": "/assigned/cache", "key_bytes": 256,
+                       "capacity_bytes": 8 << 30, "unit_bytes": 4096,
+                       "create": True}],
+            "numa_node": 0,
+        },
+        callback_queue_capacity=256,
+        callback_enqueue_timeout_ms=10,
+        gpu_staging_slots=2,
+    ),
+)
+```
+
+Use one pool with whole contiguous blocks and a namespace that identifies the
+model/layout, ends in `.hex-v1`, and fits 256 ASCII bytes using letters,
+digits and `,.:_-`. Full binary keys of 1 through 128 bytes encode reversibly
+as lowercase hex; empty or longer keys remain valid for G2 but cannot use G3.
+Each assigned disk must support 256-byte keys and the entire configured block.
+Agent staging slots must fit that block. Set `create: true` on every assigned
+disk for first-time provisioning of new files. Set `create: false` or omit it
+on every disk for restart and takeover. Reopen requires existing v2 media
+with `clean_start` and `ephemeral_index` off. Provisioning requires unused
+paths. Allocate new cache files when moving from legacy media. KVCR takes nonblocking ownership
+locks before native construction: existing media is fenced by inode/device,
+and new debug files use a persistent sidecar in their shared parent directory
+until native creation and inode attachment finish. The sidecar name depends
+only on the resolved filename, so container mount prefixes, users and temporary
+directories do not select separate fences. New files require access to this
+shared metadata; failure refuses startup. Symlink and existing hardlink aliases
+cannot bypass the fence. Filesystem rename/relink during initialization is not
+supported. Standalone native Agents do not participate in this cooperative
+selected-KVCR-primary fence. Native allocation, format and index remain owned
+by NIXL SSD Pooling. KVCR never creates, truncates or allocates the media itself.
+KVCR registers actual
+host extents separately with both Agents and uses the Agent `numa_node` hint;
+it does not pass GPU pointers or KVCR registration handles to NIXL SSD Pooling.
+
+Under the agreed integration lifecycle, the NIXL SSD Pooling registration phase runs
+once per Agent lifetime: `register_memory(regions)` receives every eligible
+host extent in one list, including an empty list when there are none. Each
+tuple is `(address, extent_bytes, 0, numa_node_or_none)`; duplicate extents are
+removed and GPU regions are excluded. A successful registration is never
+repeated on that Agent. All host allocations, including the private GPU staging pool, exist before
+this call.
+
+After all accepted handles are terminal and released, call NIXL SSD Pooling
+`Agent.close()`. Close releases its DRAM registrations and internal staging;
+there is no separate native `deregister_memory()` call. Failed registration
+may leave partial ownership, so candidate extents and storage fences remain
+retained until close succeeds. Failed close retains them for retry. Once
+native close succeeds it is not repeated, even if later fence cleanup fails.
+
+KVCR's other NIXL agent keeps its existing independent registration/deregistration
+lifecycle. KVCR-owned staging and caller memory may be released only after both
+Agents are quiescent. Repeated successful KVCR close is a no-op.
+
+The native Agent opens its disk index during initialization. KVCR becomes ready
+after Agent initialization and memory registration, without enumerating recovered
+keys through callbacks. The binding must provide `Agent.local_contains(namespace,
+key)` and the v2 media protections described above. Native membership is advisory and a load remains
+authoritative. Live callbacks publish inventory in sequence. Overflow or sequence
+gaps invalidate observations and stop spills until restart. Failed native shutdown
+keeps the backend nonquiescent so KVCR retains pool ownership.
+
+Public KVCR operations support local spills, DRAM fills, and DRAM delivery.
+Existing G3 placement policies choose G2 sources under pressure and retain source
+claims until native work is terminal. Full binary keys
+outside the eligible range follow the existing placement-failure recovery policy.
+Successful store completion releases source ownership; ordered owner callbacks
+alone publish G3 inventory, so delayed completion cannot resurrect a removed
+copy. Fetch returns ordinary DRAM descriptors and release handles. Reads do not
+publish a new SSD copy.
+
+Callback overflow or a sequence gap withdraws known G3 advertisements and
+disables further spills until restart. Existing G2 remains usable;
+accepted native work drains normally. A stale native NOT_FOUND fails that
+key safely and withdraws its matching observation without invalidating a newer
+STORED observation. Native ERROR remains distinct in diagnostics.
+
+GPU delivery uses a bounded private host pool controlled by
+`gpu_staging_slots` (default two). Each delivery leases one slot, reads the SSD
+block into it through NIXL SSD Pooling, then uses KVCR's existing NIXL transfer to copy
+that block into the framework GPU destination. Public success waits for both
+stages. A failed read never starts a GPU copy. Waiting requests retain their
+original deadlines; accepted reads/copies retain the slot until access stops.
+
+Slots are page-aligned with padded physical strides, while native reads and
+GPU copies use the logical block length. Framework pointers gain no new
+alignment requirement. The pool is allocated before registration, registered
+independently with both Agents, and excluded from G2 slots, cache inventory and
+KVCR memory catalogs. Partially failed registration or cleanup retains its
+mapping until both Agents are quiescent. CPU delivery remains a direct native
+read. Private mixed CPU/GPU operations join per key; public one-pool and
+no-part-label restrictions remain unchanged.
+
+Remote SSD loads use the existing request hint's source KVCR control endpoint.
+A core-owned control dispatcher separates dedicated G3 capability messages from
+the existing DRAM messages on the shared framework endpoint. G3 exchanges its
+versioned capability: owner, backend lifetime, layout/namespace fingerprint,
+numeric IPv4 endpoint and opaque native transfer metadata. Both Agents install each other's metadata before
+a remote read starts. Correlated exchanges fence delayed responses; bounded
+membership retains an old generation only while an accepted operation uses it.
+`remote_peer_capacity` bounds the directory and native membership (default 64).
+The directory contains endpoints, never an inventory of remote block keys.
+
+NIXL SSD Pooling's ordered key-change callbacks drive local G3 residency and existing
+inventory publication. Store completion releases the source buffer; the callback
+publishes the readable key. Existing inventory/router hints identify remote
+source KVCR instances. The requester resolves those hints to native owners
+through private peer metadata; it does not build another peer key inventory.
+
+G3 reads use the normal selected-adapter interface and receive the available
+request hint. A hinted remote key does not need a local G3 residency record.
+The ordinary fill/delivery methods admit eligible keys from either location;
+there is no separate adapter fallback read method. The file adapter retains
+its existing local-file behavior.
+NIXL SSD Pooling resolves the hinted owner, calls `batch_load` with `location_hints`,
+and chooses local storage or the hinted peer through its own native transport.
+The native hints name the local Agent first and the resolved peer second, so both
+locations remain eligible. A remote-only native hint would exclude local storage.
+If the hint has no usable NIXL SSD Pooling capability, locally stored data remains
+readable without a guessed remote connection.
+
+Remote DRAM and SSD Pooling share the peer control transport. By default,
+KVCR uses DRAM first and can offer unresolved keys to G3 after confirmed terminal
+DRAM completion. A request with `source_tier="ssd"` prefers SSD Pooling for
+eligible advertised keys. Fallback preserves successful destinations and the
+original deadline.
+Uncertain, quarantined or canceled writers keep ownership until actual
+retirement and cannot authorize fallback. The admitted operation retains its
+source hint after discard/replacement. Public `abort()` continues to return `False`.
+
+`query()` checks native local membership and the request hint. The membership
+call returns immediately with present, absent, or temporarily unknown. KVCR
+reports temporary uncertainty as `FETCHING` at G3 when no higher-priority path
+answers the query. Asynchronous native load results determine delivery.
+Unknown, incompatible or original-backend peers remain eligible for existing
+DRAM transfers and supply no SSD capability. A self hint reuses local storage
+without a self peer connection. Remote GPU loads use the same bounded private
+host staging and existing GPU copy as local SSD delivery. A successful remote
+read does not advertise a local SSD copy.
+
+When Guard is enabled, NIXL SSD Pooling participates in failover by default.
+KVCR derives the SSD assignment from the configured G3 storage and shares the
+live index. See [Guarded SSD Pooling startup configuration](guard-ssd-leases.md#guarded-ssd-pooling-startup-configuration).
+The original file G3 adapter continues serving G3 from the primary.
+
+The shared-pool journal and handback snapshots preserve G2 records. Retiring
+G2 writes a tombstone so the Guard cannot serve a reused slot. SSD Pooling
+recovers its own index, and the original file G3 adapter keeps its file-slot
+recovery records.
+
+A replacement adopts recovered G2 and takes exclusive ownership of its assigned
+SSD paths. A clean native index reopen permits local lookups and loads without
+startup inventory replay. A recovered SSD-only key can be queried and loaded
+without adding a KVCR residency record. KVCR skips a redundant G2 spill when
+native membership confirms the SSD copy. Live stores and removals continue to
+publish ordered changes. A fresh router learns recovered keys through later
+live events, and retained hints can still reach a replacement after a fresh
+peer handshake. Native crash recovery depends on the installed build; an
+empty index after an unclean restart leaves recovered G2 usable. A promoted
+Guard advertises G3 capability after SSD recovery and registration complete.
+Startup or cleanup failure retains the Guard pool
+hold and backing memory whenever native access has not been proven stopped for
+both Agents.
+
+Install the matched NIXL meta and CUDA backend wheels built from the SSD
+Pooling migration revision. The standard KVCR lock supports G2 and file G3.
+For SSD Pooling, build the matched wheels from the NIXL source checkout with
+`-Dbuild_ssd_pooling=true`. The build guide is in
+`runtime/ssd_pooling/DEVELOPING.md` in that checkout.
+Install the two wheel files into the same Python environment as KVCR after
+synchronizing the locked dependencies.
+
+```bash
+uv pip install --python .venv/bin/python --no-deps WHEELS/nixl-*.whl WHEELS/nixl_cu13-*.whl
+.venv/bin/python -c 'from nixl.ssd_pooling import Agent; print(Agent.local_contains)'
+```
+
+Use both wheels from the same build. SSD Pooling validates its linked libnixl
+build ID on import. On hosts with another libnixl installation, set
+`LD_LIBRARY_PATH` to the matching wheel library directory. Run the native smoke
+from the KVCR checkout with the matching wheel and its required runtime
+libraries available.
+
+```bash
+KVCR_RUN_SSD_POOLING_NATIVE=1 PYTHONPATH=src .venv/bin/python -m pytest -q tests/native/test_ssd_pooling_migration.py
+```
+
+The smoke tests exercise real local spills, SSD LRU eviction with live
+removal notifications, v2 reopen without startup replay, and a hinted byte-exact
+peer read.
+
+### Automatic G3 placement
+
+For a single host with multiple replicas, put an optional `placement` mapping
+inside `g3` or `ssd_pooling_g3`. KVCR uses the port on the supplied framework
+control channel as the replica identifier. The launcher must provide the
+complete map from control ports to the physical GPU UUIDs assigned to each
+replica after any visibility remapping. Use the complete UUIDs from
+`nvidia-smi --query-gpu=uuid,pci.bus_id --format=csv,noheader`. KVCR resolves
+those UUIDs against the system GPU inventory and discovers NVMe locality through
+sysfs.
+
+This file G3 example assumes two replicas and two dedicated NVMe mounts.
+Substitute the actual UUIDs and mount paths for your launch.
+
+```json
+{
+  "g3": {
+    "paths": [],
+    "capacity_bytes_per_file": 2147483648,
+    "backend": "POSIX",
+    "placement": {
+      "deployment_id": "serving",
+      "state_dir": "/var/lib/kvcr/placement",
+      "bytes_per_replica": 2147483648,
+      "replicas": {"19000": ["GPU-<uuid-a>"], "19001": ["GPU-<uuid-b>"]},
+      "mounts": [
+        {"path": "/data/ssd0", "capacity_bytes": 2147483648},
+        {"path": "/data/ssd1", "capacity_bytes": 2147483648}
+      ]
+    }
+  }
+}
+```
+
+File G3 uses an empty `paths` list with placement. For SSD Pooling, put the same
+mapping alongside `agent_config` and `namespace` in `ssd_pooling_g3`. Supply one
+disk template with `capacity_bytes` equal to `bytes_per_replica`. KVCR supplies
+the disk path and its discovered NUMA node. Use the normal supported backend
+recovery settings when reopening existing data, including `create: false` for
+a clean SSD Pooling reopen.
+
+Mount entries must refer to distinct physical NVMe devices. Their capacities
+are operator-assigned budgets for the deployment. KVCR checks the whole
+assignment against those budgets, prefers local drives, and minimizes the
+sum of NUMA distances across the replica's GPUs. It spreads equal-score
+placements over the available drives. Set `allow_remote` to `true` to permit a
+nearest-node fallback when locality and capacity require it. To specify a drive
+directly, add an `overrides` map keyed by control port. Each value is a mount
+path or an object with `mount` and `path`. Use an override when a replica's
+locality is unknown.
+
+KVCR resolves all paths before claiming a Guard pool or opening storage. It
+uses `<mount>/kvcr-<deployment_id>/port-<port>.g3` unless a full path is supplied.
+Use the same persistent `state_dir` and deployment ID for all local replicas
+and across restarts. The manifest records the assignment and backend format.
+Use a new deployment ID to replan changed inputs. Existing explicit backend
+configurations can omit `placement`.
 
 ### Telemetry validation
 

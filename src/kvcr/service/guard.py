@@ -18,14 +18,17 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
+import msgspec
+
 from ..api import KVCRBindings
-from ..backends.local_disk import _G3Residency
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
     RemoteFWDramOptions,
 )
+from ..g3_adapters.file.backend import _G3Residency
+from ..guard_ssd import SSDAssignment, SSDLeaseBusyError, SSDLeaseManager, SSDRegion
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
@@ -377,6 +380,7 @@ class _Guard:
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        ssd_manager: SSDLeaseManager | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -389,6 +393,8 @@ class _Guard:
         self._owner = owner
         self._refusing = refusing
         self._pool_lease = _PoolLease(guard_index)
+        self._ssd_shared = False
+        self._ssd_manager = ssd_manager
         self._dead_incarnations: set[str] = set()
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
@@ -463,6 +469,76 @@ class _Guard:
     def release(self, lease: "_Lease") -> None:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
         self._end_lease(lease, "release")
+
+    def grant_ssd(
+        self,
+        manager: SSDLeaseManager,
+        assignment: SSDAssignment,
+        lease: "_Lease",
+        candidate: SSDRegion | None,
+    ) -> tuple[str, int, dict[str, object], bool]:
+        """Reserve SSD authority while the claimant remains the current owner."""
+        with self._phase_lock:
+            if (
+                self._pool_lease.current is not lease
+                or self._closing
+                or self._refusing()
+                or self._reserved is not None
+            ):
+                raise KVCRServiceError("stale SSD claimant")
+            if self._pool_lease.poll_pidfd(lease) is not None:
+                raise KVCRServiceError("SSD claimant has exited")
+            if not lease.shared_ssd:
+                raise KVCRServiceError("SSD claimant did not opt into shared SSD")
+            if (
+                self._configured is not None
+                and self._configured.ssd_assignment is not None
+                and self._configured.ssd_assignment != assignment
+            ):
+                raise KVCRServiceError("SSD assignment differs from Guard claim")
+            result = manager.grant(self._guard_index, assignment, lease, candidate)
+            return result
+
+    def take_ssd(
+        self, manager: SSDLeaseManager, candidate=None
+    ) -> tuple[str, int, dict[str, object]]:
+        """Acquire the SSD fence for promotion after confirmed claimant death."""
+        with self._phase_lock:
+            if (
+                self._closing
+                or self._refusing()
+                or self._phase != _Phase.STANDBY
+                or self._pool_lease.current is not None
+                or self._reserved is not None
+            ):
+                raise KVCRServiceError("Guard is not ready for SSD promotion")
+            if candidate is None:
+                return manager.grant_guard(self._guard_index, self)
+            return manager.grant_guard(self._guard_index, self, candidate)
+
+    def release_ssd(self, manager: SSDLeaseManager, token: str) -> None:
+        """Release the Guard fence after the native Agent has fully closed."""
+        manager.release(self._guard_index, self, token)
+
+    def acknowledge_ssd(
+        self, manager: SSDLeaseManager, lease: "_Lease", token: str
+    ) -> None:
+        with self._phase_lock:
+            if (
+                self._pool_lease.current is not lease
+                or self._closing
+                or self._refusing()
+                or self._reserved is not None
+                or self._pool_lease.poll_pidfd(lease) is not None
+                or not manager.matches(self._guard_index, lease, token)
+            ):
+                raise KVCRServiceError("stale SSD acknowledgement")
+            manager.confirm(self._guard_index, lease, token)
+            self._ssd_shared = True
+
+    def cancel_ssd(self, manager: SSDLeaseManager, lease: "_Lease", token: str) -> None:
+        with self._phase_lock:
+            manager.cancel(self._guard_index, lease, token)
 
     def heartbeat(self, lease: "_Lease") -> None:
         """Record a beat from the current primary, arming the timeout."""
@@ -769,6 +845,8 @@ class _Guard:
         All fallible work runs before the lease exists, and commit and refusal
         share one lock: a lease is never half-granted.
         """
+        if self._ssd_shared and not liveness.shared_ssd:
+            raise KVCRServiceError("shared SSD group requires opt-in")
         listener, bound_here = self._pool_lease.bind(bind)
         granted_fd = -1
         try:
@@ -847,15 +925,94 @@ class _Guard:
 
     def _promote_for(self, lease: "_Lease") -> None:
         """Take the pool over from the primary that just died."""
+        pidfd = None
+        if self._configured is not None and self._configured.ssd_pooling_g3 is not None:
+            try:
+                pidfd = os.dup(lease.fileno())
+            except (OSError, ValueError):
+                logger.exception("Guard SSD unavailable: cannot retain claimant pidfd")
         try:
             if not self._serving:
                 self._promote()
+        except BaseException:
+            if pidfd is not None:
+                os.close(pidfd)
+            raise
         finally:
             lease.close()
             with self._phase_lock:
                 self._pool_lease.clear_if_current(lease)
         with self._phase_lock:
             self._phase = _Phase.STANDBY
+        self._start_promoted_ssd_pooling(pidfd)
+
+    def _start_promoted_ssd_pooling(self, pidfd: int | None) -> None:
+        if (
+            pidfd is None
+            or self._ssd_manager is None
+            or self._configured is None
+            or self._configured.ssd_pooling_g3 is None
+            or self._core is None
+        ):
+            if pidfd is not None:
+                os.close(pidfd)
+            return
+        from ..guard_ssd_pooling import _DeferredSsdPooling
+
+        core = self._core
+
+        def acquire():
+            try:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                while True:
+                    events = poller.poll(10)
+                    if events:
+                        if any(flags & select.POLLIN for _, flags in events):
+                            break
+                        raise RuntimeError("Guard SSD claimant pidfd failed")
+                    with deferred.lock:
+                        if deferred.stopping:
+                            raise RuntimeError("Guard SSD Pooling startup cancelled")
+                return acquire_after_death()
+            finally:
+                os.close(pidfd)
+
+        def acquire_after_death():
+            while True:
+                with deferred.lock:
+                    if deferred.stopping:
+                        raise RuntimeError("Guard SSD Pooling startup cancelled")
+                candidate = self._ssd_manager.prepare(
+                    self._guard_index, self._configured.ssd_assignment
+                )
+                try:
+                    with deferred.lock:
+                        if deferred.stopping:
+                            raise RuntimeError("Guard SSD Pooling startup cancelled")
+                        result = self.take_ssd(self._ssd_manager, candidate)
+                    candidate = (
+                        None  # Manager owns a new region after a successful grant.
+                    )
+                    return result
+                except (KVCRServiceError, SSDLeaseBusyError):
+                    time.sleep(0.01)
+                finally:
+                    if candidate is not None:
+                        candidate.close()
+
+        deferred = _DeferredSsdPooling(
+            core,
+            self._configured.ssd_pooling_g3,
+            self._configured.ssd_assignment,
+            self._configured.ssd_mode,
+            acquire,
+            lambda token: self.release_ssd(self._ssd_manager, token),
+            source_only=True,
+            on_start_failure=lambda: os.close(pidfd),
+        )
+        core._deferred_ssd_pooling = deferred
+        deferred.start()
 
     def _escalate(self, error: BaseException) -> None:
         logger.critical("KVCR Guard %d failed", self._guard_index)
@@ -941,7 +1098,16 @@ class _Guard:
         The first claim fixes configuration for the service's lifetime: the
         bytes stay, and a changed block size or G3 path order misnames every slot.
         """
-        if self._configured is not None and self._configured != tier_config:
+
+        def comparable(config):
+            value = msgspec.to_builtins(config)
+            if value.get("ssd") is not None:
+                value["ssd"]["ssd_pooling_g3"]["agent_config"].pop("name", None)
+            return value
+
+        if self._configured is not None and comparable(self._configured) != comparable(
+            tier_config
+        ):
             raise RecoveryMirrorError(
                 "KVCR pool was claimed with another tier configuration"
             )
@@ -1075,9 +1241,15 @@ class _Guard:
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,
+                ssd_pooling_g3=self._configured.ssd_pooling_g3,
                 remote_fw_dram=RemoteFWDramOptions(
                     backend=self._configured.remote_fw_dram_backend
                 ),
+            ),
+            **(
+                {"defer_ssd_pooling": True}
+                if self._configured.ssd_pooling_g3 is not None
+                else {}
             ),
         )
         self._core = core
@@ -1094,7 +1266,18 @@ class _Guard:
         if core is None or self._recovery.mirror is None:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
+        drain_done = None
+        if (
+            self._configured is not None
+            and self._configured.ssd_pooling_g3 is not None
+            and core._deferred_ssd_pooling is not None
+        ):
+            from ..guard_ssd_pooling import drain_for_handback
+
+            drain_done = drain_for_handback(core)
         core.close()
+        if drain_done is not None:
+            drain_done.set()
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")
