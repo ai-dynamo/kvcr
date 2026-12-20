@@ -13,6 +13,7 @@ import os
 import resource
 import signal
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from test_ssd_pooling_migration import (
     wait,
 )
 
+from kvcr.hints.hint_types import KvHintsEnvelope, _HintAction
 from kvcr.types import BlockKey, CacheTier, QueryStatus
 
 pytestmark = pytest.mark.skipif(
@@ -189,22 +191,28 @@ def stop(process, pipe, *, crash=False):
     pipe.close()
 
 
-def hint(endpoint, request, names):
-    return {
-        "protocol_version": "0.1",
-        "message_id": request,
-        "actions": [
-            {
-                "action_id": "read",
-                "action_type": "kv.fetch",
-                "action_version": "1.0",
-                "payload": {
+def fetch_hint(
+    endpoint: str, request: str, keys: Iterable[BlockKey]
+) -> KvHintsEnvelope:
+    return KvHintsEnvelope(
+        "0.1",
+        request,
+        [
+            _HintAction(
+                "read",
+                "kv.fetch",
+                "1.0",
+                {
                     "source_control_endpoint": endpoint,
-                    "block_hashes": [int.from_bytes(KEYS[n], "big") for n in names],
+                    "block_hashes": [int.from_bytes(key, "big") for key in keys],
                 },
-            }
+            )
         ],
-    }
+    )
+
+
+def hint(endpoint, request, names):
+    return fetch_hint(endpoint, request, (KEYS[name] for name in names))
 
 
 def test_disk_reopen_and_peer_baseline(tmp_path):
@@ -509,22 +517,7 @@ def test_large_concurrent_disk_serving(tmp_path):
             for slot, key in enumerate(selected):
                 request = f"large-{batch}-{slot}"
                 reader.runner.submit_hint(
-                    {
-                        "protocol_version": "0.1",
-                        "message_id": request,
-                        "actions": [
-                            {
-                                "action_id": "read",
-                                "action_type": "kv.fetch",
-                                "action_version": "1.0",
-                                "payload": {
-                                    "source_control_endpoint": ready["endpoint"],
-                                    "block_hashes": [int.from_bytes(key, "big")],
-                                },
-                            }
-                        ],
-                    },
-                    request_id=request,
+                    fetch_hint(ready["endpoint"], request, (key,)), request_id=request
                 )
                 started = time.monotonic_ns()
                 handle = reader.runner.deliver(

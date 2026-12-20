@@ -149,7 +149,10 @@ def probe_capability(endpoint, reader, token):
 
         def receive_reply():
             messages = probe.recv()
-            return msgspec.msgpack.decode(messages[0]) if messages else None
+            if not messages:
+                return None
+            payload, _ = messages[0]
+            return msgspec.msgpack.decode(payload)
 
         reply = wait(receive_reply)
         assert reply["sender_control_endpoint"] == endpoint

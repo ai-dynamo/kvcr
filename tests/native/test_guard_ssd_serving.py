@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_disk_recovery_baseline import authority, receive
+from test_disk_recovery_baseline import authority, fetch_hint, receive
 from test_guard_ssd_grant import device
 from test_guard_ssd_promotion import COMMIT_OFFSET, DIGEST, observe_guard_agent
 from test_ssd_pooling_migration import (
@@ -253,22 +253,7 @@ def test_guard_large_concurrent_serving(tmp_path, monkeypatch, scenario):
             for slot, key in enumerate(selected):
                 request = f"large-{batch}-{slot}"
                 reader.runner.submit_hint(
-                    {
-                        "protocol_version": "0.1",
-                        "message_id": request,
-                        "actions": [
-                            {
-                                "action_id": "read",
-                                "action_type": "kv.fetch",
-                                "action_version": "1.0",
-                                "payload": {
-                                    "source_control_endpoint": ready["endpoint"],
-                                    "block_hashes": [int.from_bytes(key, "big")],
-                                },
-                            }
-                        ],
-                    },
-                    request_id=request,
+                    fetch_hint(ready["endpoint"], request, (key,)), request_id=request
                 )
                 started = time.monotonic_ns()
                 handle = reader.runner.deliver(
