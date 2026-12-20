@@ -298,7 +298,8 @@ def test_native_guard_handback(tmp_path, monkeypatch, barrier_kind, native_read_
         )
         times["g2_completion"] = serve(g2, "replacement-g2", ["D"], {"D"})["finish_ns"]
         assert probe_capability(endpoint, g3, "2" * 32) is None
-        assert manager.held_by(0, guard)
+        with manager._lock:
+            assert manager._groups[0][1] is guard
         assert not close_return.is_set()
         assert not (tmp_path / "first_ssd_open").exists()
         assert not (tmp_path / "open_started").exists()
@@ -494,7 +495,9 @@ def test_native_guard_handback_after_replacement_exit(
             assert closing.wait(10)
             if gate is not None:
                 wait(lambda: (gate / "stopped").is_file(), reader)
-            assert guard._ssd_manager.held_by(0, guard)
+            manager = guard._ssd_manager
+            with manager._lock:
+                assert manager._groups[0][1] is guard
             assert not (directory / "grant_confirmed").exists()
             pipe.send("verify-local-g2")
             assert receive(pipe, successor) == "local G2 verified"

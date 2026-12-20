@@ -72,6 +72,7 @@ from .progress import (
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
+    from ..backends.remote_ops import _G3Control
     from ..backends.remote_sources import _FwMemResidency
     from ..g3_adapters.ssd_pooling.backend import _NativeResidency, _SsdPoolingG3
     from ..hints.hint_handler import _HintFetch
@@ -251,23 +252,12 @@ class _KVCRCore:
         self._poll_pin_results_callback = bindings.poll_pin_results
         self._release_pin_callback = bindings.release_pin
         self._cancel_pin_request_callback = bindings.cancel_pin_request
-        from ..control_dispatch import _ControlDispatcher
-
-        self._control_dispatcher = (
-            _ControlDispatcher(bindings.framework_control)
-            if bindings.framework_control is not None
-            else None
-        )
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
-        self._g3_control = (
-            self._control_dispatcher.g3 if self._control_dispatcher else None
-        )
         self._ownership_hints: dict[str, _OwnershipHint] = {}
         self._remote_reads: dict[_OpId, _RemoteReadContext] = {}
         self._read_progress_events: list[object] = []
         self._stopped_read_ids: set[_OpId] = set()
-        self._hint_key_adapter = bindings.key_adapter
         self._hint_opportunistic = backend_configs.remote_fw_dram.opportunistic_query
         self._inventory_sink_callback = bindings.inventory_sink
         self._capacity_needed_callback = bindings.capacity_needed_callback
@@ -386,8 +376,6 @@ class _KVCRCore:
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
-        if self._control_dispatcher is not None:
-            self._remote_fw_dram._control = self._control_dispatcher.dram
         self._deferred_ssd_pooling = None
         kvcr_regions = (
             {region.label: region for region in self._local_dram._pools.memory_regions}
@@ -443,7 +431,13 @@ class _KVCRCore:
         self._progress.start()
 
     def is_quiescent(self) -> bool:
-        """Report whether native progress can still access backend resources."""
+        """Report whether native work and deferred SSD lease cleanup have finished."""
+        deferred = self._deferred_ssd_pooling
+        return self._is_native_quiescent() and (
+            deferred is None or deferred.token is None
+        )
+
+    def _is_native_quiescent(self) -> bool:
         from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
         deferred = self._deferred_ssd_pooling
@@ -454,7 +448,6 @@ class _KVCRCore:
                 deferred is None
                 or (
                     not deferred.thread.is_alive()
-                    and deferred.token is None
                     and (deferred.backend is None or deferred.backend.is_quiescent())
                 )
             )
@@ -1190,21 +1183,8 @@ class _KVCRCore:
         # a stopped thread does not prove they are done with it. The caller
         # unmaps the pool as soon as close() returns, so anything short of a
         # quiescent loop must leave the resources alone and raise.
-        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
-
-        deferred = self._deferred_ssd_pooling
-        native_quiescent = (
-            self._progress.is_quiescent()
-            and (not isinstance(self._g3, _SsdPoolingG3) or self._g3.is_quiescent())
-            and (
-                deferred is None
-                or (
-                    not deferred.thread.is_alive()
-                    and (deferred.backend is None or deferred.backend.is_quiescent())
-                )
-            )
-        )
-        if not native_quiescent:
+        # The deferred lease still fences SSD access until finish() releases it.
+        if not self._is_native_quiescent():
             logger.error(
                 "KVCR progress loop is not quiescent after close; leaving "
                 "backend resources in place to avoid racing native transfers, "
@@ -1503,10 +1483,10 @@ class _KVCRCore:
         if hint is None or hint.failed or hint.source is None:
             return False
         return bool(
-            self._hint_key_adapter is not None
+            self._key_adapter is not None
             and (
                 self._hint_opportunistic
-                or self._hint_key_adapter.encode_to_router(key) in hint.block_hashes
+                or self._key_adapter.encode_to_router(key) in hint.block_hashes
             )
         )
 
@@ -1527,7 +1507,7 @@ class _KVCRCore:
         return None
 
     def _ssd_advertises(self, hint: _OwnershipHint | None, key: BlockKey) -> bool:
-        adapter = self._hint_key_adapter
+        adapter = self._key_adapter
         return (
             hint is not None
             and adapter is not None
@@ -1771,8 +1751,6 @@ class _KVCRCore:
     ) -> tuple[dict[object, object], bool]:
         from ..backends.remote_ops import _TargetPullOp, _TargetPullState
         from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
-
-        work = self._control_dispatcher.poll() if self._control_dispatcher else False
         from ..guard_ssd_pooling import _DetachSsdPooling, _InstallSsdPooling
 
         dram_items = []
@@ -1785,46 +1763,6 @@ class _KVCRCore:
                     self._g3.request_peer(item.endpoint, refresh=item.refresh)
             else:
                 dram_items.append(item)
-        if self._g3_control is not None:
-            messages = self._g3_control.recv()
-            if isinstance(self._g3, _SsdPoolingG3):
-                work |= self._g3.poll_peer_control(messages)
-            else:
-                # A current KVCR without native G3 explicitly declines capability.
-                for raw in messages:
-                    try:
-                        payload = msgspec.msgpack.decode(raw)
-                    except (TypeError, msgspec.DecodeError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    request = payload.get("g3_request")
-                    endpoint = payload.get("sender_control_endpoint")
-                    local_endpoint = payload.get("source_control_endpoint")
-                    if local_endpoint is not None and (
-                        not isinstance(local_endpoint, str)
-                        or not 1 <= len(local_endpoint) <= 2048
-                    ):
-                        continue
-                    if isinstance(request, dict) and isinstance(endpoint, str):
-                        self._g3_control.send(
-                            endpoint,
-                            msgspec.msgpack.encode(
-                                {
-                                    "type": "kvcr_g3",
-                                    "sender_control_endpoint": local_endpoint
-                                    or getattr(
-                                        self.framework_control, "endpoint", None
-                                    ),
-                                    "source_control_endpoint": endpoint,
-                                    "sender_incarnation": "0" * 32,
-                                    "g3_reply": {
-                                        "token": request.get("token"),
-                                        "capability": None,
-                                    },
-                                }
-                            ),
-                        )
         events, observed = self._remote_fw_dram.poll_progress(progress, dram_items)
         self._stopped_read_ids.intersection_update(progress._in_flight_ops)
         for op_id, op in progress._in_flight_ops.items():
@@ -1845,7 +1783,43 @@ class _KVCRCore:
             ):
                 self._stopped_read_ids.add(op_id)
                 self._read_progress_events.append(_StoppedRemoteRead(op_id))
-        return events, work or observed
+        return events, observed
+
+    def _poll_g3_control(self, messages: list["_G3Control"]) -> bool:
+        from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
+
+        if isinstance(self._g3, _SsdPoolingG3):
+            return self._g3.poll_peer_control(messages)
+
+        # Without SSD Pooling, explicitly decline peer capability.
+        control = self.framework_control
+        for message in messages:
+            request = message.g3_request
+            endpoint = message.sender_control_endpoint
+            local_endpoint = message.source_control_endpoint
+            if local_endpoint is not None and (
+                not isinstance(local_endpoint, str)
+                or not 1 <= len(local_endpoint) <= 2048
+            ):
+                continue
+            if isinstance(request, dict) and isinstance(endpoint, str):
+                control.send(
+                    endpoint,
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "kvcr_g3",
+                            "sender_control_endpoint": local_endpoint
+                            or getattr(control, "endpoint", None),
+                            "source_control_endpoint": endpoint,
+                            "sender_incarnation": "0" * 32,
+                            "g3_reply": {
+                                "token": request.get("token"),
+                                "capability": None,
+                            },
+                        }
+                    ),
+                )
+        return bool(messages)
 
     def _flush_progress(self) -> list[object]:
         events = self._read_progress_events

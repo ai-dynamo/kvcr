@@ -336,11 +336,6 @@ class SSDLeaseManager:
                 os.close(fd)
                 raise
 
-    def held_by(self, group: int, claimant: object) -> bool:
-        with self._lock:
-            entry = self._groups.get(group)
-            return entry is not None and entry[1] is claimant
-
     def confirm(self, group: int, claimant: object, token: str) -> None:
         with self._lock:
             entry = self._groups.get(group)
@@ -379,18 +374,6 @@ class SSDLeaseManager:
                 os.close(owner_fd)
             self._virgin.discard(token)
             self._groups[group] = (region, None, None, None)
-
-    def invalidate(self, group: int) -> None:
-        """Retire a region before a fenced disk-only writer can change media."""
-        with self._lock:
-            entry = self._groups.get(group)
-            if entry is None:
-                return
-            region, owner, _, _ = entry
-            if owner is not None:
-                raise SSDLeaseError("cannot invalidate a leased SSD region")
-            region.close()
-            del self._groups[group]
 
     def close(self) -> None:
         with self._lock:

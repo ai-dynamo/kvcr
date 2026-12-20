@@ -367,12 +367,14 @@ def test_handshake_reflects_inherited_endpoint_through_all_four_messages():
             endpoint=endpoint,
             send=lambda target, raw: messages.append((target, raw)),
         )
-        instance._kvcr = SimpleNamespace(_g3_control=control)
+        instance._kvcr = SimpleNamespace(framework_control=control)
         return instance
 
     reader = adapter(1, "reader")
     guard = adapter(2, None)
     reader.request_peer("guard-alias", refresh=True)
+    from kvcr.backends.remote_ops import _CONTROL_DECODER
+
     for receiver, expected_target, expected_sender in (
         (guard, "guard-alias", "reader"),
         (reader, "reader", "guard-alias"),
@@ -384,7 +386,7 @@ def test_handshake_reflects_inherited_endpoint_through_all_four_messages():
         assert target == expected_target
         assert envelope["sender_control_endpoint"] == expected_sender
         assert envelope["source_control_endpoint"] == expected_target
-        receiver.poll_peer_control([raw])
+        receiver.poll_peer_control([_CONTROL_DECODER.decode(raw)])
     assert not messages
     resolved, peer = reader._peers.acquire("guard-alias")
     assert resolved and peer.owner == guard._peers.capability["owner"]

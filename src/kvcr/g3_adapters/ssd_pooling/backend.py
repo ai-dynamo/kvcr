@@ -45,6 +45,7 @@ from .staging import _StagingPool
 if TYPE_CHECKING:
     from kvcr.runtime.core import _BlockRecord, _KVCRCore
 
+    from ...backends.remote_ops import _G3Control
     from ..backend import _OwnershipHint
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,6 @@ class _Agent(Protocol):
     def batch_store(self, objects: list[_Object]) -> int: ...
     def batch_load(self, objects: list[_Object]) -> int: ...
     def local_contains(self, namespace: str, key: bytes) -> bool | None: ...
-    def batch_exists(self, objects: list[_Object]) -> int: ...
     def poll(self, handle: int) -> str: ...
     def get_results(self, handle: int) -> _BatchResult: ...
     def release(self, handle: int) -> None: ...
@@ -301,7 +301,7 @@ class _NativeBatchOp(_ProgressOp):
     """Submit one native request; accepted buffers stay owned until terminal."""
 
     backend: "_SsdPoolingG3"
-    kind: Literal["store", "load", "exists"]
+    kind: Literal["store", "load"]
     objects: tuple[_Object, ...]
     deadline: float
     handle: int | None = None
@@ -371,10 +371,8 @@ class _NativeBatchOp(_ProgressOp):
         try:
             if self.kind == "store":
                 self.handle = agent.batch_store(objects)
-            elif self.kind == "load":
-                self.handle = agent.batch_load(objects)
             else:
-                self.handle = agent.batch_exists(objects)
+                self.handle = agent.batch_load(objects)
         except RuntimeError:
             return False, False  # Bounded by the original request deadline.
         self.backend._handles.add(self.handle)
@@ -1035,35 +1033,37 @@ class _SsdPoolingG3:
             hint.source if hint.source != getattr(control, "endpoint", None) else None
         )
 
-    def poll_peer_control(self, messages: Collection[bytes]) -> bool:
+    def poll_peer_control(self, messages: Collection["_G3Control"]) -> bool:
         import msgspec
 
         work = bool(messages)
         for message in messages:
-            try:
-                payload = msgspec.msgpack.decode(message)
-            except (TypeError, msgspec.DecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            endpoint = payload.get("sender_control_endpoint")
+            endpoint = message.sender_control_endpoint
             if not isinstance(endpoint, str) or not endpoint:
                 continue
-            local_endpoint = payload.get("source_control_endpoint")
+            local_endpoint = message.source_control_endpoint
             if local_endpoint is not None and (
                 not isinstance(local_endpoint, str)
                 or not 1 <= len(local_endpoint) <= 2048
             ):
                 continue
-            incarnation = payload.get("sender_incarnation")
-            if "g3_request" in payload:
-                reply = self._peers.reply(endpoint, incarnation, payload["g3_request"])
+            incarnation = message.sender_incarnation
+            if message.g3_request is not msgspec.UNSET:
+                reply = self._peers.reply(endpoint, incarnation, message.g3_request)
                 if reply is not None:
                     self._send_peer_control(
                         endpoint, {"g3_reply": reply}, local_endpoint=local_endpoint
                     )
             else:
-                result = self._peers.receive(endpoint, incarnation, payload)
+                result = self._peers.receive(
+                    endpoint,
+                    incarnation,
+                    {
+                        "g3_reply": message.g3_reply,
+                        "g3_confirm": message.g3_confirm,
+                        "g3_ready": message.g3_ready,
+                    },
+                )
                 if result.response is not None:
                     self._send_peer_control(
                         endpoint, result.response, local_endpoint=local_endpoint
@@ -1091,12 +1091,13 @@ class _SsdPoolingG3:
     ) -> None:
         import msgspec
 
-        control = self._kvcr._g3_control
+        control = getattr(self._kvcr, "framework_control", None)
         if control is None:
             return
         envelope = {
             "type": "kvcr_g3",
-            "sender_control_endpoint": local_endpoint or control.endpoint,
+            "sender_control_endpoint": local_endpoint
+            or getattr(control, "endpoint", None),
             "source_control_endpoint": endpoint,
             "sender_incarnation": self.lifetime,
             **payload,

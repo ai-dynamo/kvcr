@@ -49,6 +49,7 @@ from .remote_ops import (
     _ControlMessage,
     _decode_notif,
     _failed_result,
+    _G3Control,
     _Invalidate,
     _KeysToFetch,
     _known_reason,
@@ -162,6 +163,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._control_closed = False
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -722,9 +724,11 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
-        close_control = getattr(self._control, "close", None)
-        if close_control is not None:
-            close_control()
+        if not self._control_closed:
+            close_control = getattr(self._control, "close", None)
+            if close_control is not None:
+                close_control()
+            self._control_closed = True
 
     def _process_control_messages(self, progress: _KVCRProgress) -> bool:
         if self._control is None:
@@ -733,7 +737,8 @@ class _RemoteFWDram:
             messages = self._control.recv()
         except Exception:
             logger.warning("KVCR control receive failed", exc_info=True)
-            return False
+            messages = []
+        g3_messages: list[_G3Control] = []
         handled = False
         for message, received_at in messages:
             try:
@@ -742,6 +747,10 @@ class _RemoteFWDram:
                 handled |= self._handle_malformed_start_write(progress, message, error)
                 continue
             except (TypeError, msgspec.DecodeError):
+                continue
+            if isinstance(payload, _G3Control):
+                if len(g3_messages) < 256:
+                    g3_messages.append(payload)
                 continue
             handled_at = self._kvcr._timer()
             if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
@@ -779,7 +788,8 @@ class _RemoteFWDram:
                 self._record_progress_duration(
                     f"control_{payload.__struct_config__.tag}", handled_at, "handled"
                 )
-        return handled
+        g3_work = self._kvcr._poll_g3_control(g3_messages)
+        return handled or g3_work or bool(messages)
 
     def _send_control(
         self,

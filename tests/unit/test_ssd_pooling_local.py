@@ -453,6 +453,50 @@ def test_guard_claim_derives_ordered_ssd_assignment(
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("group", b"pool_9", "group"),
+        ("namespace", b"other", "namespace"),
+        ("compatibility_digest", b"x" * 32, "compatibility digest"),
+    ],
+)
+def test_guard_rejects_mismatched_explicit_ssd_assignment(
+    monkeypatch, field, value, error
+):
+    import msgspec
+    from test_ssd_pooling_g3 import options
+
+    from kvcr import api
+    from kvcr.api import KVCR
+    from kvcr.config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+    from kvcr.guard_ssd import SSDAssignment, SSDDevice, ssd_compatibility_digest
+
+    claim = Mock()
+    monkeypatch.setattr(api._recovery, "claim_guarded_pool", claim)
+    backend = options(agent_config={"disks": [{"path": "/test/ssd"}]})
+    digest = "example-model-layout"
+    device = SSDDevice(b"d" * 32, b"i" * 16, 65536, 4096, 4096, 256, 7, 4096, 4096)
+    assignment = SSDAssignment(
+        b"pool_3",
+        backend.namespace.encode(),
+        ssd_compatibility_digest(digest),
+        (device,),
+    )
+    assignment = msgspec.structs.replace(assignment, **{field: value})
+
+    with pytest.raises(ValueError, match=f"SSD assignment {error} does not match"):
+        KVCR(
+            KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)]),
+            SimpleNamespace(key_adapter=_PrefixAdapter()),
+            KVCRBackendConfigs(ssd_pooling_g3=backend),
+            guard_config=KVCRGuardConfig(
+                "/unused.sock", 3, digest, ssd_mode="shared", ssd_assignment=assignment
+            ),
+        )
+    claim.assert_not_called()
+
+
 def test_abandoned_large_request_retains_handle_until_terminal(local_backend):
     adapter, agent, core, submitted = local_backend
     keys = tuple(BlockKey(i.to_bytes(2, "big")) for i in range(129))

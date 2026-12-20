@@ -71,14 +71,14 @@ class AgentDouble:
     def local_contains(self, namespace, key):
         return (namespace, key) in self.local_keys
 
-    def batch_exists(self, objects):
+    def batch_load(self, objects):
         handle = self.next_handle
         self.next_handle += 1
         self.submitted.append(list(objects))
         self.handles[handle] = list(objects)
         return handle
 
-    batch_store = batch_load = batch_exists
+    batch_store = batch_load
 
     def poll(self, handle):
         assert handle in self.handles
@@ -324,7 +324,7 @@ def test_callback_overflow_is_bounded(monkeypatch):
         adapter.close_progress()
 
 
-@pytest.mark.parametrize("kind", ["store", "load", "exists"])
+@pytest.mark.parametrize("kind", ["store", "load"])
 @pytest.mark.parametrize("count", [0, 1, 128, 129, 300, 2048])
 def test_native_request_is_submitted_whole_and_released(monkeypatch, count, kind):
     adapter, agent = backend(monkeypatch)
@@ -353,7 +353,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         ("test", 1),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
@@ -361,7 +361,7 @@ def test_retained_handles_block_admission_and_cancellation_drains(monkeypatch):
         ("test", 2),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"02"},),
         time.monotonic() + 10,
     )
@@ -408,28 +408,7 @@ def test_namespace_fingerprint_separates_layouts(monkeypatch):
         two.close_progress()
 
 
-def test_startup_pump_runs_while_progress_initializes():
-    consumed = threading.Event()
-    owner = threading.get_ident()
-    callers = []
-
-    def initialize(progress):
-        assert threading.get_ident() != owner
-        assert consumed.wait(1), "owner failed to pump while initialization waited"
-
-    def pump():
-        callers.append(threading.get_ident())
-        consumed.set()
-
-    progress = _KVCRProgress(
-        initialize, lambda p, items: ({}, False), lambda: [], lambda: None
-    )
-    progress.start(startup_pump=pump)
-    progress.close()
-    assert callers and set(callers) == {owner}
-
-
-@pytest.mark.parametrize("kind", ["store", "load", "exists"])
+@pytest.mark.parametrize("kind", ["store", "load"])
 @pytest.mark.parametrize("expired", [False, True])
 def test_partial_success_and_deadline_preserve_results(monkeypatch, kind, expired):
     adapter, agent = backend(monkeypatch)
@@ -467,7 +446,7 @@ def test_terminal_result_conversion_failure_still_releases(monkeypatch):
         ("test", 3),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
@@ -488,7 +467,7 @@ def test_release_failure_retains_handle_for_retry(monkeypatch):
         ("test", 3),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
@@ -679,7 +658,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
         for name in (
             "info",
             "register_memory",
-            "batch_exists",
+            "batch_load",
             "poll",
             "get_results",
             "release",
@@ -714,7 +693,7 @@ def test_native_operation_owned_by_real_progress_thread(monkeypatch):
     progress.start()
     objects = tuple({"key": f"{index:04x}".encode()} for index in range(129))
     operation = ssd_pooling._NativeBatchOp(
-        ("native", 1), frozenset(), adapter, "exists", objects, time.monotonic() + 10
+        ("native", 1), frozenset(), adapter, "load", objects, time.monotonic() + 10
     )
     try:
         progress.submit(operation)
@@ -749,7 +728,7 @@ def test_native_work_cannot_start_after_close_begins(monkeypatch):
         ("close-gated", 1),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"01"},),
         time.monotonic() + 10,
     )
@@ -894,7 +873,7 @@ def test_close_waits_for_all_accepted_handles_to_release(monkeypatch):
         ("drain", 1),
         frozenset(),
         adapter,
-        "exists",
+        "load",
         ({"key": b"01"},),
         time.monotonic() + 10,
     )

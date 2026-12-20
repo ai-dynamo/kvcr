@@ -423,9 +423,9 @@ authoritative. Live callbacks publish inventory in sequence. Overflow or sequenc
 gaps invalidate observations and stop spills until restart. Failed native shutdown
 keeps the backend nonquiescent so KVCR retains pool ownership.
 
-Phase 3 connects local spills, DRAM fills and DRAM delivery to the public
-KVCR operations. Existing G3 placement policies choose G2 sources under pressure;
-their source claims survive until native work is terminal. Full binary keys
+Public KVCR operations support local spills, DRAM fills, and DRAM delivery.
+Existing G3 placement policies choose G2 sources under pressure and retain source
+claims until native work is terminal. Full binary keys
 outside the eligible range follow the existing placement-failure recovery policy.
 Successful store completion releases source ownership; ordered owner callbacks
 alone publish G3 inventory, so delayed completion cannot resurrect a removed
@@ -482,15 +482,14 @@ locations remain eligible. A remote-only native hint would exclude local storage
 If the hint has no usable NIXL SSD Pooling capability, locally stored data remains
 readable without a guessed remote connection.
 
-The remote DRAM backend remains byte-identical to its original implementation
-and has no G3 knowledge. Core preserves the existing source ordering and remote
-DRAM sharing. After confirmed terminal DRAM completion, core can offer only
-unresolved keys to the selected G3 adapter, retaining successful destinations
-and the original deadline.
+Remote DRAM and SSD Pooling share the peer control transport. By default,
+KVCR uses DRAM first and can offer unresolved keys to G3 after confirmed terminal
+DRAM completion. A request with `source_tier="ssd"` prefers SSD Pooling for
+eligible advertised keys. Fallback preserves successful destinations and the
+original deadline.
 Uncertain, quarantined or canceled writers keep ownership until actual
 retirement and cannot authorize fallback. The admitted operation retains its
-source hint after discard/replacement. There is no separate DRAM/SSD coordinator
-or configurable SSD-first mode. Public `abort()` continues to return `False`.
+source hint after discard/replacement. Public `abort()` continues to return `False`.
 
 `query()` checks native local membership and the request hint. The membership
 call returns immediately with present, absent, or temporarily unknown. KVCR
@@ -518,9 +517,8 @@ startup inventory replay. A recovered SSD-only key can be queried and loaded
 without adding a KVCR residency record. KVCR skips a redundant G2 spill when
 native membership confirms the SSD copy. Live stores and removals continue to
 publish ordered changes. A fresh router learns recovered keys through later
-live events, and retained hints can still reach a replacement after a fresh peer handshake. The
-Phase 1 restart fixture observed no fresh hint from replay because its placeholder
-lacked block geometry. Native crash recovery depends on the installed build; an
+live events, and retained hints can still reach a replacement after a fresh
+peer handshake. Native crash recovery depends on the installed build; an
 empty index after an unclean restart leaves recovered G2 usable. A promoted
 Guard advertises G3 capability after SSD recovery and registration complete.
 Startup or cleanup failure retains the Guard pool
@@ -529,8 +527,9 @@ both Agents.
 
 Install the matched NIXL meta and CUDA backend wheels built from the SSD
 Pooling migration revision. The standard KVCR lock supports G2 and file G3.
-For SSD Pooling, build NIXL with `-Dbuild_ssd_pooling=true` and follow the
-[SSD Pooling wheel build guide](../../nixlshard/runtime/ssd_pooling/README.md).
+For SSD Pooling, build the matched wheels from the NIXL source checkout with
+`-Dbuild_ssd_pooling=true`. The build guide is in
+`runtime/ssd_pooling/DEVELOPING.md` in that checkout.
 Install the two wheel files into the same Python environment as KVCR after
 synchronizing the locked dependencies.
 

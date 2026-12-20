@@ -155,6 +155,8 @@ def test_public_close_retries_failed_retirement_without_reinitializing(runner, o
     native = runner.native[0]
     hold = SimpleNamespace(release=Mock())
     runner.cache._pool_hold = hold
+    control = runner.cache._core.framework_control
+    control.close = Mock()
     calls = []
     close = native.close
 
@@ -192,6 +194,7 @@ def test_public_close_retries_failed_retirement_without_reinitializing(runner, o
     hold.release.assert_called_once_with()
     runner.cache.close()
     hold.release.assert_called_once_with()
+    control.close.assert_called_once_with()
 
 
 def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
@@ -201,7 +204,7 @@ def test_public_abort_keeps_accepted_large_native_load(monkeypatch):
 
     class ControlledLoadAgent(AgentDouble):
         def batch_load(self, objects):
-            handle = super().batch_exists(objects)
+            handle = super().batch_load(objects)
             for obj in objects:
                 index = int(bytes.fromhex(obj["key"].decode()).decode())
                 address, size, _ = obj["buffer"]

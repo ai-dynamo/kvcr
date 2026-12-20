@@ -558,7 +558,7 @@ class _KVCRProgress:
             state.trace.end("nixl.write")
         return True
 
-    def start(self, startup_pump: Callable[[], None] | None = None) -> None:
+    def start(self) -> None:
         # A failed preparer is not restarted; its error is raised below.
         if self._thread.ident is None or not (self._thread.is_alive() or self._failure):
             self._activate.set()
@@ -567,18 +567,12 @@ class _KVCRProgress:
             self._wait_prepared()
             self._activate.set()
         timeout = self._startup_budget()
-        deadline = time.monotonic() + timeout
-        while not self._ready.wait(timeout=0.001):
-            if startup_pump is not None:
-                startup_pump()
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    "KVCR progress initialization timed out after "
-                    f"{timeout:g}s (stage: {self._startup_stage})"
-                )
+        if not self._ready.wait(timeout=timeout):
+            raise RuntimeError(
+                "KVCR progress initialization timed out after "
+                f"{timeout:g}s (stage: {self._startup_stage})"
+            )
         self.raise_if_failed()
-        if startup_pump is not None:
-            startup_pump()
 
     def prepare(self, wait: bool = True) -> None:
         """Create the agent and register memory without starting backends."""

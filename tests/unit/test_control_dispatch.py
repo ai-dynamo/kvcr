@@ -1,70 +1,51 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One shared transport has explicit, independent protocol inboxes."""
+"""Peer control dispatch over the framework transport."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
 
-from kvcr.control_dispatch import _ControlDispatcher
+from kvcr.backends.remote_fw_dram import _RemoteFWDram
+from kvcr.backends.remote_ops import _TargetMetadata
 
 
-def test_control_channels_preserve_dram_bytes_and_own_transport_once():
-    dram = msgspec.msgpack.encode({"type": "target_metadata", "body": b"unchanged"})
-    g3 = msgspec.msgpack.encode({"type": "kvcr_g3", "g3_request": {"token": "x"}})
-    transport = Mock(endpoint="tcp://local:1")
-    transport.recv.return_value = [(dram, 1.0), (g3, 2.0), (b"invalid", 3.0)]
-    dispatcher = _ControlDispatcher(transport)
-    dispatcher.dram.initialize()
-    dispatcher.g3.initialize()
-    assert dispatcher.poll()
-    assert dispatcher.dram.recv() == [(dram, 1.0), (b"invalid", 3.0)]
-    assert dispatcher.g3.recv() == [g3]
-    assert dispatcher.g3.recv() == []
-    dispatcher.g3.send("tcp://peer:2", g3)
-    transport.send.assert_called_once_with("tcp://peer:2", g3)
-    assert dispatcher.g3.endpoint == dispatcher.dram.endpoint == transport.endpoint
-    dispatcher.dram.close()
-    dispatcher.g3.close()
-    transport.initialize.assert_called_once_with()
-    transport.close.assert_called_once_with()
+def test_g3_batch_bound_preserves_dram_and_malformed_start_write():
+    remote = _RemoteFWDram.__new__(_RemoteFWDram)
+    remote._kvcr = SimpleNamespace(_timer=lambda: None, _poll_g3_control=Mock())
+    remote._control = Mock()
+    remote._handle_target_metadata = Mock()
+    remote._handle_malformed_start_write = Mock(return_value=False)
+    progress = Mock()
+    g3 = [
+        (
+            msgspec.msgpack.encode({"type": "kvcr_g3", "g3_request": {"token": i}}),
+            0.0,
+        )
+        for i in range(257)
+    ]
+    malformed = msgspec.msgpack.encode({"type": "start_write", "op_handle": 1})
+    metadata = _TargetMetadata()
+    remote._control.recv.return_value = [
+        *g3[:256],
+        (malformed, 1.0),
+        g3[256],
+        (msgspec.msgpack.encode(metadata), 2.0),
+    ]
 
+    assert remote._process_control_messages(progress)
 
-def test_g3_inbox_bound_does_not_drop_dram_messages():
-    g3 = msgspec.msgpack.encode({"type": "kvcr_g3"})
-    dram = msgspec.msgpack.encode({"type": "start_write"})
-    transport = Mock()
-    transport.recv.return_value = [(g3, 1.0), (g3, 2.0), (dram, 3.0), (g3, 4.0)]
-    dispatcher = _ControlDispatcher(transport, g3_capacity=2)
-    dispatcher.poll()
-    assert dispatcher.g3.recv() == [g3, g3]
-    assert dispatcher.dram.recv() == [(dram, 3.0)]
-
-
-def test_transport_without_optional_lifecycle_hooks():
-    class Control:
-        def recv(self):
-            return []
-
-        def send(self, endpoint, message):
-            return True
-
-    dispatcher = _ControlDispatcher(Control())
-    dispatcher.initialize()
-    assert not dispatcher.poll()
-    dispatcher.close()
-
-
-def test_initialization_failure_still_closes_transport():
-    transport = Mock()
-    transport.initialize.side_effect = RuntimeError("initialization failed")
-    dispatcher = _ControlDispatcher(transport)
-    import pytest
-
-    with pytest.raises(RuntimeError, match="initialization failed"):
-        dispatcher.dram.initialize()
-    dispatcher.dram.close()
-    transport.close.assert_called_once_with()
+    remote._control.recv.assert_called_once_with()
+    remote._handle_target_metadata.assert_called_once_with(progress, metadata)
+    remote._handle_malformed_start_write.assert_called_once()
+    assert remote._handle_malformed_start_write.call_args.args[:2] == (
+        progress,
+        malformed,
+    )
+    remote._kvcr._poll_g3_control.assert_called_once()
+    (messages,) = remote._kvcr._poll_g3_control.call_args.args
+    assert [message.g3_request["token"] for message in messages] == list(range(256))
 
 
 def test_core_preserves_framework_control_binding_and_recovery_hooks():
@@ -87,10 +68,7 @@ def test_core_preserves_framework_control_binding_and_recovery_hooks():
         )
         runner._core.framework_control.adopt_listener(11)
         control.adopt_listener.assert_called_once_with(11)
-        assert (
-            runner._core._remote_fw_dram._control
-            is runner._core._control_dispatcher.dram
-        )
+        assert runner._core._remote_fw_dram._control is control
     finally:
         runner.close()
         runner.close()

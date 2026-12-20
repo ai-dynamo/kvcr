@@ -37,7 +37,7 @@ def remote(local_backend):
     core._query_remote = lambda key, request_id: _KVCRCore._query_remote(
         core, key, request_id
     )
-    core._hint_key_adapter = SimpleNamespace(encode_to_router=lambda key: 1)
+    core._key_adapter = SimpleNamespace(encode_to_router=lambda key: 1)
     core._hint_opportunistic = False
     core.config.enable_telemetry = False
     core.framework_control = SimpleNamespace(endpoint="local")
@@ -49,7 +49,6 @@ def remote(local_backend):
     core._release_pin_callback = None
     core._cancel_pin_request_callback = None
     core._nvtx_operations = {}
-    core._key_adapter = core._hint_key_adapter
     core._discard_local_dram_fill = Mock()
     core._key_history_enabled = False
     core._joined_completions = {}
@@ -591,8 +590,6 @@ def test_core_progress_classifies_original_dram_notifications(remote, stopping):
     key = BlockKey(b"ssd")
     operation = admit(remote, [key])
     operation.state = _TargetPullState.WAITING_WRITE_DONE
-    core._control_dispatcher = None
-    core._g3_control = None
     core._stopped_read_ids = set()
     core._read_progress_events = []
     # The original DRAM decoder sets cancelled=True for every failed terminal
@@ -774,7 +771,7 @@ def test_preferred_ssd_uncertain_snapshot_never_retries(remote):
 def test_only_advertised_keys_take_preferred_ssd_path(remote):
     _, _, core, _, submitted, _ = remote
     preferred, other = BlockKey(b"preferred"), BlockKey(b"outside")
-    core._hint_key_adapter = SimpleNamespace(
+    core._key_adapter = SimpleNamespace(
         encode_to_router=lambda key: 1 if key == preferred else 2
     )
     preferred_read(remote, [preferred, other])

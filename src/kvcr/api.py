@@ -126,13 +126,24 @@ class KVCR:
                 raise ValueError("Guard SSD requires explicit disk paths")
             if any(disk.get("create", False) for disk in disks):
                 raise ValueError("Guard SSD requires existing v2 media")
+            group = f"pool_{guard_config.guard_index}".encode()
+            namespace = options.namespace.encode()
+            digest = ssd_compatibility_digest(guard_config.compatibility_digest)
             assignment = guard_config.ssd_assignment
             if assignment is None:
                 assignment = SSDAssignment(
-                    f"pool_{guard_config.guard_index}".encode(),
-                    options.namespace.encode(),
-                    ssd_compatibility_digest(guard_config.compatibility_digest),
+                    group,
+                    namespace,
+                    digest,
                     tuple(read_ssd_device(disk["path"]) for disk in disks),
+                )
+            elif assignment.group != group:
+                raise ValueError("SSD assignment group does not match Guard")
+            elif assignment.namespace != namespace:
+                raise ValueError("SSD assignment namespace does not match SSD Pooling")
+            elif assignment.compatibility_digest != digest:
+                raise ValueError(
+                    "SSD assignment compatibility digest does not match Guard"
                 )
             guard_config = msgspec.structs.replace(
                 guard_config,

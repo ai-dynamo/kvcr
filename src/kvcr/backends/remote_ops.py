@@ -105,6 +105,16 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
     dead_incarnation: str | None = None
 
 
+class _G3Control(msgspec.Struct, tag="kvcr_g3", tag_field="type"):
+    sender_control_endpoint: Any = None
+    source_control_endpoint: Any = None
+    sender_incarnation: Any = None
+    g3_request: Any = msgspec.UNSET
+    g3_reply: Any = None
+    g3_confirm: Any = None
+    g3_ready: Any = None
+
+
 _ControlMessage = (
     _StartWrite
     | _Invalidate
@@ -116,7 +126,7 @@ _ControlMessage = (
     | _WriteProbe
     | _WriteProbeAck
 )
-_CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
+_CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage | _G3Control)
 
 
 # Known reasons map identically for whole-write failures and unserved blocks.

@@ -1966,7 +1966,7 @@ else:
                 assert busy.wait(5)  # Guard ownership, not merely allocation delay.
                 record("replacement G2 ready and G3 pending", "Guard")
             _wait_until(lambda: guard._phase is _Phase.STANDBY, timeout=5)
-            assert manager.held_by(0, guard)
+            assert manager.matches(0, guard, guard_token)
             record("replacement exit confirmed", "Guard")
         finally:
             os.close(guard_fd)
@@ -2141,7 +2141,7 @@ def test_replacement_waits_for_guard_fence_then_claims(tmp_path, monkeypatch):
         worker.start()
         try:
             assert pending.wait(5)
-            assert worker.is_alive() and manager.held_by(0, guard)
+            assert worker.is_alive() and manager.matches(0, guard, guard_token)
             manager.release(0, guard, guard_token)
             worker.join(5)
             assert not worker.is_alive()
@@ -2151,7 +2151,7 @@ def test_replacement_waits_for_guard_fence_then_claims(tmp_path, monkeypatch):
             os.close(fd)
             hold.release_ssd(token)
         finally:
-            if manager.held_by(0, guard):
+            if manager.matches(0, guard, guard_token):
                 cancel.set()
                 manager.release(0, guard, guard_token)
             worker.join(5)

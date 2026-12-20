@@ -24,7 +24,6 @@ from ..backends.local_dram_pools import (
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..g3_adapters.file.backend import _G3Residency
-from ..guard_ssd import ssd_compatibility_digest
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
@@ -32,7 +31,8 @@ from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
 
 if TYPE_CHECKING:
     from ..api import KVCRBindings
-    from ..g3_adapters.backend import _G3Backend
+    from ..g3_adapters.file.backend import _G3
+    from ..g3_adapters.ssd_pooling.backend import _SsdPoolingG3
 
 logger = logging.getLogger(__name__)
 
@@ -427,7 +427,7 @@ class _RecoveryMirror:
 def _attach_journal(
     local_dram: _LocalDramPools,
     journal: RecoveryJournal,
-    g3: "_G3Backend | None" = None,
+    g3: "_G3 | _SsdPoolingG3 | None" = None,
 ) -> None:
     """Attach stable G2/G3 residency publication to one journal."""
     enabled = True
@@ -513,22 +513,6 @@ def claim_guarded_pool(
         )
     if guard_config.ssd_mode is not None and backend_configs.ssd_pooling_g3 is None:
         raise ValueError("Guard SSD mode requires NIXL SSD Pooling G3")
-    if guard_config.ssd_mode is not None:
-        assignment = guard_config.ssd_assignment
-        options = backend_configs.ssd_pooling_g3
-        if assignment.group != f"pool_{guard_config.guard_index}".encode():
-            raise ValueError("SSD assignment group does not match Guard")
-        if assignment.namespace != options.namespace.encode():
-            raise ValueError("SSD assignment namespace does not match SSD Pooling")
-        if (
-            ssd_compatibility_digest(guard_config.compatibility_digest)
-            != assignment.compatibility_digest
-        ):
-            raise ValueError("SSD assignment compatibility digest does not match Guard")
-        if any(
-            disk.get("create", False) for disk in options.agent_config.get("disks", ())
-        ):
-            raise ValueError("Guard SSD requires existing v2 media")
     hold = KVCRClient(guard_config.kvcr_service_socket_path).claim(
         guard_config.guard_index,
         config.pool_layouts,

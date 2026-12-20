@@ -30,7 +30,7 @@ def test_queued_native_work_expires_without_new_access(monkeypatch, kind, waitin
             ("holder", 1),
             frozenset(),
             adapter,
-            "exists",
+            "load",
             ({"key": b"ffff"},),
             10.0,
             clock=lambda: now[0],
