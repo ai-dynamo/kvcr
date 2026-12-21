@@ -324,28 +324,36 @@ class _LocalDramPools:
         self,
         keys: tuple[BlockKey, ...],
         expected_layout: tuple[str, ...],
-    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]]:
-        """Classify keys in local G2 into layout matches and layout mismatches."""
+    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]] | None:
+        """Classify published G2 keys, or return None to retry lock contention."""
         # TODO: Also inspect partially deposited blocks with ready pieces;
         # _source_state.index only publishes complete keys, so probing a ready
         # piece of a partial remote block conservatively reports a miss.
         state = self._source_state
-        with state.lock:
-            present: list[BlockKey] = []
-            mismatched: list[BlockKey] = []
-            for key in keys:
-                residency = state.index.get(key)
-                if residency is None:
-                    continue
-                if (
-                    expected_layout
-                    and residency.layout != expected_layout
-                    and not residency.can_wait_for_pieces(expected_layout)
-                ):
-                    mismatched.append(key)
-                else:
-                    present.append(key)
-            return tuple(present), tuple(mismatched)
+        if not state.lock.acquire(blocking=False):
+            return None
+        try:
+            if not expected_layout:
+                return tuple(
+                    key for key in keys if state.index.get(key) is not None
+                ), ()
+            # Layouts and their label indices are fixed for a published residency.
+            published = [
+                (key, residency)
+                for key in keys
+                if (residency := state.index.get(key)) is not None
+            ]
+        finally:
+            state.lock.release()
+        present, mismatched = [], []
+        for key, residency in published:
+            if residency.layout == expected_layout or residency.can_wait_for_pieces(
+                expected_layout
+            ):
+                present.append(key)
+            else:
+                mismatched.append(key)
+        return tuple(present), tuple(mismatched)
 
     def acquire_readers(
         self,

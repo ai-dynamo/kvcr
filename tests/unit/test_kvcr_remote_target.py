@@ -47,6 +47,7 @@ from kvcr.backends.dangling_ops import _DanglingOps
 from kvcr.backends.remote_fw_dram import _RemoteFWDram, _TargetPullState
 from kvcr.backends.remote_ops import (
     _known_reason,
+    _LayoutProbe,
     _LayoutProbeAck,
     _write_done_notif,
     _WriteProbeAck,
@@ -2372,15 +2373,15 @@ class _Pair:
             sent, notified = self.offsets[index]
             # Only what is addressed to the other peer arrives there; a message
             # addressed elsewhere (a third endpoint, or the sender itself) is lost.
+            frames = peer.control.sent[sent:]
+            notifications = peer.agent.sent_notifs[notified:]
             other.control.incoming.extend(
-                raw
-                for endpoint, raw in peer.control.sent[sent:]
-                if endpoint == other.control.endpoint
+                raw for endpoint, raw in frames if endpoint == other.control.endpoint
             )
             other.agent.notifs.setdefault("peer", []).extend(
-                raw for _, raw in peer.agent.sent_notifs[notified:]
+                raw for _, raw in notifications
             )
-            self.offsets[index] = [len(peer.control.sent), len(peer.agent.sent_notifs)]
+            self.offsets[index] = [sent + len(frames), notified + len(notifications)]
             for transfer, data in enumerate(peer.agent.xfers, 1):
                 token = index, transfer
                 if (
@@ -2664,7 +2665,16 @@ def test_invalidation_preserves_an_already_admitted_remote_fetch(pair):
     inv_probe = source.kvcr.probe((key,))
     assert dict(source.kvcr.poll_completed())[inv_probe] == _op_entries({key: False})
     source.agent.state = "DONE"
+    releases = source.kvcr._core._local_dram._pools._source_state.completions
+    _wait_until(lambda: not releases.empty())
+    # Submitting an empty probe must not apply the queued reader release.
+    empty_probe = source.kvcr.probe(())
+    assert source.kvcr._core._invalidation_handler.has_pending()
+    assert key in source.kvcr._core._block_record_map
+    rejected = source.kvcr.deliver({key: [source.ref()]}, "copy")
     pair.until(lambda: copied in target.results and pair.idle())
+    assert source.results[empty_probe] == {}
+    assert source.results[rejected] == _op_entries({key: False})
     result = target.results[copied][key]
     assert result.success
     assert target.local.raw[:16] == b"a" * 16
@@ -2891,26 +2901,34 @@ def test_probe_rejects_reply_from_superseded_peer(before_poll, late_metadata):
 
 
 @pytest.mark.parametrize("learn_before_reply", [True, False])
-def test_first_metadata_matches_in_flight_probe(learn_before_reply):
+@pytest.mark.parametrize("matches", [True, False])
+def test_first_metadata_matches_in_flight_probe(learn_before_reply, matches):
     peer = _Peer("target", key_adapter=_ConstantHashAdapter())
     endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
     peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
     handle = _submit_layout_probe(peer, key)
+    learned = "worker" if matches else "other"
     if learn_before_reply:
-        _learn_peer(peer, endpoint, "worker")
+        _learn_peer(peer, endpoint, learned)
     peer.control.incoming.append(
         _layout_probe_ack_message(handle, endpoint, (key,), incarnation="worker")
     )
     if not learn_before_reply:
         _wait_for_layout_probe_progress(peer, handle)
-        _learn_peer(peer, endpoint, "worker")
-    assert _poll_until(peer.kvcr, bool) == [(handle, _op_entries({key: True}))]
+        _learn_peer(peer, endpoint, learned)
+    expected = True if matches else (OpEntryStatus.ABORTED, "source_restarted")
+    assert _poll_until(peer.kvcr, bool) == [(handle, _op_entries({key: expected}))]
 
 
 @pytest.mark.parametrize(
-    "same_worker", [False, True], ids=["different-worker", "same-worker-refresh"]
+    ("sender", "reason"),
+    [
+        ("worker", "metadata_required"),
+        ("replacement", "metadata_required"),
+        ("replacement", "refused"),
+    ],
 )
-def test_write_refusal_preserves_in_flight_probe_only_for_same_worker(same_worker):
+def test_write_refusal_preserves_in_flight_probe_only_for_same_worker(sender, reason):
     peer = _Peer("target", key_adapter=_ConstantHashAdapter())
     endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
     peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
@@ -2927,25 +2945,30 @@ def test_write_refusal_preserves_in_flight_probe_only_for_same_worker(same_worke
             _metadata_refusal(
                 endpoint,
                 wire_handle,
-                reason="metadata_required" if same_worker else "refused",
-                sender_incarnation="worker" if same_worker else "replacement",
+                reason=reason,
+                sender_incarnation=sender,
             )
         )
     )
-    if same_worker:
-        assert _start_write_sent(peer.control)["source_incarnation"] == "worker"
-        _learn_peer(peer, endpoint, "worker")
-        peer.agent.notifs["source"] = [_write_done_notification(wire_handle)]
-        expected_probe = True
-    else:
-        expected_probe = (OpEntryStatus.ABORTED, "source_restarted")
-
+    retry = reason == "metadata_required"
     peer.control.incoming.append(
         _layout_probe_ack_message(handle, endpoint, (key,), incarnation="worker")
     )
-    results = dict(_poll_until(peer.kvcr, lambda items: len(items) == 2))
+    # The positive probe result must not depend on a metadata refresh ACK.
+    results = dict(
+        _poll_until(peer.kvcr, lambda items: len(items) == (1 if retry else 2))
+    )
+    expected_probe = (
+        True if sender == "worker" else (OpEntryStatus.ABORTED, "source_restarted")
+    )
     assert results[handle] == _op_entries({key: expected_probe})
-    assert results[write][key].success == same_worker
+    if retry:
+        assert _start_write_sent(peer.control)["source_incarnation"] == sender
+        _learn_peer(peer, endpoint, sender)
+        peer.agent.notifs["source"] = [_write_done_notification(wire_handle)]
+        assert _poll_until(peer.kvcr, bool) == [(write, _op_entries({key: True}))]
+    else:
+        assert not results[write][key].success
     assert peer.kvcr.query((key,), "r1") == [
         (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
     ]
@@ -2973,32 +2996,142 @@ def test_probe_reply_does_not_refresh_write_metadata():
         assert address not in backend._dangling_ops.sources
 
 
-def test_delayed_guard_ack_does_not_replace_newer_write_peer():
+@pytest.mark.parametrize("newer_peer", [False, True])
+def test_guard_ack_after_metadata_refresh_preserves_newer_write_peer(newer_peer):
     peer = _Peer("target", key_adapter=_ConstantHashAdapter())
     endpoint, key = "tcp://source:1", BlockKey(b"old-write")
     peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
     _learn_peer(peer, endpoint, "old")
     old_write = peer.kvcr.deliver({key: [peer.ref()]}, "r1")
-    assert _start_write_sent(peer.control)["source_incarnation"] == "old"
-
-    _learn_peer(peer, endpoint, "new")
+    frame = _start_write_sent(peer.control)
+    assert frame["source_incarnation"] == "old"
+    wire_handle = frame["op_handle"]
+    probe = _submit_layout_probe(peer, key)
     peer.control.incoming.append(
-        _probe_ack(
-            old_write, endpoint, sender_incarnation="guard", dead_incarnation="old"
+        msgspec.msgpack.encode(
+            _metadata_refusal(endpoint, wire_handle, sender_incarnation="old")
         )
     )
-    assert _poll_until(peer.kvcr, bool) == [
-        (old_write, _op_entries({key: (OpEntryStatus.ABORTED, "source_restarted")}))
-    ]
+    retry = _start_write_sent(peer.control)
+    assert retry["source_incarnation"] == "old" and retry["target_agent_metadata"]
+    peer.control.incoming.append(
+        _layout_probe_ack_message(probe, endpoint, (key,), incarnation="old")
+    )
+    _wait_for_layout_probe_progress(peer, probe)
+
+    peer.now += peer.kvcr._core.config.operation_timeout_ms / 1000
+    _wait_until(
+        lambda: any(
+            _decode_control_message(raw)["type"] == "write_probe"
+            for _, raw in peer.control.sent
+        )
+    )
+    if newer_peer:
+        _learn_peer(peer, endpoint, "new")
+    peer.control.incoming.append(
+        _probe_ack(
+            wire_handle, endpoint, sender_incarnation="guard", dead_incarnation="old"
+        )
+    )
+    # Observe the Guard update before the owner consumes the queued probe result.
+    _wait_until(
+        lambda: ("target", wire_handle) not in peer.kvcr._core._progress._in_flight_ops
+    )
+    assert dict(_poll_until(peer.kvcr, lambda items: len(items) == 2)) == {
+        old_write: _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}),
+        probe: _op_entries({key: (OpEntryStatus.ABORTED, "source_restarted")}),
+    }
     peer.control.sent.clear()
     peer.kvcr.submit_hint(_router_hint(endpoint), "r2")
     next_write = peer.kvcr.deliver({key: [peer.ref()]}, "r2")
-    assert _start_write_sent(peer.control)["source_incarnation"] == "new"
+    assert _start_write_sent(peer.control)["source_incarnation"] == (
+        "new" if newer_peer else "guard"
+    )
     peer.agent.notifs["source"] = [_write_done_notification(next_write)]
     assert _poll_until(peer.kvcr, bool) == [(next_write, _op_entries({key: True}))]
 
 
-def test_probe_timeout_send_error_and_shutdown():
+@pytest.mark.parametrize("expires", [False, True])
+def test_probe_contention_does_not_delay_other_deadlines(expires, monkeypatch):
+    peer = _Peer("source", key_adapter=_ConstantHashAdapter())
+    endpoint, key = "tcp://target:1", BlockKey(b"ready")
+    peer.deposit(key)
+    peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
+    incoming = msgspec.msgpack.encode(
+        _LayoutProbe(op_handle=1, sender_control_endpoint=endpoint, keys=(key,))
+    )
+    probe = _submit_layout_probe(peer, BlockKey(b"outgoing"))
+    timeout = peer.kvcr._core.config.operation_timeout_ms / 1000
+    peer.now = timeout / 2
+    pools = peer.kvcr._core._local_dram._pools
+    check_layouts = Mock(wraps=pools.check_layouts)
+    monkeypatch.setattr(pools, "check_layouts", check_layouts)
+    with pools._source_state.lock:
+        peer.control.incoming.append(incoming)
+        _wait_until(lambda: check_layouts.called)
+        peer.now = timeout
+        _wait_for_layout_probe_progress(peer, probe)
+        if expires:
+            peer.now = 2 * timeout
+            _wait_until(
+                lambda: not peer.kvcr._core._remote_fw_dram._deferred_layout_probes
+            )
+    assert _poll_until(peer.kvcr, bool) == [
+        (
+            probe,
+            _op_entries({BlockKey(b"outgoing"): (OpEntryStatus.TIMEOUT, "deadline")}),
+        )
+    ]
+    acks = []
+
+    def find_ack():
+        acks[:] = [
+            frame
+            for _, raw in peer.control.sent
+            if (frame := _decode_control_message(raw))["type"] == "layout_probe_ack"
+        ]
+        return bool(acks)
+
+    if expires:
+        assert not find_ack()
+    else:
+        _wait_until(find_ack)
+        assert [(ack["op_handle"], ack["present_keys"]) for ack in acks] == [(1, [key])]
+
+
+@pytest.mark.parametrize("scope", ["remote_layout_probe", "control_layout_probe_ack"])
+def test_probe_telemetry_exception_does_not_lose_completions(scope, monkeypatch):
+    peer = _Peer(
+        "target",
+        key_adapter=_ConstantHashAdapter(),
+        config=KVCRConfig(
+            pool_layouts=[("", 16)], enable_telemetry=True, nixl_agent_name="target"
+        ),
+    )
+    endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
+    peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
+    stats = peer.kvcr._core._stats
+    observe = stats.observe_histogram
+
+    def fail_probe_metric(name, value, labels):
+        if labels[0] == scope:
+            raise RuntimeError("telemetry unavailable")
+        observe(name, value, labels)
+
+    monkeypatch.setattr(stats, "observe_histogram", fail_probe_metric)
+    handles = [_submit_layout_probe(peer, key) for _ in range(2)]
+    peer.control.incoming.extend(
+        _layout_probe_ack_message(handle, endpoint, (key,), incarnation="worker")
+        for handle in handles
+    )
+    assert _poll_until(peer.kvcr, lambda items: len(items) == 2) == [
+        (handle, _op_entries({key: True})) for handle in handles
+    ]
+    assert not _has_outstanding_operations(peer.kvcr)
+    assert peer.kvcr.poll_completed() == []
+
+
+def test_probe_timeout_send_error_and_shutdown(monkeypatch):
     """Late acks and pre-send expiry yield TIMEOUT without failing the hint;
     control send failure yields control_error; close() drops active probes."""
     peer = _Peer("target", key_adapter=_ConstantHashAdapter())
@@ -3023,9 +3156,16 @@ def test_probe_timeout_send_error_and_shutdown():
 
         peer.control.sent.clear()
         peer.control.send_result = False
-        times = iter((1.0,))
-        peer.kvcr._core._clock = lambda: next(times, 1.0 + timeout_s)
-        pre_expired = peer.kvcr.probe((key,), request_id="r1", expected_layout=[""])
+        progress = peer.kvcr._core._progress
+        submit = progress.submit
+
+        def submit_expired(item):
+            peer.now += timeout_s
+            submit(item)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(progress, "submit", submit_expired)
+            pre_expired = peer.kvcr.probe((key,), request_id="r1", expected_layout=[""])
         assert _poll_until(peer.kvcr, bool) == [
             (pre_expired, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
         ]
@@ -3033,8 +3173,6 @@ def test_probe_timeout_send_error_and_shutdown():
             _decode_control_message(raw)["type"] == "layout_probe"
             for _, raw in peer.control.sent
         )
-        peer.kvcr._core._clock = lambda: peer.now
-
         _learn_peer(peer, endpoint, "worker")
         backend = peer.kvcr._core._remote_fw_dram
         answered_at = backend._source_answered_at[endpoint]

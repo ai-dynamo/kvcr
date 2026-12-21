@@ -831,9 +831,6 @@ class _KVCRCore:
         self._next_op_handle += 1
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
-            if self._local_dram is not None:
-                self._local_dram._pools._drain_source_completions()
-            self._drain_invalidation()
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
             remote_keys = self._remote_delivery_keys.get(request_id, ())

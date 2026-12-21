@@ -14,6 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -77,6 +78,8 @@ from .remote_sources import _RemoteSources, _SourcePinOp
 if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
+
+_MAX_DEFERRED_LAYOUT_PROBES = 64
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,7 @@ class _RemoteFWDram:
 
         # Progress-thread state: G2 control and outbound events.
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
+        self._deferred_layout_probes: deque[tuple[_LayoutProbe, float]] = deque()
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
         self._telemetry_enabled = kvcr.config.enable_telemetry
@@ -291,9 +295,7 @@ class _RemoteFWDram:
             failed = _failed_result(reason.value)
             for key in probe_keys:
                 initial_results[key] = failed
-            kvcr._record_duration(
-                "remote_layout_probe", started_at, _outcome(reason.value)
-            )
+            self._record_probe_duration(started_at, _outcome(reason.value))
             return initial_results
         assert hint is not None and hint.source is not None
         keys = self._hinted_pull_keys(
@@ -310,7 +312,7 @@ class _RemoteFWDram:
                     )
         if not keys:
             outcome = "miss" if hint.missing_keys.issuperset(probe_keys) else "failed"
-            kvcr._record_duration("remote_layout_probe", started_at, outcome)
+            self._record_probe_duration(started_at, outcome)
             return initial_results
         op = _TargetLayoutProbeOp(
             op_id=("layout_probe", op_handle),
@@ -719,8 +721,14 @@ class _RemoteFWDram:
                     results[key] = missing
                     has_miss = True
             outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
-        kvcr._record_duration("remote_layout_probe", op.started_at, outcome)
         kvcr._complete(op_handle, results)
+        self._record_probe_duration(op.started_at, outcome)
+
+    def _record_probe_duration(self, started_at: float | None, outcome: str) -> None:
+        try:
+            self._kvcr._record_duration("remote_layout_probe", started_at, outcome)
+        except Exception:
+            logger.warning("KVCR probe telemetry failed", exc_info=True)
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
         if op.local_fill:
@@ -787,12 +795,21 @@ class _RemoteFWDram:
                 events[op_id] = refusal
         self._refused_writes.clear()
         observed_work |= bool(events)
+        deferred = self._deferred_layout_probes
+        if deferred and not progress._stop_requested:
+            # At most one deferred lookup per iteration; unrelated writes and
+            # operation deadlines must make progress under reader contention.
+            probe, deadline = deferred[0]
+            if self._kvcr._clock() >= deadline or self._try_reply_layout_probe(
+                progress, probe
+            ):
+                deferred.popleft()
+                observed_work = True
         return events, observed_work
 
     def needs_progress_poll(self) -> bool:
-        # A source waiting out reader contention retries only when polled: releasing
-        # the reader lock does not wake the progress thread.
-        return bool(self._pending_local_sources)
+        # Releasing the reader lock does not wake the progress thread.
+        return bool(self._pending_local_sources or self._deferred_layout_probes)
 
     def flush_progress(self) -> list[object]:
         remote_count = len(self._remote_agents_by_target)
@@ -823,6 +840,7 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
+        self._deferred_layout_probes.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
             close_control()
@@ -876,7 +894,15 @@ class _RemoteFWDram:
             elif isinstance(payload, _WriteProbeAck):
                 self._dangling_ops.handle_probe_ack(progress, payload)
             elif isinstance(payload, _LayoutProbe):
-                self._handle_layout_probe(progress, payload)
+                # A saturated retry queue leaves the target to enforce its
+                # deadline; lock contention is not evidence of a cache miss.
+                if (
+                    not self._try_reply_layout_probe(progress, payload)
+                    and len(self._deferred_layout_probes) < _MAX_DEFERRED_LAYOUT_PROBES
+                ):
+                    self._deferred_layout_probes.append(
+                        (payload, self._kvcr._operation_deadline())
+                    )
             elif isinstance(payload, _LayoutProbeAck):
                 self._handle_layout_probe_ack(progress, payload)
             handled = True
@@ -982,23 +1008,26 @@ class _RemoteFWDram:
             if now - answered < window
         }
 
-    def _handle_layout_probe(
+    def _try_reply_layout_probe(
         self, progress: _KVCRProgress, payload: _LayoutProbe
-    ) -> None:
+    ) -> bool:
         reply_to = payload.sender_control_endpoint
         if not reply_to:
-            return
+            return True
         source_endpoint = payload.source_control_endpoint or (
             self._control.endpoint if self._control is not None else None
         )
         # TODO: Query framework-owned blocks through an optional read-only
         # probe_blocks() binding when G2 cannot satisfy the request.
         local = self._kvcr._local_dram
-        present, mismatched = (
+        result = (
             local._pools.check_layouts(payload.keys, payload.key_layout)
             if local is not None
             else ((), ())
         )
+        if result is None:
+            return False
+        present, mismatched = result
         self._send_control(
             progress,
             reply_to,
@@ -1009,6 +1038,7 @@ class _RemoteFWDram:
                 mismatched_keys=mismatched,
             ),
         )
+        return True
 
     def _update_source_incarnation(
         self, endpoint: str, incarnation: str | None
@@ -1072,13 +1102,16 @@ class _RemoteFWDram:
         # and a same-incarnation metadata refresh does not indicate a restart.
         refused_incarnation = op.source_incarnation
         incarnation = payload.sender_incarnation
-        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            if payload.reason == Reason.METADATA_REQUIRED.value and (
-                incarnation and refused_incarnation == incarnation
-            ):
-                self._dangling_ops.sources.pop(endpoint, None)
-            else:
-                self._update_source_incarnation(endpoint, None)
+        refreshing_same_worker = (
+            payload.reason == Reason.METADATA_REQUIRED.value
+            and bool(incarnation)
+            and refused_incarnation == incarnation
+        )
+        if (
+            not refreshing_same_worker
+            and self._dangling_ops.sources.get(endpoint) == refused_incarnation
+        ):
+            self._update_source_incarnation(endpoint, None)
         if (
             payload.reason
             in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
@@ -1749,11 +1782,14 @@ class _RemoteFWDram:
         stats = self._kvcr._stats
         if stats is None:
             return
-        for kind, name, value, labels in update.metrics:
-            if kind == "histogram":
-                stats.observe_histogram(name, value, labels)
-            else:
-                stats.increase_counter(name, value, labels)
+        try:
+            for kind, name, value, labels in update.metrics:
+                if kind == "histogram":
+                    stats.observe_histogram(name, value, labels)
+                else:
+                    stats.increase_counter(name, value, labels)
+        except Exception:
+            logger.warning("KVCR progress telemetry failed", exc_info=True)
 
     def _send_write_done(
         self,
