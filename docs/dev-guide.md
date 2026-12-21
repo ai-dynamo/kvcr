@@ -10,13 +10,13 @@ To try the integrated stack without modifying source, follow the [vLLM quick sta
 
 Use a Linux development environment with:
 
-- Python 3.10 or newer;
+- Python 3.11 or newer;
 - [`uv`](https://docs.astral.sh/uv/);
 - a C/C++ runtime compatible with the NIXL wheel selected by the project;
 - enough local memory and disk space for the tests you intend to run; and
 - for service-backed recovery, in the guard service and every claimant: Linux 5.3 or newer for `pidfd_open` (before 6.5 the worker supplies its own pidfd, as described under Guard pools below), and the system libatomic runtime (`libatomic1` on Debian and Ubuntu). Importing `kvcr` needs neither.
 
-KVCR declares its Python dependencies in `pyproject.toml`, including the supported NIXL range `>=1.5.0,<1.6`. Let `uv` resolve the dependencies for your environment; the lockfile records a specific resolution.
+KVCR declares its Python dependencies in `pyproject.toml`, including the supported NIXL range `>=1.5.0,<1.7`. Let `uv` resolve the dependencies for your environment; the lockfile records a specific resolution.
 
 The framework-neutral unit suite does not require a GPU. Tests for a concrete framework adapter, CUDA-aware NIXL transport, or cross-worker KV transfer may require GPUs and the native dependencies of that framework.
 
@@ -163,7 +163,7 @@ For `on_resilience_event` and optional framework-memory quarantine, see the [res
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
 
-For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed.
+For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed. When using `schedule_poll`, integrations still need periodic fallback polling—even without framework pinning—until owner-side deadline, pin-readiness, and source-release wakeups are implemented.
 
 ### Development loop
 
@@ -313,7 +313,7 @@ Validate that counters increase on both success and failure paths, byte counts a
 
 Complete standalone setup and validation first. Use a separate shared environment for Dynamo, vLLM, and KVCR to keep integration dependencies out of the standalone development loop.
 
-Use vLLM 0.35.0 or later, which includes the KVCR secondary-tier adapter (`"type": "kvcr"`). Pair it with a Dynamo revision that supports vLLM 0.35, such as [`a65403d`](https://github.com/ai-dynamo/dynamo/commit/a65403d1133e02a2bb9415fab0ff8a35dc94568b), and start the frontend with the `kvcr` router policy so it sends KVCR fetch hints. The [vLLM quick start](quick-start-vllm.md) records a pinned combination for its container.
+Use vLLM 0.35.0 or later, which includes the KVCR secondary-tier adapter (`"type": "kvcr"`). Pair it with Dynamo 1.8.0 or later, which supports vLLM 0.35, and start the frontend with the `kvcr` router policy so it sends KVCR fetch hints. The [vLLM quick start](quick-start-vllm.md) records a pinned combination for its container.
 
 ### Build the integration environment
 

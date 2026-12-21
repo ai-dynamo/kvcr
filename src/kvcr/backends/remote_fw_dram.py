@@ -1387,16 +1387,6 @@ class _RemoteFWDram:
             regions = payload.target_regions
             if regions is msgspec.UNSET:
                 regions = ({}, {})
-        if regions is not None:
-            if any(
-                name != region.label
-                for catalog in regions
-                for name, region in catalog.items()
-            ):
-                raise ValueError(
-                    "registration dictionary names must match region label"
-                )
-            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None and cached[1] in progress._disconnected_remote_agents:
             # A disconnect may drop NIXL's native metadata; reload only if it did.
@@ -1416,6 +1406,17 @@ class _RemoteFWDram:
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
+        if regions is not None:
+            if any(
+                name != region.label
+                for catalog in regions
+                for name, region in catalog.items()
+            ):
+                raise ValueError(
+                    "registration dictionary names must match region label"
+                )
+            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
+        if cached is not None:
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.

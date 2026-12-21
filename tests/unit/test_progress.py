@@ -7,7 +7,6 @@ import os
 import resource
 import socket
 import threading
-import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -331,6 +330,8 @@ def test_start_bounds_its_wait_for_a_background_preparation(monkeypatch) -> None
 def test_close_drains_queued_submissions(monkeypatch) -> None:
     entered, resume, stopping = (threading.Event() for _ in range(3))
     received = []
+    schedule_poll = Mock()
+    flushed = ["teardown"]
 
     def poll(_progress, items):
         entered.set()
@@ -338,7 +339,13 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         received.extend(items)
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, list, lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [flushed.pop()] if progress._close_requested and flushed else [],
+        lambda: None,
+        schedule_poll=schedule_poll,
+    )
     progress.start()
     assert entered.wait(5)
     progress.submit("queued")
@@ -352,6 +359,8 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         closer.join(5)
     assert not closer.is_alive()
     assert received == ["queued"]
+    assert progress.take_completed() == ["teardown"]
+    schedule_poll.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -750,6 +759,7 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
     published = [object() for _ in range(3)]
     seen: list[object] = []
     outbound: list[object] = []
+    schedule_calls: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -766,17 +776,27 @@ def test_iteration_batching(batch_size: int, first_count: int) -> None:
         return items
 
     progress = _KVCRProgress(
-        lambda _: None, poll, flush, lambda: None, batch_size=batch_size
+        lambda _: None,
+        poll,
+        flush,
+        lambda: None,
+        batch_size=batch_size,
+        schedule_poll=lambda: schedule_calls.append(None),
     )
     for item in submitted:
         progress.submit(item)
 
     assert progress._run_one_iteration()
     assert seen == submitted[:first_count]
+    assert progress.has_poll_work()
+    assert len(schedule_calls) == 1
     assert progress.take_completed() == published[:first_count]
+    assert not progress.has_poll_work()
 
-    assert progress._run_one_iteration() is (first_count < len(submitted))
+    has_more = first_count < len(submitted)
+    assert progress._run_one_iteration() is has_more
     assert seen == submitted
+    assert len(schedule_calls) == (2 if has_more else 1)
     assert progress.take_completed() == published[first_count:]
     assert progress.take_completed() == []
 
@@ -846,11 +866,13 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     def initialize(_progress: _KVCRProgress) -> None:
         raise expected
 
+    wakes: list[None] = []
     progress = _KVCRProgress(
         initialize,
         lambda _, items: ({}, False),
         lambda: [],
         lambda: None,
+        schedule_poll=lambda: wakes.append(None),
     )
     if prepared:
         # A preparer that already died is not restarted.
@@ -861,6 +883,7 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     with pytest.raises(RuntimeError, match="startup failed") as exc_info:
         progress.start()
     assert exc_info.value is expected
+    assert wakes == []
 
 
 @pytest.mark.parametrize("fail_in", ["init", "create_backend"])
@@ -919,6 +942,7 @@ def test_failed_nixl_init_releases_temporary_agent_resource(
 def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
     expected = RuntimeError("loop failed")
     wake_write_started = threading.Event()
+    wakes: list[None] = []
 
     def poll(
         _progress: _KVCRProgress,
@@ -929,7 +953,13 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
             raise expected
         return {}, False
 
-    progress = _KVCRProgress(lambda _: None, poll, lambda: [], lambda: None)
+    progress = _KVCRProgress(
+        lambda _: None,
+        poll,
+        lambda: [],
+        lambda: None,
+        schedule_poll=lambda: wakes.append(None),
+    )
     progress.start()
     reader_ref, writer_ref = map(weakref.ref, progress._wake_pipe[:2])
     writer_fd = progress._wake_pipe[2]
@@ -948,6 +978,8 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
         progress.submit(object())
     assert wake_write_started.is_set()
     assert reader_ref() is None and writer_ref() is None
+    assert progress.has_poll_work()
+    assert len(wakes) == 1
 
     with pytest.raises(RuntimeError, match="loop failed") as exc_info:
         progress.close()
@@ -963,7 +995,6 @@ class _WaitRecorder:
         self.waits: list[float] = []
         self.long_wait_woken: list[bool] = []
         self.long_wait = threading.Event()
-        real_sleep = time.sleep
 
         def wait(wake_fd: int, timeout: float) -> bool:
             self.waits.append(timeout)
@@ -977,14 +1008,7 @@ class _WaitRecorder:
                 self.long_wait_woken.append(woken)
             return woken
 
-        def sleep(seconds: float) -> None:
-            self.waits.append(seconds)
-            real_sleep(seconds)
-
         self.wait_for_input = wait
-        monkeypatch.setattr(
-            progress_module, "time", SimpleNamespace(**{**vars(time), "sleep": sleep})
-        )
         # Let an idle wait back off far enough that only a wakeup ends it early.
         monkeypatch.setattr(progress_module, "_IDLE_WAIT_MAX_SECONDS", 10.0)
 
@@ -1033,7 +1057,7 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
     # Work that only advances when polled, such as a retry nothing will signal, must
     # not let the loop back off.
     waits = _WaitRecorder(monkeypatch)
-    pending, retrying = threading.Event(), threading.Event()
+    pending, retrying, woke_on_submit = (threading.Event() for _ in range(3))
     polled_at: list[int] = []
 
     class Operation(_ProgressOp):
@@ -1042,6 +1066,8 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
             return not pending.is_set(), False
 
     def poll(_progress, items):
+        if "wake" in items:
+            woke_on_submit.set()
         if retrying.is_set():
             polled_at.append(len(waits.waits))
         return {}, bool(items)
@@ -1067,6 +1093,17 @@ def test_pending_work_keeps_the_short_poll_interval(monkeypatch, work) -> None:
         while_pending = waits.waits[polled_at[0] : polled_at[19]]
         assert len(while_pending) >= 15
         assert set(while_pending) == {progress_module._IDLE_WAIT_SECONDS}
+
+        # While active work is still pending, a new submission interrupts the wait.
+        short_wait = progress_module._IDLE_WAIT_SECONDS
+        waits.long_wait.clear()
+        waits.long_wait_woken.clear()
+        monkeypatch.setattr(progress_module, "_IDLE_WAIT_SECONDS", 10.0)
+        assert waits.long_wait.wait(5)
+        monkeypatch.setattr(progress_module, "_IDLE_WAIT_SECONDS", short_wait)
+        progress.submit("wake")
+        assert woke_on_submit.wait(5)
+        assert waits.long_wait_woken == [True]
 
         # With nothing pending, the loop backs off again.
         waits.long_wait.clear()
