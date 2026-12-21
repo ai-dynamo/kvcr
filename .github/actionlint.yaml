@@ -1,4 +1,5 @@
 self-hosted-runner:
   labels:
+    - dynamo-cpu-4gi-amd64
     - prod-kvcr-builder-v1
     - prod-kvcr-tester-amd-gpu-2-v1

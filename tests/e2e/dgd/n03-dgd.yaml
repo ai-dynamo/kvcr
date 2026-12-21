@@ -207,13 +207,14 @@ spec:
             containerPort: 23080
           - name: kvcr-control
             containerPort: 23280
+          # Loading the checkpoint from the shared model cache alone can take 14 minutes.
           startupProbe:
             httpGet:
               path: /health
               port: system
             periodSeconds: 5
             timeoutSeconds: 3
-            failureThreshold: 180
+            failureThreshold: 360
           readinessProbe:
             httpGet:
               path: /health
