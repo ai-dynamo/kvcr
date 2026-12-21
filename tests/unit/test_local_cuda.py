@@ -109,9 +109,10 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu):
 
     # CUDA can reorder writes. Send aliased destinations through NIXL.
     agent.state = "DONE"
-    overlap = {A: [_mem_descriptor(0, ":k")], B: [_mem_descriptor(0, ":v")]}
-    _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
-    assert agent.transfers == agent.released_xfers == [1]
+    for label in (":k", ":v"):
+        overlap = {A: [_mem_descriptor(0, ":k")], B: [_mem_descriptor(0, label)]}
+        _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
+    assert agent.transfers == agent.released_xfers == [1, 2]
     kvcr.close()
     runtime.cudaStreamDestroy.assert_called_once()
 

@@ -348,28 +348,51 @@ class _KVCRProgress:
         gpu, host = (dst, src) if deliver else (src, dst)
         owner = self.nixl_agent_name
         device = None
+        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
         gpu_addrs, host_addrs, sizes = [], [], []
         for gpu_ref, host_ref in zip(gpu, host):
-            vram = _resolve_region(gpu_ref, self._memory_regions, owner)
-            if not gpu_ref.framework or host_ref.framework or vram.mem_type != "VRAM":
+            label = gpu_ref.label
+            if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
                 return None
-            dram = _resolve_region(host_ref, self._memory_regions, owner)
-            if device is None:
-                device = vram.device_Id
-            if (
-                vram.device_Id != device
-                or dram.mem_type != "DRAM"
-                or vram.size != dram.size
-            ):
-                return None
-            gpu_addrs.append(
-                vram.addr + gpu_ref.element_index * (vram.stride or vram.size)
-            )
-            host_addrs.append(dram.addr + host_ref.element_index * dram.size)
+            # Local refs are validated at ingress or allocated by the pool.
+            # Resolve each label once, but check every index before copying.
+            pair = resolved.get(label)
+            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
+            if pair is None:
+                vram = _resolve_region(gpu_ref, self._memory_regions, owner)
+                if vram.mem_type != "VRAM":
+                    return None
+                dram = _resolve_region(host_ref, self._memory_regions, owner)
+                if device is None:
+                    device = vram.device_Id
+                if (
+                    vram.device_Id != device
+                    or dram.mem_type != "DRAM"
+                    or vram.size != dram.size
+                ):
+                    return None
+                resolved[label] = vram, dram
+            else:
+                vram, dram = pair
+                if (
+                    type(gpu_index) is not int
+                    or not 0 <= gpu_index < vram.count
+                    or type(host_index) is not int
+                    or not 0 <= host_index < dram.count
+                ):
+                    raise ValueError(
+                        "memory reference element_index is outside its region"
+                    )
+            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
+            host_addrs.append(dram.addr + host_index * dram.size)
             sizes.append(vram.size)
         # CUDA can reorder copies within a batch. Pool slots are disjoint,
         # but two framework labels can alias the same destination.
-        if deliver:
+        if deliver and len(resolved) == 1:
+            # Registered strides are at least the element size.
+            if len(set(gpu_addrs)) != len(gpu_addrs):
+                return None
+        elif deliver:
             spans = sorted(zip(gpu_addrs, sizes))
             if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
                 return None
