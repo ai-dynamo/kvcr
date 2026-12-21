@@ -739,7 +739,7 @@ def test_load_cu_memcpy_batch_gating(runtime, monkeypatch):
 
     def load():
         return local_cuda._CudaCopier(
-            runtime, runtime, 2, lambda _r: None, has_vram=True
+            runtime, runtime, 2, lambda _r: None, has_vram=True, framework_count=1
         )._driver_copy
 
     _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
