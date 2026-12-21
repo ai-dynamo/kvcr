@@ -14,6 +14,7 @@ import msgspec
 
 from .. import _nvtx
 from ..runtime.core import TRANSFER_BLOCKS_METRIC, UNSERVED_BLOCKS_METRIC, logger
+from ..runtime.local_cuda import _IpcIdentity, _IpcWrite
 from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
@@ -48,6 +49,7 @@ class _StartWrite(_PeerMessage, tag="start_write"):
     move: bool = False
     # Independent operations must not acquire or reuse framework memory.
     g2_only: bool = False
+    cuda_ipc: _IpcWrite | None = None
 
 
 class _FetchGroup(msgspec.Struct, frozen=True):
@@ -81,6 +83,7 @@ class _TargetMetadata(_PeerMessage, tag="target_metadata"):
 
 class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     op_handle: OpHandle | None = None
+    ipc_identity: _IpcIdentity | None = None
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):
@@ -290,6 +293,7 @@ class _TargetPullOp(_RemoteOp):
     failure_reason: str | None = None
     unserved: dict[BlockKey, str] = field(default_factory=dict)
     awaiting_source: bool = False
+    ipc_exposed: bool = False
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
 
     def progress(
@@ -312,7 +316,7 @@ class _TargetPullOp(_RemoteOp):
             return False, False
         # The source acks only a target_metadata that carries metadata, and an
         # earlier ack may have gone stale before this operation resumed.
-        backend._metadata_acked_sources.discard(endpoint)
+        backend._metadata_acked_sources.pop(endpoint, None)
         if not backend._send_control(progress, endpoint, _TargetMetadata()):
             return None
         return False, True
@@ -348,7 +352,21 @@ class _TargetPullOp(_RemoteOp):
                 )
             else:
                 # A stale ACK from the dead peer may have re-acked the endpoint.
-                backend._metadata_acked_sources.discard(self.remote_ctrl_ep)
+                backend._metadata_acked_sources.pop(self.remote_ctrl_ep, None)
+            quiet = backend._source_quiet(self.remote_ctrl_ep, now)
+            ipc = None
+            if (
+                not quiet
+                and not self.local_fill
+                and self.source_incarnation
+                and backend._metadata_acked_sources.get(self.remote_ctrl_ep)
+                == self.source_incarnation
+                and now < self.deadline
+            ):
+                ipc = progress.export_ipc(self.dst_descriptors)
+                # First use can initialize a CUDA context.
+                now = backend._kvcr._clock()
+                quiet = backend._source_quiet(self.remote_ctrl_ep, now)
             if now >= self.deadline:
                 if self.awaiting_source:
                     logger.warning(
@@ -376,11 +394,12 @@ class _TargetPullOp(_RemoteOp):
             sent = False
             # start_write lets the source write into the destinations, so a source
             # that may be gone must answer first.
-            if backend._source_quiet(self.remote_ctrl_ep, now):
+            if quiet:
                 awaiting = self._await_source(progress, now)
                 if awaiting is not None:
                     return awaiting
             else:
+                self.ipc_exposed = ipc is not None
                 sent = backend._send_control(
                     progress,
                     self.remote_ctrl_ep,
@@ -393,6 +412,7 @@ class _TargetPullOp(_RemoteOp):
                         key_layout=self.key_layout if self.local_fill else (),
                         move=self.move,
                         g2_only=self.g2_only,
+                        cuda_ipc=ipc,
                     ),
                 )
             if not sent:
@@ -641,7 +661,7 @@ class _NvtxState:
 
 @dataclass
 class _SourceWriteOp(_RemoteOp):
-    """Progress-owned NIXL write from prepared source descriptors."""
+    """Progress-owned write from prepared source descriptors."""
 
     state: _SourceWriteState
     remote_agent: str
@@ -667,6 +687,7 @@ class _SourceWriteOp(_RemoteOp):
     # indices were left out of completed_indices.
     failure_reason: Reason = Reason.UNKNOWN
     unserved: dict[str, list[int]] = field(default_factory=dict)
+    ipc_notification: bytes | None = None
 
     def progress(
         self, progress: _KVCRProgress, _event: object | None
@@ -769,26 +790,46 @@ class _SourceWriteOp(_RemoteOp):
             submit_started_at = backend._kvcr._timer()
             try:
                 status.submitted = True
-                transfer_id, submitted = progress.submit_transfer(
-                    "WRITE",
-                    tuple(chain.from_iterable(self.src_descriptors)),
-                    tuple(chain.from_iterable(self.dst_descriptors)),
-                    remote_side_agent=self.remote_agent,
-                    backend=backend._options.backend,
-                    notif_msg=_write_done_notif(
-                        self.op_handle,
-                        True,
-                        completed_indices=self.completed_indices,
-                        source_incarnation=(
-                            backend._dangling_ops.incarnation
-                            if self.moving or self.evictions
-                            else None
-                        ),
-                        unserved=self.unserved,
+                src = tuple(chain.from_iterable(self.src_descriptors))
+                dst = tuple(chain.from_iterable(self.dst_descriptors))
+                notification = _write_done_notif(
+                    self.op_handle,
+                    True,
+                    completed_indices=self.completed_indices,
+                    source_incarnation=(
+                        backend._dangling_ops.incarnation
+                        if self.moving or self.evictions
+                        else None
                     ),
-                    capture_telemetry=backend._telemetry_enabled,
-                    trace=trace,
+                    unserved=self.unserved,
                 )
+                transfer = None
+                if status.cuda_ipc is not None:
+                    transfer = progress.submit_ipc_write(
+                        src,
+                        dst,
+                        self.remote_agent,
+                        status.cuda_ipc,
+                        clock=backend._kvcr._clock,
+                        deadline=self.deadline,
+                    )
+                    if transfer is None and backend._kvcr._clock() >= self.deadline:
+                        status.submitted = False
+                        return False, True  # Report deadline on the next poll.
+                if transfer is None:
+                    transfer = progress.submit_transfer(
+                        "WRITE",
+                        src,
+                        dst,
+                        remote_side_agent=self.remote_agent,
+                        backend=backend._options.backend,
+                        notif_msg=notification,
+                        capture_telemetry=backend._telemetry_enabled,
+                        trace=trace,
+                    )
+                else:
+                    self.ipc_notification = notification
+                transfer_id, submitted = transfer
                 self.transfer_id = transfer_id
                 if submitted:
                     self.state = _SourceWriteState.WRITING
@@ -857,6 +898,12 @@ class _SourceWriteOp(_RemoteOp):
         self.success = success and not cancelling
         failure_reason: str | None = None
         if self.success:
+            if self.ipc_notification is not None:
+                # NIXL normally sends this as part of the WRITE. An IPC write
+                # is terminal only after its stream drains and all imports close.
+                backend._send_notification(
+                    progress, self.remote_agent, self.op_handle, self.ipc_notification
+                )
             backend._record_transfer_telemetry(telemetry)
             backend._record_progress_counter(
                 TRANSFER_BLOCKS_METRIC,

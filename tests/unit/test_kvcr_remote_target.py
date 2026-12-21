@@ -62,6 +62,7 @@ from kvcr.types import (
     PlacementAction,
     QueryStatus,
     Reason,
+    RegionDescriptor,
 )
 
 
@@ -2294,10 +2295,15 @@ def test_peer_reasons_are_limited_to_known_names():
         assert _known_reason(reason) is None
 
 
-def test_dead_source_probe_refusal_names_the_restart():
+@pytest.mark.parametrize("ipc_exposed", [False, True])
+def test_dead_source_probe_refusal_names_the_restart(ipc_exposed):
     backend = Mock(_refused_writes={})
     dangling = _DanglingOps(backend)
-    op = Mock(remote_ctrl_ep="tcp://source:1", source_incarnation="old")
+    op = Mock(
+        remote_ctrl_ep="tcp://source:1",
+        source_incarnation="old",
+        ipc_exposed=ipc_exposed,
+    )
     progress = Mock(_in_flight_ops={("target", 7): op})
     dangling.handle_probe_ack(
         progress,
@@ -2309,9 +2315,14 @@ def test_dead_source_probe_refusal_names_the_restart():
             dead_incarnation="old",
         ),
     )
-    assert backend._refused_writes == {
-        ("target", 7): {"success": False, "reason": "source_restarted"}
-    }
+    assert dangling.sources[op.remote_ctrl_ep] == "new"
+    if ipc_exposed:
+        # Guard cannot confirm the old process closed its CUDA import.
+        assert not backend._refused_writes
+    else:
+        assert backend._refused_writes == {
+            ("target", 7): {"success": False, "reason": "source_restarted"}
+        }
 
 
 def _unserved_counts(records) -> dict[tuple[str, ...], int]:
@@ -2323,10 +2334,33 @@ def _unserved_counts(records) -> dict[tuple[str, ...], int]:
 
 
 class _Peer:
-    def __init__(self, name, slots=2, key_adapter=None, config=None):
+    def __init__(self, name, slots=2, key_adapter=None, config=None, *, gpu=False):
         self.name = name
-        self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
-        self.local = ctypes.create_string_buffer(16 * slots)
+        if gpu:
+            local_dram = None
+            self.primary = ctypes.create_string_buffer(b"?" * 48, 48)
+            regions = [
+                RegionDescriptor(
+                    addr=ctypes.addressof(self.primary) + 8,
+                    label=label,
+                    mem_type="VRAM",
+                    device_Id=1,
+                    size=16,
+                    stride=24,
+                    count=2,
+                )
+                for label in ("", ":*", ":v")
+            ]
+        else:
+            self.local = ctypes.create_string_buffer(16 * slots)
+            local_dram = LocalDramOptions(
+                [("", ctypes.addressof(self.local), len(self.local))]
+            )
+            self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
+            regions = [
+                _buffer_region(self.primary, 16),
+                _buffer_region(self.primary, 16, ":*"),
+            ]
         self.agent = _CopyingWriteAgent(metadata=name.encode())
         self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
         self.events, self.results = [], {}
@@ -2337,13 +2371,8 @@ class _Peer:
             config=config,
             name=name,
             key_adapter=key_adapter,
-            framework_regions=[
-                _buffer_region(self.primary, 16),
-                _buffer_region(self.primary, 16, ":*"),
-            ],
-            local_dram=LocalDramOptions(
-                [("", ctypes.addressof(self.local), len(self.local))]
-            ),
+            framework_regions=regions,
+            local_dram=local_dram,
             inventory_sink=self.events.append,
         )
         self.now = 0.0
@@ -2364,9 +2393,9 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self, source_config=None):
+    def __init__(self, source_config=None, *, gpu_target=False):
         self.source = _Peer("source", config=source_config)
-        self.target = _Peer("target")
+        self.target = _Peer("target", gpu=gpu_target)
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
 
