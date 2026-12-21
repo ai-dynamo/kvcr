@@ -58,7 +58,12 @@ jobs:
     permissions: {}
     outputs:
       image: ${{ steps.image.outputs.image }}
+      started_ms: ${{ steps.start.outputs.ms }}
     steps:
+      - name: Record when the run started
+        id: start
+        # The cases' Datadog links show the run from here.
+        run: echo "ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
       - name: Check the ready timeout
         env:
           READY_TIMEOUT_MINUTES: ${{ inputs.ready_timeout_minutes }}
@@ -178,6 +183,8 @@ jobs:
       # The names of the case's objects and pods begin with it, which keeps the cases apart in the
       # shared namespace. Beyond 36 characters the operator truncates it.
       DGD_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      # The benchmark.run tag of the case's AIPerf results and pods in Datadog.
+      BENCHMARK_RUN: gh-${{ github.run_id }}-${{ github.run_attempt }}
       # Every case name in the matrix above, for deleting the DGDs that earlier cases left.
       CASES: n01-native n01-guard n02-native n02-guard n03-native n03-guard
       DGD_TEMPLATE: ${{ matrix.dgd }}
@@ -199,7 +206,6 @@ jobs:
           # TODO: take it from the image; this goes stale when the nightly moves past 1.9 and is wrong
           # for a manual run that names an image of another version.
           DYNAMO_RUNTIME_VERSION: 1.9.0
-          BENCHMARK_RUN: gh-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mkdir e2e-artifacts
@@ -323,6 +329,24 @@ jobs:
             echo "::error::The AIPerf Job ended with $status."
             exit 1
           fi
+      - name: Link the case in Datadog
+        if: always() && steps.aiperf.outputs.job != ''
+        env:
+          CASE: ${{ matrix.name }}
+          RUN_STARTED_MS: ${{ needs.resolve.outputs.started_ms }}
+          DASHBOARD: https://nv-enterprise-products-shared.datadoghq.com/dashboard/zwg-k3q-3zp
+        run: |
+          set -euo pipefail
+          # Analysis shows this case, and A and B its model's native and guard cases. The time range
+          # starts with the run, so a guard case's link also holds the native case before it.
+          model=${CASE%-*}
+          query="tpl_var_run%5B0%5D=$BENCHMARK_RUN"
+          query+="&tpl_var_analysis_run%5B0%5D=$BENCHMARK_RUN&tpl_var_analysis_case%5B0%5D=$CASE"
+          query+="&tpl_var_run_a%5B0%5D=$BENCHMARK_RUN&tpl_var_case_a%5B0%5D=$model-native"
+          query+="&tpl_var_run_b%5B0%5D=$BENCHMARK_RUN&tpl_var_case_b%5B0%5D=$model-guard"
+          query+="&from_ts=$RUN_STARTED_MS&to_ts=$(date +%s%3N)&live=false"
+          echo "$DASHBOARD?$query"
+          echo "[$CASE in Datadog]($DASHBOARD?$query)" >> "$GITHUB_STEP_SUMMARY"
       - name: Save the deployment status and logs
         if: always() && steps.namespace.outputs.created == 'true'
         env:
