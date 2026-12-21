@@ -87,7 +87,10 @@ class _TargetMetadata(_PeerMessage, tag="target_metadata"):
 class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     op_handle: OpHandle | None = None
     supports_delivery_batch: bool = msgspec.field(name="supports_batch", default=False)
-    ipc_identity: _IpcIdentity | None = None
+    # Peers using per-label handles must not negotiate allocation-based writes.
+    ipc_identity: _IpcIdentity | None = msgspec.field(
+        default=None, name="ipc_allocations_v1"
+    )
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):
