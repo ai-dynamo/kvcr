@@ -13,7 +13,8 @@ aiperf.result, with aiperf.metric set to the name and aiperf.unit to the unit
 
 The OpenTelemetry SDK reads the collector address and the resource from the
 standard OTEL_* variables, which the Job manifest sets; without
-OTEL_EXPORTER_OTLP_METRICS_ENDPOINT nothing is sent. runner.sh embeds this
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT nothing is sent. A failed export is tried
+again on a new connection, up to ATTEMPTS times. runner.sh embeds this
 script through Jinja and runs it in the AIPerf Job, in a venv with
 opentelemetry-sdk and opentelemetry-exporter-otlp-proto-grpc. Because Jinja
 renders the file, it must not contain Jinja delimiters. --dry-run prints the
@@ -31,6 +32,7 @@ from pathlib import Path
 
 ENDPOINT = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 STATS = ("avg", "min", "max", "std", "p50", "p90", "p95", "p99")
+ATTEMPTS = 4
 
 
 def metrics(export):
@@ -77,12 +79,18 @@ def send(all_points):
         if name not in gauges:
             gauges[name] = meter.create_gauge(name, unit=unit)
         gauges[name].set(value, attributes)
-    exporter = OTLPMetricExporter()
-    try:
-        result = exporter.export(reader.get_metrics_data())
-    finally:
-        exporter.shutdown()
-    return result is MetricExportResult.SUCCESS
+    data = reader.get_metrics_data()
+    for attempt in range(1, ATTEMPTS + 1):
+        # The exporter's own retries reuse its connection, which a Service routes to
+        # one collector pod; a new exporter opens a new connection.
+        exporter = OTLPMetricExporter()
+        try:
+            if exporter.export(data) is MetricExportResult.SUCCESS:
+                return True
+        finally:
+            exporter.shutdown()
+        print(f"OTLP export attempt {attempt} of {ATTEMPTS} failed", file=sys.stderr)
+    return False
 
 
 def main():
