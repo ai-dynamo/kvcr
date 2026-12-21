@@ -17,12 +17,13 @@ from collections.abc import Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import count, islice
 from math import ceil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
-from nixl import nixl_agent, nixl_agent_config, nixlBackendError
+from nixl import nixlBackendError
 
 from ..config import G4DocaMemosOptions, G4ObjectOptions, G4Options
 from ..identity import KV_VERSION, MAX_BLOCK_KEY_BYTES, SharedBlockId
@@ -45,6 +46,7 @@ from ..types import (
     PlacementAction,
     PlacementFailure,
     Reason,
+    RegionDescriptor,
 )
 
 if TYPE_CHECKING:
@@ -459,6 +461,7 @@ class _G4Reader:
         operation_timeout_seconds: float,
         use_direct_io: bool,
         poll_interval_seconds: float,
+        storage_ids: count | None = None,
     ) -> None:
         if use_direct_io and locator.block_size_bytes % os.sysconf("SC_PAGE_SIZE"):
             raise ValueError("use_direct_io block size must be page aligned")
@@ -474,11 +477,10 @@ class _G4Reader:
         self._query_slowest = 0.0
         self._use_direct_io = use_direct_io
         self._poll_interval_seconds = poll_interval_seconds
-        self._next_dev = 1
+        self._storage_ids = count(1) if storage_ids is None else storage_ids
         self._timeout = operation_timeout_seconds
         self._pending_cleanup: list[_ReadResources] = []
-        self._pinned: list[tuple[int, int, tuple[int, ...], list[Any]]] = []
-        self._destinations: list[tuple[int, int, Any]] = []
+        self._destinations: list[tuple[int, int]] = []
         self._closed = False
         # Set by the lane thread for the length of one load_into call.
         self._phases: Counter[str] | None = None
@@ -536,91 +538,19 @@ class _G4Reader:
             raise RuntimeError("G4 query lost a block result")
         return [result for result in indexed if result is not None]
 
-    def attach_pinned(self, address: int, length: int, devices: Sequence[int]) -> None:
-        """Register one G2 range once. Later payload transfers reuse it.
-
-        Registration can clear the buffer, so this runs before the pool is filled.
-        A reader of a size shared by several pools attaches each pool's range.
-        """
-        if (
-            type(address) is not int
-            or type(length) is not int
-            or address <= 0
-            or length < 1
-        ):
-            raise ValueError("pinned range must be a positive address and length")
-        if (
-            isinstance(devices, (bytes, str))
-            or not isinstance(devices, Sequence)
-            or not devices
-            or any(type(device) is not int or device < 0 for device in devices)
-        ):
-            raise ValueError("pinned devices must be non-negative integers")
-        registrations = []
-        for device in dict.fromkeys(devices):
-            registrations.append(
-                self._agent.register_memory(
-                    [(address, length, device, "")],
-                    "DRAM",
-                    backends=[self._backend],
-                )
-            )
-        self._pinned.append(
-            (address, length, tuple(dict.fromkeys(devices)), registrations)
-        )
-
-    def detach_pinned(self) -> bool:
-        """Drop the G2 registration. False leaves it attached for a retry."""
-        while self._destinations:
-            try:
-                if (
-                    self._agent.deregister_memory(
-                        self._destinations[-1][2], backends=[self._backend]
-                    )
-                    is False
-                ):
-                    return False
-            except Exception:
-                logger.warning("G4 destination deregister failed", exc_info=True)
-                return False
-            self._destinations.pop()
-        while self._pinned:
-            registrations = self._pinned[-1][3]
-            while registrations:
-                try:
-                    released = self._agent.deregister_memory(
-                        registrations[-1], backends=[self._backend]
-                    )
-                except Exception:
-                    logger.warning("G4 pinned deregister failed", exc_info=True)
-                    return False
-                if released is False:
-                    return False
-                registrations.pop()
-            self._pinned.pop()
-        return True
-
-    def _covers(self, address: int, length: int, device: int) -> bool:
-        if (
-            device == 0
-            and length > 0
-            and any(
-                address >= base and length <= size - (address - base)
-                for base, size, _registration in self._destinations
-            )
-        ):
-            return True
-        return length > 0 and any(
-            device in devices and address >= base and length <= size - (address - base)
-            for base, size, devices, _registrations in self._pinned
-        )
-
     def attach_destination(self, address: int, length: int) -> None:
-        """Register a caller-owned CPU region once, before accepting deliveries."""
-        registration = self._agent.register_memory(
-            [(address, length, 0, "")], "DRAM", backends=[self._backend]
+        """Record a destination range already registered for the storage backend."""
+        if address <= 0 or length <= 0:
+            raise ValueError(
+                "destination range must have a positive address and length"
+            )
+        self._destinations.append((address, length))
+
+    def _covers(self, address: int, length: int) -> bool:
+        return length > 0 and any(
+            address >= base and length <= size - (address - base)
+            for base, size in self._destinations
         )
-        self._destinations.append((address, length, registration))
 
     def _operation_deadline(self, deadline: float | None) -> float:
         own = time.monotonic() + self._timeout
@@ -717,7 +647,7 @@ class _G4Reader:
             if result.status is not G4Availability.AVAILABLE:
                 status, reason = _status_from_query(result)
                 blocks[index] = G4LoadedBlock(result.key, status, reason=reason)
-            elif not self._covers(address, length, 0):
+            elif not self._covers(address, length):
                 blocks[index] = G4LoadedBlock(
                     result.key, G4LoadStatus.FAILED, reason="unpinned"
                 )
@@ -887,13 +817,12 @@ class _G4Reader:
             logger.warning("G4 record read length is out of bounds")
             return None
         if scratch is None and not all(
-            self._covers(address, length, 0) for _key, address, _offset, length in items
+            self._covers(address, length) for _key, address, _offset, length in items
         ):
             return None
         marks = {} if self._phases is not None else None
         _mark(marks, "opened")
-        devices = list(range(self._next_dev, self._next_dev + len(items)))
-        self._next_dev += len(items)
+        devices = list(islice(self._storage_ids, len(items)))
         resources = _ReadResources(
             self._agent,
             scratch[0] if scratch is not None else None,
@@ -1373,11 +1302,8 @@ class _Write:
 
 @dataclass
 class _WriteLane:
-    agent: Any
     executor: ThreadPoolExecutor
     capacity: int
-    g2_registrations: dict[str, Any] = field(default_factory=dict)
-    framework_registrations: list[tuple[str, Any]] = field(default_factory=list)
     batch: tuple[_Write, ...] = ()
     future: Future[set[BlockKey]] | None = None
     started: float | None = None
@@ -1445,6 +1371,9 @@ class _G4:
         self._agent_name = agent_name
         self._kvcr = kvcr
         self._agent: Any | None = None
+        self._registrations: list[tuple[str, Any]] = []
+        # G3 uses file descriptors as IDs. Keep G4's dynamic IDs above int32.
+        self._storage_ids = count(1 << 32)
         self._lanes: list[_WriteLane] = []
         self._queued: deque[_Write] = deque()
         self._pending: set[BlockKey] = set()
@@ -1460,75 +1389,61 @@ class _G4:
         self._init_reads()
 
     def initialize_progress(self, progress: _KVCRProgress) -> None:
-        # The storage probe blocks in NIXL. Running it here puts it on the progress
-        # thread, inside the caller's startup_timeout_seconds wait.
-        self._open_client()
-        self._open_readers()
-        local = self._kvcr._local_dram if self._kvcr is not None else None
-        if self._kvcr is None:
+        # The storage probe blocks in NIXL, within the caller's startup timeout.
+        specs = self._backend_specs()
+        backends = self._open_storage(progress.nixl_agent, specs)
+        self._agent = progress.nixl_agent
+        kvcr = self._kvcr
+        if kvcr is None:
             return
+
         options = self._config
-        regions = (
-            local._pools.memory_regions
-            if local is not None
-            else self._kvcr._memory_regions[0].values()
+        local = kvcr._local_dram
+        framework_regions = kvcr._memory_regions[0].values()
+        sources = (
+            local._pools.memory_regions if local is not None else framework_regions
         )
-        descriptors = [
-            (
-                region.addr,
-                region.size + (region.count - 1) * (region.stride or region.size),
-                region.device_Id,
-                "",
-            )
-            for region in regions
+        descriptors = {
+            self._dram_descriptor(region, region.device_Id)
+            for region in sources
             if region.mem_type == "DRAM"
-        ]
-        backends = (
-            [options.backend]
-            if options.root is not None
-            else [
-                target.backend
-                for target in (options.obj, options.memos)
-                if target is not None
-            ]
-        )
+        }
+        if options.direct_delivery:
+            descriptors.update(
+                self._dram_descriptor(region, 0)
+                for region in framework_regions
+                if region.mem_type == "DRAM" and region.size in self._block_sizes
+            )
+        for backend in backends:
+            for descriptor in sorted(descriptors):
+                registration = self._agent.register_memory(
+                    [descriptor], "DRAM", backends=[backend]
+                )
+                if registration is None:
+                    raise RuntimeError(f"G4 {backend} registration failed")
+                self._registrations.append((backend, registration))
+
         capacity, extra = divmod(options.max_inflight_writes, options.write_workers)
         for index in range(options.write_workers):
-            lane = _WriteLane(
-                self._agent
-                if index == 0
-                else self._create_client(f"{self._agent_name}-write{index}"),
-                ThreadPoolExecutor(1, thread_name_prefix=f"kvcr-g4-write{index}"),
-                min(options.max_write_batch, capacity + (index < extra)),
+            self._lanes.append(
+                _WriteLane(
+                    ThreadPoolExecutor(1, thread_name_prefix=f"kvcr-g4-write{index}"),
+                    min(options.max_write_batch, capacity + (index < extra)),
+                )
             )
-            self._lanes.append(lane)
             self._workers_closed = False
-            # Register a single G2 pool once per lane, as in g4-dev2. The
-            # residency claim keeps every direct source alive until native I/O stops.
-            for backend in dict.fromkeys(backends):
-                if local is not None:
-                    registration = lane.agent.register_memory(
-                        descriptors, "DRAM", backends=[backend]
-                    )
-                    if registration is None:
-                        raise RuntimeError(f"G4 {backend} G2 registration failed")
-                    lane.g2_registrations[backend] = registration
-                else:
-                    for descriptor in descriptors:
-                        registration = lane.agent.register_memory(
-                            [descriptor], "DRAM", backends=[backend]
-                        )
-                        if registration is None:
-                            raise RuntimeError(
-                                f"G4 {backend} framework registration failed"
-                            )
-                        lane.framework_registrations.append((backend, registration))
+        self._open_readers()
 
-    def _open_client(self) -> None:
-        if self._agent is None:
-            self._agent = self._create_client(self._agent_name)
+    @staticmethod
+    def _dram_descriptor(
+        region: RegionDescriptor, device: int
+    ) -> tuple[int, int, int, str]:
+        extent = region.size + (region.count - 1) * (region.stride or region.size)
+        return region.addr, extent, device, ""
 
-    def _create_client(self, name: str) -> Any:
+    def _backend_specs(
+        self,
+    ) -> list[tuple[G4ObjectOptions | G4DocaMemosOptions | None, dict[str, str]]]:
         obj = self._config.obj
         memos = self._config.memos
         backends: list[
@@ -1540,29 +1455,35 @@ class _G4:
             backends.append((memos, _memos_params(memos)))
         if not backends:
             backends.append((None, _file_params(self._config)))
-        agent = None
+        return backends
+
+    def _open_storage(
+        self,
+        agent: Any,
+        specs: list[tuple[G4ObjectOptions | G4DocaMemosOptions | None, dict[str, str]]],
+    ) -> list[str]:
+        backends = []
         try:
-            agent = nixl_agent(name, nixl_agent_config(backends=[]))
             plugins = agent.get_plugin_list()
-            for storage, params in backends:
+            for storage, params in specs:
                 backend = (
                     storage.backend if storage is not None else self._config.backend
                 )
                 if backend not in plugins:
                     raise RuntimeError(f"NIXL {backend} plugin is not available")
+                if backend in agent.backends:
+                    raise ValueError(
+                        f"G4 requires exclusive configuration of NIXL {backend}"
+                    )
                 agent.create_backend(backend, params)
-                self._probe_backend(agent, backend, storage, name)
-            return agent
+                self._probe_backend(agent, backend, storage, self._agent_name)
+                backends.append(backend)
         except BaseException as error:
-            # The caller keeps this exception, and its traceback keeps every frame
-            # alive, including each frame's reference to the half-open agent.
-            # register_memory can fail and probe.unlink can then raise; the
-            # registration error stays chained and its frames keep the agent too.
-            # The agent has no explicit close, so dropping those references is what
-            # frees its native backend and Linux AIO context.
+            # The caller may retain both the probe and the cleanup exceptions.
             _clear_exception_frames(error)
             agent = None
             raise
+        return backends
 
     def _probe_backend(
         self,
@@ -1623,24 +1544,11 @@ class _G4:
         self._close_readers()
         for lane in self._lanes:
             lane.executor.shutdown()
-            while lane.framework_registrations:
-                backend, registration = lane.framework_registrations[-1]
-                if (
-                    lane.agent.deregister_memory(registration, backends=[backend])
-                    is False
-                ):
-                    raise RuntimeError(
-                        f"G4 {backend} framework registration did not close"
-                    )
-                lane.framework_registrations.pop()
-            for backend, registration in tuple(lane.g2_registrations.items()):
-                if (
-                    lane.agent.deregister_memory(registration, backends=[backend])
-                    is False
-                ):
-                    raise RuntimeError(f"G4 {backend} G2 registration did not close")
-                del lane.g2_registrations[backend]
-            lane.agent = None
+        while self._registrations:
+            backend, registration = self._registrations[-1]
+            if self._agent.deregister_memory(registration, backends=[backend]) is False:
+                raise RuntimeError(f"G4 {backend} registration did not close")
+            self._registrations.pop()
         self._workers_closed = True
         self._agent = None
 
@@ -1768,12 +1676,10 @@ class _G4:
         self._persisted: OrderedDict[BlockKey, None] = OrderedDict()
         self._fills: list[_Fill] = []
 
-    def _readers(self, agent_name: str) -> dict[int, _G4Reader]:
-        """One reader per block size over a single new agent."""
-        client = self._create_client(agent_name)
-        return {size: self._reader(client, size) for size in self._block_sizes}
+    def _readers(self) -> dict[int, _G4Reader]:
+        return {size: self._reader(size) for size in self._block_sizes}
 
-    def _reader(self, client: Any, block_size: int) -> _G4Reader:
+    def _reader(self, block_size: int) -> _G4Reader:
         options = self._config
         kvcr = self._kvcr
         assert kvcr is not None
@@ -1790,7 +1696,7 @@ class _G4:
             backend = target.backend
             locator = _ObjectLocator(target.prefix, block_size)
         return _G4Reader(
-            client,
+            self._agent,
             backend,
             locator,
             max_query_keys=options.max_query_keys,
@@ -1799,10 +1705,11 @@ class _G4:
             operation_timeout_seconds=kvcr.config.operation_timeout_ms / 1000,
             use_direct_io=options.root is not None and options.use_direct_io,
             poll_interval_seconds=options.poll_interval_seconds,
+            storage_ids=self._storage_ids,
         )
 
     def _open_readers(self) -> None:
-        """Create the read and check agents on the progress thread."""
+        """Set up the read and check lanes on the progress thread."""
         kvcr = self._kvcr
         if kvcr is None:
             return
@@ -1812,22 +1719,14 @@ class _G4:
             )
             self._read_lanes.append(lane)
             self._workers_closed = False
-            lane.readers = self._readers(f"{self._agent_name}-read{index}")
+            lane.readers = self._readers()
         self._query_executor = ThreadPoolExecutor(1, thread_name_prefix="kvcr-g4-check")
         self._workers_closed = False
+        self._query_readers = self._readers()
         if self._config.parallel_size_queries and len(self._block_sizes) > 1:
-            # One agent per size: a lookup under each size runs on its own thread.
-            self._query_readers = {
-                size: self._reader(
-                    self._create_client(f"{self._agent_name}-check{size}"), size
-                )
-                for size in self._block_sizes
-            }
             self._size_executor = ThreadPoolExecutor(
                 len(self._query_readers), thread_name_prefix="kvcr-g4-check-size"
             )
-        else:
-            self._query_readers = self._readers(f"{self._agent_name}-check")
         local = kvcr._local_dram
         if local is not None:
             # Each pool's G2 range goes to the readers of its block size.
@@ -1838,8 +1737,8 @@ class _G4:
                         "its configured size"
                     )
                 for lane in self._read_lanes:
-                    lane.readers[region.size].attach_pinned(
-                        region.addr, region.size * region.count, (0,)
+                    lane.readers[region.size].attach_destination(
+                        region.addr, region.size * region.count
                     )
         for region in kvcr._memory_regions[0].values():
             # Only direct delivery reads into framework memory. Registering it
@@ -1858,7 +1757,7 @@ class _G4:
                     lane.readers[region.size].attach_destination(region.addr, extent)
 
     def _close_readers(self) -> None:
-        """Stop reads and checks, then release their registrations."""
+        """Stop reads and checks before the shared registrations are released."""
         for future in self._queries:
             future.cancel()
         reads = [*self._fills, *(fill for fill, _op in self._deliveries)]
@@ -1880,9 +1779,6 @@ class _G4:
             *self._query_readers.values(),
         ]
         for reader in readers:
-            reader._retry_cleanup()
-            if reader._pending_cleanup or not reader.detach_pinned():
-                raise RuntimeError("G4 transfers or registrations are still active")
             reader.close()
         self._read_lanes.clear()
         self._query_executor = None
@@ -2860,7 +2756,7 @@ class _G4:
                     with self._telemetry_lock:
                         self._timings.extend(queued)
                 lane.future = lane.executor.submit(
-                    self._write_batch_stamped, lane.agent, lane.batch
+                    self._write_batch_stamped, self._agent, lane.batch
                 )
 
     def _recover(
@@ -3035,7 +2931,8 @@ class _G4:
                     name = block.object_key()
                     if memos:
                         name = hashlib.sha256(name.encode()).hexdigest()[:32]
-                remote.append((0, item.size, len(remote), name))
+                device = next(self._storage_ids)
+                remote.append((0, item.size, device, name))
                 items.append(item)
             if items:
                 local = [

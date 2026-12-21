@@ -28,12 +28,14 @@ from _kvcr_test_utils import (
     FakeTelemetryStats,
     _buffer_region,
     _mem_descriptor,
-    _new_kvcr,
     _poll_until,
     _PrefixAdapter,
     _wait_until,
 )
-from nixl import nixl_agent, nixl_agent_config, nixlBackendError
+from _kvcr_test_utils import (
+    _new_kvcr as _new_fake_kvcr,
+)
+from nixl import nixl_agent, nixl_agent_config, nixl_thread_sync_t, nixlBackendError
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.backends import unmanaged_storage
@@ -62,6 +64,67 @@ from kvcr.types import (
     QueryStatus,
     RegionDescriptor,
 )
+
+_make_storage_agent = nixl_agent
+
+
+class _G4TestAgent:
+    """Keep G4 I/O native while the progress loop uses the fake peer transport."""
+
+    def __init__(self, peer):
+        self._peer = peer
+        self._storage = None
+        self.name = ""
+
+    def __getattr__(self, name):
+        if hasattr(self._peer, name) and name not in {
+            "get_xfer_descs",
+            "initialize_xfer",
+        }:
+            if name == "make_prepped_xfer":
+                self._peer.name = self.name
+            return getattr(self._peer, name)
+        if self._storage is None:
+            self._storage = _make_storage_agent(
+                self.name,
+                nixl_agent_config(
+                    backends=[], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
+                ),
+            )
+        return getattr(self._storage, name)
+
+    def register_memory(self, descs, mem_type, *, backends):
+        if backends == ["UCX"]:
+            return self._peer.register_memory(descs, mem_type)
+        return self._storage.register_memory(descs, mem_type, backends=backends)
+
+    def deregister_memory(self, registration, *, backends):
+        if backends == ["UCX"]:
+            return self._peer.deregister_memory(registration)
+        return self._storage.deregister_memory(registration, backends=backends)
+
+    def transfer(self, handle):
+        return self._transfer_agent(handle).transfer(handle)
+
+    def check_xfer_state(self, handle):
+        return self._transfer_agent(handle).check_xfer_state(handle)
+
+    def release_xfer_handle(self, handle):
+        return self._transfer_agent(handle).release_xfer_handle(handle)
+
+    def _transfer_agent(self, handle):
+        return self._peer if isinstance(handle, int) else self._storage
+
+
+def _new_kvcr(peer, *args, **kwargs):
+    agent = _G4TestAgent(peer) if kwargs.get("g4") is not None else peer
+    return _new_fake_kvcr(agent, *args, **kwargs)
+
+
+def _storage_progress(name):
+    return SimpleNamespace(
+        nixl_agent=_make_storage_agent(name, nixl_agent_config(backends=[]))
+    )
 
 
 class _Agent:
@@ -110,17 +173,11 @@ def _install_agent(monkeypatch, *, plugins, deregister_result=None, existing=())
         agent = _Agent(name, config, plugins=plugins)
         agent.deregister_result = deregister_result
         agent.existing.update(str(path) for path in existing)
-        # The first agent opens the storage. Read and check agents follow it.
         holder.setdefault("agent", agent)
         return agent
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", create)
     return holder
-
-
-def _posix_agent() -> _Agent:
-    return _Agent("progress", {}, plugins=["POSIX"])
 
 
 def _probe_path(root: Path, agent_name: str) -> Path:
@@ -140,10 +197,10 @@ def test_g4_opens_the_file_backend(
     holder = _install_agent(monkeypatch, plugins=["POSIX"])
     client = _G4(G4Options(root=tmp_path, backend_options=backend_options), "worker-g4")
     assert "agent" not in holder
-    client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+    client.initialize_progress(_storage_progress("worker-g4"))
     agent = holder["agent"]
     assert agent.name == "worker-g4"
-    assert agent.config == {"backends": []}
+    assert agent.config.backends == []
     probe = _probe_path(tmp_path, "worker-g4")
     assert agent.created == ("POSIX", params)
     assert agent.registrations == [
@@ -172,7 +229,7 @@ def test_g4_open_creates_the_probe_through_nixl_and_removes_it(
 
     monkeypatch.setattr(Path, "unlink", unlink)
     client = _G4(G4Options(root=tmp_path), "worker-g4")
-    client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+    client.initialize_progress(_storage_progress("worker-g4"))
     probe = _probe_path(tmp_path, "worker-g4")
     agent = holder["agent"]
     assert agent.registrations == [
@@ -190,7 +247,7 @@ def test_g4_open_never_removes_a_preexisting_probe_path(
     holder = _install_agent(monkeypatch, plugins=["POSIX"], existing=[probe])
     client = _G4(G4Options(root=tmp_path), "worker-g4")
     with pytest.raises(RuntimeError, match="already exists"):
-        client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+        client.initialize_progress(_storage_progress("worker-g4"))
     assert probe.read_bytes() == b"user data"
     assert holder["agent"].queries == [
         (((0, 0, 0, str(probe)),), "POSIX", "FILE"),
@@ -205,7 +262,7 @@ def test_g4_open_reports_a_registration_that_did_not_close(
     holder = _install_agent(monkeypatch, plugins=["POSIX"], deregister_result=False)
     client = _G4(G4Options(root=tmp_path), "worker-g4")
     with pytest.raises(RuntimeError, match="G4 probe registration did not close"):
-        client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+        client.initialize_progress(_storage_progress("worker-g4"))
     agent = holder["agent"]
     assert agent.deregistered == [(agent.handle, ["POSIX"])]
     assert client._agent is None
@@ -219,7 +276,7 @@ def test_g4_nixl_client_releases_an_open_root(
     client = _G4(
         G4Options(root=tmp_path, use_direct_io=use_direct_io), "worker-g4-root"
     )
-    client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+    client.initialize_progress(_storage_progress("worker-g4"))
     assert client._agent is not None
     assert not _probe_path(tmp_path, "worker-g4-root").exists()
     client.close_progress()
@@ -229,7 +286,7 @@ def test_g4_nixl_client_releases_an_open_root(
 def test_g4_nixl_client_fails_for_an_unreachable_root(tmp_path: Path) -> None:
     client = _G4(G4Options(root=tmp_path / "missing"), "worker-g4-missing")
     with pytest.raises(nixlBackendError):
-        client.initialize_progress(Mock(nixl_agent=None))
+        client.initialize_progress(_storage_progress("worker-g4"))
 
 
 def test_g4_use_direct_io_opens_the_probe_with_o_direct(
@@ -237,7 +294,7 @@ def test_g4_use_direct_io_opens_the_probe_with_o_direct(
 ) -> None:
     holder = _install_agent(monkeypatch, plugins=["POSIX"])
     client = _G4(G4Options(root=tmp_path, use_direct_io=True), "worker-g4")
-    client.initialize_progress(Mock(nixl_agent=_posix_agent()))
+    client.initialize_progress(_storage_progress("worker-g4"))
     probe = _probe_path(tmp_path, "worker-g4")
     assert holder["agent"].registrations == [
         (((0, 0, 0, f"rw,create,direct:{probe}"),), "FILE", ["POSIX"]),
@@ -256,7 +313,7 @@ def test_g4_requires_the_nixl_plugin(tmp_path: Path, monkeypatch) -> None:
     _install_agent(monkeypatch, plugins=[])
     with pytest.raises(RuntimeError, match="POSIX plugin is not available"):
         _G4(G4Options(root=tmp_path), "worker-g4").initialize_progress(
-            Mock(nixl_agent=_posix_agent())
+            _storage_progress("worker-g4")
         )
 
 
@@ -290,10 +347,10 @@ def test_g4_object_startup_queries_without_writing(monkeypatch, result) -> None:
     client = _G4(options, "worker-g4")
     if not result:
         with pytest.raises(RuntimeError, match="invalid G4 OBJ probe response"):
-            client.initialize_progress(Mock())
+            client.initialize_progress(_storage_progress("worker-g4"))
         assert client._agent is None
     else:
-        client.initialize_progress(Mock())
+        client.initialize_progress(_storage_progress("worker-g4"))
         assert client._agent is holder["agent"]
     agent = holder["agent"]
     assert agent.created == (
@@ -355,18 +412,14 @@ def test_kvcr_memos_startup_queries_without_writing(monkeypatch, fail) -> None:
     else:
         kvcr = _new_kvcr(*args, g4=options)
         try:
-            assert kvcr._core._g4._agent is holder["agent"]
+            assert kvcr._core._g4._agent is kvcr._core._progress.nixl_agent
+            assert kvcr._core._g4._agent._storage is holder["agent"]
         finally:
             kvcr.close()
         assert kvcr._core._g4._agent is None
 
     key = hashlib.sha256(f"kvcr/target-g4_test_{nonce.hex}".encode()).hexdigest()[:32]
-    if fail:
-        query.assert_called_once_with([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
-    else:
-        # The storage agent, one read lane and the check agent each probe it.
-        assert query.call_args_list[0] == call([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
-        assert query.call_count == 3
+    query.assert_called_once_with([(0, 0, 0, key)], "DOCA_MEMOS", "OBJ")
     agent = holder["agent"]
     assert agent.created == (
         "DOCA_MEMOS",
@@ -398,7 +451,7 @@ def test_g4_memos_probe_accepts_missing_or_existing_key(monkeypatch, response):
         memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr")
     )
     client = _G4(options, "memos-probe")
-    client.initialize_progress(Mock())
+    client.initialize_progress(_storage_progress("worker-g4"))
     try:
         descriptors, backend, memory_type = query.call_args_list[0].args
         assert (backend, memory_type) == ("DOCA_MEMOS", "OBJ")
@@ -419,7 +472,7 @@ def test_g4_memos_probe_rejects_invalid_response(monkeypatch, response):
         "memos-probe",
     )
     with pytest.raises(RuntimeError, match="invalid G4 DOCA_MEMOS probe response"):
-        client.initialize_progress(Mock())
+        client.initialize_progress(_storage_progress("worker-g4"))
     assert client._agent is None
     assert holder["agent"].registrations == []
 
@@ -440,10 +493,10 @@ def test_g4_probes_both_object_and_memos_storage(monkeypatch, fail) -> None:
     client = _G4(G4Options(obj=_s3_options(), memos=memos), "worker-g4")
     if fail:
         with pytest.raises(nixlBackendError, match="device query failed"):
-            client.initialize_progress(Mock())
+            client.initialize_progress(_storage_progress("worker-g4"))
         assert client._agent is None
     else:
-        client.initialize_progress(Mock())
+        client.initialize_progress(_storage_progress("worker-g4"))
         assert client._agent is holder["agent"]
         client.close_progress()
         assert client._agent is None
@@ -640,7 +693,7 @@ def test_g4_nixl_client_keeps_a_preexisting_probe_file(tmp_path: Path) -> None:
     probe.write_bytes(b"user data")
     client = _G4(G4Options(root=tmp_path), "worker-g4-keep")
     with pytest.raises(RuntimeError, match="already exists"):
-        client.initialize_progress(Mock(nixl_agent=None))
+        client.initialize_progress(_storage_progress("worker-g4"))
     assert probe.read_bytes() == b"user data"
 
 
@@ -673,9 +726,8 @@ def test_kvcr_startup_failure_releases_the_g4_agent(
         agents.append(weakref.ref(agent))
         return agent
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
-    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
-    local = ctypes.create_string_buffer(16)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", create)
+    buffers = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
     failures = []
     denied: list[Path] = []
     try:
@@ -686,15 +738,7 @@ def test_kvcr_startup_failure_releases_the_g4_agent(
                 root.chmod(0)
                 denied.append(root)
             with pytest.raises(Exception) as failure:
-                _new_kvcr(
-                    FakeNixlAgent(),
-                    FakePrimaryPinning(),
-                    FakeBytesControl(),
-                    local_dram=LocalDramOptions(
-                        [("", ctypes.addressof(local), len(local))]
-                    ),
-                    g4=G4Options(root=root),
-                )
+                _pools_runner(root, buffers)
             # The raised error, and every error chained from it, outlive the attempt.
             failures.append(failure)
         assert len(agents) == 3
@@ -756,7 +800,7 @@ def test_g4_boto_s3_batch_failure_and_retry(boto_s3, denied) -> None:
     s3.put_object(Bucket=obj.bucket, Key=existing_name, Body=b"original")
     rejected_puts.add(f"/{obj.bucket}/{existing_name}")
     store = _G4(G4Options(obj=obj), "obj-write")
-    store.initialize_progress(Mock())
+    store.initialize_progress(_storage_progress(store._agent_name))
     try:
         assert _write_payloads(
             store, ((key, (b"new-", b"data")), (fresh, (b"more", b"data")))
@@ -798,7 +842,7 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
             releases.append(registration)
             return super().deregister_memory(registration, **kwargs)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", RecordingAgent)
     framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
     inventory = []
     with closing(
@@ -822,11 +866,7 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
             if event.tier is CacheTier.G4
             for key in event.keys
         } == set(keys)
-        assert {name for name, _, _ in registrations} == {
-            "target-g4",
-            "target-g4-write1",
-            "target-g4-read0",
-        }
+        assert [name for name, _, _ in registrations] == ["target"]
         assert all(
             descs == [(ctypes.addressof(framework), 32, 0, "")]
             for _, descs, _ in registrations
@@ -934,7 +974,7 @@ def test_g4_direct_deposit_requires_both_targets(monkeypatch, failed_target):
         agents.append(agent)
         return agent
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", create)
     calls = []
 
     def write_target(
@@ -994,10 +1034,12 @@ def test_g4_spills_batches_through_native_posix(tmp_path, monkeypatch, workers, 
 
     class RecordingAgent(nixl_agent):
         def initialize_xfer(self, op, local, remote, target, **kwargs):
-            posted.append((self.name, local.descCount()))
+            posted.append(
+                (self.name, threading.current_thread().name, local.descCount())
+            )
             return super().initialize_xfer(op, local, remote, target, **kwargs)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", RecordingAgent)
     size = os.sysconf("SC_PAGE_SIZE") if direct else 16
     framework = ctypes.create_string_buffer(
         b"".join(bytes([value]) * size for value in b"ABCDEFGHIJ"), 10 * size
@@ -1044,8 +1086,11 @@ def test_g4_spills_batches_through_native_posix(tmp_path, monkeypatch, workers, 
                 _block_id(key, size, "model").file_path(tmp_path).read_bytes()
                 == payload * size
             )
-        assert sorted(count for _, count in posted) == ([2] if workers == 1 else [1, 1])
-        assert len({agent for agent, _ in posted}) == workers
+        assert sorted(count for _, _, count in posted) == (
+            [2] if workers == 1 else [1, 1]
+        )
+        assert {agent for agent, _, _ in posted} == {"target"}
+        assert len({thread for _, thread, _ in posted}) == workers
         for key in keys[:2]:
             events = [
                 (event.tier, event.removed) for event in inventory if key in event.keys
@@ -1111,7 +1156,7 @@ def _wait(runner, handle):
     return result
 
 
-def test_g4_pools_of_different_sizes_share_each_agent(tmp_path, monkeypatch):
+def test_g4_pools_of_different_sizes_share_the_progress_agent(tmp_path, monkeypatch):
     agents = []
 
     class RecordingAgent(nixl_agent):
@@ -1119,20 +1164,17 @@ def test_g4_pools_of_different_sizes_share_each_agent(tmp_path, monkeypatch):
             agents.append(name)
             super().__init__(name, *args, **kwargs)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", RecordingAgent)
     buffers = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
     runner, name, _g2 = _pools_runner(tmp_path, buffers, parallel_size_queries=False)
     with closing(runner):
         g4 = runner._core._g4
         assert [list(lane.readers) for lane in g4._read_lanes] == [[16, 8]]
         assert list(g4._query_readers) == [16, 8]
-    # Another pool adds readers, not storage connections.
-    assert sorted(agents) == sorted(
-        [f"{name}-g4", f"{name}-g4-read0", f"{name}-g4-check"]
-    )
+    assert agents == [name]
 
 
-def test_g4_parallel_size_checks_use_one_agent_per_size(tmp_path, monkeypatch):
+def test_g4_parallel_size_checks_share_the_progress_agent(tmp_path, monkeypatch):
     agents = []
 
     class RecordingAgent(nixl_agent):
@@ -1140,16 +1182,14 @@ def test_g4_parallel_size_checks_use_one_agent_per_size(tmp_path, monkeypatch):
             agents.append(name)
             super().__init__(name, *args, **kwargs)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", RecordingAgent)
     buffers = {label: ctypes.create_string_buffer(size) for label, size in _POOLS}
     runner, name, _g2 = _pools_runner(tmp_path, buffers)
     with closing(runner):
         g4 = runner._core._g4
         assert list(g4._query_readers) == [16, 8]
         assert g4._size_executor is not None
-    assert sorted(agents) == sorted(
-        [f"{name}-g4", f"{name}-g4-read0", f"{name}-g4-check16", f"{name}-g4-check8"]
-    )
+    assert agents == [name]
 
 
 def test_g4_parallel_size_checks_find_a_key_under_any_size(tmp_path):
@@ -1495,7 +1535,7 @@ def test_g4_single_pool_writes_from_registered_g2(tmp_path, monkeypatch):
                 sources.extend(descs)
             return super().get_xfer_descs(descs, kind)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RecordingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", RecordingAgent)
     primary = FakeNixlAgent()
     primary.state = "DONE"
     framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16 + b"C" * 16, 48)
@@ -1516,25 +1556,11 @@ def test_g4_single_pool_writes_from_registered_g2(tmp_path, monkeypatch):
             handle = kvcr.deposit({key: [_mem_descriptor(index)]})
             assert _complete(kvcr, handle)[key].success
         assert sources == [(address, 16, 0)] * 2
-        assert [
-            (name, descs) for name, descs, _ in registrations if "-read" not in name
-        ] == [
-            ("target-g4", [(address, 16, 0, "")]),
-            ("target-g4-write1", [(address, 16, 0, "")]),
-        ]
-        # Each read lane registers the pool and the framework region once.
-        assert [
-            (name, descs) for name, descs, _ in registrations if "-read" in name
-        ] == [
-            (
-                "target-g4-read0",
-                [(address, 16, 0, "")],
-            ),
-            (
-                "target-g4-read0",
-                [(ctypes.addressof(framework), 48, 0, "")],
-            ),
-        ]
+        assert len(registrations) == 2
+        assert {(name, tuple(descs)) for name, descs, _ in registrations} == {
+            ("target", ((address, 16, 0, ""),)),
+            ("target", ((ctypes.addressof(framework), 48, 0, ""),)),
+        }
         for key, payload in zip(keys[:2], (b"A", b"B"), strict=True):
             assert _block_id(key, 16).file_path(tmp_path).read_bytes() == payload * 16
 
@@ -1555,11 +1581,14 @@ class _WriteAgent(_Agent):
     def initialize_xfer(self, op, local, remote, target, *, backends):
         assert (op, target) == ("WRITE", self.name)
         kind = "FILE" if backends == ["POSIX"] else "OBJ"
-        locations = next(
-            reg for reg, mem_type, _ in reversed(self.registrations) if mem_type == kind
-        )
+        locations = {
+            device: path
+            for reg, mem_type, _ in self.registrations
+            if mem_type == kind
+            for _, _, device, path in reg
+        }
         return [
-            (locations[id][3], ctypes.string_at(addr, size))
+            (locations[id], ctypes.string_at(addr, size))
             for (addr, size, _), (_, _, id) in zip(local, remote, strict=True)
         ]
 
@@ -1619,11 +1648,11 @@ def test_g4_partial_failure_and_concurrent_retry(storage, tmp_path, monkeypatch)
             plugin=plugin,
         )
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", create)
 
     def client(name):
         store = _G4(options, name)
-        store.initialize_progress(Mock())
+        store.initialize_progress(_storage_progress(store._agent_name))
         return store
 
     writer = client("writer")
@@ -1679,8 +1708,8 @@ def test_g4_holds_g2_slot_while_native_write_cannot_release(
             return False
 
     monkeypatch.setattr(
-        unmanaged_storage,
-        "nixl_agent",
+        sys.modules[__name__],
+        "_make_storage_agent",
         lambda name, config: DelayedAgent(
             name, on_write=lambda handle: None, finish=None, plugin="POSIX"
         ),
@@ -2136,7 +2165,7 @@ def test_read_capacity_refuses_before_any_io(tmp_path) -> None:
         assert destination.raw == b"\0" * _SIZE
 
 
-def test_read_workers_create_one_agent_per_lane(tmp_path, monkeypatch) -> None:
+def test_read_and_write_workers_share_one_agent(tmp_path, monkeypatch) -> None:
     names = []
 
     class NamedAgent(nixl_agent):
@@ -2144,16 +2173,22 @@ def test_read_workers_create_one_agent_per_lane(tmp_path, monkeypatch) -> None:
             names.append(name)
             super().__init__(name, *args, **kwargs)
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", NamedAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", NamedAgent)
     destination = ctypes.create_string_buffer(_SIZE)
-    with closing(_reader_runner(tmp_path, destination, read_workers=2)):
-        pass
-    assert {
-        "target-g4",
-        "target-g4-read0",
-        "target-g4-read1",
-        "target-g4-check",
-    } <= set(names)
+    with closing(
+        _reader_runner(tmp_path, destination, read_workers=2, write_workers=2)
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        agent = kvcr._core._progress.nixl_agent
+        assert g4._agent is agent
+        assert len(g4._lanes) == len(g4._read_lanes) == 2
+        assert all(
+            reader._agent is agent
+            for lane in g4._read_lanes
+            for reader in lane.readers.values()
+        )
+        assert all(reader._agent is agent for reader in g4._query_readers.values())
+    assert names == ["target"]
 
 
 def test_close_releases_every_read_registration(tmp_path, monkeypatch) -> None:
@@ -2170,7 +2205,7 @@ def test_close_releases_every_read_registration(tmp_path, monkeypatch) -> None:
             live[:] = [item for item in live if item is not registration]
             return result
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", TrackingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", TrackingAgent)
     key = BlockKey(b"tracked")
     _put_file(tmp_path, key, b"t" * _SIZE)
     destination = ctypes.create_string_buffer(_SIZE)
@@ -2591,7 +2626,7 @@ def test_g4_counts_a_write_that_expired_before_reaching_storage(tmp_path) -> Non
         g4 = kvcr._core._g4
         source = _MemDescriptor("DRAM", ctypes.addressof(slot), 16, 0)
         stale = _Write(BlockKey(b"late"), source, time.monotonic() - 1, None)
-        assert g4._write_batch(g4._lanes[0].agent, (stale,)) == set()
+        assert g4._write_batch(g4._agent, (stale,)) == set()
         assert g4._events["write_queue_expired"] == 1
         assert not _block_id(BlockKey(b"late"), 16).file_path(tmp_path).exists()
 
@@ -2609,7 +2644,7 @@ def test_g4_counts_a_spill_it_refused_to_stage(tmp_path, monkeypatch) -> None:
         source = _MemDescriptor("DRAM", ctypes.addressof(slot), 16, 0)
         item = _Write(BlockKey(b"a"), source, time.monotonic() + 60, None)
         # Refused here, so no transfer is posted and nothing is published.
-        assert g4._write_batch(g4._lanes[0].agent, (item,)) == set()
+        assert g4._write_batch(g4._agent, (item,)) == set()
         assert g4._events["write_rejected"] == 1
         assert g4._events["write_queue_expired"] == 0
 
@@ -2637,7 +2672,7 @@ def test_g4_counts_a_failed_spill_and_reports_write_depth(tmp_path, succeeds) ->
     primary = FakeNixlAgent()
     primary.state = "DONE"
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        patch.setattr(sys.modules[__name__], "_make_storage_agent", create)
         with closing(
             _new_kvcr(
                 primary,
@@ -2754,7 +2789,7 @@ def test_g4_times_the_wait_for_a_lane_apart_from_the_write(tmp_path, succeeds) -
     primary = FakeNixlAgent()
     primary.state = "DONE"
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        patch.setattr(sys.modules[__name__], "_make_storage_agent", create)
         with closing(
             _new_kvcr(
                 primary,
@@ -2837,7 +2872,7 @@ def test_g4_splits_a_spill_write_into_timed_phases(tmp_path, succeeds) -> None:
     primary = FakeNixlAgent()
     primary.state = "DONE"
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        patch.setattr(sys.modules[__name__], "_make_storage_agent", create)
         with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
             first, second = BlockKey(b"old"), BlockKey(b"new")
             assert _complete(kvcr, kvcr.deposit({first: [_mem_descriptor(0)]}))[
@@ -2881,7 +2916,7 @@ def test_g4_failed_registration_times_no_write_phases(tmp_path) -> None:
     primary = FakeNixlAgent()
     primary.state = "DONE"
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unmanaged_storage, "nixl_agent", create)
+        patch.setattr(sys.modules[__name__], "_make_storage_agent", create)
         with closing(_telemetry_kvcr(primary, framework, local, tmp_path)) as kvcr:
             refuse.set()
             first, second = BlockKey(b"old"), BlockKey(b"new")
@@ -2918,7 +2953,7 @@ def test_g4_times_each_write_phase_once_across_both_targets(monkeypatch) -> None
         phases["g4_write_wait"] += 1.0
         return set() if memos else {item.key for item in batch}
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", create)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", create)
     monkeypatch.setattr(_G4, "_write_target", write_target)
     framework = ctypes.create_string_buffer(b"A" * 16, 16)
     with closing(
@@ -2999,7 +3034,7 @@ def test_g4_write_phases_count_an_expired_spill_like_g4_write(
             return {item.key for item in live}
 
         monkeypatch.setattr(g4, "_write_pieces", write_pieces)
-        assert g4._write_batch(g4._lanes[0].agent, (stale, fresh)) == {fresh.key}
+        assert g4._write_batch(g4._agent, (stale, fresh)) == {fresh.key}
         # One of the two spills landed, so the phase is partial, as g4_write is.
         assert [
             (scope, result) for scope, _, result in g4._timings if scope != "g4_check"
@@ -3213,7 +3248,11 @@ def test_g4_charges_a_slow_read_step_to_its_own_phase(
 
     def slow(self, *args, **kwargs):
         # Only the read lane's first call of this step during the read is slow.
-        if armed.is_set() and self.name.endswith("-read0") and not stalled.is_set():
+        if (
+            armed.is_set()
+            and threading.current_thread().name.startswith("kvcr-g4-read0")
+            and not stalled.is_set()
+        ):
             stalled.set()
             time.sleep(hold)
         return original(self, *args, **kwargs)
@@ -3258,7 +3297,7 @@ def test_g4_times_a_read_whose_transfer_ends_in_error(tmp_path, monkeypatch) -> 
         def check_xfer_state(self, handle):
             return "ERR"
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", FailingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", FailingAgent)
     key = BlockKey(b"broken")
     _put_file(tmp_path, key, b"b" * _SIZE)
     destination = ctypes.create_string_buffer(_SIZE)
@@ -3281,7 +3320,7 @@ def test_g4_times_open_and_release_of_a_read_that_could_not_be_posted(
         def initialize_xfer(self, *args, **kwargs):
             raise RuntimeError("no transfer")
 
-    monkeypatch.setattr(unmanaged_storage, "nixl_agent", RefusingAgent)
+    monkeypatch.setattr(sys.modules[__name__], "_make_storage_agent", RefusingAgent)
     key = BlockKey(b"unposted")
     _put_file(tmp_path, key, b"u" * _SIZE)
     destination = ctypes.create_string_buffer(_SIZE)

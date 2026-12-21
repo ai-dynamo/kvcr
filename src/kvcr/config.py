@@ -152,13 +152,14 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # max_inflight_writes and by a quarter of the pool, so most of a small pool
     # stays resident.
     spill_ahead_blocks: int = 16
-    # Presence checks run on their own agent. One call checks this many keys.
+    # Presence checks run on their own worker thread. One call checks this
+    # many keys.
     max_query_keys: int = 64
     # Blocks read by one NIXL transfer. A larger load is split into transfers.
     max_read_batch: int = 64
     max_inflight_reads: int = 4
-    # Independent read lanes (own NIXL agent and worker thread each). A load job
-    # runs to completion on one lane. Each lane keeps up to max_inflight_reads
+    # Independent read lanes (own worker thread each). A load job runs to
+    # completion on one lane. Each lane keeps up to max_inflight_reads
     # transfers in flight.
     read_workers: int = 1
     max_cached_keys: int = 4096
@@ -168,8 +169,8 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # worker answers batches in order, so a prompt's first keys do not wait for
     # tens of thousands of later ones.
     query_batch_keys: int = 512
-    # Look a key up under every block size on its own agent and thread. Without
-    # it the sizes run one after another on the check worker.
+    # Look a key up under every block size on its own thread. Without it the
+    # sizes run one after another on the check worker.
     parallel_size_queries: bool = True
     max_pending_query_keys: int = 65536
     max_pending_fills: int = 16

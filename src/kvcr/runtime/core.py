@@ -497,6 +497,8 @@ class _KVCRCore:
             schedule_poll=(
                 self._request_poll if self._schedule_poll_callback is not None else None
             ),
+            has_g4=self._g4 is not None,
+            g3_backend=g3_config.backend if g3_config is not None else None,
         )
 
     def start(self) -> None:

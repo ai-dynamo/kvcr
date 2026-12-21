@@ -171,7 +171,7 @@ For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to compl
 
 ### Configure G4 file storage
 
-G4 file storage is a shared directory used by dedicated NIXL agents. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread probes the file backend for each agent. It registers a temporary file under `root` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. The probe closes the registration and deletes the file. A missing or unwritable root fails startup. The caller's wait for startup is bounded by `startup_timeout_seconds`.
+G4 file storage is a shared directory. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread opens and probes the file backend on the KVCR NIXL agent. It registers a temporary file under `root` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. The probe closes the registration and deletes the file. A missing or unwritable root fails startup. The caller's wait for startup is bounded by `startup_timeout_seconds`.
 
 ```python
 from pathlib import Path
@@ -204,7 +204,7 @@ With local DRAM and G4 configured, the default LRU policy spills evicted G2 entr
 | `max_inflight_writes` | Total queued and active G2 entries, or active direct-write entries, across workers. Defaults to 16 and must be at least `write_workers`. |
 | `spill_ahead_blocks` | How many spills one admission may start ahead of the waiter queued behind them. Defaults to 16. |
 
-Pools may differ in block size, as with hybrid attention (full, sliding-window and draft pools). Each G4 object is one whole pool slot, and its name includes that slot's size, so a slot of one pool never reads back as another's. A block that spans several pool slots, as when a pool's block is split across two pools of equal size, is stored as one object per slot. Slot 0 keeps the block's own name. Later slots append their position and pool to the key, so a layout that differs from the stored one finds nothing instead of reading one slot's bytes into another. A spill writes the later slots first and slot 0 last, so a presence check, which looks only for slot 0, never reports a block that is missing a slot. KVCR creates `write_workers` agents. The first is named `{nixl_agent_name}-g4`. Additional agents use the suffixes `-g4-write1`, `-g4-write2`, and so on. Each agent registers the G2 pool at startup and transfers blocks directly from it. Without local G2, each agent registers the framework DRAM regions instead. A `deposit()` writes a single contiguous framework block per key directly to G4, and completes only after the write succeeds or fails. The framework must keep the source memory valid and unchanged until completion. Continue calling `poll_completed()` to dispatch and finish writes. Explicit multipart layouts are not supported for direct writes. When both object and DOCA_MEMOS targets are configured, a deposit succeeds only after both writes succeed.
+Pools may differ in block size, as with hybrid attention (full, sliding-window and draft pools). Each G4 object is one whole pool slot, and its name includes that slot's size, so a slot of one pool never reads back as another's. A block that spans several pool slots, as when a pool's block is split across two pools of equal size, is stored as one object per slot. Slot 0 keeps the block's own name. Later slots append their position and pool to the key, so a layout that differs from the stored one finds nothing instead of reading one slot's bytes into another. A spill writes the later slots first and slot 0 last, so a presence check, which looks only for slot 0, never reports a block that is missing a slot. KVCR runs spills on `write_workers` lanes sharing the progress agent. Each storage plugin registers the G2 ranges once at startup and transfers blocks directly from them. Without local G2, the plugin registers the framework DRAM ranges for direct writes. A `deposit()` writes a single contiguous framework block per key directly to G4, and completes only after the write succeeds or fails. The framework must keep the source memory valid and unchanged until completion. Continue calling `poll_completed()` to dispatch and finish writes. Explicit multipart layouts are not supported for direct writes. When both object and DOCA_MEMOS targets are configured, a deposit succeeds only after both writes succeed.
 
 When a full pool needs room, one admission starts several spills rather than waiting for each in turn, so the write lanes stay busy. The window is the smallest of `spill_ahead_blocks`, `max_inflight_writes`, and a quarter of the pool, so most of a small pool stays resident. Later admissions wait until those spills land. G3 still reserves one victim per admission.
 
@@ -216,7 +216,7 @@ Each lane runs one batch at a time. KVCR divides `max_inflight_writes` across th
 
 `fetch()` reads G4 blocks into G2 and returns a release handle. It takes the layout of whole pool slots the block was stored with, and a key whose slots are missing or stored under a different layout fails to load. Fetch keys with different layouts separately. `deliver()` reads into the framework's registered CPU buffers directly, without staging, when each destination is one contiguous CPU block of its pool's size. Other destinations stage through G2, which needs local DRAM, with one fetch per pool. A direct delivery creates no G2 residency. G4 reads use the same file, object or DOCA_MEMOS storage as writes. With both `obj` and `memos` configured, reads use `obj`.
 
-Reads and checks use their own NIXL agents and worker threads, so a slow read does not hold the checks or the writes. Each of the `read_workers` lanes is named `{nixl_agent_name}-g4-read0`, `-g4-read1` and so on. The check agent is `{nixl_agent_name}-g4-check`. Every read lane keeps one reader per distinct pool block size over its single agent, so more pools add no storage connections. Every read lane registers each G2 pool and each framework CPU region of a pool block size at startup. A load runs to completion on one lane and posts up to `max_inflight_reads` transfers of up to `max_read_batch` blocks before waiting. A new job goes to the lane with the fewest pending bytes.
+Reads, checks, writes, and peer transfers share the KVCR NIXL agent in read/write synchronization mode. Use distinct NIXL plugin names for G3 and G4 when both are enabled. Reads and checks run on dedicated worker threads. Every read lane keeps one reader per distinct pool block size and reuses the shared G2 registrations and the framework CPU registrations for direct delivery. A load runs to completion on one lane and posts up to `max_inflight_reads` transfers of up to `max_read_batch` blocks before waiting. A new job goes to the lane with the fewest pending bytes.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ Writes use the same counter: `write_rejected` for a spill this runner refused be
 
 ### Configure G4 object storage
 
-During startup, the G4 agent queries a unique key under `prefix`. NIXL can report that the key is missing and still pass the probe. Access and connection errors reported by NIXL fail startup. The probe leaves the bucket untouched and checks metadata access.
+During startup, the progress agent queries a unique key under `prefix`. NIXL can report that the key is missing and still pass the probe. Access and connection errors reported by NIXL fail startup. The probe leaves the bucket untouched and checks metadata access.
 
 ```python
 from kvcr.config import G4ObjectOptions, G4Options, KVCRBackendConfigs
@@ -286,7 +286,7 @@ pytest tests/unit/test_g4.py -k boto_s3
 
 ### Configure G4 DOCA_MEMOS storage
 
-G4 DOCA_MEMOS storage uses an NVMe key-value device. During startup, the G4 agent opens the NIXL backend and queries a unique 16-byte key without writing to the device. A missing key passes the probe. A missing plugin or a device error reported by NIXL fails startup.
+G4 DOCA_MEMOS storage uses an NVMe key-value device. During startup, the progress agent opens the NIXL backend and queries a unique 16-byte key without writing to the device. A missing key passes the probe. A missing plugin or a device error reported by NIXL fails startup.
 
 ```python
 from kvcr.config import G4DocaMemosOptions, G4Options, KVCRBackendConfigs
