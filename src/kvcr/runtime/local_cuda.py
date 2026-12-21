@@ -242,6 +242,8 @@ class _CudaCopier:
         started = time.monotonic()
         registered_bytes = 0
         framework, pools = regions
+        if not pools:
+            return
         vram = [
             r
             for r in framework.values()
