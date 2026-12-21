@@ -1,7 +1,12 @@
 # Two-GPU vLLM CI
 
-`docker-build.yml` builds the integration image (`Dockerfile.ci`: the selected vLLM
-image plus Dynamo wheels and KVCR from the tested commit), publishes it to ECR and
+| Build | Dynamo and vLLM versions |
+| --- | --- |
+| PR and KVCR nightly | Bundled in `nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest` |
+| Release | Pinned to the [vLLM quick start](quick-start-vllm.md) versions |
+| Manual Docker Build | Release pins unless overridden |
+
+`docker-build.yml` builds the integration image with `Dockerfile.ci`, publishes it to ECR and
 calls `vllm-e2e.yml` with the image pinned by digest. That workflow runs three jobs on
 the two-GPU runner:
 
