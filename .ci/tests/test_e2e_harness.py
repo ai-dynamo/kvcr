@@ -15,6 +15,7 @@ import pytest
 E2E = Path(__file__).parents[2] / "tests" / "e2e"
 sys.path.insert(0, str(E2E))
 
+import run_ci_profile  # noqa: E402
 from harness import cases, common, stack, telemetry  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location("kvcr_e2e_runner", E2E / "run_e2e.py")
@@ -488,6 +489,21 @@ def test_kernel_release_parsing(monkeypatch):
 
 
 # -- runner arguments --------------------------------------------------------
+
+
+def test_vllm_ci_matrix(tmp_path):
+    profiles = run_ci_profile.load_profiles()
+    assert set(profiles) == {
+        f"vllm-{family}-{topology}-{mode}"
+        for family in ("dense", "gdn", "mamba")
+        for topology in ("agg", "disagg")
+        for mode in ("nonguard", "guard")
+    }
+    for name, profile in profiles.items():
+        command = run_ci_profile.build_command(profile, tmp_path)
+        args = runner.arguments(command[3:])  # Skip python -u run_e2e.py.
+        assert args.mode == profile["mode"], name
+        assert ("TC-04" in args.cases) == (args.mode == stack.GUARD), name
 
 
 def test_arguments_validate_gpus_and_cases(tmp_path):

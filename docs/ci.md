@@ -1,38 +1,62 @@
 # Two-GPU vLLM CI
 
-`docker-build.yml` builds the integration image (`Dockerfile.ci`: the selected vLLM
-image plus Dynamo wheels and KVCR from the tested commit), publishes it to ECR and
-calls `vllm-e2e.yml` with the image pinned by digest. That workflow runs three jobs on
-the two-GPU runner:
+`docker-build.yml` publishes the KVCR integration image to ECR and passes its
+digest to `vllm-e2e.yml` for GPU testing.
 
-| Job | What it verifies |
+## Coverage
+
+The matrix runs each pinned model in aggregated and disaggregated
+topologies, with and without Guard (`guard` and `nonguard`).
+
+| Model | Architecture |
 | --- | --- |
-| `peer-transfer` | `tests/e2e/run_vllm_kvcr.py`: data-parallel 2, seed rank 0, retrieve on rank 1; positive cached tokens and successful transfer / `remote_deliver` telemetry |
-| `correctness` | `tests/e2e/run_e2e.py --mode guard --cases TC-01,TC-02,TC-03,TC-04`: KVCR-disabled reference engine, then Guard-mode TC-01 (store/commit/reuse), TC-02 (local DRAM flow incl. partial prefix), TC-03 (hinted peer transfer), TC-04 (Guard takeover and replacement) with token comparison and telemetry reconciliation on every request |
-| `correctness-2p1d` | `run_e2e.py --topology disagg --gpus 0,0,1 --gpu-memory-utilization 0.35 --cases TC-01,TC-02,TC-03,TC-04`: 2P+1D on two GPUs, prefill workers share GPU 0, decode on GPU 1, `kvcr-service` sidecars as background processes of the step; functional verdicts only, latencies are not comparable with a dedicated-GPU layout |
+| `Qwen/Qwen3-0.6B` | Dense attention |
+| `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | Hybrid attention/Mamba |
+| `Qwen/Qwen3.5-0.8B` | Hybrid attention/GDN |
 
-Guard mode needs a runner kernel of 6.5 or newer (`SO_PEERPIDFD`); otherwise the
-harness reports BLOCKED and the job fails. The harness has only TC-01 to TC-04.
-TC-05 (performance arms) and TC-06 (Guard recovery timing) are not in it yet.
+Pinned model revisions and base launch settings are in `tests/e2e/ci_profiles.json`.
+TC-01–03 run in all 12 configurations. TC-04 also runs in the six Guard configurations.
+Each profile uses a random run tag to derive the expected rooms.
+The TC-02 full and partial prompts share a room.
+Dense requires exact output token IDs. GDN and Mamba require
+the expected room to appear once as a separate number, with no other numbers
+in the answer. A final period is allowed. The TC-02 prefix seed has no
+question and keeps the exact-token check for every model.
+
+| Case | Checks |
+| --- | --- |
+| TC-01 | Cold output, KVCR commit and warm reuse. Aggregated Guard profiles also evict the prefix and check same-worker read-back from the KVCR pool, including hybrid state pages. |
+| TC-02 | Prefix delivery, misses and release. On seeded hybrids the first partial hit must match the bare engine’s cached-token count. Positive transfers are checked against page and byte counters. |
+| TC-03 | Hinted peer transfer with source/target KVCR telemetry, plus a separate cold request to check hint isolation. |
+| TC-04 | Guard takeover after worker death, preserved-prefix transfer, replacement attachment and cache-hit/output checks. |
 
 ## Running the same checks on a cluster
 
-Inside any image that has KVCR, vLLM, Dynamo and NIXL installed, with two visible
-GPUs:
+Run from the tested checkout inside the CI image with two GPUs visible.
+Aggregated workers use one GPU each. In disaggregated profiles, two prefill
+workers share GPU 0 and the decoder uses GPU 1. Guard requires Linux 6.5+.
+
+`run_ci_profile.py` reads the launch configuration from `ci_profiles.json`,
+selects the test cases and flags, and calls `run_e2e.py` to run them.
 
 ```bash
-python3 tests/e2e/run_e2e.py --output-dir artifacts/e2e/run --mode guard \
-  --batch-invariant --max-model-len 4096 --cpu-bytes-to-use 1000000000 \
-  --worker-arg=--num-gpu-blocks-override=128 --tc01-evict-filler 10 \
-  --cases TC-01,TC-02,TC-03,TC-04
+python3 -u tests/e2e/run_ci_profile.py \
+  --profile vllm-mamba-disagg-guard --output-dir artifacts/mamba-disagg-guard
 ```
 
-## Evidence
+Use a fresh output directory for each run. Add `--dry-run` to print the
+harness command or `--gpus` to override GPU placement. To reproduce a
+specific run's prompts, generate the command for the same profile and append
+`--prompt-tag` with the `prompt_tag` value from `run/result.json`.
+For direct hybrid runs with `run_e2e.py`, set `--ssm-groups` to the model's
+group count to grade room questions by the expected room number.
 
-`artifacts/e2e/run/` holds `result.json` (per-case checks, measurements,
-limitations), `junit.xml`, `provenance.json` (package versions, harness digest,
-image source revisions when present), `reference/` and `requests/` (every
-request and response), and `stack/` (launch commands and logs of the frontend,
-workers, `kvcr_service` instances and the state agent). A failed check names the
-request stage and the metric values it compared; the matching request/response
-files and worker logs are in the same tree.
+## Results
+
+Failed, blocked or missing cases fail CI. Each `<profile>-<attempt>` artifact
+contains `run/result.json`, `run/junit.xml`, `run/provenance.json`, reference and
+request/response records, and `run/stack/` launch commands, logs and cleanup
+records. The resolved model path and download log are in `run/stack/model-fetch.log`.
+
+For room questions, see `reference.output_checks` and each case's
+`measurements.output_checks` in `run/result.json` for the room and token matches.
