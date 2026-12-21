@@ -8,7 +8,12 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _HintAction, _HintEnvelope, _router_hint
 
-from kvcr.hints.dispatcher import KV_FETCH, KV_INVALIDATE, KV_NO_RETAIN
+from kvcr.hints.dispatcher import (
+    KV_FETCH,
+    KV_INVALIDATE,
+    KV_NO_RETAIN,
+    decode_hint_envelope,
+)
 from kvcr.hints.hint_types import HintType, _Hint, _KVFetchHint, _KVInvalidateHint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES, parse_hints
 from kvcr.hints.results import HintStatus
@@ -176,6 +181,9 @@ def test_parser_exception_rejects_only_its_hint() -> None:
 @pytest.mark.parametrize(
     "fetch_payload",
     [
+        None,
+        [],
+        "bad",
         {"block_hashes": [1]},
         {"source_control_endpoint": "", "block_hashes": [1]},
         {"source_control_endpoint": "tcp://source:1", "block_hashes": []},
@@ -194,9 +202,22 @@ def test_kv_fetch_invalid_payload_is_rejected(fetch_payload: object) -> None:
     kv_hint.actions[0] = msgspec.structs.replace(
         kv_hint.actions[0], payload=fetch_payload
     )
+    kv_hint.actions.append(_fetch_hint("ok", "tcp://source:1", (1,)))
     hints, rejected = parse_hints(kv_hint, _types())
-    assert hints == []
+    assert hints == [_KVFetchHint("ok", "tcp://source:1", frozenset({1}))]
     assert len(rejected) == 1 and rejected[0].status is HintStatus.REJECTED
+    if not isinstance(fetch_payload, dict):
+        decoded = decode_hint_envelope(msgspec.msgpack.encode(kv_hint))
+        assert parse_hints(decoded, _types()) == (hints, rejected)
+
+
+def test_malformed_actions_are_isolated_only_up_to_a_bound(monkeypatch):
+    monkeypatch.setattr("kvcr.hints.dispatcher._MAX_ISOLATED_ACTIONS", 2)
+    envelope = _HintEnvelope("0.1", "m", [None, None])
+    assert decode_hint_envelope(msgspec.msgpack.encode(envelope)).actions == [None] * 2
+    envelope.actions.append(None)
+    with pytest.raises(msgspec.ValidationError):
+        decode_hint_envelope(msgspec.msgpack.encode(envelope))
 
 
 def test_supplied_hint_type_is_parsed():
