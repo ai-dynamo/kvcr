@@ -340,8 +340,7 @@ jobs:
           # Analysis shows this case, and A and B its model's native and guard cases. The time range
           # starts with the run, so a guard case's link also holds the native case before it.
           model=${CASE%-*}
-          query="tpl_var_run%5B0%5D=$BENCHMARK_RUN"
-          query+="&tpl_var_analysis_run%5B0%5D=$BENCHMARK_RUN&tpl_var_analysis_case%5B0%5D=$CASE"
+          query="tpl_var_analysis_run%5B0%5D=$BENCHMARK_RUN&tpl_var_analysis_case%5B0%5D=$CASE"
           query+="&tpl_var_run_a%5B0%5D=$BENCHMARK_RUN&tpl_var_case_a%5B0%5D=$model-native"
           query+="&tpl_var_run_b%5B0%5D=$BENCHMARK_RUN&tpl_var_case_b%5B0%5D=$model-guard"
           query+="&from_ts=$RUN_STARTED_MS&to_ts=$(date +%s%3N)&live=false"
