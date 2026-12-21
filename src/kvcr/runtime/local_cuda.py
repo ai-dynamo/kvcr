@@ -2,22 +2,78 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Optional CUDA 13 copies owned by the progress thread."""
 
+import ctypes
 import logging
 import os
-from collections.abc import Callable, Collection, Iterator, Sequence
+import uuid
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import chain, pairwise
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import msgspec
 
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
     from .progress import _DeliveryRow, _RegionMaps, _TransferRef
 
-logger = logging.getLogger(__name__)
-
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
+
+logger = logging.getLogger(__name__)
+_PROCESS_TOKEN = uuid.uuid4()
+_IpcIdentity = tuple[bytes, bytes]
+
+
+def _ipc_identity() -> _IpcIdentity | None:
+    """Compare kernel boots across containers, where PIDs can coincide."""
+    try:
+        boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if not boot.int:
+        return None
+    # Scope the boot ID to KVCR. Include the PID so a fork changes the token.
+    node = uuid.uuid5(boot, "kvcr.cuda_ipc")
+    process = uuid.uuid5(_PROCESS_TOKEN, str(os.getpid()))
+    return node.bytes, process.bytes
+
+
+def _ipc_destinations(
+    refs: Iterable["_TransferRef"], resolve: _ResolveRegion
+) -> dict[str, RegionDescriptor] | None:
+    """One wildcard registration can cover every layer in a delivery."""
+    views = {}
+    seen = set()
+    for ref in refs:
+        if not ref.framework:
+            return None
+        if ref.label in seen:
+            continue
+        seen.add(ref.label)
+        region = resolve(ref)
+        if region.mem_type != "VRAM":
+            return None
+        views[region.label] = region
+    return views
+
+
+class _IpcAllocation(msgspec.Struct, frozen=True):
+    handle: bytes
+    base: int
+    size: int
+    device_uuid: bytes
+
+    def contains(self, region: RegionDescriptor) -> bool:
+        extent = region.size + (region.count - 1) * (region.stride or region.size)
+        return 0 <= region.addr - self.base <= self.size - extent
+
+
+class _IpcWrite(msgspec.Struct, frozen=True):
+    identity: _IpcIdentity
+    regions: dict[str, _IpcAllocation]
 
 
 class _CudaContextUnavailable(RuntimeError):
@@ -34,6 +90,18 @@ class _CudaStream:
     handle: Any
     context: Any
     fast_poll_until: float = 0.0
+    imports: dict[bytes, int] | None = None
+
+
+_CudaBatch = tuple[_CudaStream, list[int], list[int], list[int]]
+
+
+class _IpcCleanupPending(Exception):
+    """A failed setup left imports that progress must drain before completion."""
+
+    def __init__(self, stream: _CudaStream) -> None:
+        super().__init__("failed to release CUDA IPC imports")
+        self.stream = stream
 
 
 class _CudaCopier:
@@ -44,13 +112,24 @@ class _CudaCopier:
     """
 
     def __init__(
-        self, runtime: Any, driver: Any, devices: int, resolve_region: _ResolveRegion
+        self,
+        runtime: Any,
+        driver: Any,
+        devices: int,
+        resolve_region: _ResolveRegion,
+        has_vram: bool,
     ) -> None:
         self._rt = runtime
         self._driver = driver
         self._resolve_region = resolve_region
+        self._has_vram = has_vram
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
+        self.ipc_identity = (
+            _ipc_identity() if os.getenv("KVCR_CUDA_IPC") == "1" else None
+        )
+        self._exports: dict[int, _IpcAllocation | None] = {}
+        self._devices: dict[bytes, int] = {}
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
             runtime.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
@@ -61,10 +140,9 @@ class _CudaCopier:
         cls, regions: "_RegionMaps", resolve_region: _ResolveRegion
     ) -> "_CudaCopier | None":
         framework, pools = regions
-        if (
-            not pools
-            or not any(r.mem_type == "VRAM" for r in framework.values())
-            or os.getenv("KVCR_LOCAL_CUDA_BATCH", "1") == "0"
+        has_vram = any(r.mem_type == "VRAM" for r in framework.values())
+        if os.getenv("KVCR_LOCAL_CUDA_BATCH", "1") == "0" or (
+            not (pools and has_vram) and os.getenv("KVCR_CUDA_IPC") != "1"
         ):
             return None
         try:
@@ -77,32 +155,41 @@ class _CudaCopier:
             error, count = runtime.cudaGetDeviceCount()
             if error or not count:
                 return None
-            return cls(runtime, driver, count, resolve_region)
+            return cls(runtime, driver, count, resolve_region, has_vram)
         except Exception:
             logger.debug("CUDA batch copies unavailable", exc_info=True)
             return None
 
     def prepare_batch(
-        self, src: Sequence["_TransferRef"], dst: Sequence["_TransferRef"]
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        self,
+        src: Sequence["_TransferRef"],
+        dst: Sequence["_TransferRef"],
+        peer: tuple[_ResolveRegion, _CudaStream] | None = None,
+    ) -> _CudaBatch | None:
         """Resolve a single-device batch in copy order, respecting region strides."""
         if not src or len(src) != len(dst):
             return None
         deliver = dst[0].framework
         gpu, host = (dst, src) if deliver else (src, dst)
+        resolve_gpu, stream = peer or (self._resolve_region, None)
+        framework_host = peer is not None and host[0].framework
         device = None
         resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
         gpu_addrs, host_addrs, sizes = [], [], []
         for gpu_ref, host_ref in zip(gpu, host):
             label = gpu_ref.label
-            if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
+            if (
+                label != host_ref.label
+                or not gpu_ref.framework
+                or host_ref.framework is not framework_host
+            ):
                 return None
-            # Local refs are validated at ingress or allocated by the pool.
+            # Refs are validated at ingress or allocated by the pool.
             # Resolve each label once, but check every index before copying.
             pair = resolved.get(label)
             gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
             if pair is None:
-                pair = self._region_pair(gpu_ref, host_ref, device)
+                pair = self._region_pair(resolve_gpu(gpu_ref), host_ref, device)
                 if pair is None:
                     return None
                 vram, dram = resolved[label] = pair
@@ -119,17 +206,17 @@ class _CudaCopier:
                         "memory reference element_index is outside its region"
                     )
             gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
-            host_addrs.append(dram.addr + host_index * dram.size)
+            host_addrs.append(dram.addr + host_index * (dram.stride or dram.size))
             sizes.append(vram.size)
         return self._finish_batch(
-            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values(), stream
         )
 
     def prepare_delivery_batch(
         self,
         rows: tuple["_DeliveryRow", ...],
         host: Sequence["_TransferRef"],
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+    ) -> _CudaBatch | None:
         """Build native arrays from the shared, ingress-validated delivery layout."""
         if not rows or len(host) != len(rows) * len(rows[0].labels):
             return None
@@ -140,7 +227,9 @@ class _CudaCopier:
         for label, ref in zip(first.labels, host):
             if label != ref.label or ref.framework:
                 return None
-            pair = self._region_pair(first.ref(label), ref, device)
+            pair = self._region_pair(
+                self._resolve_region(first.ref(label)), ref, device
+            )
             if pair is None:
                 return None
             vram, dram = pair
@@ -175,9 +264,8 @@ class _CudaCopier:
         return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
 
     def _region_pair(
-        self, gpu: "_TransferRef", host: "_TransferRef", device: int | None
+        self, vram: RegionDescriptor, host: "_TransferRef", device: int | None
     ) -> tuple[RegionDescriptor, RegionDescriptor] | None:
-        vram = self._resolve_region(gpu)
         if vram.mem_type != "VRAM" or (device is not None and vram.device_Id != device):
             return None
         dram = self._resolve_region(host)
@@ -193,7 +281,8 @@ class _CudaCopier:
         sizes: list[int],
         deliver: bool,
         resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        stream: _CudaStream | None = None,
+    ) -> _CudaBatch | None:
         # CUDA can reorder copies within a batch. Pool slots are disjoint,
         # but two framework labels can alias the same destination.
         if deliver and len(resolved) == 1:
@@ -204,20 +293,15 @@ class _CudaCopier:
             spans = sorted(zip(gpu_addrs, sizes))
             if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
                 return None
-        if device is None or not 0 <= device < len(self._idle):
+        if stream is None:
+            stream = self._acquire(device, resolved)
+        if stream is None:
             return None
-        idle = self._idle[device]
-        if not idle and not self._create_stream(device):
-            return None
-        for vram, _ in resolved:
-            if not self._compatible(vram.addr, idle[-1]):
-                return None
-        stream = idle.pop()
         if deliver:
             return stream, host_addrs, gpu_addrs, sizes
         return stream, gpu_addrs, host_addrs, sizes
 
-    def _compatible(self, addr: int, stream: _CudaStream) -> bool:
+    def _compatible(self, addr: int, device: int, context: Any) -> bool:
         # A custom context can coexist with the primary on the same GPU.
         # Registrations (including wildcard views) outlive the copier.
         owner = self._allocation_contexts.get(addr)
@@ -230,27 +314,29 @@ class _CudaCopier:
             if int(owner) == 0:
                 # VMM has no owning context. Some Python driver bindings
                 # report ordinal zero even on other GPUs, so ask the runtime.
-                with self._activate(stream):
+                with self._activate(context):
                     error, attrs = self._rt.cudaPointerGetAttributes(addr)
                 if error:
                     raise RuntimeError(f"cudaPointerGetAttributes failed: {error}")
                 if (
                     attrs.type != self._rt.cudaMemoryType.cudaMemoryTypeDevice
-                    or attrs.device != stream.device
+                    or attrs.device != device
                 ):
                     return False
-                owner = stream.context
+                owner = context
             self._allocation_contexts[addr] = owner
-        return owner == stream.context
+        return owner == context
 
-    def _create_stream(self, device: int) -> bool:
+    def _primary_active(self, device: int) -> bool:
         # cudaSetDevice would create a second context if the framework
         # uses only a custom context.
         error, _, active = self._driver.cuDevicePrimaryCtxGetState(device)
         if error:
             raise RuntimeError(f"cuDevicePrimaryCtxGetState failed: {error}")
-        if not active:
-            return False
+        return bool(active)
+
+    @contextmanager
+    def _device(self, device: int) -> Iterator[Any]:
         # Restore the exact context used by NIXL, including no context.
         # Restoring a device ordinal can initialize an unrelated GPU.
         error, previous = self._driver.cuCtxGetCurrent()
@@ -263,13 +349,7 @@ class _CudaCopier:
             error, context = self._driver.cuCtxGetCurrent()
             if error:
                 raise RuntimeError(f"cuCtxGetCurrent failed: {error}")
-            error, stream = self._rt.cudaStreamCreateWithFlags(
-                self._rt.cudaStreamNonBlocking
-            )
-            if error:
-                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
-            # Keep ownership even if restoring the previous context fails.
-            self._idle[device].append(_CudaStream(device, stream, context))
+            yield context
         finally:
             try:
                 (error,) = self._driver.cuCtxSetCurrent(previous)
@@ -284,14 +364,203 @@ class _CudaCopier:
                 if error or current != previous:
                     raise _CudaContextLost("cannot restore CUDA context") from exc
                 raise
-        return True
+
+    def _acquire(
+        self,
+        device: int | None,
+        resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]] = (),
+    ) -> _CudaStream | None:
+        if device is None or not 0 <= device < len(self._idle):
+            return None
+        idle = self._idle[device]
+        if not idle:
+            # A DRAM-only IPC source may need to initialize the importing GPU.
+            if self._has_vram and not self._primary_active(device):
+                return None
+            with self._device(device) as context:
+                error, stream = self._rt.cudaStreamCreateWithFlags(
+                    self._rt.cudaStreamNonBlocking
+                )
+                if error:
+                    raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
+                # Keep ownership even if restoring the previous context fails.
+                idle.append(_CudaStream(device, stream, context))
+        for vram, _ in resolved:
+            if not self._compatible(vram.addr, device, idle[-1].context):
+                return None
+        return idle.pop()
+
+    def is_ipc_peer(self, peer: _IpcIdentity | None) -> bool:
+        local = self.ipc_identity
+        return bool(
+            local
+            and peer
+            and local[0] == peer[0]
+            and len(peer[1]) == 16
+            and local[1] != peer[1]
+        )
+
+    def export_ipc(
+        self, destinations: Sequence[Sequence["_TransferRef"]]
+    ) -> _IpcWrite | None:
+        if self.ipc_identity is None:
+            return None
+        views = _ipc_destinations(
+            chain.from_iterable(destinations),
+            self._resolve_region,
+        )
+        if not views:
+            return None
+        exports = {}
+        for label, region in views.items():
+            allocation = self._export(region)
+            if allocation is None:
+                return None
+            exports[label] = allocation
+        return _IpcWrite(self.ipc_identity, exports)
+
+    def _export(self, region: RegionDescriptor) -> _IpcAllocation | None:
+        """A registered view may start partway through a CUDA allocation."""
+        if region.addr not in self._exports:
+            self._exports[region.addr] = None
+            try:
+                if not self._primary_active(region.device_Id):
+                    return None
+                with self._device(region.device_Id) as context:
+                    if not self._compatible(region.addr, region.device_Id, context):
+                        return None
+                    error, base, size = self._driver.cuMemGetAddressRange(region.addr)
+                    if error:
+                        return None
+                    base = int(base)
+                    error, device = self._driver.cuDeviceGetUuid(region.device_Id)
+                    if error:
+                        return None
+                    error, handle = self._rt.cudaIpcGetMemHandle(base)
+                    if error:
+                        return None
+                    raw = ctypes.string_at(
+                        handle.getPtr(), self._rt.CUDA_IPC_HANDLE_SIZE
+                    )
+                    self._exports[region.addr] = _IpcAllocation(
+                        raw, base, size, device.bytes
+                    )
+            except Exception:
+                logger.debug("CUDA IPC export unavailable", exc_info=True)
+        allocation = self._exports[region.addr]
+        return allocation if allocation and allocation.contains(region) else None
+
+    def prepare_ipc(
+        self,
+        src: Sequence["_TransferRef"],
+        dst: Sequence["_TransferRef"],
+        ipc: _IpcWrite,
+        resolve_peer: _ResolveRegion,
+    ) -> _CudaBatch | None:
+        """Prepare a peer write, releasing partial imports before fallback."""
+        if (
+            not self.is_ipc_peer(ipc.identity)
+            or not src
+            or not dst
+            or not dst[0].framework
+        ):
+            return None
+        first = self._resolve_region(src[0])
+        if first.mem_type != "DRAM":
+            return None
+        views = _ipc_destinations(dst, resolve_peer)
+        if not views:
+            return None
+        allocations: dict[bytes, _IpcAllocation] = {}
+        for label, region in views.items():
+            allocation = ipc.regions.get(label)
+            if allocation is None or not allocation.contains(region):
+                return None
+            if allocations.setdefault(allocation.handle, allocation) != allocation:
+                return None
+
+        devices = {a.device_uuid for a in allocations.values()}
+        if len(devices) != 1:
+            return None
+        stream = None
+        try:
+            device = self.ipc_device(devices.pop())
+            if device is None or (stream := self._acquire(device)) is None:
+                return None
+            with self._activate(stream.context):
+                mapped = self._open_ipc(stream, allocations)
+            # Resolve and check overlaps using the importer's addresses only.
+            for label, region in views.items():
+                allocation = ipc.regions[label]
+                views[label] = msgspec.structs.replace(
+                    region,
+                    addr=mapped[allocation.handle] + (region.addr - allocation.base),
+                )
+
+            def resolve_view(ref: "_TransferRef") -> RegionDescriptor:
+                return views[resolve_peer(ref).label]
+
+            batch = self.prepare_batch(src, dst, (resolve_view, stream))
+            if batch is not None:
+                return batch
+        except Exception:
+            logger.debug("CUDA IPC setup unavailable", exc_info=True)
+        if stream is not None:
+            try:
+                self.release(stream)
+            except Exception as error:
+                raise _IpcCleanupPending(stream) from error
+        return None
+
+    def ipc_device(self, device_uuid: bytes) -> int | None:
+        # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
+        # With one visible GPU, CUDA can also import a hidden peer via P2P.
+        if len(self._idle) == 1:
+            return 0
+        if not self._devices:
+            for ordinal in range(len(self._idle)):
+                error, device = self._driver.cuDeviceGetUuid(ordinal)
+                if not error:
+                    self._devices[device.bytes] = ordinal
+        return self._devices.get(device_uuid)
+
+    def _open_ipc(
+        self, stream: _CudaStream, allocations: dict[bytes, _IpcAllocation]
+    ) -> dict[bytes, int]:
+        """Deduplicate imports within a batch. The stream owns partial opens too."""
+        rt = self._rt
+        mapped = stream.imports = {}
+        for raw, allocation in allocations.items():
+            if len(raw) != rt.CUDA_IPC_HANDLE_SIZE:
+                raise ValueError("invalid CUDA IPC handle length")
+            handle = rt.cudaIpcMemHandle_t()
+            ctypes.memmove(handle.getPtr(), raw, len(raw))
+            error, ptr = rt.cudaIpcOpenMemHandle(
+                handle, rt.cudaIpcMemLazyEnablePeerAccess
+            )
+            if error:
+                raise RuntimeError(f"cudaIpcOpenMemHandle failed: {error}")
+            mapped[raw] = int(ptr)
+            error, base, size = self._driver.cuMemGetAddressRange(ptr)
+            if error or int(base) != int(ptr) or size != allocation.size:
+                raise ValueError("CUDA IPC mapping does not match exported extent")
+        return mapped
+
+    def _close_imports(self, imports: dict[bytes, int]) -> None:
+        # The exporter cannot free the allocation until the last import closes.
+        while imports:
+            handle = next(reversed(imports))
+            (error,) = self._rt.cudaIpcCloseMemHandle(imports[handle])
+            if error:
+                raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
+            del imports[handle]
 
     @contextmanager
-    def _activate(self, stream: _CudaStream) -> Iterator[None]:
+    def _activate(self, context: Any) -> Iterator[None]:
         # Even with an explicit stream, the runtime can initialize GPU 0
         # when the progress thread has no current context.
         try:
-            (error,) = self._driver.cuCtxPushCurrent(stream.context)
+            (error,) = self._driver.cuCtxPushCurrent(context)
         except Exception as exc:
             raise _CudaContextUnavailable("cuCtxPushCurrent failed") from exc
         if error:
@@ -318,7 +587,7 @@ class _CudaCopier:
         deadline: float,
     ) -> bool:
         """Return False if the deadline passed before launch."""
-        with self._activate(stream):
+        with self._activate(stream.context):
             if clock() >= deadline:
                 return False
             (error,) = self._rt.cudaMemcpyBatchAsync(
@@ -329,7 +598,7 @@ class _CudaCopier:
         return True
 
     def poll(self, stream: _CudaStream) -> bool:
-        with self._activate(stream):
+        with self._activate(stream.context):
             (error,) = self._rt.cudaStreamQuery(stream.handle)
         if error == self._rt.cudaError_t.cudaErrorNotReady:
             return False
@@ -339,6 +608,10 @@ class _CudaCopier:
         return True
 
     def release(self, stream: _CudaStream) -> None:
+        if stream.imports:
+            with self._activate(stream.context):
+                self._close_imports(stream.imports)
+        stream.imports = None
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:
@@ -346,7 +619,7 @@ class _CudaCopier:
             while streams:
                 stream = streams.pop()
                 try:
-                    with self._activate(stream):
+                    with self._activate(stream.context):
                         (error,) = self._rt.cudaStreamDestroy(stream.handle)
                     if error:
                         logger.warning("cudaStreamDestroy failed: %s", error)

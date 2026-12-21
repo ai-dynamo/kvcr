@@ -5,13 +5,14 @@
 import ctypes
 import random
 import socket
+import sys
 import time
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 
@@ -296,6 +297,43 @@ class PendingPrimaryPinning(FakePrimaryPinning):
 
     def cancel_pin_request(self, request: PinRequestId) -> None:
         self.cancelled.append(request)
+
+
+def _fake_cuda_runtime(monkeypatch):
+    def copy(dst, src, sizes, count, attrs, indices, num_attrs, stream):
+        assert len(dst) == len(src) == len(sizes) == count
+        assert num_attrs == 1 and indices == [0] and attrs[0].srcAccessOrder == 1
+        for d, s, size in zip(dst, src, sizes):
+            ctypes.memmove(d, s, size)
+        return (0,)
+
+    rt = SimpleNamespace(
+        CUDART_VERSION=13000,
+        cudaGetDeviceCount=lambda: (0, 2),
+        cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
+        CUpointer_attribute=SimpleNamespace(CU_POINTER_ATTRIBUTE_CONTEXT=1),
+        cuPointerGetAttribute=Mock(return_value=(0, 11)),
+        cudaMemoryType=SimpleNamespace(cudaMemoryTypeDevice=2),
+        cudaPointerGetAttributes=Mock(),
+        cuCtxGetCurrent=lambda: (0, 11),
+        cuCtxSetCurrent=Mock(return_value=(0,)),
+        cuCtxPushCurrent=Mock(return_value=(0,)),
+        cuCtxPopCurrent=Mock(return_value=(0, None)),
+        cudaSetDevice=Mock(return_value=(0,)),
+        cudaMemcpyAttributes=SimpleNamespace,
+        cudaMemcpySrcAccessOrder=SimpleNamespace(cudaMemcpySrcAccessOrderStream=1),
+        cudaStreamNonBlocking=1,
+        cudaStreamCreateWithFlags=Mock(side_effect=lambda flags: (0, object())),
+        cudaMemcpyBatchAsync=Mock(side_effect=copy),
+        cudaError_t=SimpleNamespace(cudaErrorNotReady=600),
+        cudaStreamQuery=Mock(return_value=(0,)),
+        cudaStreamDestroy=Mock(return_value=(0,)),
+    )
+    monkeypatch.setitem(
+        sys.modules, "cuda.bindings", SimpleNamespace(runtime=rt, driver=rt)
+    )
+    monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
+    return rt
 
 
 class FakeNixlAgent:
