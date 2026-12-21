@@ -203,13 +203,7 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Asynchronously check availability on the selected G2 delivery route.
-
-        With no layout, check for a complete block. Otherwise check only the
-        requested pieces. Read results through poll_completed(); availability
-        may change before delivery. Probing doesn't reserve data or change routes.
-        G3 routes report unavailable (tier_not_probed).
-        """
+        """Asynchronously check block availability with an optional piece layout."""
         return self._core.probe(keys, request_id, expected_layout)
 
     def release(

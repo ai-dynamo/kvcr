@@ -354,16 +354,23 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
-    # Probe doesn't check disk or fall through from the selected G3 route to a peer.
+    # Probe the selected G3 layout without reading disk or contacting a peer.
     layout = ["full", "swa:a", "swa:b"]
-    with patch.object(kvcr._core._remote_fw_dram, "probe") as probe_peer:
-        for probe_layout in (None, ["swa:b"]):
+    with (
+        patch.object(kvcr._core._g3, "_start_read") as read_g3,
+        patch.object(kvcr._core._remote_fw_dram, "probe") as probe_peer,
+    ):
+        for probe_layout, expected in (
+            (None, True),
+            (layout, True),
+            (["swa:b"], True),
+            (["swa:missing"], (OpEntryStatus.FAILED, "layout_mismatch")),
+        ):
             probe = kvcr.probe(
                 (first,), request_id="peer", expected_layout=probe_layout
             )
-            assert dict(kvcr.poll_completed())[probe] == _op_entries(
-                {first: (OpEntryStatus.UNAVAILABLE, "tier_not_probed")}
-            )
+            assert dict(kvcr.poll_completed())[probe] == _op_entries({first: expected})
+        read_g3.assert_not_called()
         probe_peer.assert_not_called()
 
     # G3 fills the missing pieces of an incrementally deposited key.

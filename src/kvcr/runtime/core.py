@@ -88,9 +88,6 @@ _NOT_RESIDENT_RESULT = OpEntryResult(
 _LAYOUT_MISMATCH_RESULT = OpEntryResult(
     OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
 )
-_TIER_NOT_PROBED_RESULT = OpEntryResult(
-    OpEntryStatus.UNAVAILABLE, reason=Reason.TIER_NOT_PROBED.value
-)
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -828,7 +825,7 @@ class _KVCRCore:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Check readiness on the current G2 delivery route without reserving data."""
+        """Check readiness on the current delivery route without reserving data."""
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -851,7 +848,15 @@ class _KVCRCore:
                         record.local_dram, declaration
                     )
                 elif tier is CacheTier.G3:
-                    initial_results[key] = _TIER_NOT_PROBED_RESULT
+                    assert record is not None and record.g3 is not None
+                    layout = record.g3.layout
+                    initial_results[key] = (
+                        _SUCCESS_RESULT
+                        if declaration is None
+                        or declaration == layout
+                        or _layout_indices(layout, declaration) is not None
+                        else _LAYOUT_MISMATCH_RESULT
+                    )
                 elif request_id is not None:
                     probe_keys.append(key)
                 else:
@@ -1568,20 +1573,6 @@ class _KVCRCore:
         if record is None:
             record = self._block_record_map[key] = _BlockRecord()
         return record
-
-    def _is_local_resident(self, key: BlockKey) -> bool:
-        """Report local DRAM residency a new operation can still be served from.
-
-        A discarded fill still owns its slot, but its contents are gone, so the
-        block has to be sourced again from a lower tier.
-        """
-        record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and record.local_dram is not None
-            and record.local_dram.state is not _LocalDramState.DISCARDING
-        )
 
     def _decide_eviction(
         self, meta: BlockMeta, source: CacheTier, deadline: float

@@ -689,12 +689,15 @@ class _RemoteFWDram:
         kvcr._outstanding_operations -= 1
         op_handle = cast(OpHandle, op.op_id[1])
         reason = op.failure_reason
-        if (
-            reason is None
-            and op.reply_incarnation is not None
-            and not self._probe_source_matches(op, op.reply_incarnation)
-        ):
-            reason = Reason.SOURCE_RESTARTED
+        if reason is None and op.reply_incarnation is not None:
+            epoch, current = self._source_versions.get(op.remote_ctrl_ep, (0, None))
+            # Cached write metadata may predate the probe. Only a change
+            # during this probe invalidates the reply, except for first contact.
+            first_contact = (
+                op.sent_epoch == 0 and epoch == 1 and current == op.reply_incarnation
+            )
+            if epoch != op.sent_epoch and not first_contact:
+                reason = Reason.SOURCE_RESTARTED
         results = op.initial_results
         if reason is not None:
             failed = _failed_result(reason.value)
@@ -1018,16 +1021,6 @@ class _RemoteFWDram:
         if incarnation != current:
             self._source_versions[endpoint] = (epoch + 1, incarnation)
 
-    def _probe_source_matches(self, op: _TargetLayoutProbeOp, incarnation: str) -> bool:
-        epoch, current = self._source_versions.get(op.remote_ctrl_ep, (0, None))
-        if op.sent_epoch == 0 and epoch == 0:
-            return True  # The peer can answer before its first metadata exchange.
-        # First contact may establish the replying worker. Otherwise any
-        # generation change supersedes the probe, even if the ID cycles back.
-        return current == incarnation and (
-            epoch == op.sent_epoch or (op.sent_epoch == 0 and epoch == 1)
-        )
-
     def _handle_layout_probe_ack(
         self, progress: _KVCRProgress, payload: _LayoutProbeAck
     ) -> None:
@@ -1045,9 +1038,6 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if not incarnation:
-            return
-        if not self._probe_source_matches(probe, incarnation):
-            probe.failure_reason = Reason.SOURCE_RESTARTED
             return
         probe.reply_incarnation = incarnation
         probe.present_keys = probe.keys.intersection(payload.present_keys)
