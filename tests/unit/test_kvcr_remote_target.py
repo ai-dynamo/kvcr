@@ -2341,7 +2341,7 @@ class _Peer:
             self.primary = ctypes.create_string_buffer(b"?" * 48, 48)
             regions = [
                 RegionDescriptor(
-                    addr=ctypes.addressof(self.primary) + 8,
+                    addr=ctypes.addressof(self.primary) + offset,
                     label=label,
                     mem_type="VRAM",
                     device_Id=1,
@@ -2349,7 +2349,7 @@ class _Peer:
                     stride=24,
                     count=2,
                 )
-                for label in ("", ":*", ":v")
+                for label, offset in (("", 8), (":*", 8), (":v", 0))
             ]
         else:
             self.local = ctypes.create_string_buffer(16 * slots)

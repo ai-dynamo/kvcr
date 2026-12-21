@@ -6,7 +6,8 @@ import ctypes
 import logging
 import os
 import uuid
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain, pairwise
@@ -41,26 +42,7 @@ def _ipc_identity() -> _IpcIdentity | None:
     return node.bytes, process.bytes
 
 
-def _ipc_destinations(
-    refs: Iterable["_TransferRef"], resolve: _ResolveRegion
-) -> dict[str, RegionDescriptor] | None:
-    """One wildcard registration can cover every layer in a delivery."""
-    views = {}
-    seen = set()
-    for ref in refs:
-        if not ref.framework:
-            return None
-        if ref.label in seen:
-            continue
-        seen.add(ref.label)
-        region = resolve(ref)
-        if region.mem_type != "VRAM":
-            return None
-        views[region.label] = region
-    return views
-
-
-class _IpcAllocation(msgspec.Struct, frozen=True):
+class _IpcAllocation(msgspec.Struct, frozen=True, array_like=True):
     handle: bytes
     base: int
     size: int
@@ -73,7 +55,36 @@ class _IpcAllocation(msgspec.Struct, frozen=True):
 
 class _IpcWrite(msgspec.Struct, frozen=True):
     identity: _IpcIdentity
-    regions: dict[str, _IpcAllocation]
+    allocations: tuple[_IpcAllocation, ...]
+
+
+class _IpcImports:
+    """Search the offered ranges by peer address for one delivery."""
+
+    def __init__(self, ipc: _IpcWrite, first: RegionDescriptor):
+        self.allocations = ipc.allocations
+        self.bases: list[int] = []
+        self.wildcards: dict[str, RegionDescriptor] = {}
+        end = 0
+        handles = set()
+        for allocation in self.allocations:
+            if (
+                allocation.base < end
+                or allocation.size <= 0
+                or allocation.handle in handles
+            ):
+                raise ValueError("invalid CUDA IPC allocation list")
+            end = allocation.base + allocation.size
+            handles.add(allocation.handle)
+            self.bases.append(allocation.base)
+        # A partial delivery may serve just one of the target's GPUs.
+        self.device_uuid = self.allocation_for(first).device_uuid
+
+    def allocation_for(self, region: RegionDescriptor) -> _IpcAllocation:
+        index = bisect_right(self.bases, region.addr)
+        if not index or not self.allocations[index - 1].contains(region):
+            raise ValueError("CUDA IPC allocation does not cover the registered view")
+        return self.allocations[index - 1]
 
 
 class _CudaContextUnavailable(RuntimeError):
@@ -118,17 +129,20 @@ class _CudaCopier:
         devices: int,
         resolve_region: _ResolveRegion,
         has_vram: bool,
+        framework_count: int,
     ) -> None:
         self._rt = runtime
         self._driver = driver
         self._resolve_region = resolve_region
         self._has_vram = has_vram
+        self._framework_count = framework_count
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
         self.ipc_identity = (
             _ipc_identity() if os.getenv("KVCR_CUDA_IPC") == "1" else None
         )
-        self._exports: dict[int, _IpcAllocation | None] = {}
+        self._exports: dict[str, _IpcAllocation | None] = {}
+        self._allocations: dict[int, _IpcAllocation] = {}
         self._devices: dict[bytes, int] = {}
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
@@ -155,7 +169,7 @@ class _CudaCopier:
             error, count = runtime.cudaGetDeviceCount()
             if error or not count:
                 return None
-            return cls(runtime, driver, count, resolve_region, has_vram)
+            return cls(runtime, driver, count, resolve_region, has_vram, len(framework))
         except Exception:
             logger.debug("CUDA batch copies unavailable", exc_info=True)
             return None
@@ -164,14 +178,17 @@ class _CudaCopier:
         self,
         src: Sequence["_TransferRef"],
         dst: Sequence["_TransferRef"],
-        peer: tuple[_ResolveRegion, _CudaStream] | None = None,
+        peer: tuple[_ResolveRegion, _IpcImports, _CudaStream] | None = None,
     ) -> _CudaBatch | None:
         """Resolve a single-device batch in copy order, respecting region strides."""
         if not src or len(src) != len(dst):
             return None
         deliver = dst[0].framework
         gpu, host = (dst, src) if deliver else (src, dst)
-        resolve_gpu, stream = peer or (self._resolve_region, None)
+        if peer is None:
+            resolve_gpu, stream = self._resolve_region, None
+        else:
+            resolve_gpu, imports, stream = peer
         framework_host = peer is not None and host[0].framework
         device = None
         resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
@@ -192,8 +209,11 @@ class _CudaCopier:
                 pair = self._region_pair(resolve_gpu(gpu_ref), host_ref, device)
                 if pair is None:
                     return None
-                vram, dram = resolved[label] = pair
+                vram, dram = pair
                 device = vram.device_Id
+                if peer is not None:
+                    vram = self._import_view(stream, imports, vram, label)
+                resolved[label] = vram, dram
             else:
                 vram, dram = pair
                 if (
@@ -405,50 +425,73 @@ class _CudaCopier:
     ) -> _IpcWrite | None:
         if self.ipc_identity is None:
             return None
-        views = _ipc_destinations(
-            chain.from_iterable(destinations),
-            self._resolve_region,
-        )
-        if not views:
-            return None
         exports = {}
-        for label, region in views.items():
+        seen = set()
+        remaining = self._framework_count
+        for ref in chain.from_iterable(destinations):
+            if not ref.framework:
+                return None
+            if ref.label in seen:
+                continue
+            region = self._resolve_region(ref)
+            if region.mem_type != "VRAM":
+                return None
+            # A wildcard can satisfy many distinct layer labels.
+            if region.label != ref.label:
+                seen.add(ref.label)
+                if region.label in seen:
+                    continue
+            seen.add(region.label)
             allocation = self._export(region)
             if allocation is None:
                 return None
-            exports[label] = allocation
-        return _IpcWrite(self.ipc_identity, exports)
+            exports[allocation.base] = allocation
+            # deliver() validated the full request. Once all registrations
+            # are covered, later blocks cannot add another allocation.
+            remaining -= 1
+            if not remaining:
+                break
+        if not exports:
+            return None
+        allocations = sorted(exports.values(), key=lambda allocation: allocation.base)
+        return _IpcWrite(self.ipc_identity, tuple(allocations))
 
     def _export(self, region: RegionDescriptor) -> _IpcAllocation | None:
         """A registered view may start partway through a CUDA allocation."""
-        if region.addr not in self._exports:
-            self._exports[region.addr] = None
+        # Registrations are immutable for the lifetime of this copier.
+        if region.label not in self._exports:
             try:
-                if not self._primary_active(region.device_Id):
-                    return None
-                with self._device(region.device_Id) as context:
-                    if not self._compatible(region.addr, region.device_Id, context):
-                        return None
-                    error, base, size = self._driver.cuMemGetAddressRange(region.addr)
-                    if error:
-                        return None
-                    base = int(base)
-                    error, device = self._driver.cuDeviceGetUuid(region.device_Id)
-                    if error:
-                        return None
-                    error, handle = self._rt.cudaIpcGetMemHandle(base)
-                    if error:
-                        return None
-                    raw = ctypes.string_at(
-                        handle.getPtr(), self._rt.CUDA_IPC_HANDLE_SIZE
-                    )
-                    self._exports[region.addr] = _IpcAllocation(
-                        raw, base, size, device.bytes
-                    )
+                allocation = self._export_allocation(region)
+                if allocation is not None and not allocation.contains(region):
+                    allocation = None
             except Exception:
                 logger.debug("CUDA IPC export unavailable", exc_info=True)
-        allocation = self._exports[region.addr]
-        return allocation if allocation and allocation.contains(region) else None
+                allocation = None
+            self._exports[region.label] = allocation
+        return self._exports[region.label]
+
+    def _export_allocation(self, region: RegionDescriptor) -> _IpcAllocation | None:
+        if not self._primary_active(region.device_Id):
+            return None
+        with self._device(region.device_Id) as context:
+            if not self._compatible(region.addr, region.device_Id, context):
+                return None
+            error, base, size = self._driver.cuMemGetAddressRange(region.addr)
+            if error:
+                return None
+            base = int(base)
+            if base in self._allocations:
+                return self._allocations[base]
+            error, device = self._driver.cuDeviceGetUuid(region.device_Id)
+            if error:
+                return None
+            error, handle = self._rt.cudaIpcGetMemHandle(base)
+            if error:
+                return None
+            raw = ctypes.string_at(handle.getPtr(), self._rt.CUDA_IPC_HANDLE_SIZE)
+            allocation = _IpcAllocation(raw, base, size, device.bytes)
+            self._allocations[base] = allocation
+            return allocation
 
     def prepare_ipc(
         self,
@@ -463,44 +506,20 @@ class _CudaCopier:
             or not src
             or not dst
             or not dst[0].framework
+            or not ipc.allocations
         ):
             return None
         first = self._resolve_region(src[0])
         if first.mem_type != "DRAM":
             return None
-        views = _ipc_destinations(dst, resolve_peer)
-        if not views:
-            return None
-        allocations: dict[bytes, _IpcAllocation] = {}
-        for label, region in views.items():
-            allocation = ipc.regions.get(label)
-            if allocation is None or not allocation.contains(region):
-                return None
-            if allocations.setdefault(allocation.handle, allocation) != allocation:
-                return None
-
-        devices = {a.device_uuid for a in allocations.values()}
-        if len(devices) != 1:
-            return None
         stream = None
         try:
-            device = self.ipc_device(devices.pop())
+            imports = _IpcImports(ipc, resolve_peer(dst[0]))
+            device = self.ipc_device(imports.device_uuid)
             if device is None or (stream := self._acquire(device)) is None:
                 return None
             with self._activate(stream.context):
-                mapped = self._open_ipc(stream, allocations)
-            # Resolve and check overlaps using the importer's addresses only.
-            for label, region in views.items():
-                allocation = ipc.regions[label]
-                views[label] = msgspec.structs.replace(
-                    region,
-                    addr=mapped[allocation.handle] + (region.addr - allocation.base),
-                )
-
-            def resolve_view(ref: "_TransferRef") -> RegionDescriptor:
-                return views[resolve_peer(ref).label]
-
-            batch = self.prepare_batch(src, dst, (resolve_view, stream))
+                batch = self.prepare_batch(src, dst, (resolve_peer, imports, stream))
             if batch is not None:
                 return batch
         except Exception:
@@ -524,13 +543,24 @@ class _CudaCopier:
                     self._devices[device.bytes] = ordinal
         return self._devices.get(device_uuid)
 
-    def _open_ipc(
-        self, stream: _CudaStream, allocations: dict[bytes, _IpcAllocation]
-    ) -> dict[bytes, int]:
-        """Deduplicate imports within a batch. The stream owns partial opens too."""
-        rt = self._rt
-        mapped = stream.imports = {}
-        for raw, allocation in allocations.items():
+    def _import_view(
+        self,
+        stream: _CudaStream,
+        ipc: _IpcImports,
+        region: RegionDescriptor,
+        label: str,
+    ) -> RegionDescriptor:
+        """Open each allocation on first use, only for pieces the source serves."""
+        if label != region.label and region.label in ipc.wildcards:
+            return ipc.wildcards[region.label]
+        allocation = ipc.allocation_for(region)
+        if allocation.device_uuid != ipc.device_uuid:
+            raise ValueError("CUDA IPC batch spans multiple devices")
+        raw = allocation.handle
+        if stream.imports is None:
+            stream.imports = {}
+        if raw not in stream.imports:
+            rt = self._rt
             if len(raw) != rt.CUDA_IPC_HANDLE_SIZE:
                 raise ValueError("invalid CUDA IPC handle length")
             handle = rt.cudaIpcMemHandle_t()
@@ -540,11 +570,16 @@ class _CudaCopier:
             )
             if error:
                 raise RuntimeError(f"cudaIpcOpenMemHandle failed: {error}")
-            mapped[raw] = int(ptr)
+            # Retain even a failed validation until the import closes.
+            stream.imports[raw] = int(ptr)
             error, base, size = self._driver.cuMemGetAddressRange(ptr)
             if error or int(base) != int(ptr) or size != allocation.size:
                 raise ValueError("CUDA IPC mapping does not match exported extent")
-        return mapped
+        addr = stream.imports[raw] + (region.addr - allocation.base)
+        view = msgspec.structs.replace(region, addr=addr)
+        if label != region.label:
+            ipc.wildcards[region.label] = view
+        return view
 
     def _close_imports(self, imports: dict[bytes, int]) -> None:
         # The exporter cannot free the allocation until the last import closes.

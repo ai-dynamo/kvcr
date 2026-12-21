@@ -80,7 +80,7 @@ def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=2
     def address_range(addr):
         if addr == ctypes.addressof(mapped):
             return 0, addr, mapped_size
-        return 0, addr - 8, len(mapped)
+        return 0, ctypes.addressof(target.primary), len(target.primary)
 
     def open_handle(handle, flags):
         assert handle.data == b"ticket" and flags == rt.cudaIpcMemLazyEnablePeerAccess
@@ -131,10 +131,14 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
     second = target.kvcr.deliver({_IPC_KEY: refs}, "req")
     pair.until(lambda: second in target.results and pair.idle())
     assert target.results[second][_IPC_KEY].success
-    assert target.primary.raw == b"?" * 8 + b"a" * 16 + b"?" * 8 + b"b" * 16
+    assert target.primary.raw == b"a" * 16 + b"?" * 16 + b"b" * 16
     assert source.agent.remote_agents == [b"target"]
     assert source.agent.transfers == [1]  # Only the initial local deposit.
-    rt.cudaIpcGetMemHandle.assert_called_once_with(ctypes.addressof(target.primary))
+    # The exact :v view and the wildcard :k view share one backing allocation.
+    offer = _start_write_sent(target.control, 1)["cuda_ipc"]
+    (allocation,) = msgspec.convert(offer, type=local_cuda._IpcWrite).allocations
+    assert allocation.base == ctypes.addressof(target.primary)
+    rt.cudaIpcGetMemHandle.assert_called_once_with(allocation.base)
     rt.cuCtxSetCurrent.assert_called_with(previous)
     assert rt.cuCtxSetCurrent.call_count == rt.cudaSetDevice.call_count
     assert (
@@ -149,6 +153,17 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     # The importer has only one visible GPU. CUDA decides peer accessibility.
     pair, rt = _ipc_pair(monkeypatch, source_devices=1)
     source, target = pair.source, pair.target
+    send = target.control.send
+
+    def with_unused_gpu(endpoint, raw):
+        message = _decode_control_message(raw)
+        if message["type"] == "start_write":
+            # A missed key's allocation sorts before the served key's GPU.
+            unused = local_cuda._IpcAllocation(b"x" * 64, 4096, 48, b"x" * 16)
+            message["cuda_ipc"]["allocations"].insert(0, unused)
+        return send(endpoint, msgspec.msgpack.encode(message))
+
+    monkeypatch.setattr(target.control, "send", with_unused_gpu)
     pinned = BlockKey((124).to_bytes(8, "big"))
     # Only the pinned key has a matching layout. Its completed index is 1.
     blocks = make_blocks([_IPC_KEY, pinned], [""], [0, 1])
@@ -158,6 +173,7 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert target.results[handle][pinned].success
     assert target.primary.raw == b"?" * 32 + b"a" * 16
     rt.cudaMemcpyBatchAsync.assert_called_once()
+    rt.cudaIpcOpenMemHandle.assert_called_once()
     assert source.agent.transfers == [1]
 
 
@@ -172,6 +188,7 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
         "open",
         "short_import",
         "conflict",
+        "overlap",
     ],
 )
 def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
@@ -190,30 +207,38 @@ def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
     elif case == "open":
         rt.cudaIpcOpenMemHandle.side_effect = None
         rt.cudaIpcOpenMemHandle.return_value = (1, None)
-    elif case == "conflict":
+    elif case in ("conflict", "overlap"):
         send = target.control.send
 
-        def conflicting_sizes(endpoint, raw):
+        def ambiguous_allocations(endpoint, raw):
             message = _decode_control_message(raw)
             if message["type"] == "start_write":
-                # The two pieces share a handle, so their extents must agree.
-                message["cuda_ipc"]["regions"][":*"]["size"] += 1
+                allocations = message["cuda_ipc"]["allocations"]
+                first = msgspec.convert(allocations[0], type=local_cuda._IpcAllocation)
+                if case == "conflict":
+                    # Reuse one handle for disjoint ranges.
+                    other = msgspec.structs.replace(first, base=first.base + first.size)
+                else:
+                    other = msgspec.structs.replace(
+                        first, base=first.base + 4, handle=b"x" * 64
+                    )
+                allocations.append(other)
             return send(endpoint, msgspec.msgpack.encode(message))
 
-        monkeypatch.setattr(target.control, "send", conflicting_sizes)
+        monkeypatch.setattr(target.control, "send", ambiguous_allocations)
     refs = [target.ref(0, ":v"), target.ref(1, ":k")]
     handle = target.kvcr.deliver({_IPC_KEY: refs}, "req")
     pair.until(lambda: handle in target.results and pair.idle())
     assert target.results[handle][_IPC_KEY].success
-    assert target.primary.raw == b"?" * 8 + b"a" * 16 + b"?" * 8 + b"b" * 16
+    assert target.primary.raw == b"a" * 16 + b"?" * 16 + b"b" * 16
     assert source.agent.transfers == source.agent.released_xfers == [1, 2]
     if case == "open":
         rt.cudaIpcOpenMemHandle.assert_called_once()
         rt.cudaIpcCloseMemHandle.assert_not_called()
     elif case == "short_import":
         rt.cudaIpcCloseMemHandle.assert_called_once()
-    elif case == "conflict":
-        assert rt.cudaIpcOpenMemHandle.call_count == rt.cudaIpcCloseMemHandle.call_count
+    elif case in ("conflict", "overlap"):
+        rt.cudaIpcOpenMemHandle.assert_not_called()
     else:
         assert "cuda_ipc" not in _start_write_sent(target.control)
         rt.cudaIpcGetMemHandle.assert_not_called()
