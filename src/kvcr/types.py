@@ -125,6 +125,7 @@ class Reason(str, Enum):
     HINT_UNAVAILABLE = "hint_unavailable"
     HINT_CONFLICT = "hint_conflict"
     NOT_RESIDENT = "not_resident"
+    TIER_NOT_PROBED = "tier_not_probed"
     PIN_FAILED = "pin_failed"
     LAYOUT_MISMATCH = "layout_mismatch"
     STOPPING = "stopping"

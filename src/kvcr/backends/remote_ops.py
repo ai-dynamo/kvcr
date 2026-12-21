@@ -231,27 +231,21 @@ class _TargetLayoutProbeOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     key_layout: tuple[str, ...] = ()
     initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
-    request_id: str | None = None
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
-    sent: bool = False
-    acked: bool = False
-    sent_incarnation_epoch: int = 0
-    verified_incarnation_epoch: int = 0
-    stale_incarnation: bool = False
+    sent_epoch: int | None = None
+    reply_incarnation: str | None = None
     failure_reason: Reason | None = None
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
     ) -> tuple[bool, bool]:
         backend = self._backend
-        if not self.sent:
+        if self.sent_epoch is None:
             if backend._kvcr._clock() >= self.deadline:
                 self.failure_reason = Reason.DEADLINE
                 return True, True
-            self.sent_incarnation_epoch = backend._source_incarnation_epoch.get(
-                self.remote_ctrl_ep, 0
-            )
+            epoch, _ = backend._source_versions.get(self.remote_ctrl_ep, (0, None))
             if not backend._send_control(
                 progress,
                 self.remote_ctrl_ep,
@@ -263,9 +257,9 @@ class _TargetLayoutProbeOp(_RemoteOp):
             ):
                 self.failure_reason = Reason.CONTROL_ERROR
                 return True, True
-            self.sent = True
+            self.sent_epoch = epoch
             return False, True
-        if self.acked:
+        if self.reply_incarnation is not None or self.failure_reason is not None:
             return True, True
         if backend._kvcr._clock() >= self.deadline:
             self.failure_reason = Reason.DEADLINE

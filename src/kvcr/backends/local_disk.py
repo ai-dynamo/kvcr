@@ -371,16 +371,6 @@ class _G3:
             and (layout is None or record.g3.layout == layout)
         )
 
-    def can_deliver(self, key: BlockKey, layout: tuple[str, ...] | None = None) -> bool:
-        record = self._kvcr._block_record_map.get(key)
-        return (
-            record is not None
-            and record.g3 is not None
-            and (
-                layout is None or _layout_indices(record.g3.layout, layout) is not None
-            )
-        )
-
     def telemetry_state(self) -> dict[str, int]:
         total_slots = self._total_slots
         return {

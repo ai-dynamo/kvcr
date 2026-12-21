@@ -210,9 +210,11 @@ When the framework asks the KVCR whether a block is available, the KVCR responds
 
 These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
 
-`query()` immediately reports availability based on local KVCR knowledge. `probe()` asynchronously verifies availability across applicable storage tiers, including remote sources. An optional `expected_layout` specifies which pieces of each block must be available.
+`query()` immediately reports availability based on local KVCR knowledge. `probe()` asynchronously checks the G2 route `deliver()` would select at submission, whether local or a hinted peer. It checks for a complete block when `expected_layout` is omitted, or for the requested pieces when supplied. If delivery would use G3, the probe reports `tier_not_probed`. A remote probe checks published KVCR-owned G2 only, so it can miss data available through framework pins or a partial remote deposit.
 
-`probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key. Probing does not reserve memory, acquire pins, or transfer block data. Availability may change before a subsequent operation.
+`probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key. Probing does not reserve memory, acquire pins, transfer block data, or change later routing. If delivery would wait for a missing local piece, the probe reports it as unavailable without checking the peer. Both availability and the route may change before delivery.
+
+A remote probe returns `source_restarted` if it observes a peer replacement before reporting the result. The probe does not refresh peer metadata, so retrying the probe alone may keep returning `source_restarted` until a metadata exchange identifies the replacement.
 
 **Data movement and framework pins**
 
