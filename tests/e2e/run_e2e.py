@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Run the KVCR E2E correctness cases on one node with two GPUs.
+"""Run the KVCR E2E correctness cases on one node.
 
 Sequence:
   1. preflight        GPUs, shared memory, kernel (Guard), ports
-  2. reference        KVCR disabled worker; every prompt generated twice
-  3. stack            per-worker kvcr_service (Guard) + KV router + 2 workers
+  2. reference        KVCR disabled worker; each selected reference prompt run twice
+  3. stack            KV router and workers, with KVCR services in Guard mode
+                      aggregated: two workers; disaggregated: two prefill, one decode
   4. cases            TC-01, TC-02, TC-03 same-node, TC-04 (Guard only),
   5. evidence         result.json, junit.xml, all requests/responses/logs
 
@@ -28,12 +29,21 @@ import socket
 import sys
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from harness.cases import CASES, Context, Prompts, run_case  # noqa: E402
+from harness.cases import (  # noqa: E402
+    CASES,
+    TC02_SECTION_COUNTS,
+    Context,
+    Prompts,
+    output_checks,
+    room_numbers,
+    run_case,
+)
 from harness.client import Client  # noqa: E402
 from harness.common import (  # noqa: E402
     BLOCKED,
@@ -65,7 +75,9 @@ def provenance(args: argparse.Namespace) -> dict[str, Any]:
             versions[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
             versions[distribution] = None
-    manifest = Path("/opt/kvcr-build/source-revisions.json")
+    manifest = Path("/opt/kvcr-build-metadata.json")
+    if not manifest.exists():
+        manifest = Path("/opt/kvcr-build/source-revisions.json")
     package = Path(__file__).resolve().parent / "harness"
     digest = hashlib.sha256()
     for path in sorted(package.glob("*.py")) + [Path(__file__).resolve()]:
@@ -100,6 +112,8 @@ class Runner:
         self.deadline = time.monotonic() + args.timeout
         self.settings = Settings(
             model=args.model,
+            model_revision=args.model_revision,
+            block_size=args.hit_block_tokens,
             output=self.output,
             mode=args.mode,
             topology=args.topology,
@@ -128,6 +142,7 @@ class Runner:
         self.tag = args.prompt_tag or uuid.uuid4().hex[:12]
         self.prompts = Prompts(
             self.tag,
+            rooms=room_numbers(self.tag),
             tc02_shared=args.tc02_shared_sections,
             tc02_sections=args.tc02_sections,
             seed_prefix=args.tc02_seed_prefix,
@@ -138,7 +153,7 @@ class Runner:
         # in order; tells a case what the engine alone can reuse.
         self.reference_cached: dict[str, list[int | None]] = {}
         self.result: dict[str, Any] = {
-            "plan": "KVCR Test Plan v7 (Guard-mode critical path)",
+            "plan": "KVCR Test Plan v7",
             "started_at": utc_now(),
             "status": "running",
             "mode": args.mode,
@@ -147,6 +162,7 @@ class Runner:
             ),
             "model": args.model,
             "prompt_tag": self.tag,
+            "prompt_sections": self.prompts.sections,
             "max_tokens": args.max_tokens,
             "hit_block_tokens": args.hit_block_tokens,
             "ssm_groups": args.ssm_groups,
@@ -162,7 +178,7 @@ class Runner:
             if args.external_services
             else None,
             "batch_invariant": args.batch_invariant,
-            "state_agent": not args.no_state_agent,
+            "state_agent": self.stack.uses_state_agent(),
             "selected_cases": list(args.cases),
             "cases": [],
             "reference": {},
@@ -175,10 +191,8 @@ class Runner:
                     else "Two GPUs, aggregated deployment; disaggregated 1P+1D has no "
                     "valid KVCR source/target here and is not run."
                 ),
-                "Local-hit path evidence is the KVCR commit (local_fill) after the "
-                "cold "
-                "request plus the reuse hit count; remote and Guard paths have "
-                "transfer telemetry as direct evidence.",
+                "The warm TC-01 request checks reuse after a KVCR commit. When "
+                "eviction is enabled, the read-back request also checks local_deliver.",
             ],
         }
         self.save()
@@ -192,6 +206,34 @@ class Runner:
 
     # -- phases ------------------------------------------------------------
 
+    def _prepare_prompts(self) -> dict[str, tuple[str, tuple[int, ...]]]:
+        """Pair each selected prompt with its expected token IDs."""
+        from transformers import AutoTokenizer
+
+        snapshot = self.stack.model_snapshot
+        tokenizer = AutoTokenizer.from_pretrained(
+            snapshot or self.settings.model, local_files_only=snapshot is not None
+        )
+        if tokenizer.chat_template:
+            marker = "PlaceholderForUserText"
+            template = tokenizer.apply_chat_template(
+                [{"role": "user", "content": marker}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            if template.count(marker) != 1:
+                raise ValidationError(
+                    f"{self.settings.model}: chat template must include the user "
+                    "text exactly once"
+                )
+            opening, closing = template.split(marker)
+            self.prompts = replace(self.prompts, chat_start=opening, chat_end=closing)
+        return {
+            name: (text, tuple(tokenizer.encode(text)))
+            for name, text in self.prompts.all(self.args.cases).items()
+        }
+
     def reference_phase(self) -> None:
         """Establish reference tokens from a KVCR-disabled engine, twice each."""
         evidence = self.output / "reference"
@@ -200,9 +242,10 @@ class Runner:
         stack.start_frontend(
             self.settings.reference_http_port, name="reference-frontend"
         )
-        if stack.disagg:
-            # The prefill and the decode engine start together below.
+        if stack.disagg or self.settings.model_revision:
+            # Resolve the pinned snapshot and avoid concurrent engine downloads.
             stack.fetch_model()
+        prompts = self._prepare_prompts()
         worker = stack.start_worker(0, kvcr=False, tag="-reference")
         decode_ref = (
             stack.start_worker(2, kvcr=False, tag="-reference")
@@ -226,26 +269,13 @@ class Runner:
             for part in launch["command"]
         )
         samples: dict[str, list[TokenSample]] = {}
+        room_checks = {}
+        failed_outputs = []
         unstable = []
         unstable_detail: dict[str, Any] = {}
-        # Only the prompts the requested cases use: a long prompt of a case not
-        # being run must not block the run when the bare engine is unstable on it.
-        case_prompts = {
-            "TC-01": {"tc01"},
-            "TC-02": {"tc02_p1", "tc02_full", "tc02_partial", "tc02_absent"},
-            "TC-03": {"tc03", "tc03_isolated"},
-            "TC-04": {"tc04", "tc04_fresh", "tc04_second"},
-        }
-        wanted: set[str] = set()
-        for case in self.args.cases:
-            wanted |= case_prompts.get(case, set())
-        selected = {
-            name: prompt
-            for name, prompt in self.prompts.all().items()
-            if name in wanted
-        }
-        for name, prompt in selected.items():
+        for name, (prompt, expected_ids) in prompts.items():
             runs = []
+            bodies = []
             for repeat in (1, 2):
                 response = client.completion(
                     f"ref-{name}-{repeat}", prompt, **stack.pin(0)
@@ -254,7 +284,15 @@ class Runner:
                     raise ValidationError(
                         f"reference request {name} failed: {response.error}"
                     )
-                runs.append(extract_sample(response.body))
+                sample = extract_sample(response.body)
+                if sample.prompt_token_ids != expected_ids:
+                    raise ValidationError(
+                        f"ref-{name}-{repeat}: engine prompt IDs differ from model "
+                        f"tokenizer (engine={len(sample.prompt_token_ids)} tokens, "
+                        f"expected={len(expected_ids)}, tag={self.tag})"
+                    )
+                runs.append(sample)
+                bodies.append(response.body)
                 details = (response.body.get("usage") or {}).get(
                     "prompt_tokens_details"
                 ) or {}
@@ -263,7 +301,7 @@ class Runner:
                     cached_value if type(cached_value) is int else None
                 )
             samples[name] = runs
-            # The non-streaming runs carry prompt IDs; streamed runs may not.
+            # Serving replies use the second bare reply as their reference.
             canonical = runs[-1]
             labels = ["1", "2"]
             divergence = {}
@@ -292,10 +330,19 @@ class Runner:
                         "problems": problems,
                     }
             if divergence:
-                unstable.append(name)
                 unstable_detail[name] = divergence
-            else:
-                self.references[name] = canonical
+            if room := self.prompts.rooms.get(name):
+                checks = output_checks(
+                    room, bodies, canonical, runs[0], ssm_groups=self.args.ssm_groups
+                )
+                room_checks[name] = checks
+                if not checks[checks["gate"]]:
+                    failed_outputs.append(name)
+                    continue
+            elif divergence:
+                unstable.append(name)
+                continue
+            self.references[name] = canonical
         # Filesystem paths the harness itself chose may contain "kvcr" (the HF
         # cache, the evidence tree); they say nothing about the engine, so
         # blank them before counting mentions.
@@ -317,6 +364,7 @@ class Runner:
             "kvcr_disabled_in_launch": bypass,
             "batch_invariant": self.settings.batch_invariant,
             "unstable": unstable_detail,
+            **({"output_checks": room_checks} if room_checks else {}),
             "kvcr_mentions_in_worker_log": kvcr_mentions,
             "cached_tokens": self.reference_cached,
             "kvcr_lines_in_worker_log": kvcr_lines,
@@ -325,7 +373,7 @@ class Runner:
                     "prompt_tokens": max(len(run.prompt_token_ids) for run in runs),
                     "completion_tokens": [run.length for run in runs],
                     "finish_reason": [run.finish_reason for run in runs],
-                    "stable": name not in unstable,
+                    "stable": name not in unstable_detail,
                 }
                 for name, runs in samples.items()
             },
@@ -344,6 +392,10 @@ class Runner:
         stack.reset_discovery()
         if not bypass or kvcr_mentions:
             raise ValidationError("reference engine was not verified KVCR-free")
+        if failed_outputs:
+            raise ValidationError(
+                f"reference output check failed for: {failed_outputs}"
+            )
         if unstable:
             raise ValidationError(f"reference generation unstable for: {unstable}")
 
@@ -415,6 +467,9 @@ class Runner:
                     {"case": name, "status": result.status, "error": result.error}
                 )
             )
+            for check in result.checks:
+                if not check.passed:
+                    print(f"  FAIL: {check.name}: {check.detail}", flush=True)
             if result.status == FAIL and self.args.stop_on_fail:
                 break
 
@@ -433,6 +488,7 @@ class Runner:
         except (Exception, KeyboardInterrupt) as error:
             self.result["error"] = f"{type(error).__name__}: {error}"
         finally:
+            self.cleaning_up = True
             try:
                 self.stack.cleanup()
             except Exception as error:  # noqa: BLE001
@@ -498,6 +554,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument(
+        "--model-revision", help="Hugging Face revision to fetch once for all workers"
+    )
     parser.add_argument("--mode", choices=MODES, default=GUARD)
     parser.add_argument(
         "--gpus",
@@ -531,9 +590,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="TC-01: after the warm request send this many never-seen prompts "
-        "(~20 blocks each) to worker 0 to evict its GPU prefix cache, then "
+        "to worker 0 to evict its GPU prefix cache, then "
         "request the TC-01 prompt again and require the hit to be read back "
-        "from the KVCR pool (local_deliver == hit blocks); 0 = skip. Size it "
+        "from the KVCR pool (local_deliver); 0 = skip. Size the filler workload "
         "above the GPU cache (--worker-arg=--num-gpu-blocks-override) and "
         "vLLM's host tier (--cpu-bytes-to-use), which answers before KVCR, and "
         "below the KVCR pool (--pool-gb)",
@@ -542,17 +601,16 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--hit-block-tokens",
         type=int,
         default=64,
-        help="tokens per prefix-cache hit block: 64 for dense models, 576 for Qwen3.5 "
-        "hybrid models (vLLM raises the attention block); hit alignment and the "
-        "delivered-pages checks use it",
+        help="vLLM worker block size in tokens, also used to validate cache hits "
+        "and delivered pages (dense: 64, Qwen3.5 GDN: 576, Nemotron Mamba: 1024)",
     )
     parser.add_argument(
         "--ssm-groups",
         type=int,
         default=0,
-        help="hybrid models: SSM/linear-attention KV cache groups (Qwen3.5-4B: 3); "
-        "with it every transfer must deliver exactly hit blocks + groups pages "
-        "per hit, instead of only >= hit blocks",
+        help="SSM/linear-attention KV cache groups. A positive count requires one "
+        "state page per group per hit and grades room questions by room number. "
+        "Zero (default) grades by exact output token IDs.",
     )
     parser.add_argument(
         "--page-bytes",
@@ -564,14 +622,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--tc02-shared-sections",
         type=int,
-        default=40,
-        help="TC-02 shared prefix P1 length in ~17-token sections (hybrid: 140)",
+        help="Override the TC-02 shared prefix length in sections",
     )
     parser.add_argument(
         "--tc02-sections",
         type=int,
-        default=80,
-        help="TC-02 full/partial prompt length in sections (hybrid: 200)",
+        help="Override the TC-02 total length in sections",
     )
     parser.add_argument(
         "--tc02-extra-shared-sections",
@@ -586,10 +642,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--tc02-evict-target",
         type=int,
         default=0,
-        help="TC-02: after the partial delivery, send this many sub-block prompts to "
-        "worker 1 to evict its GPU prefix cache, then re-request the partial "
-        "prompt and "
-        "record where the delivered prefix is served from (0 = skip)",
+        help="TC-02: send this many short filler prompts to evict worker 1's GPU "
+        "prefix cache, then repeat the partial request and record where the prefix "
+        "is served from (0 = skip)",
     )
     parser.add_argument(
         "--tc02-seed-prefix",
@@ -605,7 +660,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default="agg",
         help="agg: two decode workers (default). disagg: 2P+1D, workers 0/1 are "
         "prefill workers (KVCR source/target) and worker 2 the shared decode worker; "
-        "needs three GPUs",
+        "the two prefill workers can share a GPU",
     )
     parser.add_argument(
         "--frontend-env",
@@ -687,10 +742,6 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
             f"{args.topology}"
         )
     args.gpus = [int(part) for part in gpus]
-    if args.topology == "disagg" and args.external_services is None:
-        parser.error(
-            "--topology disagg needs --external-services (kvcr_service sidecars)"
-        )
     if args.gpus[0] == args.gpus[1] and args.gpu_memory_utilization > 0.45:
         parser.error("two workers on one GPU need --gpu-memory-utilization <= 0.45")
     if not 0.05 <= args.gpu_memory_utilization <= 0.95:
@@ -721,6 +772,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--ssm-groups and --page-bytes must be >= 0")
     if args.ssm_groups and args.hit_block_tokens == 64:
         parser.error("--ssm-groups needs the hybrid --hit-block-tokens")
+    counts = TC02_SECTION_COUNTS.get(args.hit_block_tokens)
+    if counts is None:
+        if "TC-02" in args.cases and (
+            args.tc02_shared_sections is None or args.tc02_sections is None
+        ):
+            parser.error("untested TC-02 block size: set both TC-02 section counts")
+        counts = TC02_SECTION_COUNTS[64]
+    if args.tc02_shared_sections is None:
+        args.tc02_shared_sections = counts[0]
+    if args.tc02_sections is None:
+        args.tc02_sections = counts[1]
     if not 2 <= args.tc02_shared_sections < args.tc02_sections <= 1000:
         parser.error("--tc02-shared-sections must be < --tc02-sections (<= 1000)")
     if args.http_port == args.reference_http_port:
@@ -743,8 +805,16 @@ def main() -> int:
         print(f"Cannot initialize run: {error}", file=sys.stderr)
         return 1
 
+    stop_requested = False
+
     def interrupted(signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt(f"received signal {signum}")
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            if getattr(runner, "cleaning_up", False):
+                runner.result["error"] = f"received signal {signum} during cleanup"
+                return
+            raise KeyboardInterrupt(f"received signal {signum}")
 
     previous = {
         n: signal.signal(n, interrupted) for n in (signal.SIGINT, signal.SIGTERM)

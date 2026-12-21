@@ -265,14 +265,14 @@ def test_expected_hit_blocks_excludes_last_block_and_caps_by_shared_prefix():
 
 
 def test_prompts_share_only_the_intended_prefix():
-    prompts = cases.Prompts("abc")
+    prompts = cases.Prompts("abc", cases.room_numbers("abc"))
     texts = prompts.all()
     assert len(set(texts.values())) == len(texts)
     p1 = prompts.tc02_p1
     assert texts["tc02_full"].startswith(p1) and texts["tc02_partial"].startswith(p1)
     assert texts["tc02_full"][len(p1) :] != texts["tc02_partial"][len(p1) :]
-    assert not texts["tc02_absent"].startswith(p1[:20])
-    assert all(text.endswith(prompts.tail) for text in texts.values())
+    assert not texts["tc02_absent"].startswith(p1.split("\n\n")[0])
+    assert all(text.endswith(prompts.room_question) for text in texts.values())
 
 
 # -- case results, BLOCKED handling, JUnit -----------------------------------
@@ -621,12 +621,14 @@ def test_zero_hit_replacement_recovery_fails():
 def test_filler_prompts_are_never_seen_and_distinct():
     # Eviction fillers must not share a prefix with the measured prompt or each
     # other, or they would be cache hits instead of evicting anything.
-    prompts = cases.Prompts("run")
+    prompts = cases.Prompts("run", cases.room_numbers("run"))
     fillers = [prompts.filler(i) for i in range(4)]
     assert len(set(fillers)) == 4
     assert prompts.tc01 not in fillers
     assert all(not f.startswith(prompts.tc01[:40]) for f in fillers)
-    assert all(f.count(" section") >= 80 for f in fillers)
+    assert all(f.count(cases.PARAGRAPH) == prompts.sections for f in fillers)
+    assert prompts.short_filler(0).startswith("runy0 ")
+    assert prompts.short_filler(0).count(cases.PARAGRAPH) == 4
 
 
 def test_missing_ssm_pages_fail_hybrid_delivery():

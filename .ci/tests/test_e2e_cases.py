@@ -105,6 +105,7 @@ class Step:
     status: int = 200
     # Lines the KVCR service of worker 0 logs while it serves this request.
     service: tuple[str, ...] = ()
+    text: str | None = None
 
 
 class Clock:
@@ -240,6 +241,8 @@ class FakeClient:
                 "worker_id": {"decode_worker_id": worker, "decode_dp_rank": 0},
             },
         }
+        if step.text is not None:
+            set_answer(body, step.text)
         return Response(
             stage=stage,
             started_at=started.isoformat(timespec="milliseconds"),
@@ -255,8 +258,14 @@ class FakeClient:
         )
 
 
-def reference(prompt_ids=PROMPT_IDS):
-    return common.TokenSample(tuple(prompt_ids), tuple(COMPLETION), "length")
+def set_answer(body, text):
+    body["choices"][0]["text"] = text
+    body["nvext"]["completion_token_ids"] = list(text.encode())
+
+
+def reference(prompt_ids=PROMPT_IDS, text=None):
+    ids = COMPLETION if text is None else text.encode()
+    return common.TokenSample(tuple(prompt_ids), tuple(ids), "length")
 
 
 def context(tmp_path, monkeypatch, script, references=None, **options):
@@ -264,7 +273,7 @@ def context(tmp_path, monkeypatch, script, references=None, **options):
     monkeypatch.setattr(cases, "utc_now", clock.stamp)
     stack = FakeStack(tmp_path)
     client = FakeClient(stack, clock, script)
-    prompts = cases.Prompts("run")
+    prompts = cases.Prompts("run", cases.room_numbers("run"))
     return cases.Context(
         stack,
         client,
@@ -285,7 +294,7 @@ def failed_checks(result):
 
 
 READ_BACK = (
-    "tc01-dram-w0: hit read back from the KVCR pool (local_deliver == hit blocks)"
+    "tc01-dram-w0: hit read back from the KVCR pool (local_deliver covers the hit)"
 )
 
 
@@ -312,7 +321,7 @@ def test_tc01_passes_and_reads_the_hit_back_from_the_pool(tmp_path, monkeypatch)
     assert sorted(stages[2:-1]) == [f"tc01-evict-filler_{i}" for i in range(3)]
     assert stages[-1] == "tc01-dram-w0"
     names = [check.name for check in result.checks]
-    assert any("local_deliver == hit blocks" in name for name in names)
+    assert any("local_deliver covers the hit" in name for name in names)
     assert result.measurements["dram_window"][blocks(telemetry.LOCAL_DELIVER)] == BLOCKS
 
 
@@ -396,7 +405,7 @@ def test_tc01_without_fillers_skips_the_read_back(tmp_path, monkeypatch):
         ),
         (
             {"tc01-reuse-w0": Step(BLOCKS * BLOCK, prompt_ids=PROMPT_IDS[:-1])},
-            ["tc01-reuse-w0: tokens equal reference (tc01)"],
+            ["tc01-reuse-w0: effective prompt IDs equal reference"],
         ),
         (
             {"*": Step(status=500)},
@@ -487,17 +496,26 @@ def test_wait_settled_ends_when_the_count_is_reached_or_stops_growing(
     assert len(slept) - 1 == sleeps and not pending
 
 
-def test_tc01_block_count_of_the_fillers_is_not_assumed_for_other_block_sizes(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("delivered", [1, 4])
+def test_tc01_hybrid_read_back_requires_the_attention_and_state_pages(
+    tmp_path, monkeypatch, delivered
 ):
     script = tc01_script(**{"*": Step(0, {0: fill(2)})})
     script["tc01-reuse-w0"] = Step(576, {0: {blocks(telemetry.LOCAL_FILL): 0}})
-    script["tc01-dram-w0"] = Step(576, {0: deliver(1)})
+    script["tc01-dram-w0"] = Step(576, {0: deliver(delivered)})
     ctx = context(
-        tmp_path, monkeypatch, script, tc01_evict_filler=3, hit_block_tokens=576
+        tmp_path,
+        monkeypatch,
+        script,
+        tc01_evict_filler=3,
+        hit_block_tokens=576,
+        ssm_groups=3,
+        page_bytes=PAGE,
     )
+    for step in script.values():
+        step.text = ctx.prompts.rooms["tc01"]
     result = cases.tc01(ctx)
-    assert result.status == common.PASS, failed_checks(result)
+    assert failed_checks(result) == ([] if delivered == 4 else [READ_BACK])
 
 
 @pytest.mark.parametrize(
@@ -559,21 +577,24 @@ PINNED = telemetry.metric(telemetry.STATE, "pinned_keys")
 LOAD_FAILURES = "vllm:kv_offload_tiering_promotion_job_failures:('1:kvcr',)"
 
 
-def partial_step(count, prompt_ids=PARTIAL_IDS):
+def partial_step(count, prompt_ids=PARTIAL_IDS, *, block=BLOCK, ssm_groups=0):
+    pages = count + ssm_groups
     return Step(
-        count * BLOCK,
-        {0: source(count, "partial"), 1: target(count, "partial")},
+        count * block,
+        {0: source(pages, "partial"), 1: target(pages, "partial")},
         prompt_ids,
     )
 
 
-def tc02_script(**changes):
+def tc02_script(*, block=BLOCK, ssm_groups=0, **changes):
+    full = (PROMPT_TOKENS - 1) // block
+    shared = SHARED // block
     script = {
-        "tc02-seed-full-w0": Step(0, {0: fill(BLOCKS)}),
-        "tc02-partial-w1": partial_step(HELD),
-        "tc02-partial-again-w1": Step(BLOCKS * BLOCK, prompt_ids=PARTIAL_IDS),
-        "tc02-partial-w0": Step(HELD * BLOCK, prompt_ids=PARTIAL_IDS),
-        "tc02-present-w1": Step(BLOCKS * BLOCK, {1: target(BLOCKS - HELD)}),
+        "tc02-seed-full-w0": Step(0, {0: fill(full + ssm_groups)}),
+        "tc02-partial-w1": partial_step(shared, block=block, ssm_groups=ssm_groups),
+        "tc02-partial-again-w1": Step(full * block, prompt_ids=PARTIAL_IDS),
+        "tc02-partial-w0": Step(shared * block, prompt_ids=PARTIAL_IDS),
+        "tc02-present-w1": Step(full * block, {1: target(full - shared + ssm_groups)}),
         "tc02-absent-w1": Step(
             0,
             {0: {ALLOCATED: 44, PINNED: 0}, 1: {blocks(telemetry.REMOTE_DELIVER): 0}},
@@ -600,6 +621,32 @@ def test_tc02_passes_when_worker_1_reads_the_whole_prefix_from_worker_0(
     assert result.status == common.PASS, failed_checks(result)
     assert ctx.client.stages == list(tc02_script())
     assert result.measurements["tc02_partial_shared_prefix_tokens"] == SHARED
+
+
+def test_tc02_seeded_hybrid_rejects_one_block_when_bare_reused_two(
+    tmp_path, monkeypatch
+):
+    block, groups = 256, 3
+    script = tc02_script(block=block, ssm_groups=groups)
+    script["tc02-seed-prefix-w0"] = Step(0, {0: fill(2 + groups)})
+    script["tc02-seed-full-w0"].cached = 2 * block
+    script["tc02-partial-w1"] = partial_step(1, block=block, ssm_groups=groups)
+    ctx = context(
+        tmp_path,
+        monkeypatch,
+        script,
+        references={"tc02_p1": reference(), "tc02_partial": reference(PARTIAL_IDS)},
+        tc02_seed_prefix=True,
+        hit_block_tokens=block,
+        ssm_groups=groups,
+        engine_cached={"tc02_partial": [2 * block, 5 * block]},
+    )
+    for step in script.values():
+        step.text = ctx.prompts.rooms["tc02_full"]
+    script["tc02-seed-prefix-w0"].text = None
+    script["tc02-absent-w1"].text = ctx.prompts.rooms["tc02_absent"]
+    result = cases.tc02(ctx)
+    assert failed_checks(result) == ["tc02-partial-w1: cached tokens match bare engine"]
 
 
 def test_tc02_accepts_the_signals_of_an_expected_partial_delivery(
@@ -999,7 +1046,7 @@ def test_tc04_does_not_wait_for_the_delivery_of_a_hit_of_zero_blocks(
             {PRESERVED: Step(BLOCKS * BLOCK, {0: deliver(BLOCKS - 1)})},
             [
                 f"{PRESERVED}: preserved blocks read back from the reclaimed pool "
-                "(local_deliver == hit blocks)"
+                "(local_deliver covers the hit)"
             ],
         ),
         (
@@ -1330,6 +1377,8 @@ def reference_runner(
     command,
     log="engine ready\n",
     flip=False,
+    answers=(),
+    chat_template="<user>{}</user><assistant>",
     case="TC-01",
     extra=(),
 ):
@@ -1341,6 +1390,20 @@ def reference_runner(
         runner.arguments(
             ["--output-dir", str(tmp_path / "out"), "--cases", case, *extra]
         )
+    )
+    tokenizer = SimpleNamespace(
+        chat_template=chat_template,
+        apply_chat_template=lambda messages, **_: chat_template.format(
+            messages[0]["content"]
+        ),
+        encode=lambda text: [1, 2],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer)
+        ),
     )
     stack = run.stack
     worker = ReferenceWorker(log)
@@ -1377,6 +1440,8 @@ def reference_runner(
                     "completion_token_ids": completion,
                 },
             }
+            if answers:
+                set_answer(body, answers[self.calls - 1])
             return Response(stage, "", "", 0.0, 200, body, None, "", "")
 
     monkeypatch.setattr(runner, "Client", Client)
@@ -1386,11 +1451,16 @@ def reference_runner(
 BARE = ["python", "-m", "dynamo.vllm", "--model", "m"]
 
 
+@pytest.mark.parametrize("chat_template", [None, "<user>{}</user><assistant>"])
 def test_reference_phase_keeps_stable_tokens_of_a_kvcr_free_engine(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, chat_template
 ):
-    run = reference_runner(tmp_path, monkeypatch, command=BARE)
+    run = reference_runner(
+        tmp_path, monkeypatch, command=BARE, chat_template=chat_template
+    )
+    raw = run.prompts.tc01
     run.reference_phase()
+    assert run.prompts.tc01 == (chat_template.format(raw) if chat_template else raw)
     assert run.references == {"tc01": common.TokenSample((1, 2), (7, 8, 9), "length")}
     assert run.result["reference"]["kvcr_disabled_in_launch"] is True
     assert run.started == ["worker-0"]
@@ -1449,6 +1519,66 @@ def test_reference_phase_rejects_an_engine_that_is_not_kvcr_free(
 
 def test_reference_phase_rejects_unstable_generation(tmp_path, monkeypatch):
     run = reference_runner(tmp_path, monkeypatch, command=BARE, flip=True)
-    with pytest.raises(common.ValidationError, match="unstable"):
+    with pytest.raises(common.ValidationError, match="reference output check failed"):
         run.reference_phase()
     assert run.references == {}
+
+
+@pytest.mark.parametrize(
+    "text, matches",
+    [
+        ("5436", True),
+        ("The key is in room 5436. ", True),
+        ("Room 5437", False),
+        ("5436 or 5436", False),
+        ("5436.0", False),
+        ("id5436", False),
+        ("5436x", False),
+    ],
+)
+def test_room_matches(text, matches):
+    assert cases.room_matches(text, "5436") == matches
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_room_reference_records_drift_and_uses_the_model_gate(
+    tmp_path, monkeypatch, hybrid
+):
+    run = reference_runner(
+        tmp_path, monkeypatch, command=BARE, answers=("5436", "Room 5436.")
+    )
+    run.prompts = cases.Prompts("tag", rooms={"tc01": "5436"})
+    run.args.ssm_groups = 3 if hybrid else 0
+    if hybrid:
+        run.reference_phase()
+    else:
+        with pytest.raises(
+            common.ValidationError, match="reference output check failed"
+        ):
+            run.reference_phase()
+    checks = run.result["reference"]["output_checks"]["tc01"]
+    assert checks["room_match"] and not checks["token_ids_match"]
+    assert ("tc01" in run.references) == hybrid
+
+
+@pytest.mark.parametrize("answer, passes", [("Room 5436.", True), ("5437", False)])
+def test_tc02_hybrid_repeat_checks_the_room(tmp_path, monkeypatch, answer, passes):
+    stage = "tc02-partial-again-w1"
+    block, groups = 576, 3
+    script = tc02_script(block=block, ssm_groups=groups)
+    for step in script.values():
+        step.text = "5436"
+    script["tc02-absent-w1"].text = "6789"
+    script[stage].text = answer
+    rooms = {"tc02_full": "5436", "tc02_partial": "5436", "tc02_absent": "6789"}
+    refs = {name: reference(text=room) for name, room in rooms.items()}
+    refs["tc02_partial"] = reference(PARTIAL_IDS, "5436")
+    ctx = context(
+        tmp_path, monkeypatch, script, refs, hit_block_tokens=block, ssm_groups=groups
+    )
+    ctx.prompts = cases.Prompts("run", rooms=rooms)
+    result = cases.tc02(ctx)
+    assert result.status == (common.PASS if passes else common.FAIL)
+    assert failed_checks(result) == ([] if passes else [f"{stage}: room_match"])
+    repeat = result.measurements["output_checks"][stage]
+    assert repeat["room_match"] == passes and not repeat["token_ids_match"]
