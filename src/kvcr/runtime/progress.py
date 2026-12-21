@@ -21,7 +21,12 @@ from typing import Annotated, Any
 
 import msgspec
 import numpy as np
-from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
+from nixl import (
+    nixl_agent,
+    nixl_agent_config,
+    nixl_thread_sync_t,
+    nixlRemoteDisconnectError,
+)
 
 from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
@@ -222,7 +227,7 @@ _Close = Callable[[], None]
 
 
 class _KVCRProgress:
-    """Run backend progress on one exclusively owning thread."""
+    """Own the NIXL agent and run peer and local transfer progress."""
 
     def __init__(
         self,
@@ -242,6 +247,8 @@ class _KVCRProgress:
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
         schedule_poll: Callable[[], None] | None = None,
+        has_g4: bool = False,
+        g3_backend: str | None = None,
     ) -> None:
         if batch_size < 0:
             raise ValueError("batch_size must be non-negative")
@@ -264,6 +271,9 @@ class _KVCRProgress:
             dram_backends or {}
         )
         self._dram_backends = list(self._dram_backend_options)
+        self._has_g4 = has_g4
+        self._g3_backend = g3_backend
+        self._registration_backends: list[str] = []
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
@@ -1039,6 +1049,11 @@ class _KVCRProgress:
                         enable_listen_thread=True,
                         listen_port=self._nixl_listen_port,
                         backends=default_backends,
+                        sync_mode=(
+                            nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
+                            if self._has_g4
+                            else None
+                        ),
                     ),
                 )
                 for backend, options in self._dram_backend_options.items():
@@ -1059,6 +1074,14 @@ class _KVCRProgress:
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):
             return
+        options = {}
+        if self._has_g4:
+            # G4 owns its registrations independently of peer and G3 I/O.
+            backends = dict.fromkeys(self._dram_backends)
+            if self._g3_backend in self._nixl_agent.backends:
+                backends[self._g3_backend] = None
+            self._registration_backends = list(backends)
+            options["backends"] = self._registration_backends
         for region in chain.from_iterable(
             regions.values() for regions in self._memory_regions
         ):
@@ -1068,6 +1091,7 @@ class _KVCRProgress:
                 self._nixl_agent.register_memory(
                     [(region.addr, extent, region.device_Id, "")],
                     mem_type=region.mem_type,
+                    **options,
                 )
             )
         regions = self._memory_regions
@@ -1097,11 +1121,13 @@ class _KVCRProgress:
             self.release_prepared(agent_name)
         failure: BaseException | None = None
         pending_registrations: list[Any] = []
+        options = {"backends": self._registration_backends} if self._has_g4 else {}
         if self._nixl_agent is not None:
             for registration in reversed(self._memory_registrations):
                 try:
                     released = (
-                        self._nixl_agent.deregister_memory(registration) is not False
+                        self._nixl_agent.deregister_memory(registration, **options)
+                        is not False
                     )
                 except BaseException as error:
                     released = False
