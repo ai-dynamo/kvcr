@@ -20,6 +20,7 @@ from _kvcr_test_utils import (
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
+from kvcr.runtime import progress as progress_module
 from kvcr.types import BlockKey, RegionDescriptor
 
 A, B = BlockKey(b"a"), BlockKey(b"b")
@@ -115,6 +116,36 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu):
     assert agent.transfers == agent.released_xfers == [1, 2]
     kvcr.close()
     runtime.cudaStreamDestroy.assert_called_once()
+
+
+def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
+    host = ctypes.create_string_buffer(4)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
+    progress = kvcr._core._progress
+    interval = progress_module._IDLE_WAIT_SECONDS
+    normal_wait = progress._wait_for_work
+
+    # Advance half an interval per sleep, independent of OS timer precision.
+    sleeps = []
+    clock = SimpleNamespace(
+        monotonic=lambda: len(sleeps) * interval / 2, sleep=sleeps.append
+    )
+    monkeypatch.setattr(progress_module, "time", clock)
+
+    def wait(seconds):
+        if runtime.cudaStreamQuery.called:
+            runtime.cudaStreamQuery.return_value = (0,)
+        normal_wait(seconds)
+
+    monkeypatch.setattr(progress, "_wait_for_work", wait)
+    runtime.cudaStreamQuery.return_value = (runtime.cudaError_t.cudaErrorNotReady,)
+    try:
+        _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
+        assert len(sleeps) == 2
+        assert all(0 < seconds < interval for seconds in sleeps)
+    finally:
+        runtime.cudaStreamQuery.return_value = (0,)
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "setup", "mixed", "backend"])

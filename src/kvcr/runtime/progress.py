@@ -37,6 +37,7 @@ _LAYOUT_MISMATCH_RESULT = OpEntryResult(
     OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
 )
 _IDLE_WAIT_SECONDS = 0.001
+_CUDA_POLL_SECONDS = 0.00005
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
@@ -176,6 +177,7 @@ class _KVCRProgress:
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
+        self._poll_cuda_soon = False
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -254,6 +256,8 @@ class _KVCRProgress:
                 state.outcome = False
                 return None
             if not done:
+                if state.outcome is None and time.monotonic() < stream.fast_poll_until:
+                    self._poll_cuda_soon = True
                 return None
             del self._active_transfers[transfer_id]
             return state.outcome is not False, None
@@ -333,6 +337,7 @@ class _KVCRProgress:
         # No fallback after a possible launch, even on error.
         try:
             self._cuda.submit(stream, sources, destinations, sizes)
+            stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
         except Exception:
             logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
@@ -807,11 +812,17 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
+                self._poll_cuda_soon = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
+                if self._poll_cuda_soon:
+                    # CUDA cannot wake the input pollers, which use whole
+                    # milliseconds. Yield briefly during the first poll interval.
+                    time.sleep(_CUDA_POLL_SECONDS)
+                    continue
                 if (
                     self._in_flight_ops
                     or self._active_transfers

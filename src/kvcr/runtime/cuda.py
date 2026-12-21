@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 class _CudaStream:
     device: int
     handle: Any
+    fast_poll_until: float = 0.0
 
 
 class _CudaCopier:
