@@ -177,6 +177,7 @@ class _KVCRProgress:
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
+        self._logged_local_cuda = False
         self._poll_cuda_soon = False
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
@@ -260,7 +261,19 @@ class _KVCRProgress:
                     self._poll_cuda_soon = True
                 return None
             del self._active_transfers[transfer_id]
-            return state.outcome is not False, None
+            if state.outcome is False:
+                return False, None
+            if (
+                not self._logged_local_cuda
+                and state.remote_side_agent == self._nixl_agent_name
+            ):
+                self._logged_local_cuda = True
+                logger.info(
+                    "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                    state.remote_side_agent,
+                    stream.device,
+                )
+            return True, None
         agent = self.nixl_agent
         outcome = state.outcome
         if outcome is None or (require_completion and not outcome):

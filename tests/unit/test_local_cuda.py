@@ -3,6 +3,7 @@
 """Local copies through the public deposit and delivery operations."""
 
 import ctypes
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -92,12 +93,15 @@ def _round_trip(kvcr):
     _expect(kvcr, kvcr.deliver(deliver), {A: True, B: True}, timeout=10)
 
 
-def test_cuda_round_trip_strides_and_wildcard(runtime, gpu):
+def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
+    caplog.set_level(logging.INFO, logger=progress_module.__name__)
     host = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1)
     kvcr = _new_local_kvcr(agent, host, 4, framework_regions=[region])
     _round_trip(kvcr)
+    message = "KVCR local cudaMemcpyBatchAsync completed agent=target device=1"
+    assert caplog.messages.count(message) == 1
     assert host.raw == b"ccccaaaaddddbbbb"
     assert gpu.raw == b"dddd....cccc....bbbb....aaaa...."
     assert not agent.transfers
@@ -149,7 +153,8 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "setup", "mixed", "backend"])
-def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
+def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case, caplog):
+    caplog.set_level(logging.INFO, logger=progress_module.__name__)
     if case == "disabled":
         monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
     elif case == "cuda12":
@@ -175,7 +180,42 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
     assert host.raw == b"aaaabbbb"
     runtime.cudaMemcpyBatchAsync.assert_not_called()
+    assert "local cudaMemcpyBatchAsync" not in caplog.text
     assert agent.transfers == agent.released_xfers == [1]
+
+
+def test_cuda_overlapping_deliveries_complete_out_of_order_and_reuse_streams(
+    runtime, gpu
+):
+    agent = FakeNixlAgent()
+    host = ctypes.create_string_buffer(8)
+    region = _region(ctypes.addressof(gpu), 1)
+    kvcr = _new_local_kvcr(agent, host, 2, framework_regions=[region])
+    layers = {A: [_mem_descriptor(0, ":a"), _mem_descriptor(1, ":b")]}
+    _expect(kvcr, kvcr.deposit(layers), {A: True})
+
+    def query(stream):
+        nonlocal pending
+        if pending is None:
+            pending = stream
+        return (runtime.cudaError_t.cudaErrorNotReady if stream is pending else 0,)
+
+    # Swap destination rows on reuse so stale bytes cannot satisfy the next wave.
+    for a, b in ((2, 3), (3, 2)):
+        pending = None
+        runtime.cudaStreamQuery.side_effect = query
+        try:
+            first = kvcr.deliver({A: [_mem_descriptor(a, ":a")]})
+            _wait_until(lambda: pending is not None)
+            second = kvcr.deliver({A: [_mem_descriptor(b, ":b")]})
+            _expect(kvcr, second, {A: True})
+            assert gpu.raw[8 * b : 8 * b + 8] == b"bbbb...."
+        finally:
+            runtime.cudaStreamQuery.side_effect = None
+        _expect(kvcr, first, {A: True})
+        assert gpu.raw[8 * a : 8 * a + 8] == b"aaaa...."
+    assert runtime.cudaStreamCreateWithFlags.call_count == 2
+    assert not agent.transfers
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])
