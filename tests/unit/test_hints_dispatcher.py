@@ -3,9 +3,11 @@
 """Hint dispatch tests."""
 
 import logging
+from threading import Lock
 from typing import ClassVar
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 from _kvcr_test_utils import (
     FakeBytesControl,
@@ -19,7 +21,7 @@ from _kvcr_test_utils import (
 
 from kvcr import STATE_METRIC
 from kvcr.config import KVCRConfig
-from kvcr.hints.dispatcher import _HINT_TYPES, _LOGGED_HANDLER_ERRORS
+from kvcr.hints.dispatcher import _HINT_TYPES, _LOGGED_HANDLER_ERRORS, HintDispatcher
 from kvcr.hints.hint_handler import _HintHandler
 from kvcr.hints.hint_types import HintType, _Hint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
@@ -118,6 +120,112 @@ def test_submit_routes_to_handler_and_rejects_unregistered_types(monkeypatch):
         ("a", "kv.test", HintStatus.ACCEPTED, None),
     ]
     assert all((r.request_id, r.message_id) == ("req", "m1") for r in results)
+
+
+def test_blocked_invalidation_reuses_batch_and_resumes_in_hash_budget(monkeypatch):
+    monkeypatch.setattr("kvcr.hints.dispatcher._POLL_HASH_BUDGET", 2)
+    core = Mock(_state_lock=Lock())
+    dispatcher = HintDispatcher(core)
+    actions = [
+        _HintAction(name, "kv.invalidate", "1.0", {"block_hashes": hashes})
+        for name, hashes in (("a", [0, 1]), ("b", [2]), ("c", [3]))
+    ]
+    dispatcher.submit(_HintEnvelope("0.1", "m1", actions), None)
+    batch = dispatcher._inbox[0][0]
+    with core._state_lock:
+        dispatcher.poll()
+        dispatcher.poll()
+        assert dispatcher._pending[0] is batch
+        core._independent_hint_handler.submit.assert_not_called()
+    submitted = core._independent_hint_handler.submit.call_args_list
+    dispatcher.poll()
+    assert dispatcher._pending[0] is batch
+    assert [call.args[0].action_id for call in submitted] == ["a"]
+    dispatcher.poll()
+    assert [call.args[0].action_id for call in submitted] == ["a", "b", "c"]
+
+
+def _invalidates(*ids):
+    actions = [
+        _HintAction(i, "kv.invalidate", "1.0", {"block_hashes": [0]}) for i in ids
+    ]
+    return _HintEnvelope("0.1", "m", actions)
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_socket_hints_make_progress_while_the_api_inbox_stays_full(monkeypatch, budget):
+    monkeypatch.setattr("kvcr.hints.dispatcher._INBOX_CAPACITY", 4)
+    monkeypatch.setattr("kvcr.hints.dispatcher._POLL_HASH_BUDGET", budget)
+    core = Mock()
+    dispatcher = HintDispatcher(core)
+    dispatcher.report = Mock()
+    calls = core._independent_hint_handler.submit.call_args_list
+
+    # Letters arrive through the API, digits in two socket messages.
+    api = iter("abcdefghijklmnop")
+    for _ in range(4):
+        dispatcher.submit(_invalidates(next(api)), None)
+    for ids in ("12", "34"):
+        dispatcher.submit_raw(msgspec.msgpack.encode(_invalidates(*ids)))
+    for turn, expected in enumerate("abc1def2ghi3jkl4", 1):
+        # One acquisition per poll can leave a hash of unused budget.
+        core._state_lock.acquire.side_effect = [True, False, False]
+        dispatcher.poll()
+        assert len(calls) == turn and calls[-1].args[0].action_id == expected
+        if expected.isalpha():
+            dispatcher.submit(_invalidates(next(api)), None)
+    dispatcher.report.assert_not_called()
+
+
+def test_blocked_socket_invalidation_keeps_its_turn(monkeypatch):
+    monkeypatch.setattr("kvcr.hints.dispatcher._POLL_HASH_BUDGET", 1)
+    core = Mock(_state_lock=Lock())
+    dispatcher = HintDispatcher(core)
+    api = _invalidates("a", "b", "c")
+    prefetch = _HintAction(
+        "p",
+        "kv.prefetch",
+        "1.0",
+        {"block_hashes": [0], "destination_control_endpoint": "peer"},
+    )
+    api.actions.extend((prefetch, prefetch))
+    dispatcher.submit(api, None)
+    dispatcher.submit_raw(msgspec.msgpack.encode(_invalidates("socket")))
+    dispatcher.poll()
+    dispatcher.poll()
+    with core._state_lock:
+        dispatcher.poll()  # Neither invalidation can run.
+    dispatcher.poll()  # Third API turn.
+    with core._state_lock:
+        dispatcher.poll()  # API prefetch can use the blocked socket's turn.
+    dispatcher.poll()
+    calls = core._independent_hint_handler.submit.call_args_list
+    assert [c.args[0].action_id for c in calls] == ["a", "b", "c", "p", "socket"]
+
+
+def test_raw_ingress_enforces_message_backlog_and_parse_limits(monkeypatch):
+    dispatcher = HintDispatcher(Mock())
+    seen = []
+    dispatcher.submit = lambda envelope, *args, **kwargs: seen.append(
+        envelope.message_id
+    )
+    large, a, b, c = (
+        msgspec.msgpack.encode(_envelope(message_id=name))
+        for name in ("large", "a", "b", "c")
+    )
+    monkeypatch.setattr("kvcr.hints.dispatcher._RAW_MESSAGE_BYTES", len(a))
+    monkeypatch.setattr("kvcr.hints.dispatcher._RAW_BACKLOG_BYTES", 2 * len(a))
+    monkeypatch.setattr("kvcr.hints.dispatcher._POLL_PARSE_BYTES", len(a) - 1)
+    for message in (large, a, b, c):
+        dispatcher.submit_raw(message)
+    dispatcher.poll()
+    assert seen == ["a"]
+    dispatcher.submit_raw(c)  # The first poll made room for the dropped message.
+    dispatcher.poll()
+    assert seen == ["a", "b"]
+    dispatcher.poll()
+    assert seen == ["a", "b", "c"]
+    assert not dispatcher._raw
 
 
 def test_handlers_close_only_once_the_loop_is_quiescent(monkeypatch):

@@ -7,6 +7,7 @@ import gc
 import hashlib
 import heapq
 import logging
+from asyncio import CancelledError
 from contextlib import closing, suppress
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -183,6 +184,63 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         assert removal["reason"] == "capacity_eviction"
         assert removal["key_sha256"] == hashlib.sha256(keys[0]).hexdigest()
         assert {r["event"] for r in records} >= {"ready", "inventory_accepted"}
+
+
+def test_caller_inventory_follows_events_queued_by_progress():
+    primary = ctypes.create_string_buffer(16)
+    local = ctypes.create_string_buffer(16)
+    events: list[InventoryEvent] = []
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    kvcr = _new_local_kvcr(
+        agent, local, 1, events.append, framework_regions=[_buffer_region(primary, 16)]
+    )
+    core = kvcr._core
+    first, second = BlockKey(b"first"), BlockKey(b"second")
+
+    handle = kvcr.deposit({first: [_mem_descriptor()]})
+    _wait_until(lambda: handle in dict(core._completion_queue))
+    assert events == []  # Committed by progress; the sink waits for the caller.
+
+    # The caller's own eviction must not overtake the stored event still queued.
+    handle = kvcr.deposit({second: [_mem_descriptor()]})
+    assert events == [
+        InventoryEvent((first,), CacheTier.LOCAL_G2, False),
+        InventoryEvent((first,), CacheTier.LOCAL_G2, True),
+    ]
+
+    _wait_until(lambda: handle in dict(core._completion_queue))
+    kvcr.close()  # Hands over what no poll collected.
+    assert events[2:] == [InventoryEvent((second,), CacheTier.LOCAL_G2, False)]
+
+
+def test_cancelled_inventory_poll_preserves_deposit_claim():
+    primary = ctypes.create_string_buffer(16)
+    local = ctypes.create_string_buffer(16)
+    key = BlockKey(b"protected")
+    blocks = {key: [_mem_descriptor()]}
+    nested_results = []
+
+    def cancel_poll(event):
+        nested_results.extend(kvcr.poll_completed())
+        handles.append(kvcr.deposit(blocks))
+        raise CancelledError
+
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    kvcr = _new_local_kvcr(
+        agent, local, 1, cancel_poll, framework_regions=[_buffer_region(primary, 16)]
+    )
+    handles = [kvcr.deposit(blocks, no_evict=True)]
+    _wait_until(lambda: handles[0] in dict(kvcr._core._completion_queue))
+    with pytest.raises(CancelledError):
+        kvcr.poll_completed()
+
+    assert nested_results == []
+    completed = list(kvcr.poll_completed())
+    assert [handle for handle, _ in completed] == handles
+    claim = completed[0][1][key].release_handle
+    assert kvcr.release([claim]) == [(claim, True)]
 
 
 def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
@@ -437,8 +495,10 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     assert kvcr.query([key]) == [(QueryStatus.MISS, None)]
 
 
-def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
-    pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(16)]
+@pytest.mark.parametrize("outcome", ["ready", "incomplete", "failed"])
+def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome(monkeypatch, outcome):
+    incomplete = outcome == "incomplete"
+    pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(24)]
     source = ctypes.create_string_buffer(b"_" * 8 + b"a" * 8 + b"b" * 8)
     agent = FakeNixlAgent()
     agent.state = "DONE"
@@ -446,29 +506,71 @@ def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
     now = 0.0
     kvcr._core._clock = lambda: now
     key = BlockKey(b"partial")
-    layout = ["swa:a", "swa:b"]
+    layout = ["swa:a", "swa:b"] + (["swa:c"] if incomplete else [])
     first = kvcr.deposit({key: [_mem_descriptor(0, "swa:a")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[first][key].success
     fetches = [kvcr.fetch([key], expected_layout=layout) for _ in range(8)]
+    with monkeypatch.context() as patch:
+        patch.setattr(kvcr._core, "_operation_deadline", lambda: 0.25)
+        earlier = kvcr.fetch([key], expected_layout=layout)
+    now = 0.25
+    timeout = _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")})
+    assert kvcr.poll_completed() == [(earlier, timeout)]
+    local = kvcr._core._local_dram
+    with kvcr._core._state_lock, monkeypatch.context() as patch:
+        for name in ("_pending_residency_ops", "_pending_deliver_ops"):
+            pending = Mock(wraps=getattr(local, name))
+            pending.values.side_effect = AssertionError("scanned before deadline")
+            patch.setattr(local, name, pending)
+        local._expire_pending_ops(0.5)
 
     now = 0.75
     agent.state = "PROC"
+    if outcome == "failed":
+        transfer = agent.transfer
+
+        def ambiguous(handle):
+            transfer(handle)
+            raise RuntimeError("submission may have started")
+
+        monkeypatch.setattr(agent, "transfer", ambiguous)
+        ops = kvcr._core._progress._in_flight_ops
+        try:
+            with kvcr._core._state_lock:
+                deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
+                _wait_until(lambda: any(op.failure_latched for op in ops.values()))
+                now = 1.25  # Fetch deadline 1.0, producer deadline 1.75.
+                assert kvcr.poll_completed() == []
+            expired = _poll_until(kvcr, lambda done: len(done) == len(fetches))
+            assert dict(expired) == dict.fromkeys(fetches, timeout)
+            assert agent.released_xfers == [1]  # The copy still owns native memory.
+        finally:
+            agent.state = "DONE"
+        assert not dict(_poll_until(kvcr, bool))[deposit][key].success
+        return
     deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
     _wait_until(lambda: len(agent.transfers) == 2)
     # The producer completes inside its deadline, after the waiter's deadline.
     now = 1.25
     assert kvcr.poll_completed() == []
     agent.state = "DONE"
-    _wait_until(lambda: not kvcr._core._progress._completed.empty())
-    now = 2.0
+    # Progress finalizes the copy; leave its public results queued for the late poll.
+    queued = 1 if incomplete else len(fetches) + 1
+    _wait_until(lambda: len(kvcr._core._completion_queue) >= queued)
+    if not incomplete:
+        now = 2.0
     completed = dict(_poll_until(kvcr, lambda done: len(done) == len(fetches) + 1))
     assert completed[deposit][key].success
     for fetch in fetches:
+        if incomplete:
+            assert completed[fetch] == timeout
+            continue
         assert completed[fetch][key].success
         claim = completed[fetch][key].release_handle
         assert claim is not None
         assert kvcr.release([claim]) == [(claim, True)]
-    assert pools[1].raw == b"a" * 8 + b"b" * 8
+    assert kvcr._core._block_record_map[key].local_dram.claim_count == 0
+    assert pools[1].raw[:16] == b"a" * 8 + b"b" * 8
 
 
 def test_local_dram_rejects_overlapping_pools() -> None:
@@ -522,7 +624,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     residency = kvcr._core._block_record_map[first].local_dram
     assert local_dram._pools._size_bytes(residency) == 32
     pool_counts = residency.pool_counts
-    assert dict(pool_counts) == {"full": 1, "swa": 2}
+    assert dict(pool_counts) == {"full": 1, "swa": 2} and residency.writers == [1] * 3
     duplicate = kvcr.deposit({first: descriptors})
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_allocated_slots"] == 3
@@ -818,6 +920,11 @@ def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
     )
     key = BlockKey(b"resident")
     queue = kvcr._core._local_dram._pools._evictable
+    # Deposit completion runs on progress. Release a public claim to trigger
+    # scoring on the caller while progress accepts the remote reader.
+    deposit = kvcr.deposit({key: [_mem_descriptor()]}, no_evict=True)
+    claim = dict(_poll_until(kvcr, bool))[deposit][key].release_handle
+    assert claim is not None
     with monkeypatch.context() as patch:
 
         def score_during_read(meta, source, previous_score=None):
@@ -827,8 +934,7 @@ def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
             return 1.0
 
         patch.setattr(kvcr._core._policy, "eviction_score", score_during_read)
-        deposit = kvcr.deposit({key: [_mem_descriptor()]})
-        assert _poll_until(kvcr, bool) == [(deposit, _op_entries({key: True}))]
+        assert kvcr.release([claim]) == [(claim, True)]
         assert queue.score(key) is None
 
     _poll_until(kvcr, lambda _: queue.score(key) is not None)
@@ -910,6 +1016,13 @@ def test_eviction_queue_keeps_a_key_in_its_pool_heap_until_removed() -> None:
         assert list(candidates) == []  # key was visited already.
     assert list(queue.candidates(frozenset(), {"full"})) == [key]
     assert queue.score(key) == 2.0 and list(queue._heaps) == [full]
+
+
+def test_out_of_range_eviction_score_keeps_the_previous_score() -> None:
+    policy = Mock()
+    policy.eviction_score.return_value = 10**400
+    invoker = _PolicyInvoker(policy)
+    assert invoker.eviction_score(Mock(), CacheTier.LOCAL_G2, previous_score=2.0) == 2.0
 
 
 def test_lru_float_score_uses_small_tail_first_bias() -> None:
@@ -1313,7 +1426,7 @@ def test_local_claims_fetch_deliver_release_and_capacity() -> None:
 
     now = 0.75
     agent.state = "DONE"
-    _wait_until(lambda: not kvcr._core._progress._completed.empty())
+    _wait_until(lambda: len(kvcr._core._completion_queue) == 2)
     now = 1.5
     completed = dict(_poll_until(kvcr, lambda results: len(results) == 2))
     deposit_result = completed[deposit][first_key]
