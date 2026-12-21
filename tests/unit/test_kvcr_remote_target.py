@@ -2900,6 +2900,24 @@ def test_probe_rejects_reply_from_superseded_peer(before_poll, late_metadata):
     ]
 
 
+def test_unreplied_probe_times_out_after_peer_replacement():
+    peer = _Peer("target", key_adapter=_ConstantHashAdapter())
+    endpoint, key = "tcp://source:1", BlockKey(b"k-probe")
+    peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
+    _learn_peer(peer, endpoint, "old")
+    handle = _submit_layout_probe(peer, key)
+
+    timeout = peer.kvcr._core.config.operation_timeout_ms / 1000
+    peer.now = timeout / 2
+    _learn_peer(peer, endpoint, "new")
+    assert not list(peer.kvcr.poll_completed())
+
+    peer.now = timeout
+    assert _poll_until(peer.kvcr, bool) == [
+        (handle, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
+    ]
+
+
 @pytest.mark.parametrize("learn_before_reply", [True, False])
 @pytest.mark.parametrize("matches", [True, False])
 def test_first_metadata_matches_in_flight_probe(learn_before_reply, matches):

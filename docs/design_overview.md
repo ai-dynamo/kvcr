@@ -214,7 +214,7 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 `probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key. Probing does not reserve memory, acquire pins, transfer block data, or change later routing. If delivery would wait for a missing local piece, the probe reports it as unavailable without trying another source. Both availability and the route may change before delivery.
 
-A remote probe returns `source_restarted` if KVCR observes a peer replacement while the probe is in flight. Probe replies do not update the peer metadata used for transfers.
+If KVCR observes a peer replacement after sending a remote probe and before reporting its reply, it rejects the reply with `ABORTED / source_restarted`. If the deadline expires before KVCR accepts a reply, it reports `TIMEOUT / deadline`. Probe replies do not update the peer metadata used for transfers.
 
 **Data movement and framework pins**
 
