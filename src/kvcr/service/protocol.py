@@ -81,15 +81,12 @@ class _TierConfig(
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
-    remote_fw_dram_backend_options: dict[str, str] = msgspec.field(default_factory=dict)
+    remote_fw_dram_backend_options: dict[
+        Annotated[str, msgspec.Meta(min_length=1)], str
+    ] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
-        msgspec.structs.force_setattr(
-            self,
-            "remote_fw_dram_backend_options",
-            _normalize_backend_options(self.remote_fw_dram_backend_options),
-        )
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -336,6 +333,11 @@ class KVCRClient:
             "backend": g3.backend,
             "backend_options": _normalize_g3_backend_options(g3),
         }
+        dram_backend_options = (
+            {}
+            if remote_fw_dram_backend_options is None
+            else _normalize_backend_options(remote_fw_dram_backend_options)
+        )
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
         request = msgspec.convert(
@@ -346,11 +348,7 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
-                    "remote_fw_dram_backend_options": (
-                        {}
-                        if remote_fw_dram_backend_options is None
-                        else dict(remote_fw_dram_backend_options)
-                    ),
+                    "remote_fw_dram_backend_options": dram_backend_options,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

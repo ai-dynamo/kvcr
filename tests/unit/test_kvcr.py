@@ -568,56 +568,19 @@ def test_dram_backend_options_validation(options, match: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("local_backend", "local_opts", "remote_backend", "remote_opts", "expected"),
+    ("local_opts", "remote_opts"),
     [
+        pytest.param({"num_threads": "2"}, {}, id="shared-local-only-conflict"),
         pytest.param(
-            "UCX",
-            {},
-            "UCX",
             {"num_threads": "2"},
-            {"UCX": {"num_threads": "2"}},
-            id="shared-inherits-remote",
-        ),
-        pytest.param(
-            "UCX",
-            {"num_threads": "2"},
-            "UCX",
-            {"num_threads": "2"},
-            {"UCX": {"num_threads": "2"}},
-            id="shared-identical",
-        ),
-        pytest.param(
-            "POSIX",
-            {"use_aio": "true"},
-            "UCX",
-            {"num_threads": "2"},
-            {"UCX": {"num_threads": "2"}, "POSIX": {"use_aio": "true"}},
-            id="distinct-backends",
-        ),
-        pytest.param(
-            "UCX",
-            {"num_threads": "2"},
-            "UCX",
-            {},
-            None,
-            id="shared-local-only-conflict",
-        ),
-        pytest.param(
-            "UCX",
-            {"num_threads": "2"},
-            "UCX",
             {"num_threads": "4"},
-            None,
             id="shared-differing-conflict",
         ),
     ],
 )
-def test_dram_backend_options_sharing_rules(
-    local_backend: str,
+def test_dram_backend_options_conflict_on_shared_backend(
     local_opts: dict[str, str],
-    remote_backend: str,
     remote_opts: dict[str, str],
-    expected: dict[str, dict[str, str]] | None,
 ) -> None:
     config = KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)])
     bindings = KVCRBindings(
@@ -626,19 +589,13 @@ def test_dram_backend_options_sharing_rules(
     backends = KVCRBackendConfigs(
         local_dram=LocalDramOptions(
             pools=[("", 0x1000, 4096)],
-            backend=local_backend,
+            backend="UCX",
             backend_options=local_opts,
         ),
-        remote_fw_dram=RemoteFWDramOptions(
-            backend=remote_backend, backend_options=remote_opts
-        ),
+        remote_fw_dram=RemoteFWDramOptions(backend="UCX", backend_options=remote_opts),
     )
-    if expected is None:
-        with pytest.raises(ValueError, match="conflicting backend_options"):
-            _KVCRCore(config, bindings, backends)
-    else:
-        core = _KVCRCore(config, bindings, backends)
-        assert core._progress._dram_backend_options == expected
+    with pytest.raises(ValueError, match="conflicting backend_options"):
+        _KVCRCore(config, bindings, backends)
 
 
 def test_kvcr_rejects_ambiguous_pool_names() -> None:
@@ -774,17 +731,55 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("remote_enabled", "expected_backends"),
-    [(False, {"LOCAL"}), (True, {"LOCAL", "REMOTE"})],
+    ("local", "remote", "expected_default", "expected_created"),
+    [
+        pytest.param(("LOCAL", {}), None, {"LOCAL"}, [], id="local-only"),
+        pytest.param(
+            ("LOCAL", {}),
+            ("REMOTE", {}),
+            {"LOCAL", "REMOTE"},
+            [],
+            id="local-and-remote-defaults",
+        ),
+        pytest.param(
+            ("UCCL", {"custom": "1"}),
+            ("LIBFABRIC", {"split_batch_size": "16"}),
+            set(),
+            [
+                ("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"}),
+                ("UCCL", {"custom": "1", "num_cpus": "4"}),
+            ],
+            id="distinct-with-thread-defaults",
+        ),
+        pytest.param(
+            ("LIBFABRIC", {}),
+            ("LIBFABRIC", {"split_batch_size": "16"}),
+            set(),
+            [("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"})],
+            id="shared-inherits-remote",
+        ),
+        pytest.param(
+            ("GDS_MT", {"thread_count": "2"}),
+            ("GDS_MT", {"thread_count": "2"}),
+            set(),
+            [("GDS_MT", {"thread_count": "2"})],
+            id="shared-identical-explicit-threads",
+        ),
+    ],
 )
 def test_nixl_lifecycle_stays_on_progress_thread(
-    monkeypatch, remote_enabled, expected_backends
+    monkeypatch,
+    local: tuple[str, dict[str, str]],
+    remote: tuple[str, dict[str, str]] | None,
+    expected_default: set[str],
+    expected_created: list[tuple[str, dict[str, str]]],
 ) -> None:
     from kvcr.types import RegionDescriptor
 
     main_thread = threading.get_ident()
     lifecycle_threads: list[int] = []
     preparations: list[tuple[str, str, int]] = []
+    prep_backends: list[set[str]] = []
     agents: list[Any] = []
 
     class LifecycleAgent(FakeNixlAgent):
@@ -793,7 +788,12 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             super().__init__()
             self.name = name
             self.config = config
+            self.created_backends: list[tuple[str, dict[str, str]]] = []
             agents.append(self)
+
+        def create_backend(self, backend, options):
+            lifecycle_threads.append(threading.get_ident())
+            self.created_backends.append((backend, dict(options)))
 
         def register_memory(self, descs, mem_type="DRAM"):
             lifecycle_threads.append(threading.get_ident())
@@ -807,6 +807,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             lifecycle_threads.append(threading.get_ident())
             assert len(self.registrations) == 6
             preparations.append((agent_name, mem_type, len(descs)))
+            prep_backends.append(set(backends))
             return super().prep_xfer_dlist(
                 agent_name, descs, mem_type=mem_type, backends=backends
             )
@@ -820,6 +821,8 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     monkeypatch.setattr(kvcr_progress, "nixl_agent", LifecycleAgent)
     monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
 
+    local_backend, local_opts = local
+    remote_backend, remote_opts = remote or ("REMOTE", {})
     kvcr = KVCR(
         KVCRConfig(
             nixl_agent_name="target",
@@ -831,7 +834,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             pinning.poll_pin_results,
             pinning.release_pin,
             key_adapter=_PrefixAdapter(),
-            framework_control=FakeBytesControl() if remote_enabled else None,
+            framework_control=FakeBytesControl() if remote is not None else None,
         ),
         KVCRBackendConfigs(
             framework_regions=[
@@ -865,9 +868,11 @@ def test_nixl_lifecycle_stays_on_progress_thread(
                 ),
             ],
             local_dram=LocalDramOptions(
-                [("full", 384, 128), ("swa", 512, 64)], "LOCAL"
+                [("full", 384, 128), ("swa", 512, 64)], local_backend, local_opts
             ),
-            remote_fw_dram=RemoteFWDramOptions(backend="REMOTE"),
+            remote_fw_dram=RemoteFWDramOptions(
+                backend=remote_backend, backend_options=remote_opts
+            ),
         ),
     )
     kvcr.close()
@@ -877,7 +882,10 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     assert agent.name == "target"
     assert agent.config["listen_port"] == 1234
     assert agent.config["enable_listen_thread"] is True
-    assert set(agent.config["backends"]) == expected_backends
+    assert set(agent.config["backends"]) == expected_default
+    assert agent.created_backends == expected_created
+    expected_all = expected_default | {backend for backend, _ in expected_created}
+    assert prep_backends == [expected_all] * 4
     assert len(set(lifecycle_threads)) == 1
     assert lifecycle_threads[0] != main_thread
     assert agent.registrations == [

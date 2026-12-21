@@ -5,6 +5,7 @@ import fcntl
 import logging
 import os
 import resource
+import socket
 import threading
 import time
 import weakref
@@ -862,79 +863,23 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
     assert exc_info.value is expected
 
 
-def test_initialize_nixl_preserves_thread_defaults_and_applies_options(
-    monkeypatch,
+@pytest.mark.parametrize("fail_in", ["init", "create_backend"])
+def test_failed_nixl_init_releases_temporary_agent_resource(
+    monkeypatch, fail_in: str
 ) -> None:
-    created_configs: list[dict[str, object]] = []
-    agents: list[Mock] = []
-
-    def fake_config(**kwargs: object) -> dict[str, object]:
-        created_configs.append(dict(kwargs))
-        return dict(kwargs)
-
-    def fake_agent(name: str, cfg: dict[str, object]) -> Mock:
-        agent = Mock(name=f"agent:{name}")
-        agents.append(agent)
-        return agent
-
-    monkeypatch.setattr("kvcr.runtime.progress.nixl_agent_config", fake_config)
-    monkeypatch.setattr("kvcr.runtime.progress.nixl_agent", fake_agent)
-
-    # Empty options stay on the default nixl_agent_config(backends=...) path.
-    p_default = _KVCRProgress(
-        lambda _: None,
-        lambda _, __: ({}, False),
-        list,
-        lambda: None,
-        dram_backends={"UCX": {}},
-        nixl_agent_name="a1",
-        nixl_listen_port=0,
-    )
-    p_default._initialize_nixl()
-    assert created_configs[-1]["backends"] == ["UCX"]
-    agents[-1].create_backend.assert_not_called()
-
-    # Overriding a non-thread option preserves NIXL's plugin-specific thread
-    # default unless the caller explicitly overrides it.
-    p_opts = _KVCRProgress(
-        lambda _: None,
-        lambda _, __: ({}, False),
-        list,
-        lambda: None,
-        dram_backends={
-            "UCX": {},
-            "LIBFABRIC": {"split_batch_size": "16"},
-            "UCCL": {"custom": "1"},
-            "GDS_MT": {"thread_count": "2"},
-        },
-        nixl_agent_name="a2",
-        nixl_listen_port=0,
-    )
-    p_opts._initialize_nixl()
-    assert created_configs[-1]["backends"] == ["UCX"]
-    assert agents[-1].create_backend.call_args_list == [
-        (("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"}),),
-        (("UCCL", {"custom": "1", "num_cpus": "4"}),),
-        (("GDS_MT", {"thread_count": "2"}),),
-    ]
-
-
-def test_failed_create_backend_releases_temporary_agent_resource(monkeypatch) -> None:
-    import socket
-
     # Simulate a native NIXL agent owning a real listening socket: if the stored
-    # startup exception's traceback retains `agent`, rebinding the same port
-    # fails with EADDRINUSE.
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
+    # startup exception's traceback retains `agent`, rebinding its port fails
+    # with EADDRINUSE.
+    bound_ports: list[int] = []
 
     class _SocketAgent:
         def __init__(self, _name: str, _cfg: dict[str, object]) -> None:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._sock.bind(("127.0.0.1", port))
+            self._sock.bind(("127.0.0.1", 0))
             self._sock.listen(1)
+            bound_ports.append(self._sock.getsockname()[1])
+            if fail_in == "init":
+                raise RuntimeError("agent init failed")
 
         def create_backend(self, _backend: str, _options: dict[str, str]) -> None:
             raise RuntimeError("backend init failed")
@@ -954,17 +899,19 @@ def test_failed_create_backend_releases_temporary_agent_resource(monkeypatch) ->
         lambda: None,
         dram_backends={"LIBFABRIC": {"num_threads": "8"}},
         nixl_agent_name="failed-agent",
-        nixl_listen_port=port,
+        nixl_listen_port=0,
     )
-    with pytest.raises(RuntimeError, match="backend init failed"):
+    expected_msg = "agent init failed" if fail_in == "init" else "backend init failed"
+    with pytest.raises(RuntimeError, match=expected_msg):
         progress.start()
     assert progress._nixl_agent is None
+    assert len(bound_ports) == 1
 
     # Rebinding the same port without SO_REUSEADDR proves the temporary agent
     # and its listener socket were actually released while `_failure` remained set.
     rebound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        rebound.bind(("127.0.0.1", port))
+        rebound.bind(("127.0.0.1", bound_ports[0]))
     finally:
         rebound.close()
 

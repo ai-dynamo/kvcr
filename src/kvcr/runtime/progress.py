@@ -41,7 +41,6 @@ _NIXL_THREAD_OPTION_BY_BACKEND: dict[str, str] = {
     "UCX": "num_threads",
     "OBJ": "num_threads",
     "LIBFABRIC": "num_threads",
-    "MOONCAKE": "num_threads",
     "GDS_MT": "thread_count",
     "UCCL": "num_cpus",
 }
@@ -183,9 +182,9 @@ class _KVCRProgress:
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
         self._nixl_listen_port = nixl_listen_port
-        self._dram_backend_options: dict[str, dict[str, str]] = {
-            name: dict(options) for name, options in (dram_backends or {}).items()
-        }
+        self._dram_backend_options: Mapping[str, Mapping[str, str]] = (
+            dram_backends or {}
+        )
         self._dram_backends = list(self._dram_backend_options)
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
@@ -830,23 +829,21 @@ class _KVCRProgress:
                 for backend, options in self._dram_backend_options.items()
                 if not options
             ]
-            configured_backends = [
-                (backend, options)
-                for backend, options in self._dram_backend_options.items()
-                if options
-            ]
-            agent = nixl_agent(
-                self._nixl_agent_name,
-                nixl_agent_config(
-                    num_threads=_NIXL_NUM_THREADS,
-                    capture_telemetry=True,
-                    enable_listen_thread=True,
-                    listen_port=self._nixl_listen_port,
-                    backends=default_backends,
-                ),
-            )
+            agent = None
             try:
-                for backend, options in configured_backends:
+                agent = nixl_agent(
+                    self._nixl_agent_name,
+                    nixl_agent_config(
+                        num_threads=_NIXL_NUM_THREADS,
+                        capture_telemetry=True,
+                        enable_listen_thread=True,
+                        listen_port=self._nixl_listen_port,
+                        backends=default_backends,
+                    ),
+                )
+                for backend, options in self._dram_backend_options.items():
+                    if not options:
+                        continue
                     init = dict(options)
                     thread_option = _NIXL_THREAD_OPTION_BY_BACKEND.get(backend)
                     if thread_option is not None:
@@ -854,11 +851,12 @@ class _KVCRProgress:
                     agent.create_backend(backend, init)
             except BaseException as error:
                 # Clear traceback frames holding `agent` (e.g. `self` in
-                # create_backend) so the failed native agent and its listener
-                # socket are released even while `_failure` retains `error`.
+                # `__init__` or `create_backend`) so the failed native agent
+                # and its listener socket are released even while `_failure`
+                # retains `error`.
                 traceback.clear_frames(error.__traceback__)
                 del agent
-                raise error.with_traceback(None)
+                raise
             self._nixl_agent = agent
 
     def _register_memory_regions(self) -> None:

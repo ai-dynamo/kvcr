@@ -229,12 +229,18 @@ def _grant_with_pool(index: int = 0, **changes) -> _Granted:
     return _grant(pools=tuple(pools))
 
 
-def _local_dram(address: int = 1234) -> LocalDramOptions:
+def _local_dram(
+    address: int = 1234,
+    backend: str = "UCX",
+    backend_options: dict[str, str] | None = None,
+) -> LocalDramOptions:
     return LocalDramOptions(
         [
             (pool.name, address + pool.offset_bytes, pool.size_bytes)
             for pool in _WIRE_POOLS
-        ]
+        ],
+        backend,
+        {} if backend_options is None else backend_options,
     )
 
 
@@ -332,12 +338,40 @@ def test_g3_claim_normalizes_equivalent_backend_defaults(
     _assert_closed(*connection.handed_fds)
 
 
+@pytest.mark.parametrize(
+    ("backend", "backend_options", "expected_tier_wire"),
+    [
+        pytest.param(
+            "UCX",
+            None,
+            {"pool_layouts": _POOL_LAYOUTS, "g3": None},
+            id="default-dram",
+        ),
+        pytest.param(
+            "LIBFABRIC",
+            {"num_threads": "8"},
+            {
+                "pool_layouts": _POOL_LAYOUTS,
+                "g3": None,
+                "remote_fw_dram_backend": "LIBFABRIC",
+                "remote_fw_dram_backend_options": {"num_threads": "8"},
+            },
+            id="custom-dram-options",
+        ),
+    ],
+)
 def test_claim_and_release_round_trip_typed_messages_and_geometry(
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    backend_options: dict[str, str] | None,
+    expected_tier_wire: dict[str, Any],
 ) -> None:
     """A claim/release round-trips typed wire messages, geometry, and ownership."""
     events: list[str] = []
-    grant = msgspec.structs.replace(_grant(), dead_incarnations=("dead-primary",))
+    tier = _TierConfig(_POOL_LAYOUTS, None, backend, backend_options or {})
+    grant = msgspec.structs.replace(
+        _grant(tier_config=tier), dead_incarnations=("dead-primary",)
+    )
     decoded = protocol_module._CLAIM_RESPONSE_DECODER.decode(
         msgspec.msgpack.encode(grant)
     )
@@ -348,7 +382,12 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     monkeypatch.setattr(protocol_module.KVCRPoolAttachment, "attach_fd", attach)
 
     hold = KVCRClient("/unused").claim(
-        _GUARD_INDEX, _POOL_LAYOUTS, _DIGEST, ("127.0.0.1", 5555)
+        _GUARD_INDEX,
+        _POOL_LAYOUTS,
+        _DIGEST,
+        ("127.0.0.1", 5555),
+        remote_fw_dram_backend=backend,
+        remote_fw_dram_backend_options=backend_options,
     )
 
     assert hold._incarnation
@@ -357,10 +396,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "type": "claim",
         "guard_index": _GUARD_INDEX,
         "compatibility_digest": _DIGEST,
-        "tier_config": {
-            "pool_layouts": _POOL_LAYOUTS,
-            "g3": None,
-        },
+        "tier_config": expected_tier_wire,
         "control_host": "127.0.0.1",
         "control_port": 5555,
         "version": 1,
@@ -371,14 +407,13 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     assert grant_wire["type"] == "granted"
     assert grant_wire["version"] == 1
     assert grant_wire["guard_index"] == _GUARD_INDEX
-    assert grant_wire["tier_config"] == {
-        "pool_layouts": _POOL_LAYOUTS,
-        "g3": None,
-    }
+    assert grant_wire["tier_config"] == expected_tier_wire
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]
     attach.assert_called_once_with(pool_fd, grant.spec)
-    assert hold.local_dram == _local_dram()
+    assert hold.local_dram == _local_dram(
+        backend=backend, backend_options=backend_options
+    )
     # The endpoint a Guard will answer on, handed over with the grant.
     assert hold._control_listener_fd == connection.handed_fds[-1]
 
@@ -408,82 +443,25 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     ]
 
 
-def test_claim_round_trips_dram_backend_options_and_mixed_version_defaults(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Non-empty DRAM options round-trip into hold.local_dram, while empty defaults
-    stay omitted on the wire so mixed-version claim and grant decoders interop."""
-    custom_tier = _TierConfig(_POOL_LAYOUTS, None, "LIBFABRIC", {"num_threads": "8"})
-    grant = _grant(tier_config=custom_tier)
-    decoded = protocol_module._CLAIM_RESPONSE_DECODER.decode(
-        msgspec.msgpack.encode(grant)
-    )
-    connection = _RecordingConnection([decoded, _Released(1)])
-    attachment = _Attachment([])
-    _connect_with(monkeypatch, connection)
-    monkeypatch.setattr(
-        protocol_module.KVCRPoolAttachment, "attach_fd", _attach_fd_owning(attachment)
-    )
+def test_tier_config_omits_default_dram_options_for_mixed_version_compat() -> None:
+    """Default DRAM options stay omitted on the wire for mixed-version interop."""
 
-    hold = KVCRClient("/unused").claim(
-        _GUARD_INDEX,
-        _POOL_LAYOUTS,
-        _DIGEST,
-        ("127.0.0.1", 5555),
-        remote_fw_dram_backend="LIBFABRIC",
-        remote_fw_dram_backend_options={"num_threads": "8"},
-    )
-    try:
-        assert hold.local_dram.backend == "LIBFABRIC"
-        assert hold.local_dram.backend_options == {"num_threads": "8"}
-        sent_tier = msgspec.msgpack.decode(msgspec.msgpack.encode(connection.sent[0]))[
-            "tier_config"
-        ]
-        assert sent_tier["remote_fw_dram_backend"] == "LIBFABRIC"
-        assert sent_tier["remote_fw_dram_backend_options"] == {"num_threads": "8"}
-    finally:
-        hold.release()
-
-    # Mixed-version compatibility: define a legacy decoder without
-    # `remote_fw_dram_backend_options` and verify both claim and grant directions.
     class _LegacyTierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         pool_layouts: list[tuple[str, int]]
         g3: _G3Config | None
         remote_fw_dram_backend: str = "UCX"
 
-    class _LegacyGranted(msgspec.Struct, frozen=True, tag="granted"):
-        guard_index: int
-        spec: KVCRPoolSpec
-        tier_config: _LegacyTierConfig
-        pools: tuple[_PoolDescriptor, ...]
-        version: int
-        dead_incarnations: tuple[str, ...] = ()
-        heartbeat_enabled: bool = False
-
-    # Old worker claim (no remote_fw_dram_backend_options) -> new Guard decoder.
-    legacy_claim = msgspec.convert(
-        {
-            "guard_index": _GUARD_INDEX,
-            "compatibility_digest": _DIGEST,
-            "tier_config": {
-                "pool_layouts": _POOL_LAYOUTS,
-                "g3": None,
-                "remote_fw_dram_backend": "UCX",
-            },
-            "control_host": "127.0.0.1",
-            "control_port": 5555,
-            "version": 1,
-        },
-        type=_Claim,
+    legacy = _LegacyTierConfig(_POOL_LAYOUTS, None)
+    decoded_new = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(legacy), type=_TierConfig
     )
-    assert legacy_claim.tier_config.remote_fw_dram_backend_options == {}
-
-    # New Guard grant (echoing default empty options) -> old worker decoder.
-    default_grant_wire = msgspec.msgpack.encode(
-        _grant(tier_config=legacy_claim.tier_config)
+    assert decoded_new == _TierConfig(_POOL_LAYOUTS, None)
+    assert (
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(decoded_new), type=_LegacyTierConfig
+        )
+        == legacy
     )
-    decoded_by_legacy = msgspec.msgpack.decode(default_grant_wire, type=_LegacyGranted)
-    assert decoded_by_legacy.tier_config.remote_fw_dram_backend == "UCX"
 
 
 @pytest.mark.parametrize(
