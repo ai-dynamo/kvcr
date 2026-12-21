@@ -64,7 +64,7 @@ def test_expired_copy_logs_without_submitting(caplog):
     copy = SimpleNamespace(transfer_id=None, clock=lambda: 1, deadline=1, op_id=7)
     progress = Mock()
     assert _LocalCopyOp.progress(copy, progress, None) == (True, True)
-    progress.submit_transfer.assert_not_called()
+    progress.submit_local_copy.assert_not_called()
     assert "local_copy_expired_before_submit op=7" in caplog.text
 
 

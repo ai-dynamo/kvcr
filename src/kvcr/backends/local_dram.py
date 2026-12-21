@@ -156,12 +156,8 @@ class _LocalCopyOp(_ProgressOp):
                 )
                 return True, True
             try:
-                transfer_id, submitted = progress.submit_transfer(
-                    "WRITE",
-                    self.src_descriptors,
-                    self.dst_descriptors,
-                    remote_side_agent=progress.nixl_agent_name,
-                    backend=self.backend,
+                transfer_id, submitted = progress.submit_local_copy(
+                    self.src_descriptors, self.dst_descriptors, self.backend
                 )
                 self.transfer_id = transfer_id
                 self.failure_latched = not submitted

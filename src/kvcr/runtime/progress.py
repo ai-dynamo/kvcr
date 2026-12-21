@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, pairwise
 from multiprocessing.connection import Connection
 from typing import Annotated, Any
 
@@ -23,6 +23,7 @@ from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
 
 from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
+from .cuda import _CudaCopier, _CudaStream
 
 logger = logging.getLogger(__name__)
 _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
@@ -107,7 +108,7 @@ def _resolve_region(
 
 @dataclass(slots=True)
 class _TransferState:
-    """Hold one progress-owned NIXL transfer handle."""
+    """Hold a progress-owned NIXL handle or local CUDA stream."""
 
     handle: Any
     remote_side_agent: str
@@ -174,6 +175,7 @@ class _KVCRProgress:
         self._batch_size = batch_size or sys.maxsize
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
+        self._cuda: _CudaCopier | None = None
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -239,6 +241,22 @@ class _KVCRProgress:
         state = self._active_transfers.get(transfer_id)
         if state is None:
             raise KeyError(f"unknown transfer {transfer_id}")
+        if isinstance(state.handle, _CudaStream):
+            assert self._cuda is not None
+            stream = state.handle
+            try:
+                done = self._cuda.poll(stream)
+            except Exception:
+                # An error can be from earlier asynchronous work. Only a
+                # successful query proves these buffers can be returned.
+                if state.outcome is not False:
+                    logger.warning("CUDA copy progress failed", exc_info=True)
+                state.outcome = False
+                return None
+            if not done:
+                return None
+            del self._active_transfers[transfer_id]
+            return state.outcome is not False, None
         agent = self.nixl_agent
         outcome = state.outcome
         if outcome is None or (require_completion and not outcome):
@@ -293,6 +311,74 @@ class _KVCRProgress:
         if not self._release_transfer(transfer_id, state):
             return None
         return bool(outcome), state.telemetry
+
+    def submit_local_copy(
+        self, src: Sequence[_TransferRef], dst: Sequence[_TransferRef], backend: str
+    ) -> tuple[int, bool]:
+        """Only a local deposit or delivery can use process-local pointers."""
+        batch = self._cuda_batch(src, dst) if self._cuda and backend == "UCX" else None
+        if batch is None:
+            return self.submit_transfer(
+                "WRITE",
+                src,
+                dst,
+                remote_side_agent=self.nixl_agent_name,
+                backend=backend,
+            )
+        stream, sources, destinations, sizes = batch
+        self._next_transfer_id += 1
+        transfer_id = self._next_transfer_id
+        state = _TransferState(stream, self.nixl_agent_name)
+        self._active_transfers[transfer_id] = state
+        # No fallback after a possible launch, even on error.
+        try:
+            self._cuda.submit(stream, sources, destinations, sizes)
+        except Exception:
+            logger.warning("CUDA copy submission failed", exc_info=True)
+            state.outcome = False
+        return transfer_id, state.outcome is not False
+
+    def _cuda_batch(
+        self, src: Sequence[_TransferRef], dst: Sequence[_TransferRef]
+    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        """Resolve a single-device batch in copy order, respecting region strides."""
+        if not src or len(src) != len(dst) or self._cuda is None:
+            return None
+        deliver = dst[0].framework
+        gpu, host = (dst, src) if deliver else (src, dst)
+        owner = self.nixl_agent_name
+        device = None
+        gpu_addrs, host_addrs, sizes = [], [], []
+        for gpu_ref, host_ref in zip(gpu, host):
+            vram = _resolve_region(gpu_ref, self._memory_regions, owner)
+            if not gpu_ref.framework or host_ref.framework or vram.mem_type != "VRAM":
+                return None
+            dram = _resolve_region(host_ref, self._memory_regions, owner)
+            if device is None:
+                device = vram.device_Id
+            if (
+                vram.device_Id != device
+                or dram.mem_type != "DRAM"
+                or vram.size != dram.size
+            ):
+                return None
+            gpu_addrs.append(
+                vram.addr + gpu_ref.element_index * (vram.stride or vram.size)
+            )
+            host_addrs.append(dram.addr + host_ref.element_index * dram.size)
+            sizes.append(vram.size)
+        # CUDA can reorder copies within a batch. Pool slots are disjoint,
+        # but two framework labels can alias the same destination.
+        if deliver:
+            spans = sorted(zip(gpu_addrs, sizes))
+            if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
+                return None
+        stream = self._cuda.acquire(device)
+        if stream is None:
+            return None
+        if deliver:
+            return stream, host_addrs, gpu_addrs, sizes
+        return stream, gpu_addrs, host_addrs, sizes
 
     def submit_transfer(
         self,
@@ -859,6 +945,13 @@ class _KVCRProgress:
             )
         self.prepare_memory("", self._memory_regions)
         self.prepare_memory(self.nixl_agent_name, self._memory_regions)
+        framework, pools = self._memory_regions
+        if (
+            pools
+            and any(r.mem_type == "VRAM" for r in framework.values())
+            and os.getenv("KVCR_LOCAL_CUDA_BATCH", "1") != "0"
+        ):
+            self._cuda = _CudaCopier.create()
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)
@@ -870,6 +963,9 @@ class _KVCRProgress:
             raise RuntimeError("cannot close NIXL with active transfers")
         if self._in_flight_ops:
             raise RuntimeError("cannot close NIXL with unresolved operations")
+        if self._cuda is not None:
+            self._cuda.close()
+            self._cuda = None
         for agent_name in list(self._prepared):
             self.release_prepared(agent_name)
         failure: BaseException | None = None
