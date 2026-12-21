@@ -165,6 +165,8 @@ By default, KVCR tries to register GPU-facing local DRAM pools with CUDA at star
 
 When CUDA copies are pending and the progress thread has no other work, it sleeps for 50 µs between checks. Each successful CUDA submission or completion renews a shared 4 ms polling window. After 4 ms without progress, the thread resumes interruptible waits. The short sleeps can reduce completion latency, but they cost CPU time and cannot be interrupted by new submissions or peer messages.
 
+Set `KVCR_CUDA_IPC=1` on both trusted peers to also try direct DRAM-to-GPU delivery between processes with the same Linux boot ID. Only a source without registered VRAM may initialize a GPU's primary context for IPC. An IPC handle grants access to the entire CUDA allocation, including data outside the registered view. KVCR keeps NIXL for notifications and falls back to it for data transfers if IPC setup is unavailable.
+
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.

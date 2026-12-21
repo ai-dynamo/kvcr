@@ -496,15 +496,19 @@ class _KVCRProgress:
                 logger.warning("CUDA copy submission failed", exc_info=True)
             return transfer_id, False
 
-    def export_ipc(
-        self, destinations: Sequence[Sequence[_TransferRef]]
-    ) -> _IpcWrite | None:
+    def ipc_copier_for(self, backend: str) -> _CudaCopier | None:
+        return self._cuda if backend == "UCX" else None
+
+    def export_ipc(self, destinations: _Destinations) -> _IpcWrite | None:
+        if isinstance(destinations, _DeliveryBatch):
+            # Every row uses the same registered regions.
+            destinations = (destinations.refs_for_element(0),)
         return self._cuda.export_ipc(destinations) if self._cuda else None
 
     def submit_ipc_write(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef],
+        dst: Sequence[_TransferRef] | _DeliveryBatch,
         agent: str,
         ipc: _IpcWrite,
         *,
@@ -514,6 +518,8 @@ class _KVCRProgress:
         """Return None only if no copy was launched and no imports remain."""
         if self._cuda is None or agent not in self._catalogs:
             return None
+        if isinstance(dst, _DeliveryBatch):
+            dst = tuple(chain.from_iterable(dst))
         owner, regions = self._catalogs[agent]
         try:
             batch = self._cuda.prepare_ipc(
