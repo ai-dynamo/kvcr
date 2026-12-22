@@ -9,7 +9,7 @@ import uuid
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from itertools import chain, pairwise
 from pathlib import Path
@@ -148,7 +148,7 @@ class _CudaStream:
     handle: Any
     context: Any
     fast_poll_until: float = 0.0
-    imports: dict[bytes, int] | None = None
+    imports: dict[bytes, int] = field(default_factory=dict)
 
 
 _CudaBatch = tuple[_CudaStream, list[int], list[int], list[int]]
@@ -181,7 +181,7 @@ class _CudaCopier:
         self._rt = runtime
         self._driver = driver
         self._resolve_region = resolve_region
-        self._has_vram = has_vram
+        self.has_vram = has_vram
         self._framework_count = framework_count
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
@@ -447,7 +447,7 @@ class _CudaCopier:
         idle = self._idle[device]
         if not idle:
             # A DRAM-only IPC source may need to initialize the importing GPU.
-            if self._has_vram and not self._primary_active(device):
+            if self.has_vram and not self._primary_active(device):
                 return None
             with self._device(device) as context:
                 error, stream = self._rt.cudaStreamCreateWithFlags(
@@ -494,9 +494,17 @@ class _CudaCopier:
                 if region.label in seen:
                     continue
             seen.add(region.label)
-            allocation = self._export(region)
+            allocation = self._exports.get(region.label)
             if allocation is None:
-                return None
+                try:
+                    allocation = self._export_allocation(region)
+                except Exception:
+                    logger.debug("CUDA IPC export unavailable", exc_info=True)
+                    return None
+                if allocation is None or not allocation.contains(region):
+                    return None
+                self._exports[region.label] = allocation
+                self._allocations[allocation.base] = allocation
             exports[allocation.base] = allocation
             # deliver() validated the full request. Once all registrations
             # are covered, later blocks cannot add another allocation.
@@ -508,21 +516,8 @@ class _CudaCopier:
         allocations = sorted(exports.values(), key=lambda allocation: allocation.base)
         return _IpcWrite(self.ipc_identity, tuple(allocations))
 
-    def _export(self, region: RegionDescriptor) -> _IpcAllocation | None:
-        """A registered view may start partway through a CUDA allocation."""
-        # Registrations are immutable for the lifetime of this copier.
-        if region.label not in self._exports:
-            try:
-                allocation = self._export_allocation(region)
-                if allocation is None or not allocation.contains(region):
-                    return None
-            except Exception:
-                logger.debug("CUDA IPC export unavailable", exc_info=True)
-                return None
-            self._exports[region.label] = allocation
-        return self._exports[region.label]
-
     def _export_allocation(self, region: RegionDescriptor) -> _IpcAllocation | None:
+        """A registered view may start partway through a CUDA allocation."""
         if not self._primary_active(region.device_Id):
             return None
         with self._device(region.device_Id) as context:
@@ -543,9 +538,7 @@ class _CudaCopier:
             if error:
                 return None
             raw = ctypes.string_at(handle.getPtr(), self._rt.CUDA_IPC_HANDLE_SIZE)
-            allocation = _IpcAllocation(raw, base, size, device.bytes)
-        self._allocations[base] = allocation
-        return allocation
+            return _IpcAllocation(raw, base, size, device.bytes)
 
     def prepare_ipc(
         self,
@@ -615,8 +608,6 @@ class _CudaCopier:
         if allocation.device_uuid != ipc.device_uuid:
             raise ValueError("CUDA IPC batch spans multiple devices")
         raw = allocation.handle
-        if stream.imports is None:
-            stream.imports = {}
         if raw not in stream.imports:
             rt = self._rt
             if len(raw) != rt.CUDA_IPC_HANDLE_SIZE:
@@ -638,15 +629,6 @@ class _CudaCopier:
         if label != region.label:
             ipc.wildcards[region.label] = view
         return view
-
-    def _close_imports(self, imports: dict[bytes, int]) -> None:
-        # The exporter cannot free the allocation until the last import closes.
-        while imports:
-            handle = next(reversed(imports))
-            (error,) = self._rt.cudaIpcCloseMemHandle(imports[handle])
-            if error:
-                raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
-            del imports[handle]
 
     @contextmanager
     def _activate(self, context: Any) -> Iterator[None]:
@@ -701,10 +683,16 @@ class _CudaCopier:
         return True
 
     def release(self, stream: _CudaStream) -> None:
-        if stream.imports:
+        imports = stream.imports
+        if imports:
             with self._activate(stream.context):
-                self._close_imports(stream.imports)
-        stream.imports = None
+                # Keep each mapping until its close succeeds so progress can retry.
+                while imports:
+                    ptr = next(reversed(imports.values()))
+                    (error,) = self._rt.cudaIpcCloseMemHandle(ptr)
+                    if error:
+                        raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
+                    imports.popitem()
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:

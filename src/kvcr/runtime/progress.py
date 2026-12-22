@@ -364,8 +364,13 @@ class _KVCRProgress:
             return None
         return bool(outcome), state.telemetry
 
-    def cuda_copier_for(self, backend: str) -> _CudaCopier | None:
-        return self._cuda if backend == "UCX" else None
+    def cuda_copier_for(
+        self, backend: str, *, ipc_source: bool = False
+    ) -> _CudaCopier | None:
+        cuda = self._cuda
+        if backend != "UCX" or cuda is None:
+            return None
+        return cuda if cuda.has_vram or ipc_source else None
 
     def submit_local_copy(
         self,

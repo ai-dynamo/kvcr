@@ -56,9 +56,9 @@ _SOURCE = (b"n" * 16, b"s" * 16)
 _TARGET = (b"n" * 16, b"t" * 16)
 
 
-def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=2):
+def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=(1, 0)):
     rt = _fake_cuda_runtime(monkeypatch)
-    rt.cudaGetDeviceCount = Mock(side_effect=[(0, source_devices), (0, 2)])
+    rt.cudaGetDeviceCount = Mock(side_effect=[(0, len(source_devices)), (0, 2)])
     monkeypatch.setenv("KVCR_CUDA_IPC", "1")
     monkeypatch.setattr(
         local_cuda, "_ipc_identity", Mock(side_effect=[identity, _TARGET])
@@ -74,9 +74,9 @@ def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=2
     mapped = ctypes.create_string_buffer(b"?" * 48, 48)
 
     def device_uuid(ordinal):
-        # GPU 1 on the target is visible as GPU 0 on the source.
+        # Each peer can have a different CUDA_VISIBLE_DEVICES order.
         if threading.current_thread() is source.kvcr._core._progress._thread:
-            ordinal = 1 - ordinal
+            ordinal = source_devices[ordinal]
         return 0, SimpleNamespace(bytes=bytes([ordinal + 1]) * 16)
 
     def address_range(addr):
@@ -111,9 +111,31 @@ def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=2
     return pair, rt
 
 
+def _deliver_and_wait(pair, refs):
+    target = pair.target
+    handle = target.kvcr.deliver({_IPC_KEY: refs}, "req")
+    pair.until(lambda: handle in target.results and pair.idle())
+    return target.results[handle][_IPC_KEY]
+
+
+def _edit_ipc_offer(monkeypatch, target, edit):
+    send = target.control.send
+
+    def send_edited(endpoint, raw):
+        message = _decode_control_message(raw)
+        if message["type"] == "start_write":
+            edit(message["cuda_ipc"]["allocations"])
+            raw = msgspec.msgpack.encode(message)
+        return send(endpoint, raw)
+
+    monkeypatch.setattr(target.control, "send", send_edited)
+
+
 def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
     pair, rt = _ipc_pair(monkeypatch)
     source, target = pair.source, pair.target
+    # This DRAM-only source needs CUDA solely for peer writes.
+    assert source.kvcr._core._progress.cuda_copier_for("UCX") is None
     # Only the target has an active primary context before the import.
     rt.cuDevicePrimaryCtxGetState.side_effect = lambda device: (0, 0, device == 1)
     previous = object()
@@ -131,9 +153,7 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
     assert target.results[first][_IPC_KEY].success
     assert target.primary.raw == b"?" * 32 + b"b" * 16
     refs = [target.ref(0, ":v"), target.ref(1, ":k")]
-    second = target.kvcr.deliver({_IPC_KEY: refs}, "req")
-    pair.until(lambda: second in target.results and pair.idle())
-    assert target.results[second][_IPC_KEY].success
+    assert _deliver_and_wait(pair, refs).success
     assert target.primary.raw == b"a" * 16 + b"?" * 16 + b"b" * 16
     assert source.agent.remote_agents == [b"target"]
     assert source.agent.transfers == [1]  # Only the initial local deposit.
@@ -155,19 +175,11 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
 ):
     load = Mock(side_effect=OSError)
     monkeypatch.setattr(ctypes, "CDLL", load)
-    pair, rt = _ipc_pair(monkeypatch, source_devices=1)
+    pair, rt = _ipc_pair(monkeypatch, source_devices=(1,))
     source, target = pair.source, pair.target
-    send = target.control.send
-
-    def with_unused_gpu(endpoint, raw):
-        message = _decode_control_message(raw)
-        if message["type"] == "start_write":
-            # A missed key's allocation sorts before the served key's GPU.
-            unused = local_cuda._IpcAllocation(b"x" * 64, 4096, 48, b"x" * 16)
-            message["cuda_ipc"]["allocations"].insert(0, unused)
-        return send(endpoint, msgspec.msgpack.encode(message))
-
-    monkeypatch.setattr(target.control, "send", with_unused_gpu)
+    # A missed key's allocation sorts before the served key's GPU.
+    unused = local_cuda._IpcAllocation(b"x" * 64, 4096, 48, b"x" * 16)
+    _edit_ipc_offer(monkeypatch, target, lambda offers: offers.insert(0, unused))
     pinned = BlockKey((124).to_bytes(8, "big"))
     # Only the pinned key has a matching layout. Its completed index is 1.
     blocks = make_blocks([_IPC_KEY, pinned], [""], [0, 1])
@@ -182,12 +194,17 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert source.agent.transfers == [1]
 
 
-@pytest.mark.parametrize("case", ["export", "uuid"])
+@pytest.mark.parametrize("case", ["export", "extent", "uuid"])
 def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
     pair, rt = _ipc_pair(monkeypatch)
     source, target = pair.source, pair.target
     if case == "export":
         rt.cudaIpcGetMemHandle.side_effect = [(1, None), DEFAULT]
+    elif case == "extent":
+        short = (0, ctypes.addressof(target.primary), len(target.primary) - 1)
+        rt.cuMemGetAddressRange = Mock(
+            wraps=rt.cuMemGetAddressRange, side_effect=[short, DEFAULT, DEFAULT]
+        )
     else:
         # The first scan misses the target, the second misses only its neighbor.
         rt.cuDeviceGetUuid = Mock(
@@ -195,9 +212,7 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
             side_effect=[DEFAULT, (1, None), DEFAULT, DEFAULT, (1, None)],
         )
     for index in (0, 1):
-        op = target.kvcr.deliver({_IPC_KEY: [target.ref(index, ":k")]}, "req")
-        pair.until(lambda: op in target.results and pair.idle())
-        assert target.results[op][_IPC_KEY].success
+        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
         assert rt.cudaIpcOpenMemHandle.call_count == index
     assert source.agent.transfers == [1, 2]
     assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
@@ -208,16 +223,10 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
     ["nvlink", "second_gpu", "pcie", "no_write", "query_error", "unknown", "missing"],
 )
 def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
-    pair, rt = _ipc_pair(monkeypatch, source_devices=2 if case == "second_gpu" else 1)
+    # The target exports GPU 1, which is hidden from the source.
+    devices = (0, 2) if case == "second_gpu" else (0,)
+    pair, rt = _ipc_pair(monkeypatch, source_devices=devices)
     source, target = pair.source, pair.target
-
-    def device_uuid(ordinal):
-        # The source sees GPU A and optionally B. The target exports GPU C.
-        if threading.current_thread() is target.kvcr._core._progress._thread:
-            ordinal = 2
-        return 0, SimpleNamespace(bytes=bytes([ordinal + 1]) * 16)
-
-    rt.cuDeviceGetUuid = device_uuid
 
     def handle(name, out):
         out._obj.value = {
@@ -228,7 +237,7 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
         return 0
 
     def status(src, dst, capability, out):
-        assert dst.value == 3
+        assert dst.value == 2
         if case == "unknown" and load.call_count == 1:
             out._obj.value = 6  # NVML_P2P_STATUS_UNKNOWN
             return 0
@@ -241,9 +250,7 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     load = Mock(return_value=nvml, side_effect=OSError if case == "missing" else None)
     monkeypatch.setattr(ctypes, "CDLL", load)
     for index in (0, 1):
-        op = target.kvcr.deliver({_IPC_KEY: [target.ref(index, ":k")]}, "req")
-        pair.until(lambda: op in target.results and pair.idle())
-        assert target.results[op][_IPC_KEY].success
+        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
     assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
     assert load.call_count == (
         2 if case in ("query_error", "unknown", "missing") else 1
@@ -300,28 +307,21 @@ def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
         rt.cudaIpcOpenMemHandle.side_effect = None
         rt.cudaIpcOpenMemHandle.return_value = (1, None)
     elif case in ("conflict", "overlap"):
-        send = target.control.send
 
-        def ambiguous_allocations(endpoint, raw):
-            message = _decode_control_message(raw)
-            if message["type"] == "start_write":
-                allocations = message["cuda_ipc"]["allocations"]
-                first = msgspec.convert(allocations[0], type=local_cuda._IpcAllocation)
-                if case == "conflict":
-                    # Reuse one handle for disjoint ranges.
-                    other = msgspec.structs.replace(first, base=first.base + first.size)
-                else:
-                    other = msgspec.structs.replace(
-                        first, base=first.base + 4, handle=b"x" * 64
-                    )
-                allocations.append(other)
-            return send(endpoint, msgspec.msgpack.encode(message))
+        def add_ambiguous_allocation(allocations):
+            first = msgspec.convert(allocations[0], type=local_cuda._IpcAllocation)
+            if case == "conflict":
+                # Reuse one handle for disjoint ranges.
+                other = msgspec.structs.replace(first, base=first.base + first.size)
+            else:
+                other = msgspec.structs.replace(
+                    first, base=first.base + 4, handle=b"x" * 64
+                )
+            allocations.append(other)
 
-        monkeypatch.setattr(target.control, "send", ambiguous_allocations)
+        _edit_ipc_offer(monkeypatch, target, add_ambiguous_allocation)
     refs = [target.ref(0, ":v"), target.ref(1, ":k")]
-    handle = target.kvcr.deliver({_IPC_KEY: refs}, "req")
-    pair.until(lambda: handle in target.results and pair.idle())
-    assert target.results[handle][_IPC_KEY].success
+    assert _deliver_and_wait(pair, refs).success
     assert target.primary.raw == b"a" * 16 + b"?" * 16 + b"b" * 16
     assert source.agent.transfers == source.agent.released_xfers == [1, 2]
     if case == "open":
@@ -357,9 +357,7 @@ def test_cuda_ipc_refreshes_replaced_target_metadata(monkeypatch):
     old["target_regions"][0][":*"]["addr"] -= 8
     source.control.incoming.append(msgspec.msgpack.encode(old))
     pair.until(lambda: len(source.agent.remote_agents) == 2)
-    handle = target.kvcr.deliver({_IPC_KEY: [target.ref(0, ":k")]}, "req")
-    pair.until(lambda: handle in target.results and pair.idle())
-    assert target.results[handle][_IPC_KEY].success
+    assert _deliver_and_wait(pair, [target.ref(0, ":k")]).success
     assert source.agent.remote_agents == [b"target", b"old", b"target"]
     assert target.primary.raw == b"?" * 8 + b"b" * 16 + b"?" * 24
     rt.cudaIpcOpenMemHandle.assert_not_called()
@@ -384,9 +382,7 @@ def test_cuda_ipc_setup_cannot_extend_deadline(monkeypatch, stage):
         return original(*args) if original else call.return_value
 
     call.side_effect = expire
-    handle = target.kvcr.deliver({_IPC_KEY: [target.ref(0, ":k")]}, "req")
-    pair.until(lambda: handle in target.results and pair.idle())
-    assert not target.results[handle][_IPC_KEY].success
+    assert not _deliver_and_wait(pair, [target.ref(0, ":k")]).success
     assert target.primary.raw == b"?" * 48
     assert source.agent.transfers == [1]
     rt.cudaMemcpyBatchAsync.assert_not_called()

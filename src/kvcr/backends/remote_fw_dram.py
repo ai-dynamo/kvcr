@@ -1092,7 +1092,7 @@ class _RemoteFWDram:
         source_control_endpoint = payload.source_control_endpoint
         if not source_control_endpoint:
             return
-        cuda = progress.cuda_copier_for(self._options.backend)
+        cuda = progress.cuda_copier_for(self._options.backend, ipc_source=True)
         response = _TargetMetadataAck(
             sender_control_endpoint=source_control_endpoint,
             op_handle=payload.op_handle if isinstance(payload, _StartWrite) else None,
