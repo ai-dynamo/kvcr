@@ -161,6 +161,8 @@ Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds 
 
 Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to NIXL before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL.
 
+KVCR also tries to register local DRAM pools with CUDA at startup. This can speed up copies but may pin the full pools until shutdown. Set `KVCR_LOCAL_CUDA_REGISTER=0` to skip registration while keeping CUDA batching.
+
 To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).

@@ -431,6 +431,7 @@ class _KVCRCore:
             nixl_listen_port=self.config.nixl_listen_port,
             dram_backends=list(dram_backends),
             memory_regions=self._memory_regions,
+            local_dram_backend=local_dram_config.backend if local_dram_config else None,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
