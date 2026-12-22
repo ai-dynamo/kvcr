@@ -58,6 +58,9 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     integer dtype. Booleans, byte strings, bytearrays, and memoryviews are not
     valid index inputs.
 
+    Pieces of a key that share a registration resolve to the same address.
+    Use the mapping form when those pieces need different indices.
+
     KVCR snapshots the references during submission. Keep the referenced
     buffers valid until the operation finishes under the usual transfer rules.
     """
@@ -66,9 +69,6 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     keys: Sequence[BlockKey]
     labels: Sequence[str]
     element_indices: Sequence[int | np.integer] | np.ndarray
-
-
-Blocks = Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch
 
 
 PinResult = tuple[PinHandle, Mapping[BlockKey, list[MemoryRef] | None]] | None

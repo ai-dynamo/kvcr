@@ -22,7 +22,6 @@ dependencies = [
   "msgspec>=0.21.0,<1",
   "pyzmq>=25.0.0,<28",
   "nixl>=1.5.0,<1.7",
-  "numpy>=1.26,<3",
 ]
 # Not installable from here: KVCR's recovery journal loads the system libatomic
 # (Debian/Ubuntu "libatomic1", RHEL "libatomic") for 8-byte acquire/release
@@ -33,7 +32,7 @@ dependencies = [
 kvcr-service = "kvcr.service.server:main"
 
 [project.optional-dependencies]
-profiling = ["nvtx>=0.2.16,<0.3"]
+profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
 
 [dependency-groups]
 dev = [

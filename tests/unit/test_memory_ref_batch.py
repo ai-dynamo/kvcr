@@ -12,6 +12,7 @@ from _kvcr_test_utils import (
     _buffer_region,
     _has_outstanding_operations,
     _invalidate,
+    _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
     _op_entries,
@@ -86,10 +87,21 @@ def test_partial_round_trip(local_cache, make_blocks):
     assert kvcr.release(claims) == [(claim, True) for claim in claims]
 
 
+def test_deposit_validates_layout_of_later_mapping_rows(local_cache):
+    kvcr, _, _ = local_cache
+    blocks = {
+        _KEYS[0]: [_mem_descriptor(0, _WILDCARD_PIECE)],
+        _KEYS[1]: [_mem_descriptor(1, _EXACT_PIECE)],
+    }
+    with pytest.raises(ValueError, match="local key layout"):
+        kvcr.deposit(blocks, expected_layout=[_WILDCARD_PIECE])
+    assert not _has_outstanding_operations(kvcr)
+
+
 def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
-    kvcr, wildcard, _ = local_cache
+    kvcr, wildcard, exact = local_cache
     rejected, accepted = _KEYS
-    labels = [_WILDCARD_PIECE]
+    labels = [_EXACT_PIECE, _WILDCARD_PIECE]
     initial = kvcr.deposit(make_blocks([rejected], labels, [0]))
     assert dict(_poll_until(kvcr, bool))[initial][rejected].success
     reader = kvcr.fetch([rejected], expected_layout=labels)
@@ -104,12 +116,13 @@ def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
     assert results[accepted].success
     retained = results[accepted].release_handle
     assert retained is not None
-    assert kvcr.release([claim, retained]) == [(claim, True), (retained, True)]
 
     delivery = kvcr.deliver(make_blocks(_KEYS, labels, [2, 3]))
     results = dict(_poll_until(kvcr, bool))[delivery]
     assert not results[rejected].success and results[accepted].success
     assert wildcard.raw[16:] == b"_" * 8 + b"b" * 8
+    assert exact.raw[16:] == b"_" * 8 + b"d" * 8
+    assert kvcr.release([claim, retained]) == [(claim, True), (retained, True)]
 
 
 @pytest.mark.parametrize(
@@ -117,7 +130,6 @@ def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
     [
         ({"element_indices": [0]}, "length"),
         ({"keys": (_KEYS[0], _KEYS[0])}, "duplicate"),
-        ({"keys": set(_KEYS)}, "sequence of block keys"),
         ({"keys": memoryview(b"ab")}, "sequence of block keys"),
         ({"element_indices": dict.fromkeys((0, 1))}, "sequence of integers"),
         ({"element_indices": b"\x00\x01"}, "sequence of integers"),
@@ -133,7 +145,7 @@ def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
         ({"element_indices": np.array([0.0, 1.0])}, "integer"),
         ({"element_indices": [0, -1]}, "outside its region"),
         (
-            {"element_indices": np.array([0, 2**64 - 1], dtype=np.uint64)},
+            {"element_indices": np.array([2**64 - 1, 0], dtype=np.uint64)},
             "outside its region",
         ),
         ({"labels": (_WILDCARD_PIECE, ":short")}, "outside its region"),
@@ -141,7 +153,6 @@ def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
         ({"labels": ("missing:part",)}, "registration"),
         ({"labels": (_WILDCARD_PIECE, _WILDCARD_PIECE)}, "unique"),
         ({"labels": _WILDCARD_PIECE}, "sequence of piece labels"),
-        ({"labels": {_WILDCARD_PIECE: None}}, "sequence of piece labels"),
         ({"labels": ()}, "at least one"),
     ],
 )

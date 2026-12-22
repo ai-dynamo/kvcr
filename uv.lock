@@ -223,13 +223,13 @@ source = { editable = "." }
 dependencies = [
     { name = "msgspec" },
     { name = "nixl" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyzmq" },
 ]
 
 [package.optional-dependencies]
 profiling = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "nvtx" },
 ]
 
@@ -243,7 +243,7 @@ dev = [
 requires-dist = [
     { name = "msgspec", specifier = ">=0.21.0,<1" },
     { name = "nixl", specifier = ">=1.5.0,<1.7" },
-    { name = "numpy", specifier = ">=1.26,<3" },
+    { name = "numpy", marker = "extra == 'profiling'", specifier = ">=1.26,<3" },
     { name = "nvtx", marker = "extra == 'profiling'", specifier = ">=0.2.16,<0.3" },
     { name = "pyzmq", specifier = ">=25.0.0,<28" },
 ]

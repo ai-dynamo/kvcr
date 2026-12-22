@@ -271,14 +271,7 @@ def test_target_receipt_consumption_and_caller_return(
 
 
 @pytest.mark.parametrize(
-    "first,remote_success,make_blocks",
-    [
-        pytest.param("local", True, "mapping", id="local-first-mapping"),
-        pytest.param("remote", True, "mapping", id="remote-first-mapping"),
-        pytest.param("remote", False, "mapping", id="remote-failure-mapping"),
-        pytest.param("remote", False, "batch", id="remote-failure-batch"),
-    ],
-    indirect=["make_blocks"],
+    "first,remote_success", [("local", True), ("remote", True), ("remote", False)]
 )
 def test_public_mixed_delivery_waits_for_both_branches(
     recording, first, remote_success, make_blocks

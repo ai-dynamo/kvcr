@@ -4,7 +4,7 @@
 
 import contextlib
 import logging
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -30,9 +30,10 @@ from .service import recovery_journal as _recovery
 from .service.protocol import KVCRPoolHold
 from .types import (
     BlockKey,
-    Blocks,
     CacheTier,
     KVCRStartupError,
+    MemoryRef,
+    MemoryRefBatch,
     OpHandle,
     OpResult,
     PinHandle,
@@ -42,7 +43,6 @@ from .types import (
     ReleaseHandle,
     ReleaseResult,
 )
-from .types import MemoryRef as MemoryRef
 
 if TYPE_CHECKING:
     from .policy import KVCachePolicy
@@ -169,7 +169,7 @@ class KVCR:
 
     def deliver(
         self,
-        blocks: Blocks,
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
         """Asynchronously deliver whole blocks or named parts to caller destinations."""
@@ -177,7 +177,7 @@ class KVCR:
 
     def deposit(
         self,
-        blocks: Blocks,
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
         *,

@@ -158,11 +158,11 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # blocks: Blocks; completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
-kvcr.deliver(blocks, request_id=None) -> OperationHandle            # blocks: Blocks
+kvcr.deliver(blocks, request_id=None) -> OperationHandle
 kvcr.release(release_handle_list) -> list[Result[None, Error]]      # release fetch/no-evict claims
 kvcr.align_sequence(ordered_keys: list[BlockKey], use_current_time=False) -> None
 
@@ -184,7 +184,7 @@ Frameworks register named buffers through `framework_regions` using `RegionDescr
 
 `deposit`, `deliver`, and framework pin results use `MemoryRef` values identifying an agent, concrete label, and element index. The label identifies the piece within a key and selects a framework buffer by exact name; a `pool:part` reference without an exact registration requires `pool:*`. A key may span multiple pools. `fetch` accepts the expected layout as an ordered list of labels and returns per-key status, KVCR-owned locations as `MemoryRef` values, and a release handle. Repeated pool names represent multiple elements from one pool. A single-pool caller may use the empty label.
 
-`deposit` and `deliver` accept either form of `kvcr.types.Blocks`. Use a mapping from keys to `MemoryRef` lists when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
+`deposit` and `deliver` accept a mapping from keys to `MemoryRef` lists or a `MemoryRefBatch`. Use the mapping when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
 
 Each `keys[i]` uses `element_indices[i]` for every label in the batch. Keys must be unique. Supply the indices as a sequence of built-in Python integers or NumPy integer scalars, or as a plain one-dimensional integer NumPy array. The indices must have the same length as `keys`. After submission returns, the caller can reuse the sequences and index array. The referenced buffers follow the usual transfer lifetime rules.
 

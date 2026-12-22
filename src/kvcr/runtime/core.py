@@ -36,7 +36,6 @@ from ..policy import G3LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
-    Blocks,
     CacheTier,
     InventoryEvent,
     MemoryRef,
@@ -704,7 +703,7 @@ class _KVCRCore:
 
     def deliver(
         self,
-        blocks: Blocks,
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
         op_handle = self._next_op_handle
@@ -782,7 +781,7 @@ class _KVCRCore:
 
     def deposit(
         self,
-        blocks: Blocks,
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
         *,
@@ -807,6 +806,10 @@ class _KVCRCore:
             indices = {}
             for index, label in enumerate(declaration):
                 indices[label] = None if label in indices else index
+            rows: Iterable[list[_TransferRef]] = normalized.values()
+            if isinstance(blocks, MemoryRefBatch):
+                # Every batch row has the same ordered labels.
+                rows = islice(rows, 1)
             if any(
                 _layout_indices(
                     declaration,
@@ -814,7 +817,7 @@ class _KVCRCore:
                     indices_by_label=indices,
                 )
                 is None
-                for refs in normalized.values()
+                for refs in rows
             ):
                 raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
@@ -1500,7 +1503,9 @@ class _KVCRCore:
             raise ValueError("duplicate keys in MemoryRefBatch")
         return rows
 
-    def _normalize_blocks(self, blocks: Blocks) -> dict[BlockKey, list[_TransferRef]]:
+    def _normalize_blocks(
+        self, blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch
+    ) -> dict[BlockKey, list[_TransferRef]]:
         if not isinstance(blocks, MemoryRefBatch):
             return {
                 key: self._normalize_descriptors(descriptors)
