@@ -61,8 +61,9 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     Pieces of a key that share a registration resolve to the same address.
     Use the mapping form when those pieces need different indices.
 
-    KVCR snapshots the references during submission. Keep the referenced
-    buffers valid until the operation finishes under the usual transfer rules.
+    KVCR snapshots the references during submission. Callers can reuse the input
+    sequences and index array after submission returns, but must keep the
+    referenced buffers valid until the operation finishes.
     """
 
     end_point_name: str
