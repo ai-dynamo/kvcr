@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Threaded progress and NIXL transfer lifecycle for KVCR backends."""
+"""Threaded progress and transfer lifecycle for KVCR backends."""
 
 import logging
 import os
@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from itertools import chain, pairwise
+from itertools import chain
 from multiprocessing.connection import Connection
 from typing import Annotated, Any
 
@@ -263,10 +263,7 @@ class _KVCRProgress:
             del self._active_transfers[transfer_id]
             if state.outcome is False:
                 return False, None
-            if (
-                not self._logged_local_cuda
-                and state.remote_side_agent == self._nixl_agent_name
-            ):
+            if not self._logged_local_cuda:
                 self._logged_local_cuda = True
                 logger.info(
                     "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
@@ -333,7 +330,11 @@ class _KVCRProgress:
         self, src: Sequence[_TransferRef], dst: Sequence[_TransferRef], backend: str
     ) -> tuple[int, bool]:
         """Only a local deposit or delivery can use process-local pointers."""
-        batch = self._cuda_batch(src, dst) if self._cuda and backend == "UCX" else None
+        batch = (
+            self._cuda.prepare_batch(src, dst)
+            if self._cuda and backend == "UCX"
+            else None
+        )
         if batch is None:
             return self.submit_transfer(
                 "WRITE",
@@ -355,71 +356,6 @@ class _KVCRProgress:
             logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
         return transfer_id, state.outcome is not False
-
-    def _cuda_batch(
-        self, src: Sequence[_TransferRef], dst: Sequence[_TransferRef]
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        """Resolve a single-device batch in copy order, respecting region strides."""
-        if not src or len(src) != len(dst) or self._cuda is None:
-            return None
-        deliver = dst[0].framework
-        gpu, host = (dst, src) if deliver else (src, dst)
-        owner = self.nixl_agent_name
-        device = None
-        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
-        gpu_addrs, host_addrs, sizes = [], [], []
-        for gpu_ref, host_ref in zip(gpu, host):
-            label = gpu_ref.label
-            if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
-                return None
-            # Local refs are validated at ingress or allocated by the pool.
-            # Resolve each label once, but check every index before copying.
-            pair = resolved.get(label)
-            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
-            if pair is None:
-                vram = _resolve_region(gpu_ref, self._memory_regions, owner)
-                if vram.mem_type != "VRAM":
-                    return None
-                dram = _resolve_region(host_ref, self._memory_regions, owner)
-                if device is None:
-                    device = vram.device_Id
-                if (
-                    vram.device_Id != device
-                    or dram.mem_type != "DRAM"
-                    or vram.size != dram.size
-                ):
-                    return None
-                resolved[label] = vram, dram
-            else:
-                vram, dram = pair
-                if (
-                    type(gpu_index) is not int
-                    or not 0 <= gpu_index < vram.count
-                    or type(host_index) is not int
-                    or not 0 <= host_index < dram.count
-                ):
-                    raise ValueError(
-                        "memory reference element_index is outside its region"
-                    )
-            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
-            host_addrs.append(dram.addr + host_index * dram.size)
-            sizes.append(vram.size)
-        # CUDA can reorder copies within a batch. Pool slots are disjoint,
-        # but two framework labels can alias the same destination.
-        if deliver and len(resolved) == 1:
-            # Registered strides are at least the element size.
-            if len(set(gpu_addrs)) != len(gpu_addrs):
-                return None
-        elif deliver:
-            spans = sorted(zip(gpu_addrs, sizes))
-            if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
-                return None
-        stream = self._cuda.acquire(device)
-        if stream is None:
-            return None
-        if deliver:
-            return stream, host_addrs, gpu_addrs, sizes
-        return stream, gpu_addrs, host_addrs, sizes
 
     def submit_transfer(
         self,
@@ -990,15 +926,13 @@ class _KVCRProgress:
                     mem_type=region.mem_type,
                 )
             )
-        self.prepare_memory("", self._memory_regions)
-        self.prepare_memory(self.nixl_agent_name, self._memory_regions)
-        framework, pools = self._memory_regions
-        if (
-            pools
-            and any(r.mem_type == "VRAM" for r in framework.values())
-            and os.getenv("KVCR_LOCAL_CUDA_BATCH", "1") != "0"
-        ):
-            self._cuda = _CudaCopier.create()
+        regions = self._memory_regions
+        owner = self.nixl_agent_name
+        self.prepare_memory("", regions)
+        self.prepare_memory(owner, regions)
+        self._cuda = _CudaCopier.create(
+            regions, lambda ref: _resolve_region(ref, regions, owner)
+        )
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)

@@ -29,6 +29,9 @@ A, B = BlockKey(b"a"), BlockKey(b"b")
 
 @pytest.fixture
 def runtime(monkeypatch):
+    def query(stream):
+        return (rt.first_stream_status if stream == "first" else 0,)
+
     def copy(dst, src, sizes, count, attrs, indices, num_attrs, stream):
         assert len(dst) == len(src) == len(sizes) == count
         assert num_attrs == 1 and indices == [0] and attrs[0].srcAccessOrder == 1
@@ -41,21 +44,26 @@ def runtime(monkeypatch):
         cudaGetDeviceCount=lambda: (0, 2),
         cuCtxGetCurrent=lambda: (0, None),
         cuCtxSetCurrent=Mock(return_value=(0,)),
+        cuCtxPushCurrent=lambda context: (0,),
+        cuCtxPopCurrent=lambda: (0, None),
         cudaSetDevice=Mock(return_value=(0,)),
         cudaMemcpyAttributes=SimpleNamespace,
         cudaMemcpySrcAccessOrder=SimpleNamespace(cudaMemcpySrcAccessOrderStream=1),
         cudaStreamNonBlocking=1,
-        cudaStreamCreateWithFlags=Mock(side_effect=lambda flags: (0, object())),
+        cudaStreamCreateWithFlags=Mock(side_effect=[(0, "first"), (0, "second")]),
         cudaMemcpyBatchAsync=Mock(side_effect=copy),
         cudaError_t=SimpleNamespace(cudaErrorNotReady=600),
-        cudaStreamQuery=Mock(return_value=(0,)),
+        first_stream_status=0,
+        cudaStreamQuery=Mock(side_effect=query),
         cudaStreamDestroy=Mock(return_value=(0,)),
     )
     monkeypatch.setitem(
         sys.modules, "cuda.bindings", SimpleNamespace(runtime=rt, driver=rt)
     )
     monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
-    return rt
+    yield rt
+    # Let close drain pending copies even if an assertion failed.
+    rt.first_stream_status = 0
 
 
 @pytest.fixture
@@ -112,12 +120,11 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
     runtime.cudaSetDevice.assert_called_once_with(1)
     runtime.cuCtxSetCurrent.assert_called_once_with(None)
 
-    # CUDA can reorder writes. Send aliased destinations through NIXL.
+    # CUDA can reorder writes to the same destination.
     agent.state = "DONE"
-    for label in (":k", ":v"):
-        overlap = {A: [_mem_descriptor(0, ":k")], B: [_mem_descriptor(0, label)]}
-        _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
-    assert agent.transfers == agent.released_xfers == [1, 2]
+    overlap = {key: [_mem_descriptor(0, ":k")] for key in (A, B)}
+    _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
+    assert agent.transfers == agent.released_xfers == [1]
     kvcr.close()
     runtime.cudaStreamDestroy.assert_called_once()
 
@@ -139,22 +146,18 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
 
     def wait(seconds):
         if runtime.cudaStreamQuery.called:
-            runtime.cudaStreamQuery.return_value = (0,)
+            runtime.first_stream_status = 0
         normal_wait(seconds)
 
     monkeypatch.setattr(progress, "_wait_for_work", wait)
-    runtime.cudaStreamQuery.return_value = (runtime.cudaError_t.cudaErrorNotReady,)
-    try:
-        _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-        assert len(sleeps) == 2
-        assert all(0 < seconds < interval for seconds in sleeps)
-    finally:
-        runtime.cudaStreamQuery.return_value = (0,)
+    runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
+    _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
+    assert len(sleeps) == 2
+    assert all(0 < seconds < interval for seconds in sleeps)
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "setup", "mixed", "backend"])
-def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case, caplog):
-    caplog.set_level(logging.INFO, logger=progress_module.__name__)
+def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     if case == "disabled":
         monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
     elif case == "cuda12":
@@ -180,42 +183,35 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case, caplog):
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
     assert host.raw == b"aaaabbbb"
     runtime.cudaMemcpyBatchAsync.assert_not_called()
-    assert "local cudaMemcpyBatchAsync" not in caplog.text
     assert agent.transfers == agent.released_xfers == [1]
 
 
-def test_cuda_overlapping_deliveries_complete_out_of_order_and_reuse_streams(
-    runtime, gpu
-):
+def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
     agent = FakeNixlAgent()
     host = ctypes.create_string_buffer(8)
-    region = _region(ctypes.addressof(gpu), 1)
-    kvcr = _new_local_kvcr(agent, host, 2, framework_regions=[region])
+    addr = ctypes.addressof(gpu)
+    regions = [_region(addr, 1, label=":a"), _region(addr + 2, 1, stride=6, label=":b")]
+    kvcr = _new_local_kvcr(agent, host, 2, framework_regions=regions)
     layers = {A: [_mem_descriptor(0, ":a"), _mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(layers), {A: True})
 
-    def query(stream):
-        nonlocal pending
-        if pending is None:
-            pending = stream
-        return (runtime.cudaError_t.cudaErrorNotReady if stream is pending else 0,)
+    runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
+    first = kvcr.deliver({A: [_mem_descriptor(2, ":a")]})
+    second = kvcr.deliver({A: [_mem_descriptor(3, ":b")]})
+    _expect(kvcr, second, {A: True})
+    assert gpu.raw[20:24] == b"bbbb"
+    runtime.first_stream_status = 0
+    _expect(kvcr, first, {A: True})
+    assert gpu.raw[16:24] == b"aaaabbbb"
 
-    # Swap destination rows on reuse so stale bytes cannot satisfy the next wave.
-    for a, b in ((2, 3), (3, 2)):
-        pending = None
-        runtime.cudaStreamQuery.side_effect = query
-        try:
-            first = kvcr.deliver({A: [_mem_descriptor(a, ":a")]})
-            _wait_until(lambda: pending is not None)
-            second = kvcr.deliver({A: [_mem_descriptor(b, ":b")]})
-            _expect(kvcr, second, {A: True})
-            assert gpu.raw[8 * b : 8 * b + 8] == b"bbbb...."
-        finally:
-            runtime.cudaStreamQuery.side_effect = None
-        _expect(kvcr, first, {A: True})
-        assert gpu.raw[8 * a : 8 * a + 8] == b"aaaa...."
-    assert runtime.cudaStreamCreateWithFlags.call_count == 2
-    assert not agent.transfers
+    # Different starts still overlap when both labels target row zero.
+    agent.state = "DONE"
+    overlap = {A: [_mem_descriptor(0, ":a"), _mem_descriptor(0, ":b")]}
+    _expect(kvcr, kvcr.deliver(overlap), {A: True})
+    assert agent.transfers == agent.released_xfers == [1]
+    runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (0,)]
+    kvcr.close()
+    assert runtime.cudaStreamDestroy.call_count == 2
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])
@@ -224,31 +220,27 @@ def test_cuda_error_drains_independently_of_other_copies(runtime, gpu, failure):
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(agent, host, 2, framework_regions=[region])
-    pending = object()
-    runtime.cudaStreamCreateWithFlags.side_effect = [(0, pending), (0, object())]
     copy = runtime.cudaMemcpyBatchAsync.side_effect
     if failure == "launch":
         runtime.cudaMemcpyBatchAsync.side_effect = RuntimeError("ambiguous launch")
-    status = runtime.cudaError_t.cudaErrorNotReady if failure == "launch" else 1
-    runtime.cudaStreamQuery.side_effect = lambda stream: (
-        status if stream is pending else 0,
-    )
-    try:
-        first = kvcr.deposit({A: [_mem_descriptor()]})
-        _wait_until(lambda: runtime.cudaStreamQuery.called)
-        runtime.cudaMemcpyBatchAsync.side_effect = copy
-        second = kvcr.deposit({B: [_mem_descriptor(1)]})
-        _expect(kvcr, second, {B: True})
-        assert host.raw[4:] == b"bbbb"
-        assert not agent.transfers
-    finally:
-        runtime.cudaStreamQuery.side_effect = None
+        runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
+    else:
+        runtime.first_stream_status = 1
+    first = kvcr.deposit({A: [_mem_descriptor()]})
+    _wait_until(lambda: runtime.cudaStreamQuery.called)
+    runtime.cudaMemcpyBatchAsync.side_effect = copy
+    second = kvcr.deposit({B: [_mem_descriptor(1)]})
+    _expect(kvcr, second, {B: True})
+    assert host.raw[4:] == b"bbbb"
+    assert not agent.transfers
     # A successful query after an error proves quiescence only.
+    runtime.first_stream_status = 0
     _expect(kvcr, first, {A: False})
 
 
 def test_cuda_native_round_trip(monkeypatch):
     rt = pytest.importorskip("cuda.bindings.runtime")
+    driver = pytest.importorskip("cuda.bindings.driver")
     torch = pytest.importorskip("torch")
     if rt.CUDART_VERSION < 13000 or not torch.cuda.is_available():
         pytest.skip("requires CUDA 13 and a visible GPU")
@@ -258,6 +250,15 @@ def test_cuda_native_round_trip(monkeypatch):
     expected = torch.randint(256, (4, stride), dtype=torch.uint8)
     gpu = expected.cuda(device=min(1, torch.cuda.device_count() - 1))
     torch.cuda.synchronize(gpu.device)
+    submit = rt.cudaMemcpyBatchAsync
+    devices = []
+
+    def copy(*args):
+        error, device = driver.cuCtxGetDevice()
+        devices.append(None if error else int(device))
+        return submit(*args)
+
+    monkeypatch.setattr(rt, "cudaMemcpyBatchAsync", copy)
     region = _region(gpu.data_ptr(), gpu.device.index, size, stride)
     kvcr = KVCR(
         KVCRConfig(
@@ -273,11 +274,9 @@ def test_cuda_native_round_trip(monkeypatch):
         ),
     )
     try:
-        submit = Mock(wraps=rt.cudaMemcpyBatchAsync)
-        monkeypatch.setattr(rt, "cudaMemcpyBatchAsync", submit)
         _round_trip(kvcr)
         expected[:, :size] = expected.flip(0)[:, :size]
         assert torch.equal(gpu.cpu(), expected)
-        assert submit.call_count == 2
+        assert devices == [gpu.device.index] * 2
     finally:
         kvcr.close()

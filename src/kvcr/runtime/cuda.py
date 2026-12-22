@@ -3,16 +3,27 @@
 """Optional CUDA 13 copies owned by the progress thread."""
 
 import logging
+import os
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
+
+from ..types import RegionDescriptor
+
+if TYPE_CHECKING:
+    from .progress import _RegionMaps, _TransferRef
 
 logger = logging.getLogger(__name__)
+
+_ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 
 
 @dataclass(slots=True)
 class _CudaStream:
     device: int
     handle: Any
+    context: Any
     fast_poll_until: float = 0.0
 
 
@@ -23,9 +34,12 @@ class _CudaCopier:
     raised after enqueueing work. Only idle streams can be reused.
     """
 
-    def __init__(self, runtime: Any, driver: Any, devices: int) -> None:
+    def __init__(
+        self, runtime: Any, driver: Any, devices: int, resolve_region: _ResolveRegion
+    ) -> None:
         self._rt = runtime
         self._driver = driver
+        self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
@@ -33,7 +47,16 @@ class _CudaCopier:
         )
 
     @classmethod
-    def create(cls) -> "_CudaCopier | None":
+    def create(
+        cls, regions: "_RegionMaps", resolve_region: _ResolveRegion
+    ) -> "_CudaCopier | None":
+        framework, pools = regions
+        if (
+            not pools
+            or not any(r.mem_type == "VRAM" for r in framework.values())
+            or os.getenv("KVCR_LOCAL_CUDA_BATCH", "1") == "0"
+        ):
+            return None
         try:
             from cuda.bindings import driver, runtime
 
@@ -44,12 +67,76 @@ class _CudaCopier:
             error, count = runtime.cudaGetDeviceCount()
             if error or not count:
                 return None
-            return cls(runtime, driver, count)
+            return cls(runtime, driver, count, resolve_region)
         except Exception:
             logger.debug("CUDA batch copies unavailable", exc_info=True)
             return None
 
-    def acquire(self, device: int) -> _CudaStream | None:
+    def prepare_batch(
+        self, src: Sequence["_TransferRef"], dst: Sequence["_TransferRef"]
+    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        """Resolve a single-device batch in copy order, respecting region strides."""
+        if not src or len(src) != len(dst):
+            return None
+        deliver = dst[0].framework
+        gpu, host = (dst, src) if deliver else (src, dst)
+        device = None
+        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
+        gpu_addrs, host_addrs, sizes = [], [], []
+        for gpu_ref, host_ref in zip(gpu, host):
+            label = gpu_ref.label
+            if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
+                return None
+            # Local refs are validated at ingress or allocated by the pool.
+            # Resolve each label once, but check every index before copying.
+            pair = resolved.get(label)
+            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
+            if pair is None:
+                vram = self._resolve_region(gpu_ref)
+                if vram.mem_type != "VRAM":
+                    return None
+                dram = self._resolve_region(host_ref)
+                if device is None:
+                    device = vram.device_Id
+                if (
+                    vram.device_Id != device
+                    or dram.mem_type != "DRAM"
+                    or vram.size != dram.size
+                ):
+                    return None
+                resolved[label] = vram, dram
+            else:
+                vram, dram = pair
+                if (
+                    type(gpu_index) is not int
+                    or not 0 <= gpu_index < vram.count
+                    or type(host_index) is not int
+                    or not 0 <= host_index < dram.count
+                ):
+                    raise ValueError(
+                        "memory reference element_index is outside its region"
+                    )
+            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
+            host_addrs.append(dram.addr + host_index * dram.size)
+            sizes.append(vram.size)
+        # CUDA can reorder copies within a batch. Pool slots are disjoint,
+        # but two framework labels can alias the same destination.
+        if deliver and len(resolved) == 1:
+            # Registered strides are at least the element size.
+            if len(set(gpu_addrs)) != len(gpu_addrs):
+                return None
+        elif deliver:
+            spans = sorted(zip(gpu_addrs, sizes))
+            if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
+                return None
+        stream = self._acquire(device)
+        if stream is None:
+            return None
+        if deliver:
+            return stream, host_addrs, gpu_addrs, sizes
+        return stream, gpu_addrs, host_addrs, sizes
+
+    def _acquire(self, device: int) -> _CudaStream | None:
         if not 0 <= device < len(self._idle):
             return None
         if self._idle[device]:
@@ -61,6 +148,9 @@ class _CudaCopier:
             if error or self._rt.cudaSetDevice(device)[0]:
                 return None
             try:
+                error, context = self._driver.cuCtxGetCurrent()
+                if error:
+                    return None
                 error, stream = self._rt.cudaStreamCreateWithFlags(
                     self._rt.cudaStreamNonBlocking
                 )
@@ -72,19 +162,34 @@ class _CudaCopier:
             return None
         if error:
             return None
-        return _CudaStream(device, stream)
+        return _CudaStream(device, stream, context)
+
+    def _stream_call(self, stream: _CudaStream, fn: Callable, *args: Any) -> Any:
+        # Even with an explicit stream, the runtime can initialize GPU 0
+        # when the progress thread has no current context.
+        (error,) = self._driver.cuCtxPushCurrent(stream.context)
+        if error:
+            raise RuntimeError(f"cuCtxPushCurrent failed: {error}")
+        try:
+            (status,) = fn(*args, stream.handle)
+            return status
+        finally:
+            error, _ = self._driver.cuCtxPopCurrent()
+            if error:
+                raise RuntimeError(f"cuCtxPopCurrent failed: {error}")
 
     def submit(
         self, stream: _CudaStream, src: list[int], dst: list[int], sizes: list[int]
     ) -> None:
-        (error,) = self._rt.cudaMemcpyBatchAsync(
-            dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
+        memcpy = self._rt.cudaMemcpyBatchAsync
+        error = self._stream_call(
+            stream, memcpy, dst, src, sizes, len(sizes), [self._attrs], [0], 1
         )
         if error:
             raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
 
     def poll(self, stream: _CudaStream) -> bool:
-        (error,) = self._rt.cudaStreamQuery(stream.handle)
+        error = self._stream_call(stream, self._rt.cudaStreamQuery)
         if error == self._rt.cudaError_t.cudaErrorNotReady:
             return False
         if error:
@@ -95,6 +200,10 @@ class _CudaCopier:
     def close(self) -> None:
         for streams in self._idle:
             while streams:
-                (error,) = self._rt.cudaStreamDestroy(streams.pop().handle)
-                if error:
-                    logger.warning("cudaStreamDestroy failed: %s", error)
+                stream = streams.pop()
+                try:
+                    error = self._stream_call(stream, self._rt.cudaStreamDestroy)
+                    if error:
+                        logger.warning("cudaStreamDestroy failed: %s", error)
+                except Exception:
+                    logger.warning("cudaStreamDestroy failed", exc_info=True)
