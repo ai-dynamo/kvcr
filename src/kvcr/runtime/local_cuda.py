@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
-    from .progress import _FrameworkRow, _RegionMaps, _TransferRef
+    from .progress import _DeliveryRow, _RegionMaps, _TransferRef
 
 logger = logging.getLogger(__name__)
 
@@ -125,9 +125,9 @@ class _CudaCopier:
             device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
         )
 
-    def prepare_framework_copy(
+    def prepare_delivery_batch(
         self,
-        rows: tuple["_FrameworkRow", ...],
+        rows: tuple["_DeliveryRow", ...],
         host: Sequence["_TransferRef"],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
         """Build native arrays from the shared, ingress-validated delivery layout."""
@@ -171,7 +171,7 @@ class _CudaCopier:
                     )
                 gpu_addrs.append(gpu_base + index * stride)
                 host_addrs.append(host_base + host_index * size)
-        sizes = [item[4] for item in geometry] * len(rows)
+        sizes = [vram.size for vram, _ in resolved] * len(rows)
         return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
 
     def _region_pair(

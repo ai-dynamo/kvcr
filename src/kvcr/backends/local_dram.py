@@ -16,8 +16,8 @@ from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
     _TIMEOUT_RESULT,
-    _FrameworkCopy,
-    _FrameworkRow,
+    _DeliveryBatch,
+    _DeliveryRow,
     _KVCRProgress,
     _Op,
     _OpId,
@@ -115,7 +115,7 @@ class _PendingResidencyOp(_Op):
 @dataclass
 class _PendingDeliverOp(_Op):
     deadline: float
-    destinations: Mapping[BlockKey, list[_TransferRef] | _FrameworkRow]
+    destinations: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
@@ -133,7 +133,7 @@ class _LocalCopyOp(_ProgressOp):
     ordered_keys: tuple[BlockKey, ...]
     local_indices: tuple[tuple[int, ...], ...]
     src_descriptors: tuple[_TransferRef, ...]
-    dst_descriptors: tuple[_TransferRef, ...] | _FrameworkCopy
+    dst_descriptors: tuple[_TransferRef, ...] | _DeliveryBatch
     deadline: float
     abandon_deadline: float
     backend: str
@@ -652,7 +652,7 @@ class _LocalDram:
     def deliver(
         self,
         op_handle: OpHandle,
-        blocks: Mapping[BlockKey, list[_TransferRef] | _FrameworkRow],
+        blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         *,
         deadline: float,
     ) -> None:
@@ -1045,7 +1045,7 @@ class _LocalDram:
         copy_keys: list[BlockKey] = []
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
-        framework_rows: list[_FrameworkRow] = []
+        delivery_rows: list[_DeliveryRow] = []
         now = self._kvcr._clock()
         for key in keys:
             if key in op.results or key in op.active_keys:
@@ -1059,8 +1059,8 @@ class _LocalDram:
             else:
                 destination = op.destinations[key]
                 labels = (
-                    list(destination.labels)
-                    if isinstance(destination, _FrameworkRow)
+                    destination.labels
+                    if isinstance(destination, _DeliveryRow)
                     else [descriptor.label for descriptor in destination]
                 )
                 residency.prepare_label_index()
@@ -1077,8 +1077,8 @@ class _LocalDram:
                 op.active_keys.add(key)
                 copy_keys.append(key)
                 src_descriptors.extend(self._pools.source_refs(residency, indices))
-                if isinstance(destination, _FrameworkRow):
-                    framework_rows.append(destination)
+                if isinstance(destination, _DeliveryRow):
+                    delivery_rows.append(destination)
                 else:
                     dst_descriptors.extend(destination)
 
@@ -1092,8 +1092,8 @@ class _LocalDram:
                     ordered_keys=tuple(copy_keys),
                     local_indices=(),  # The claim protects immutable source slots.
                     src_descriptors=tuple(src_descriptors),
-                    dst_descriptors=_FrameworkCopy(tuple(framework_rows))
-                    if framework_rows
+                    dst_descriptors=_DeliveryBatch(tuple(delivery_rows))
+                    if delivery_rows
                     else tuple(dst_descriptors),
                     deadline=op.deadline,
                     abandon_deadline=op.deadline + self._abandon_grace,

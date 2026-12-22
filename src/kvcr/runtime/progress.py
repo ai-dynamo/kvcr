@@ -90,8 +90,8 @@ class _TransferRef(msgspec.Struct, frozen=True, gc=False):
     framework: bool = True
 
 
-class _FrameworkRow(msgspec.Struct, frozen=True, gc=False):
-    """A validated framework index shared by all pieces of a delivery key."""
+class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
+    """Destination for one key whose pieces share a validated buffer index."""
 
     endpoint: str
     index: int
@@ -104,10 +104,10 @@ class _FrameworkRow(msgspec.Struct, frozen=True, gc=False):
         return (self.ref(label) for label in self.labels)
 
 
-class _FrameworkCopy(msgspec.Struct, frozen=True, gc=False):
-    """Copy-order destinations with one shared endpoint and layout."""
+class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
+    """Ordered delivery destinations sharing one endpoint and layout."""
 
-    rows: tuple[_FrameworkRow, ...]
+    rows: tuple[_DeliveryRow, ...]
 
     def __iter__(self):
         return chain.from_iterable(self.rows)
@@ -361,7 +361,7 @@ class _KVCRProgress:
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef] | _FrameworkCopy,
+        dst: Sequence[_TransferRef] | _DeliveryBatch,
         backend: str,
         *,
         clock: Callable[[], float],
@@ -371,14 +371,14 @@ class _KVCRProgress:
         batch = None
         cuda = self._cuda if backend == "UCX" else None
         if cuda is not None:
-            if isinstance(dst, _FrameworkCopy):
-                batch = cuda.prepare_framework_copy(dst.rows, src)
+            if isinstance(dst, _DeliveryBatch):
+                batch = cuda.prepare_delivery_batch(dst.rows, src)
             else:
                 batch = cuda.prepare_batch(src, dst)
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
-            compact = isinstance(dst, _FrameworkCopy)
+            compact = isinstance(dst, _DeliveryBatch)
             destinations = tuple(dst) if compact else dst
             # Both CUDA preparation and rebuilding the references take time.
             if (cuda is not None or compact) and clock() >= deadline:

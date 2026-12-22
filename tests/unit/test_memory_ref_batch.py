@@ -12,7 +12,6 @@ from _kvcr_test_utils import (
     _buffer_region,
     _has_outstanding_operations,
     _invalidate,
-    _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
     _op_entries,
@@ -85,17 +84,6 @@ def test_partial_round_trip(local_cache, make_blocks):
     assert exact.raw == b"c" * 8 + b"d" * 16 + b"c" * 8
     claims = [done[complete][key].release_handle for key in _KEYS]
     assert kvcr.release(claims) == [(claim, True) for claim in claims]
-
-
-def test_deposit_validates_layout_of_later_mapping_rows(local_cache):
-    kvcr, _, _ = local_cache
-    blocks = {
-        _KEYS[0]: [_mem_descriptor(0, _WILDCARD_PIECE)],
-        _KEYS[1]: [_mem_descriptor(1, _EXACT_PIECE)],
-    }
-    with pytest.raises(ValueError, match="local key layout"):
-        kvcr.deposit(blocks, expected_layout=[_WILDCARD_PIECE])
-    assert not _has_outstanding_operations(kvcr)
 
 
 def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):

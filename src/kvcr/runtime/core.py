@@ -59,7 +59,7 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
-    _FrameworkRow,
+    _DeliveryRow,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -711,7 +711,7 @@ class _KVCRCore:
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized: Mapping[BlockKey, list[_TransferRef] | _FrameworkRow]
+        normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
         if (
             isinstance(blocks, MemoryRefBatch)
             and local_dram is not None
@@ -720,7 +720,7 @@ class _KVCRCore:
         ):
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {
-                key: _FrameworkRow(blocks.end_point_name, index, labels)
+                key: _DeliveryRow(blocks.end_point_name, index, labels)
                 for key, index in rows.items()
             }
         else:
@@ -734,7 +734,7 @@ class _KVCRCore:
                 pushed = trace.push("op.deliver")
         try:
             with self._state_lock:
-                local_blocks: dict[BlockKey, list[_TransferRef] | _FrameworkRow] = {}
+                local_blocks: dict[BlockKey, list[_TransferRef] | _DeliveryRow] = {}
                 g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 remote_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 # Record pending-removal failures while other keys proceed.
@@ -752,11 +752,13 @@ class _KVCRCore:
                         nonlocal_blocks = (
                             remote_blocks if tier is CacheTier.REMOTE_G2 else g3_blocks
                         )
-                        nonlocal_blocks[key] = (
-                            list(destination)
-                            if isinstance(destination, _FrameworkRow)
-                            else destination
-                        )
+                        if isinstance(destination, _DeliveryRow):
+                            endpoint, index = destination.endpoint, destination.index
+                            destination = [
+                                _TransferRef(endpoint, index, label)
+                                for label in destination.labels
+                            ]
+                        nonlocal_blocks[key] = destination
 
                 if trace is not None:
                     trace.mark(

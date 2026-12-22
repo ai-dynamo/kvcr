@@ -17,6 +17,7 @@ from _kvcr_test_utils import (
     FakeNixlAgent,
     FakePrimaryPinning,
     _buffer_region,
+    _has_outstanding_operations,
     _key_history,
     _mem_descriptor,
     _new_kvcr,
@@ -190,6 +191,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
     primary = ctypes.create_string_buffer(payload, len(payload))
     local = ctypes.create_string_buffer(len(payload))
     agent = FakeNixlAgent()
+    agent.state = "DONE"
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
@@ -206,11 +208,17 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
         for k, key in enumerate(keys)
     }
     blocks[keys[0]].reverse()
+
+    # Mapping rows can differ, so the second key needs its own layout check.
+    invalid = blocks | {keys[1]: [_mem_descriptor(3, ":other")]}
+    with pytest.raises(ValueError, match="local key layout"):
+        kvcr.deposit(invalid, expected_layout=layout)
+    assert not _has_outstanding_operations(kvcr)
+
     submit = Mock(wraps=kvcr._core._progress.submit)
     monkeypatch.setattr(kvcr._core._progress, "submit", submit)
     deposit = kvcr.deposit(blocks, expected_layout=layout)
     copy = submit.call_args.args[0]
-    agent.state = "DONE"
     assert dict(_poll_until(kvcr, bool))[deposit] == expected
     residency = kvcr._core._block_record_map[keys[1]].local_dram
     assert all(

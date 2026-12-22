@@ -296,6 +296,7 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     compact = MemoryRefBatch(
         end_point_name="target", keys=[B], labels=[":a", ":b"], element_indices=[2]
     )
+    gpu[16:24] = b"_" * 8
     _expect(kvcr, kvcr.deliver(compact), {B: True})
     assert agent.transfers == agent.released_xfers == [1, 2]
     assert gpu.raw[16:24] == b"bbbb...."

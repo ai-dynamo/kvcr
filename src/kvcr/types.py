@@ -52,18 +52,14 @@ class MemoryRef(msgspec.Struct, frozen=True, kw_only=True):
 class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     """Framework references sharing one endpoint and ordered piece layout.
 
-    Each unique ``keys[i]`` uses ``element_indices[i]`` for every label, in order.
-    Supply one index per key as a sequence of built-in ``int`` values or NumPy
-    signed/unsigned integer scalars, or as a plain 1-D NumPy array of either
-    integer dtype. Booleans, byte strings, bytearrays, and memoryviews are not
-    valid index inputs.
+    Each unique ``keys[i]`` uses ``element_indices[i]`` for every label.
+    Supply a sequence of Python or NumPy integers or a plain 1-D NumPy
+    integer array. Booleans are excluded.
 
-    Pieces of a key that share a registration resolve to the same address.
-    Use the mapping form when those pieces need different indices.
+    Use the mapping form when pieces require different indices.
 
-    KVCR snapshots the references during submission. Callers can reuse the input
-    sequences and index array after submission returns, but must keep the
-    referenced buffers valid until the operation finishes.
+    Input containers can be reused after submission. Referenced buffers
+    follow the usual transfer lifetime and quarantine rules.
     """
 
     end_point_name: str
