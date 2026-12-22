@@ -308,6 +308,21 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert len(g3._free_slots) == g3._total_slots - 4
 
 
+def test_delivery_combines_local_and_g3_pieces(tmp_path, make_blocks):
+    kvcr, primary, _, keys = _multi_pool_g3(tmp_path)
+    resident = keys[:2]
+    assert kvcr.query(resident) == [
+        (QueryStatus.FETCHABLE, CacheTier.G3),
+        (QueryStatus.HIT, CacheTier.LOCAL_G2),
+    ]
+    handle = kvcr.deliver(make_blocks(resident, ("swa:b",), (4, 5)))
+    [(completed, results)] = _poll_until(kvcr, bool)
+    assert completed == handle
+    assert results.keys() == set(resident) and all(r.success for r in results.values())
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert primary["swa"].raw[4 * page :] == b"b" * page + b"B" * page
+
+
 def test_g3_multi_pool_partial_reservation_rolls_back(tmp_path):
     policy = _MoveLocalToG3Policy()
     policy.keep_g3 = True

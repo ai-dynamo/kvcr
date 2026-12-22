@@ -271,10 +271,16 @@ def test_target_receipt_consumption_and_caller_return(
 
 
 @pytest.mark.parametrize(
-    "first,remote_success", [("local", True), ("remote", True), ("remote", False)]
+    "first,remote_success,make_blocks",
+    [
+        ("local", True, "mapping"),
+        ("remote", True, "mapping"),
+        ("remote", False, "batch"),
+    ],
+    indirect=["make_blocks"],
 )
 def test_public_mixed_delivery_waits_for_both_branches(
-    recording, first, remote_success
+    recording, first, remote_success, make_blocks
 ):
     primary = ctypes.create_string_buffer(b"a" * 16 + b"\0" * 16, 32)
     local = ctypes.create_string_buffer(16)
@@ -299,8 +305,7 @@ def test_public_mixed_delivery_waits_for_both_branches(
     request = "mixed-request-α"
     kvcr.submit_hint(_router_hint("tcp://source:1"), request_id=request)
     handle = kvcr.deliver(
-        {local_key: [_mem_descriptor()], remote_key: [_mem_descriptor(1)]},
-        request_id=request,
+        make_blocks((local_key, remote_key), ("",), (0, 1)), request_id=request
     )
     _wait_until(lambda: bool(control.sent) and len(agent.transfers) == 2)
     dispatched = payloads(recording, "op.dispatched")[0]

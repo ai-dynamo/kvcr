@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Runtime and policy value types for KVCR."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Literal, NewType
 
 import msgspec
+import numpy as np
 
 BlockKey = NewType("BlockKey", bytes)
 PinHandle = str
@@ -46,6 +47,26 @@ class MemoryRef(msgspec.Struct, frozen=True, kw_only=True):
     end_point_name: str
     label: str = ""
     element_index: int
+
+
+class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
+    """Framework references sharing one endpoint and ordered piece layout.
+
+    Each unique ``keys[i]`` uses ``element_indices[i]`` for every label.
+    Supply a sequence of Python or NumPy integers or a plain 1-D NumPy
+    integer array. Booleans are excluded.
+
+    Labels sharing a registration resolve to the same address.
+    Use the mapping form when pieces require different indices.
+
+    Input containers can be reused after submission. Referenced buffers
+    follow the usual transfer lifetime and quarantine rules.
+    """
+
+    end_point_name: str
+    keys: Sequence[BlockKey]
+    labels: Sequence[str]
+    element_indices: Sequence[int | np.integer] | np.ndarray
 
 
 PinResult = tuple[PinHandle, Mapping[BlockKey, list[MemoryRef] | None]] | None

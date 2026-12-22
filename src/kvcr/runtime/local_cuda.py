@@ -4,7 +4,7 @@
 
 import logging
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
-    from .progress import _RegionMaps, _TransferRef
+    from .progress import _DeliveryRow, _RegionMaps, _TransferRef
 
 logger = logging.getLogger(__name__)
 
@@ -102,19 +102,11 @@ class _CudaCopier:
             pair = resolved.get(label)
             gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
             if pair is None:
-                vram = self._resolve_region(gpu_ref)
-                if vram.mem_type != "VRAM":
+                pair = self._region_pair(gpu_ref, host_ref, device)
+                if pair is None:
                     return None
-                dram = self._resolve_region(host_ref)
-                if device is None:
-                    device = vram.device_Id
-                if (
-                    vram.device_Id != device
-                    or dram.mem_type != "DRAM"
-                    or vram.size != dram.size
-                ):
-                    return None
-                resolved[label] = vram, dram
+                vram, dram = resolved[label] = pair
+                device = vram.device_Id
             else:
                 vram, dram = pair
                 if (
@@ -129,6 +121,79 @@ class _CudaCopier:
             gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
             host_addrs.append(dram.addr + host_index * dram.size)
             sizes.append(vram.size)
+        return self._finish_batch(
+            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+        )
+
+    def prepare_delivery_batch(
+        self,
+        rows: tuple["_DeliveryRow", ...],
+        host: Sequence["_TransferRef"],
+    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        """Build native arrays from the shared, ingress-validated delivery layout."""
+        if not rows or len(host) != len(rows) * len(rows[0].labels):
+            return None
+        first = rows[0]
+        device = None
+        geometry = []
+        resolved = []
+        for label, ref in zip(first.labels, host):
+            if label != ref.label or ref.framework:
+                return None
+            pair = self._region_pair(first.ref(label), ref, device)
+            if pair is None:
+                return None
+            vram, dram = pair
+            resolved.append(pair)
+            device = vram.device_Id
+            geometry.append(
+                (
+                    label,
+                    vram.addr,
+                    vram.stride or vram.size,
+                    dram.addr,
+                    dram.size,
+                    dram.count,
+                )
+            )
+        gpu_addrs, host_addrs = [], []
+        host_refs = iter(host)
+        for row in rows:
+            index = row.index
+            for label, gpu_base, stride, host_base, size, count in geometry:
+                ref = next(host_refs)
+                if label != ref.label or ref.framework:
+                    return None
+                host_index = ref.element_index
+                if type(host_index) is not int or not 0 <= host_index < count:
+                    raise ValueError(
+                        "memory reference element_index is outside its region"
+                    )
+                gpu_addrs.append(gpu_base + index * stride)
+                host_addrs.append(host_base + host_index * size)
+        sizes = [vram.size for vram, _ in resolved] * len(rows)
+        return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
+
+    def _region_pair(
+        self, gpu: "_TransferRef", host: "_TransferRef", device: int | None
+    ) -> tuple[RegionDescriptor, RegionDescriptor] | None:
+        vram = self._resolve_region(gpu)
+        if vram.mem_type != "VRAM" or (device is not None and vram.device_Id != device):
+            return None
+        dram = self._resolve_region(host)
+        if dram.mem_type != "DRAM" or vram.size != dram.size:
+            return None
+        return vram, dram
+
+    def _finish_batch(
+        self,
+        device: int | None,
+        gpu_addrs: list[int],
+        host_addrs: list[int],
+        sizes: list[int],
+        deliver: bool,
+        resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
+    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
         # CUDA can reorder copies within a batch. Pool slots are disjoint,
         # but two framework labels can alias the same destination.
         if deliver and len(resolved) == 1:
@@ -144,7 +209,7 @@ class _CudaCopier:
         idle = self._idle[device]
         if not idle and not self._create_stream(device):
             return None
-        for vram, _ in resolved.values():
+        for vram, _ in resolved:
             if not self._compatible(vram.addr, idle[-1]):
                 return None
         stream = idle.pop()

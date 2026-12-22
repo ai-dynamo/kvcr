@@ -158,11 +158,11 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # blocks: dict[BlockKey, list[MemoryRef]]; completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
-kvcr.deliver(destinations, request_id=None) -> OperationHandle # destinations: dict[BlockKey, list[MemoryRef]]
+kvcr.deliver(blocks, request_id=None) -> OperationHandle
 kvcr.release(release_handle_list) -> list[Result[None, Error]]      # release fetch/no-evict claims
 kvcr.align_sequence(ordered_keys: list[BlockKey], use_current_time=False) -> None
 
@@ -183,6 +183,10 @@ framework.release_pin(pin_handle)                                               
 Frameworks register named buffers through `framework_regions` using `RegionDescriptor`. Registration names (`label`) must be unique and use `pool`, `pool:part`, or `pool:*` for a buffer shared across parts; buffers sharing a pool prefix share allocation and eviction.
 
 `deposit`, `deliver`, and framework pin results use `MemoryRef` values identifying an agent, concrete label, and element index. The label identifies the piece within a key and selects a framework buffer by exact name; a `pool:part` reference without an exact registration requires `pool:*`. A key may span multiple pools. `fetch` accepts the expected layout as an ordered list of labels and returns per-key status, KVCR-owned locations as `MemoryRef` values, and a release handle. Repeated pool names represent multiple elements from one pool. A single-pool caller may use the empty label.
+
+`deposit` and `deliver` accept a mapping from keys to `MemoryRef` lists or a `MemoryRefBatch`. Use the mapping when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
+
+For valid inputs describing the same ordered references, both forms use the same routing, admission, claims, and per-key completion rules.
 
 ### Operating flow
 

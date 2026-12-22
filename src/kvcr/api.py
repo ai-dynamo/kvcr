@@ -33,6 +33,7 @@ from .types import (
     CacheTier,
     KVCRStartupError,
     MemoryRef,
+    MemoryRefBatch,
     OpHandle,
     OpResult,
     PinHandle,
@@ -168,7 +169,7 @@ class KVCR:
 
     def deliver(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
         """Asynchronously deliver whole blocks or named parts to caller destinations."""
@@ -176,7 +177,7 @@ class KVCR:
 
     def deposit(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
         *,
