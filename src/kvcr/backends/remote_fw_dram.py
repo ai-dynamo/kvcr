@@ -163,9 +163,6 @@ class _RemoteFWDram:
         self._source_answered_at: dict[str, float] = {}
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
-        # Progress publishes each observed peer version for owner-side probes,
-        # even when that peer has not yet acknowledged transfer metadata.
-        self._source_versions: dict[str, tuple[int, str]] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
@@ -682,15 +679,6 @@ class _RemoteFWDram:
         kvcr._outstanding_operations -= 1
         op_handle = cast(OpHandle, op.op_id[1])
         reason = op.failure_reason
-        if reason is None and op.reply_incarnation is not None:
-            epoch, current = self._source_versions.get(op.remote_ctrl_ep, (0, None))
-            # Cached write metadata may predate the probe. Only a change
-            # during this probe invalidates the reply, except for first contact.
-            first_contact = (
-                op.sent_epoch == 0 and epoch == 1 and current == op.reply_incarnation
-            )
-            if epoch != op.sent_epoch and not first_contact:
-                reason = Reason.SOURCE_RESTARTED
         results = op.initial_results
         if reason is not None:
             failed = _failed_result(reason.value)
@@ -785,10 +773,12 @@ class _RemoteFWDram:
             ):
                 events[op_id] = refusal
         self._refused_writes.clear()
-        return events, observed_work or bool(events)
+        observed_work |= bool(events)
+        return events, observed_work
 
     def needs_progress_poll(self) -> bool:
-        # Releasing the reader lock does not wake the progress thread.
+        # A source waiting out reader contention retries only when polled: releasing
+        # the reader lock does not wake the progress thread.
         return bool(self._pending_local_sources)
 
     def flush_progress(self) -> list[object]:
@@ -1007,36 +997,23 @@ class _RemoteFWDram:
             ),
         )
 
-    def _update_source_incarnation(self, endpoint: str, incarnation: str) -> None:
-        self._observe_source_incarnation(endpoint, incarnation)
-        self._dangling_ops.sources[endpoint] = incarnation
-
-    def _observe_source_incarnation(self, endpoint: str, incarnation: str) -> None:
-        epoch, current = self._source_versions.get(endpoint, (0, None))
-        if incarnation != current:
-            self._source_versions[endpoint] = (epoch + 1, incarnation)
-
     def _handle_layout_probe_ack(
         self, progress: _KVCRProgress, payload: _LayoutProbeAck
     ) -> None:
         probe = progress._in_flight_ops.get(("layout_probe", payload.op_handle))
         if (
             not isinstance(probe, _TargetLayoutProbeOp)
-            or probe.sent_epoch is None
-            or probe.reply_incarnation is not None
-            or probe.failure_reason is not None
+            or not probe.sent
+            or probe.replied
         ):
             return
         if payload.sender_control_endpoint != probe.remote_ctrl_ep:
             return
         if self._kvcr._clock() >= probe.deadline:
             return
-        incarnation = payload.sender_incarnation
-        if not incarnation:
-            return
-        probe.reply_incarnation = incarnation
         probe.present_keys = probe.keys.intersection(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
+        probe.replied = True
 
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata
@@ -1059,30 +1036,18 @@ class _RemoteFWDram:
         op = progress._in_flight_ops.get(("target", op_handle))
         if not isinstance(op, _TargetPullOp) or op.remote_ctrl_ep != endpoint:
             return
-        # A refusal may come from the same worker. Invalidate the metadata
-        # separately from recording any change to the observed identity.
+        # Whatever answered is not the process our metadata was loaded into, so
+        # drop the snapshot and let the next request republish it.
         self._invalidate_control_peer(endpoint)
+        # Refresh the generation for future writes, not already in-flight ones.
+        # A delayed refusal must not evict a generation learned after this op.
         refused_incarnation = op.source_incarnation
-        incarnation = payload.sender_incarnation or None
-        retry_reason = payload.reason in (
-            Reason.METADATA_REQUIRED.value,
-            Reason.SOURCE_RESTARTED.value,
-        )
-        refreshing_same_worker = (
-            payload.reason == Reason.METADATA_REQUIRED.value
-            and bool(incarnation)
-            and refused_incarnation == incarnation
-        )
-        if not refreshing_same_worker:
-            # Keep write metadata invalid until ACK, but count an identified
-            # replacement now so its eventual ACK does not count it again.
-            if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-                self._dangling_ops.sources.pop(endpoint, None)
-            _, observed = self._source_versions.get(endpoint, (0, None))
-            if incarnation and observed in (None, refused_incarnation):
-                self._observe_source_incarnation(endpoint, incarnation)
+        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
+            self._dangling_ops.sources.pop(endpoint, None)
+        incarnation = payload.sender_incarnation
         if (
-            retry_reason
+            payload.reason
+            in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
             and incarnation
             and not op.retried
             and op.state is _TargetPullState.WAITING_WRITE_DONE
@@ -1112,10 +1077,7 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            # TODO: Correlate metadata ACKs with handshake attempts so a
-            # delayed ACK cannot replace a newer worker's identity.
-            if self._dangling_ops.sources.get(source_endpoint) != incarnation:
-                self._update_source_incarnation(source_endpoint, incarnation)
+            self._dangling_ops.sources[source_endpoint] = incarnation
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))

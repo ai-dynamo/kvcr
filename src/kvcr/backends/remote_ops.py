@@ -233,22 +233,21 @@ class _TargetLayoutProbeOp(_RemoteOp):
     initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
-    sent_epoch: int | None = None
-    reply_incarnation: str | None = None
+    sent: bool = False
+    replied: bool = False
     failure_reason: Reason | None = None
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
     ) -> tuple[bool, bool]:
-        if self.reply_incarnation is not None:
+        if self.replied:
             return True, True
         backend = self._backend
         if backend._kvcr._clock() >= self.deadline:
             self.failure_reason = Reason.DEADLINE
             return True, True
-        if self.sent_epoch is not None:
+        if self.sent:
             return False, False
-        epoch, _ = backend._source_versions.get(self.remote_ctrl_ep, (0, None))
         if not backend._send_control(
             progress,
             self.remote_ctrl_ep,
@@ -260,7 +259,7 @@ class _TargetLayoutProbeOp(_RemoteOp):
         ):
             self.failure_reason = Reason.CONTROL_ERROR
             return True, True
-        self.sent_epoch = epoch
+        self.sent = True
         return False, True
 
 

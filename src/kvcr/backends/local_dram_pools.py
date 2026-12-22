@@ -608,7 +608,6 @@ class _LocalDramPools:
             # Byte counts depend on the receiving core's pool geometry.
             residency._cached_size = None
             residency.refs = {}
-            residency.prepare_label_index()
             self._publish_source(key, residency)
         self._free_slots = {
             pool_name: deque(

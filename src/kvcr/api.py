@@ -203,7 +203,12 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        """Asynchronously check block availability with an optional piece layout."""
+        """Asynchronously check advisory availability, optionally for specific pieces.
+
+        Success reflects the selected source's metadata at the time of inspection.
+        Availability, residency, and source identity may change before delivery.
+        Callers must handle subsequent delivery failures.
+        """
         return self._core.probe(keys, request_id, expected_layout)
 
     def release(

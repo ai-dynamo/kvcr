@@ -671,10 +671,10 @@ class _KVCRCore:
         blocks: Mapping[BlockKey, list[MemoryRef]],
         request_id: str | None = None,
     ) -> OpHandle:
-        local_dram = self._local_dram
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         deadline = self._operation_deadline()
+        local_dram = self._local_dram
         normalized = {
             key: self._normalize_descriptors(descriptors)
             for key, descriptors in blocks.items()
@@ -818,6 +818,7 @@ class _KVCRCore:
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         """Check readiness on the current delivery route without reserving data."""
+        deadline = self._operation_deadline()
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -859,7 +860,7 @@ class _KVCRCore:
                     declaration or (),
                     initial_results,
                     request_id,
-                    deadline=self._operation_deadline(),
+                    deadline=deadline,
                 )
         if immediate_results is not None:
             self._complete(op_handle, immediate_results)
@@ -876,6 +877,10 @@ class _KVCRCore:
                 if self._is_complete_local_residency(residency)
                 else _NOT_RESIDENT_RESULT
             )
+        if declaration == residency.layout and self._is_complete_local_residency(
+            residency
+        ):
+            return _SUCCESS_RESULT
         if not residency.can_wait_for_pieces(declaration):
             return _LAYOUT_MISMATCH_RESULT
         if residency.state is not _LocalDramState.READY or (

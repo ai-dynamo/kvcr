@@ -210,19 +210,10 @@ class _DanglingOps:
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
             # Guard verifies death of this process, not just an expired heartbeat.
-            # The observed peer can be newer even before its metadata ACK.
-            _, observed = self._backend._source_versions.get(endpoint, (0, None))
-            if observed in (None, expected):
-                self._backend._update_source_incarnation(endpoint, incarnation)
+            self.sources[endpoint] = incarnation
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,
             }
         elif expected == incarnation and terminal:
             self._backend._refused_writes[("target", handle)] = {"success": False}
-        elif expected and incarnation != expected:
-            # A different peer answered, but that cannot prove the old write
-            # stopped. Update probe freshness without settling the write.
-            _, observed = self._backend._source_versions.get(endpoint, (0, None))
-            if observed == expected:
-                self._backend._observe_source_incarnation(endpoint, incarnation)
