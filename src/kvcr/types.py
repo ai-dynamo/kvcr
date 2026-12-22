@@ -56,6 +56,7 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     Supply a sequence of Python or NumPy integers or a plain 1-D NumPy
     integer array. Booleans are excluded.
 
+    Labels sharing a registration resolve to the same address.
     Use the mapping form when pieces require different indices.
 
     Input containers can be reused after submission. Referenced buffers
