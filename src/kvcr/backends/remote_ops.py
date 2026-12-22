@@ -296,6 +296,7 @@ class _TargetPullOp(_RemoteOp):
     failure_reason: str | None = None
     unserved: dict[BlockKey, str] = field(default_factory=dict)
     awaiting_source: bool = False
+    ipc_attempted: bool = False
     ipc_exposed: bool = False
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
 
@@ -364,10 +365,12 @@ class _TargetPullOp(_RemoteOp):
                 and self.source_incarnation
                 and backend._metadata_acked_sources.get(self.remote_ctrl_ep)
                 == self.source_incarnation
+                and not self.ipc_attempted
                 and now < self.deadline
             ):
+                # If export outlasts the ACK, use NIXL after refreshing it.
+                self.ipc_attempted = True
                 ipc = progress.export_ipc(self.dst_descriptors)
-                # First use can initialize a CUDA context.
                 now = backend._kvcr._clock()
                 quiet = backend._source_quiet(self.remote_ctrl_ep, now)
             if now >= self.deadline:

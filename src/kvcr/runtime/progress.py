@@ -474,7 +474,12 @@ class _KVCRProgress:
         owner, regions = self._catalogs[agent]
         try:
             batch = self._cuda.prepare_ipc(
-                src, dst, ipc, lambda ref: _resolve_region(ref, regions, owner)
+                src,
+                dst,
+                ipc,
+                lambda ref: _resolve_region(ref, regions, owner),
+                clock=clock,
+                deadline=deadline,
             )
         except _IpcCleanupPending as pending:
             # An open import still pins the export, even before launch.

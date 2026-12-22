@@ -3,6 +3,7 @@
 """CUDA IPC eligibility, peer delivery and cleanup."""
 
 import ctypes
+import mmap
 import multiprocessing
 import threading
 from contextlib import closing
@@ -26,14 +27,14 @@ from _kvcr_test_utils import (
     _write_done_notification,
     free_port,
 )
-from test_kvcr_remote_target import _Pair
+from test_kvcr_remote_target import _Pair, _probe_ack
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
-from kvcr.types import BlockKey, RegionDescriptor
+from kvcr.types import BlockKey, OpEntryStatus, RegionDescriptor
 
 
 def test_cuda_ipc_requires_another_process_on_the_same_boot(monkeypatch):
@@ -220,14 +221,29 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert source.agent.transfers == [1]
 
 
-@pytest.mark.parametrize("case", ["export", "extent", "uuid"])
+def _check_discovery(pair, rt, *, fallbacks):
+    target = pair.target
+    for index in (0, 1):
+        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
+        assert rt.cudaIpcOpenMemHandle.call_count == max(0, index + 1 - fallbacks)
+    assert len(pair.source.agent.transfers) == 1 + fallbacks  # Initial deposit.
+    assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
+
+
+@pytest.mark.parametrize("case", ["slow_export", "extent", "uuid"])
 def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
     pair, rt = _ipc_pair(monkeypatch)
-    source, target = pair.source, pair.target
-    if case == "export":
-        rt.cudaIpcGetMemHandle.side_effect = [(1, None), DEFAULT]
+    if case == "slow_export":
+
+        def slow_export(_):
+            # The source ACK expires during export, before the operation deadline.
+            pair.target.now += 0.25
+            return DEFAULT
+
+        rt.cudaIpcGetMemHandle.side_effect = slow_export
     elif case == "extent":
-        short = (0, ctypes.addressof(target.primary), len(target.primary) - 1)
+        primary = pair.target.primary
+        short = (0, ctypes.addressof(primary), len(primary) - 1)
         rt.cuMemGetAddressRange = Mock(
             wraps=rt.cuMemGetAddressRange, side_effect=[short, DEFAULT, DEFAULT]
         )
@@ -237,11 +253,7 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
             wraps=rt.cuDeviceGetUuid,
             side_effect=[DEFAULT, (1, None), DEFAULT, DEFAULT, (1, None)],
         )
-    for index in (0, 1):
-        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
-        assert rt.cudaIpcOpenMemHandle.call_count == index
-    assert source.agent.transfers == [1, 2]
-    assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
+    _check_discovery(pair, rt, fallbacks=1)
 
 
 @pytest.mark.parametrize(
@@ -252,10 +264,9 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     # The target exports GPU 1, which is hidden from the source.
     devices = (0, 2) if case in ("second_gpu", "inactive", "query_error") else (0,)
     pair, rt = _ipc_pair(monkeypatch, source_devices=devices)
-    source, target = pair.source, pair.target
     if case in ("inactive", "query_error"):
         # Both GPUs have NVLink, but the framework uses only the second primary.
-        source.kvcr._core._progress._cuda.has_vram = True
+        pair.source.kvcr._core._progress._cuda.has_vram = True
         rt.cuDevicePrimaryCtxGetState.side_effect = lambda device: (0, 0, device == 1)
 
     def handle(name, out):
@@ -279,24 +290,18 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     nvml.nvmlInit_v2.return_value = 0
     load = Mock(return_value=nvml, side_effect=OSError if case == "missing" else None)
     monkeypatch.setattr(ctypes, "CDLL", load)
-    for index in (0, 1):
-        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
-    assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
+    if case in ("second_gpu", "inactive"):
+        _check_discovery(pair, rt, fallbacks=0)
+        rt.cudaSetDevice.assert_called_with(1)
+    elif case in ("query_error", "unknown"):
+        _check_discovery(pair, rt, fallbacks=1)
+    else:
+        _check_discovery(pair, rt, fallbacks=2)
     assert load.call_count == (
         2 if case in ("query_error", "unknown", "missing") else 1
     )
     if case != "missing":
         assert nvml.nvmlShutdown.call_count == load.call_count
-    if case in ("second_gpu", "inactive"):
-        rt.cudaSetDevice.assert_called_with(1)
-        assert rt.cudaIpcOpenMemHandle.call_count == 2
-        assert source.agent.transfers == [1]
-    elif case in ("query_error", "unknown"):
-        rt.cudaIpcOpenMemHandle.assert_called_once()
-        assert source.agent.transfers == [1, 2]
-    else:
-        rt.cudaIpcOpenMemHandle.assert_not_called()
-        assert source.agent.transfers == [1, 2, 3]
 
 
 @pytest.mark.parametrize(
@@ -396,30 +401,32 @@ def test_cuda_ipc_refreshes_replaced_target_metadata(monkeypatch, export_fails):
     rt.cudaIpcOpenMemHandle.assert_not_called()
 
 
-@pytest.mark.parametrize("stage", ["export", "import", "activate", "fallback"])
+@pytest.mark.parametrize("stage", ["export", "before_import", "activate", "fallback"])
 def test_cuda_ipc_setup_cannot_extend_deadline(monkeypatch, stage):
     pair, rt = _ipc_pair(monkeypatch)
     source, target = pair.source, pair.target
     peer = target if stage == "export" else source
-    call = rt.cudaIpcGetMemHandle if stage == "export" else rt.cudaIpcOpenMemHandle
-    if stage == "activate":
-        call = rt.cuCtxPushCurrent
-    original = call.side_effect
+    call = {
+        "export": rt.cudaIpcGetMemHandle,
+        "fallback": rt.cudaIpcOpenMemHandle,
+    }.get(stage, rt.cuCtxPushCurrent)
 
-    def expire(*args):
+    def expire(*_):
         if stage == "activate" and not rt.cudaIpcOpenMemHandle.called:
             return call.return_value
         peer.now = peer.kvcr.config.operation_timeout_ms / 1000
         if stage == "fallback":
             return 1, None
-        return original(*args) if original else call.return_value
+        return call.return_value
 
     call.side_effect = expire
-    assert not _deliver_and_wait(pair, [target.ref(0, ":k")]).success
+    result = _deliver_and_wait(pair, [target.ref(0, ":k")])
+    assert result.status is OpEntryStatus.TIMEOUT
     assert target.primary.raw == b"?" * 48
     assert source.agent.transfers == [1]
     rt.cudaMemcpyBatchAsync.assert_not_called()
-    assert rt.cudaIpcCloseMemHandle.called == (stage in ("import", "activate"))
+    assert rt.cudaIpcOpenMemHandle.called == (stage in ("activate", "fallback"))
+    assert rt.cudaIpcCloseMemHandle.called == (stage == "activate")
 
 
 @pytest.mark.parametrize("stage", ["export", "acquire", "import"])
@@ -467,6 +474,13 @@ def test_cuda_ipc_quarantines_until_import_closes(monkeypatch, stage):
     try:
         handle = target.kvcr.deliver({_IPC_KEY: [target.ref(0, ":k")]}, "req")
         pair.until(lambda: rt.cudaIpcCloseMemHandle.call_count > 1)
+        # Guard can confirm the original process died, but not that its import closed.
+        original = _start_write_sent(target.control)["source_incarnation"]
+        target.control.incoming.append(
+            _probe_ack(handle, sender_incarnation="guard", dead_incarnation=original)
+        )
+        sources = target.kvcr._core._remote_fw_dram._dangling_ops.sources
+        pair.until(lambda: sources.get(source.control.endpoint) == "guard")
         assert handle not in target.results
         target.now = target.kvcr.config.abandon_timeout_ms / 1000
         pair.until(lambda: handle in target.results)
@@ -532,22 +546,22 @@ def _source(pipe):
     for name in expected:
         setattr(rt, name, partial(record, getattr(rt, name)))
 
-    err, pool = rt.cudaMallocHost(_SIZE)
-    assert not err
     data = ctypes.create_string_buffer(_PAYLOAD, _SIZE)
-    local = LocalDramOptions([("", pool, _SIZE)])
+    region = _buffer_region(data, _SIZE)
     port = free_port()
-    with closing(_peer("source", port, _buffer_region(data, _SIZE), local)) as source:
-        op = source.deposit({_KEY: [_mem_descriptor(end_point_name="source")]})
-        assert dict(_poll_until(source, bool, timeout=10))[op][_KEY].success
-        pipe.send(f"tcp://127.0.0.1:{port}")
-        _poll_until(source, lambda _: pipe.poll(), timeout=90)
-    assert not rt.cudaFreeHost(pool)[0]
+    with mmap.mmap(-1, _SIZE) as pool:
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+        local = LocalDramOptions([("", addr, _SIZE)])
+        with closing(_peer("source", port, region, local)) as source:
+            op = source.deposit({_KEY: [_mem_descriptor(end_point_name="source")]})
+            assert dict(_poll_until(source, bool, timeout=10))[op][_KEY].success
+            pipe.send(f"tcp://127.0.0.1:{port}")
+            _poll_until(source, lambda _: pipe.poll(), timeout=90)
     assert calls == expected, f"expected successful CUDA calls {expected}, got {calls}"
 
 
 def test_cuda_ipc_peer_delivery(monkeypatch):
-    """Deliver from a peer's pinned DRAM to an offset in a real CUDA allocation."""
+    """Deliver from a peer's mmap-backed DRAM to an offset in a CUDA allocation."""
     rt = pytest.importorskip("cuda.bindings.runtime")
     if rt.CUDART_VERSION < 13000 or not rt.cudaGetDeviceCount()[1]:
         pytest.skip("requires CUDA 13 and a visible GPU")
