@@ -194,6 +194,7 @@ class _KVCRProgress:
         nixl_agent_name: str | None = None,
         nixl_listen_port: int | None = None,
         memory_regions: _RegionMaps | None = None,
+        local_dram_backend: str | None = None,
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
@@ -219,6 +220,7 @@ class _KVCRProgress:
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
+        self._local_dram_backend = local_dram_backend
         self._memory_registrations: list[Any] = []
         self._prepared: dict[
             str, dict[str, tuple[Any, tuple[dict[str, int], dict[str, int]]]]
@@ -870,7 +872,8 @@ class _KVCRProgress:
             lost_context = isinstance(failure, _CudaContextLost)
             if self._failure is None or lost_context:
                 self._failure = failure
-            if lost_context or self._active_transfers:
+            # A failed CUDA teardown can still own host registrations.
+            if lost_context or self._active_transfers or self._cuda is not None:
                 _NONQUIESCENT_PROGRESS.append(self)
             if (
                 self._ready.is_set()
@@ -1005,6 +1008,8 @@ class _KVCRProgress:
         self._cuda = _CudaCopier.create(
             regions, lambda ref: _resolve_region(ref, regions, owner)
         )
+        if self._cuda is not None and self._local_dram_backend == "UCX":
+            self._cuda.register_pools(regions)
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)
