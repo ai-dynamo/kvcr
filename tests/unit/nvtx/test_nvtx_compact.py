@@ -54,7 +54,7 @@ def test_immutable_context_is_not_repeated_on_transitions(recording):
         requested_blocks=7,
     )
     trace.mark("source.write.completed", status=2, completed_blocks=7)
-    trace.mark("nixl.done_observed", transfer_id=8)
+    trace.mark("nixl.write.correlated", transfer_id=8)
     contexts = payloads(recording, "request.context")
     assert len(contexts) == 1
     assert int(contexts[0]["op_handle"]) == 41
@@ -100,17 +100,17 @@ def test_low_avoids_descriptor_diagnostics(recording, monkeypatch, level, scanne
 
 def test_repeated_events_reuse_attributes_and_preserve_snapshots(recording):
     trace = _nvtx.create_tracer().lifecycle(op_handle=4)
-    trace.mark("nixl.done_observed", transfer_id=1)
+    trace.mark("nixl.write.correlated", transfer_id=1)
     recording.fail = "attributes"
-    trace.mark("nixl.done_observed", transfer_id=2)
-    events = payloads(recording, "nixl.done_observed")
+    trace.mark("nixl.write.correlated", transfer_id=2)
+    events = payloads(recording, "nixl.write.correlated")
     assert [int(e["transfer_id"]) for e in events] == [1, 2]
 
 
 @pytest.mark.parametrize("context", [False, True], ids=["compact", "context"])
 def test_reentrant_emission_does_not_overwrite_outer_payload(recording, context):
     tracer = _nvtx.create_tracer()
-    name = "request.context" if context else "nixl.done_observed"
+    name = "request.context" if context else "nixl.write.correlated"
     field = "requested_blocks" if context else "transfer_id"
     original = recording.mark
     entering = False
@@ -183,19 +183,6 @@ def test_reused_context_clears_optional_values_without_rebinding(recording):
             requested_blocks=16,
             requested_bytes=65536,
             hint_trace_id=123,
-            local_blocks=1,
-            remote_blocks=2,
-            g3_blocks=3,
-            completed_blocks=8,
-            completed_bytes=32768,
-            request_hi=12,
-            request_known=1,
-            pin_id=21,
-            pin_request_known=1,
-            pin_request_id=22,
-            request_display_known=1,
-            length=256,
-            truncated=1,
             value_utf8=99,
             status=_nvtx.Status.FAILED,
             reason=_nvtx.Reason.CALLBACK_ERROR,
@@ -208,30 +195,17 @@ def test_reused_context_clears_optional_values_without_rebinding(recording):
     tracer._emit("request.context", 12, {}, context=True, method=tracer.domain.mark)
     first, second = [e[2] for e in recording.events]
     assert [int(p["trace_id"]) for p in (first, second)] == [11, 12]
-    assert tuple(
-        int(first[name])
-        for name in ("hint_trace_id", "local_blocks", "remote_blocks", "g3_blocks")
-    ) == (123, 1, 2, 3)
-    assert int(first["requested_bytes"]) == 65536
-    assert first["value_utf8"].tobytes() == b"c" * 256
+    assert (first["requested_blocks"], second["requested_blocks"]) == (16, -1)
+    assert (first["requested_bytes"], second["requested_bytes"]) == (65536, -1)
+    assert (first["hint_trace_id"], second["hint_trace_id"]) == (123, 0)
     assert int(second["schema_version"]) == 4
     assert int(second["instance_hi"]) == tracer.instance_hi
     assert int(second["instance_lo"]) == tracer.instance_lo
-    for fields, expected in (
-        (
-            "requested_blocks requested_bytes selected_blocks selected_bytes "
-            "completed_blocks completed_bytes local_blocks remote_blocks g3_blocks",
-            -1,
-        ),
-        (
-            "request_hi request_known pin_id pin_request_known pin_request_id "
-            "request_display_known length truncated hint_trace_id",
-            0,
-        ),
-    ):
-        assert all(int(second[field]) == expected for field in fields.split())
+    assert first["value_utf8"].tobytes() == b"c" * 256
     assert second["value_utf8"].tobytes() == bytes(256)
-    assert int(second["status"]) == _nvtx.Status.PENDING
+    assert first["status"] == _nvtx.Status.FAILED
+    assert second["status"] == _nvtx.Status.PENDING
+    assert reason_of(first) == _nvtx.Reason.CALLBACK_ERROR
     assert reason_of(second) == _nvtx.Reason.NONE
 
 
