@@ -43,6 +43,7 @@ def runtime(monkeypatch):
     rt = SimpleNamespace(
         CUDART_VERSION=13000,
         cudaGetDeviceCount=lambda: (0, 2),
+        cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
         cuCtxGetCurrent=lambda: (0, None),
         cuCtxSetCurrent=Mock(return_value=(0,)),
         cuCtxPushCurrent=lambda context: (0,),
@@ -118,6 +119,7 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
     runtime.cudaStreamCreateWithFlags.assert_called_once_with(
         runtime.cudaStreamNonBlocking
     )
+    runtime.cuDevicePrimaryCtxGetState.assert_called_once_with(1)
     runtime.cudaSetDevice.assert_called_once_with(1)
     runtime.cuCtxSetCurrent.assert_called_once_with(None)
 
@@ -157,12 +159,14 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     assert all(0 < seconds < interval for seconds in sleeps)
 
 
-@pytest.mark.parametrize("case", ["disabled", "cuda12", "mixed", "backend"])
+@pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed", "backend"])
 def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     if case == "disabled":
         monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
     elif case == "cuda12":
         runtime.CUDART_VERSION = 12090
+    elif case == "inactive":
+        runtime.cuDevicePrimaryCtxGetState.return_value = (0, 0, 0)
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     agent.state = "DONE"
@@ -181,6 +185,7 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     blocks = {A: [_mem_descriptor(0, ":a")], B: [_mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
     assert host.raw == b"aaaabbbb"
+    runtime.cudaSetDevice.assert_not_called()
     runtime.cudaMemcpyBatchAsync.assert_not_called()
     assert agent.transfers == agent.released_xfers == [1]
 
@@ -188,6 +193,7 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
 @pytest.mark.parametrize(
     "call, error",
     [
+        ("cuDevicePrimaryCtxGetState", (1, 0, 0)),
         ("cudaStreamCreateWithFlags", (1, None)),
         ("cuCtxSetCurrent", (1,)),
         ("cuCtxPushCurrent", (1,)),

@@ -146,6 +146,13 @@ class _CudaCopier:
         idle = self._idle[device]
         if idle:
             return idle.pop()
+        # cudaSetDevice would create a second context if the framework
+        # uses only a custom context.
+        error, _, active = self._driver.cuDevicePrimaryCtxGetState(device)
+        if error:
+            raise RuntimeError(f"cuDevicePrimaryCtxGetState failed: {error}")
+        if not active:
+            return None
         # Restore the exact context used by NIXL, including no context.
         # Restoring a device ordinal can initialize an unrelated GPU.
         error, previous = self._driver.cuCtxGetCurrent()
