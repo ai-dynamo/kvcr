@@ -33,6 +33,9 @@ class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
     target_agent: str | msgspec.UnsetType = msgspec.UNSET
     target_agent_metadata: bytes | None = None
     target_regions: _RegionMaps | msgspec.UnsetType = msgspec.UNSET
+    # Sent with target_agent_metadata; the receiver checks them before loading it.
+    compatibility_digest: str | None = None
+    pool_layouts: list[tuple[str, int]] | None = None
     sender_incarnation: str | None = None
     sender_control_endpoint: str | None = None
     source_control_endpoint: str | None = None
@@ -81,6 +84,8 @@ class _TargetMetadata(_PeerMessage, tag="target_metadata"):
 
 class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     op_handle: OpHandle | None = None
+    # Set when the source refused the metadata.
+    reason: str | None = None
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):

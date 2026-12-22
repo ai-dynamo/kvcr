@@ -2397,6 +2397,15 @@ class _Pair:
                     if data[5] and peer.agent.state == "DONE":
                         other.agent.notifs.setdefault("peer", []).append(data[5])
 
+    def restart(self, name):
+        """Replace a peer with a new process at the same name and endpoint."""
+        self.until(self.idle)
+        getattr(self, name).kvcr.close()
+        setattr(self, name, _Peer(name))
+        index = ("source", "target").index(name)
+        self.offsets[index] = [0, 0]
+        self.delivered = {token for token in self.delivered if token[0] != index}
+
     def until(self, predicate):
         def ready():
             self.pump()
@@ -2418,6 +2427,107 @@ def pair():
     yield pair
     pair.source.agent.state = pair.target.agent.state = "DONE"
     pair.until(pair.idle)
+
+
+def _set_digest(peer, digest):
+    remote = peer.kvcr._core._remote_fw_dram
+    remote._options = msgspec.structs.replace(
+        remote._options, compatibility_digest=digest
+    )
+
+
+def _pull(pair, request_id):
+    """Deliver the block with hash 1 from the source; return its result."""
+    target = pair.target
+    key = BlockKey((1).to_bytes(8, "big"))
+    target.kvcr.submit_hint(
+        _router_hint(pair.source.control.endpoint, (1,)), request_id
+    )
+    handle = target.kvcr.deliver({key: [target.ref(1)]}, request_id=request_id)
+    pair.until(lambda: handle in target.results)
+    return target.results[handle][key]
+
+
+@pytest.mark.parametrize(
+    "target_digest,source_digest,source_layout,success",
+    [
+        ("model-a", None, [("", 16)], False),
+        ("model-a", "other", [("", 16)], False),
+        ("model-a", "model-a", [("other", 16)], False),
+        ("model-a", "model-a", [("", 16)], True),
+        (None, "model-a", [("", 16)], False),
+        (None, None, [("", 16)], True),
+    ],
+)
+def test_source_checks_digest_and_layout_of_a_configured_pull(
+    pair, target_digest, source_digest, source_layout, success
+):
+    source, target = pair.source, pair.target
+    _set_digest(source, source_digest)
+    _set_digest(target, target_digest)
+    source.deposit(BlockKey((1).to_bytes(8, "big")))
+    source.kvcr._core._remote_fw_dram._pool_layouts = source_layout
+    writes = len(source.agent.xfers)
+    source.agent.state = "DONE"
+
+    results = [_pull(pair, "first"), _pull(pair, "second")]
+
+    assert [result.success for result in results] == [success] * 2
+    if success:
+        assert len(source.agent.xfers) - writes == 2
+        assert target.primary.raw[16:] == b"a" * 16
+        # Only the metadata exchange carries the terms, not each pull.
+        sent = [_decode_control_message(raw) for _, raw in target.control.sent]
+        assert [(m["type"], "pool_layouts" in m) for m in sent] == [
+            ("target_metadata", True),
+            ("start_write", False),
+            ("start_write", False),
+        ]
+        assert sent[0].get("compatibility_digest") == target_digest
+        assert not any("compatibility_digest" in m for m in sent[1:])
+    else:
+        assert {result.reason for result in results} == {"layout_mismatch"}
+        assert len(source.agent.xfers) == writes
+        assert source.agent.remote_agents == []
+
+
+@pytest.mark.parametrize("restarted", ["source", "target"])
+def test_restarted_peer_with_another_digest_is_refused(pair, restarted):
+    """A replacement at a known endpoint is checked again, not trusted as acked."""
+    _set_digest(pair.source, "model-a")
+    _set_digest(pair.target, "model-a")
+    pair.source.deposit(BlockKey((1).to_bytes(8, "big")))
+    pair.source.agent.state = "DONE"
+    assert _pull(pair, "before").success
+
+    pair.restart(restarted)
+    _set_digest(getattr(pair, restarted), "other")
+    writes = len(pair.source.agent.xfers)
+
+    assert _pull(pair, "after").reason == "layout_mismatch"
+    assert len(pair.source.agent.xfers) == writes
+
+
+def test_mismatched_target_metadata_fails_the_pull_at_once(pair):
+    """The refusal answers the waiting pull, so it does not run to its deadline."""
+    _set_digest(pair.source, "model-a")
+    _set_digest(pair.target, "other")
+
+    # The clock stands still, so no pull can end here by timing out.
+    assert _pull(pair, "read").reason == "layout_mismatch"
+
+    source, target = (
+        [_decode_control_message(raw) for _, raw in peer.control.sent]
+        for peer in (pair.source, pair.target)
+    )
+    assert [(m["type"], m["reason"]) for m in source] == [
+        ("target_metadata_ack", "layout_mismatch"),
+        ("write_refused", "layout_mismatch"),
+    ]
+    assert [(m["type"], m["compatibility_digest"]) for m in target] == [
+        ("target_metadata", "other"),
+        ("start_write", "other"),
+    ]
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):

@@ -140,6 +140,8 @@ class _RemoteFWDram:
             )
         self._kvcr = kvcr
         self._options = options
+        # Tuples, as decoded from a peer, so that layouts compare equal.
+        self._pool_layouts = [tuple(layout) for layout in kvcr.pool_layouts]
         self._nvtx = _nvtx.create_tracer()
 
         # Main-thread state: request hints, source ownership, and progress state.
@@ -893,6 +895,8 @@ class _RemoteFWDram:
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata
             payload.target_regions = progress._memory_regions
+            payload.compatibility_digest = self._options.compatibility_digest
+            payload.pool_layouts = self._pool_layouts
         try:
             sent = self._control.send(endpoint, msgspec.msgpack.encode(payload))
         except Exception:
@@ -995,9 +999,23 @@ class _RemoteFWDram:
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
         probe.replied = True
 
+    def _compatible(self, payload: _PeerMessage) -> bool:
+        """Whether a peer that sent its metadata stores blocks as this one does."""
+        if payload.target_agent_metadata is None:
+            return True  # Checked when the peer sent its metadata.
+        digest = self._options.compatibility_digest
+        return payload.compatibility_digest == digest and (
+            digest is None or payload.pool_layouts == self._pool_layouts
+        )
+
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata
     ) -> None:
+        if not self._compatible(payload):
+            self._ack_target_metadata(
+                progress, payload, reason=Reason.LAYOUT_MISMATCH.value
+            )
+            return
         try:
             self._remote_agent(progress, payload)
             self._ack_target_metadata(progress, payload)
@@ -1055,6 +1073,9 @@ class _RemoteFWDram:
         source_endpoint = payload.sender_control_endpoint
         if not source_endpoint:
             return
+        if payload.reason is not None:
+            # Not acked: the next start_write carries metadata and is refused.
+            return
         incarnation = payload.sender_incarnation
         if incarnation:
             self._dangling_ops.sources[source_endpoint] = incarnation
@@ -1074,6 +1095,8 @@ class _RemoteFWDram:
         self,
         progress: _KVCRProgress,
         payload: _TargetMetadata | _StartWrite,
+        *,
+        reason: str | None = None,
     ) -> None:
         if payload.target_agent_metadata is None:
             return
@@ -1086,6 +1109,7 @@ class _RemoteFWDram:
         response = _TargetMetadataAck(
             sender_control_endpoint=source_control_endpoint,
             op_handle=payload.op_handle if isinstance(payload, _StartWrite) else None,
+            reason=reason,
         )
         if not self._send_control(progress, target_control_endpoint, response):
             # Kept, route and cache both: an operation this start_write queued
@@ -1131,6 +1155,11 @@ class _RemoteFWDram:
             self._kvcr.config.operation_timeout_ms,
         )
         deadline = received_at + remaining_timeout_ms / 1000
+        if not self._compatible(payload):
+            self._refuse_start_write(
+                progress, payload, op_handle, Reason.LAYOUT_MISMATCH.value
+            )
+            return
         try:
             fallback_target = (
                 dst_descriptors[0][0].end_point_name if dst_descriptors[0] else None

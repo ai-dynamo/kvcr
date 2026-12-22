@@ -1076,7 +1076,8 @@ class _Guard:
                 local_dram=dram,
                 g3=None,
                 remote_fw_dram=RemoteFWDramOptions(
-                    backend=self._configured.remote_fw_dram_backend
+                    backend=self._configured.remote_fw_dram_backend,
+                    compatibility_digest=self._recovery._compatibility_digest,
                 ),
             ),
         )

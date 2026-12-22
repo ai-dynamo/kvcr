@@ -422,7 +422,9 @@ def test_promoted_guard_serves_real_nixl_transfers(
             framework_regions=_real_nixl_regions(
                 ctypes.addressof(target_memory), layout
             ),
-            remote_fw_dram=RemoteFWDramOptions(eager_ctrl_connect=False),
+            remote_fw_dram=RemoteFWDramOptions(
+                eager_ctrl_connect=False, compatibility_digest=_DIGEST
+            ),
         ),
     )
     try:
@@ -614,7 +616,9 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
                 abandon_timeout_ms=10_000,
             ),
             key_adapter=_KEY_ADAPTER,
-            remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
+            remote_options=RemoteFWDramOptions(
+                eager_ctrl_connect=False, compatibility_digest=_DIGEST
+            ),
             framework_regions=[
                 RegionDescriptor(
                     addr=ctypes.addressof(target_memory), count=3, size=page_size
@@ -711,6 +715,84 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
         continue_promotion.set()
         if target is not None:
             target.close()
+
+
+@pytest.mark.parametrize(
+    ("digest", "reason"), [(_DIGEST, None), ("other", "layout_mismatch")]
+)
+def test_promoted_guard_serves_only_pulls_with_the_service_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
+    digest: str,
+    reason: str | None,
+) -> None:
+    """A Guard checks a pull against the digest its dead primary claimed with."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    control_port = free_port()
+    guard_agent = _FileBackedNixlAgent()
+    guard_agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", guard_agent.create)
+    service, spawn = live_service
+
+    primary = spawn(
+        "_primary_child",
+        service.socket_path,
+        tmp_path / "g3.data",
+        control_port,
+        "primary",
+    )
+    _await_marker(primary, "ready")
+    guard = service._registry._guards[0]
+    primary.kill()
+    primary.wait(timeout=_TIMEOUT_SECONDS)
+    _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+
+    target_agent = FakeNixlAgent(b"target-md")
+    target_memory = ctypes.create_string_buffer(page_size)
+    target = _new_kvcr(
+        target_agent,
+        FakePrimaryPinning(),
+        ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1"),
+        KVCRConfig(
+            nixl_agent_name="target",
+            pool_layouts=[("", page_size)],
+            operation_timeout_ms=5000,
+            abandon_timeout_ms=10_000,
+        ),
+        key_adapter=_KEY_ADAPTER,
+        remote_options=RemoteFWDramOptions(
+            eager_ctrl_connect=False, compatibility_digest=digest
+        ),
+        framework_regions=[
+            RegionDescriptor(addr=ctypes.addressof(target_memory), size=page_size)
+        ],
+    )
+    try:
+        key = BlockKey(b"resident-b")
+        hint = _router_hint(f"tcp://127.0.0.1:{control_port}", (ord("b"),))
+        target.submit_hint(hint, request_id="pull")
+        operation = target.deliver({key: [_mem_descriptor()]}, request_id="pull")
+        completed: list = []
+
+        def settled() -> bool:
+            if guard_agent.released_xfers:
+                # The fakes share no transport: hand over the write's notification.
+                name = guard._core.nixl_agent_name
+                target_agent.notifs[name] = [guard_agent.xfers[0][5]]
+            completed.extend(target.poll_completed())
+            return bool(completed)
+
+        _wait_until(settled, timeout=_TIMEOUT_SECONDS)
+        result = dict(completed)[operation][key]
+        assert (result.success, result.reason) == (reason is None, reason)
+        if reason is None:
+            assert target_memory.raw == b"B" * page_size
+        else:
+            assert not guard_agent.xfers
+    finally:
+        target.close()
 
 
 def test_replacement_primary_takes_the_cache_back_from_a_guard(

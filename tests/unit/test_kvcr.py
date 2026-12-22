@@ -108,6 +108,44 @@ def test_configured_startup_budget_reaches_progress(monkeypatch):
     assert runner._core._progress._startup_timeout_seconds == 1
 
 
+@pytest.mark.parametrize(
+    "environment,option,expected,error",
+    [
+        (None, None, None, None),
+        ("model", None, "model", None),
+        (None, "model", "model", None),
+        ("model", "model", "model", None),
+        ("  ", None, None, "blank"),
+        (None, "", None, "blank"),
+        ("model", "other", None, "conflicting"),
+    ],
+)
+def test_worker_resolves_compatibility_digest(
+    monkeypatch, environment, option, expected, error
+):
+    if environment is None:
+        monkeypatch.delenv("KVCR_COMPATIBILITY_DIGEST", raising=False)
+    else:
+        monkeypatch.setenv("KVCR_COMPATIBILITY_DIGEST", environment)
+    new_core = Mock()
+    monkeypatch.setattr(kvcr_api, "_KVCRCore", new_core)
+    backends = KVCRBackendConfigs(
+        remote_fw_dram=RemoteFWDramOptions(compatibility_digest=option)
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        KVCR(
+            KVCRConfig("worker", [("", 16)]),
+            KVCRBindings(key_adapter=_PrefixAdapter()),
+            backends,
+        )
+    if error:
+        new_core.assert_not_called()
+    else:
+        options = new_core.call_args.args[2].remote_fw_dram
+        assert options.compatibility_digest == expected
+        assert backends.remote_fw_dram.compatibility_digest == option
+
+
 def test_local_dram_observer_reports_only_stable_slot_changes() -> None:
     """Observers see only stable transitions: bytes READY in a slot, then gone."""
     block_size = 16
@@ -499,6 +537,9 @@ def test_service_journal_is_attached_before_primary_start(
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
+    assert constructor.call_args.args[2].remote_fw_dram == RemoteFWDramOptions(
+        backend="REMOTE", compatibility_digest="Opaque-Digest"
+    )
     # The region is consumed after the core starts, and the listener is taken last
     # during adoption -- a failure before that leaves the hold owning the descriptor.
     assert events == [
