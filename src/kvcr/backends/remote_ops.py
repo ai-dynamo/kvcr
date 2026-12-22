@@ -912,7 +912,7 @@ class _SourceWriteOp(_RemoteOp):
             backend._record_transfer_telemetry(telemetry)
             if self.ipc_notification is not None:
                 # NIXL normally sends this as part of the WRITE. An IPC write
-                # is terminal only after its stream drains and all imports close.
+                # is terminal once its stream drains and per-transfer imports close.
                 backend._send_notification(
                     progress, self.remote_agent, self.op_handle, self.ipc_notification
                 )

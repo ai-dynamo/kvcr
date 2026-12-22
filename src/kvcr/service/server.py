@@ -384,6 +384,10 @@ class _RequestHandler(socketserver.BaseRequestHandler):
     def _open_for_writer(self, request: _OpenPool) -> None:
         try:
             guard = self.server.registry._guard(request.guard_index)
+            if request.check_only:
+                guard.check_writer(request.token)
+                self.channel.send(_PoolOpened(guard._spec, _PROTOCOL_VERSION))
+                return
             fd = _open_pool_fd(guard._spec)
             try:
                 # Opening the file may have raced a release or a new claim.

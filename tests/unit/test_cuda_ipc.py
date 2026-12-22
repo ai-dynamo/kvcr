@@ -35,7 +35,7 @@ from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
 from kvcr.service.memory import KVCRPoolAttachment, KVCRPoolSpec, _KVCRPoolOwner
-from kvcr.service.protocol import _PoolAccess
+from kvcr.service.protocol import _GuardLeaseRefused, _PoolAccess
 from kvcr.types import BlockKey, OpEntryStatus, RegionDescriptor
 
 
@@ -514,7 +514,7 @@ def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch):
 def guard_pair(tmp_path, monkeypatch):
     rt = _fake_cuda_runtime(monkeypatch)
     rt.cudaGetDeviceCount = Mock(side_effect=[(0, 2), (0, 0)])
-    rt.cudaHostRegisterDefault = 0
+    rt.cudaHostRegisterPortable = 1
     rt.cudaHostRegister = Mock(return_value=(0,))
     rt.cudaHostUnregister = Mock(return_value=(0,))
     monkeypatch.setenv("KVCR_CUDA_IPC", "1")
@@ -536,6 +536,7 @@ def guard_pair(tmp_path, monkeypatch):
             return KVCRPoolAttachment.attach(owner.spec)
 
         monkeypatch.setattr(_PoolAccess, "attach", attach)
+        monkeypatch.setattr(_PoolAccess, "check", Mock())
         pool = (ctypes.c_char * page).from_address(attachment.data_address)
         pair = _Pair(gpu_source=True, target_pool=pool)
         source, target = pair.source, pair.target
@@ -547,7 +548,8 @@ def guard_pair(tmp_path, monkeypatch):
             yield pair, rt
 
 
-def test_cuda_guard_fetch_waits_for_stream_before_unmapping(guard_pair):
+@pytest.mark.parametrize("revoked", [False, True])
+def test_cuda_guard_fetch_reuses_mapping_while_lease_is_live(guard_pair, revoked):
     pair, rt = guard_pair
     source, target = pair.source, pair.target
     target.kvcr.submit_hint(_router_hint(source.control.endpoint, (123, 124)), "req")
@@ -563,19 +565,22 @@ def test_cuda_guard_fetch_waits_for_stream_before_unmapping(guard_pair):
     assert target.results[first][_IPC_KEY].success
     mapped = rt.cudaHostRegister.call_args.args[0]
     assert mapped != ctypes.addressof(target.local)
-    rt.cudaHostUnregister.assert_called_once_with(mapped)
+    if revoked:
+        _PoolAccess.check.side_effect = _GuardLeaseRefused("released")
     # The next block lands at an offset within the same page.
     source.primary[8:24] = b"b" * 16
     key = BlockKey((124).to_bytes(8, "big"))
     second = target.kvcr.fetch((key,), "req")
     pair.until(lambda: second in target.results and pair.idle())
-    assert target.results[second][key].success
-    assert target.local[:32] == b"a" * 16 + b"b" * 16
-    assert rt.cudaMemcpyBatchAsync.call_count == 2 and not source.agent.transfers
-    mapped = rt.cudaHostRegister.call_args.args[0]
-    assert rt.cudaMemcpyBatchAsync.call_args.args[0] == [mapped + 16]
-    assert rt.cudaHostUnregister.call_count == 2
-    rt.cudaHostUnregister.assert_called_with(mapped)
+    assert target.results[second][key].success is not revoked
+    assert target.local[:32] == b"a" * 16 + (bytes(16) if revoked else b"b" * 16)
+    assert not source.agent.transfers
+    rt.cudaHostRegister.assert_called_once_with(
+        mapped, mmap.PAGESIZE, rt.cudaHostRegisterPortable
+    )
+    rt.cudaHostUnregister.assert_not_called()
+    source.kvcr.close()
+    rt.cudaHostUnregister.assert_called_once_with(mapped)
 
 
 def test_cuda_guard_retries_unregister_without_replaying_write(guard_pair):
@@ -585,7 +590,11 @@ def test_cuda_guard_retries_unregister_without_replaying_write(guard_pair):
     target.kvcr.submit_hint(_router_hint(source.control.endpoint, (123,)), "req")
     handle = target.kvcr.fetch((_IPC_KEY,), "req")
     pair.until(lambda: handle in target.results and pair.idle())
-    assert not target.results[handle][_IPC_KEY].success
+    assert target.results[handle][_IPC_KEY].success
+    # The peer catalog owns the registration even when its release fails.
+    with pytest.raises(RuntimeError, match="cudaHostUnregister"):
+        source.kvcr._core._progress.release_prepared("remote-1")
+    source.kvcr.close()
     first, retry = rt.cudaHostUnregister.call_args_list
     assert first == retry and not source.agent.transfers
     rt.cudaMemcpyBatchAsync.assert_called_once()
@@ -593,7 +602,7 @@ def test_cuda_guard_retries_unregister_without_replaying_write(guard_pair):
 
 @pytest.mark.parametrize(
     "case",
-    ["disabled", "other_boot", "unavailable", "short", "range", "register", "expired"],
+    ["disabled", "other_boot", "unavailable", "short", "register", "expired"],
 )
 def test_cuda_guard_fetch_fallback_before_launch(guard_pair, monkeypatch, case):
     pair, rt = guard_pair
@@ -607,8 +616,6 @@ def test_cuda_guard_fetch_fallback_before_launch(guard_pair, monkeypatch, case):
         monkeypatch.setattr(_PoolAccess, "attach", Mock(side_effect=TimeoutError))
     elif case == "short":
         monkeypatch.setattr(KVCRPoolSpec, "data_bytes", property(lambda _: 8))
-    elif case == "range":
-        monkeypatch.setattr(local_cuda, "_GUARD_WINDOW_BYTES", 8)
     else:
 
         def register(*_):
@@ -626,7 +633,6 @@ def test_cuda_guard_fetch_fallback_before_launch(guard_pair, monkeypatch, case):
     assert rt.cudaHostRegister.called == (case in ("register", "expired"))
     rt.cudaMemcpyBatchAsync.assert_not_called()
     if case == "expired":
-        rt.cudaHostUnregister.assert_called_once()
         assert target.results[handle][_IPC_KEY].status is OpEntryStatus.TIMEOUT
         assert not source.agent.transfers and target.local[:16] == bytes(16)
     else:

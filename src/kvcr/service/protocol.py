@@ -135,6 +135,7 @@ class _OpenPool(msgspec.Struct, frozen=True, tag="open_pool"):
     guard_index: Annotated[int, msgspec.Meta(ge=0)]
     token: bytes
     version: ProtocolVersion
+    check_only: bool = False
 
 
 class _PoolOpened(msgspec.Struct, frozen=True, tag="pool_opened"):
@@ -174,6 +175,10 @@ def _peer_credentials(connection: socket.socket) -> tuple[int, int, int]:
     return struct.unpack("3i", raw)
 
 
+class _GuardLeaseRefused(KVCRServiceError):
+    """The destination no longer has authority to grant a write."""
+
+
 class _PoolAccess(msgspec.Struct, frozen=True):
     """Let a trusted local writer borrow the pool without claiming its lease."""
 
@@ -182,6 +187,16 @@ class _PoolAccess(msgspec.Struct, frozen=True):
     token: bytes
 
     def attach(self, timeout: float) -> KVCRPoolAttachment:
+        response, fds = self._request(timeout, check_only=False)
+        return KVCRPoolAttachment.attach_fd(fds[0], response.spec)
+
+    def check(self, timeout: float) -> None:
+        """A cached mapping can outlive the primary's permission to use it."""
+        self._request(timeout, check_only=True)
+
+    def _request(
+        self, timeout: float, *, check_only: bool
+    ) -> tuple[_PoolOpened, list[int]]:
         # The endpoint came from a peer. Only send the token to a private
         # service socket owned by this user.
         if not os.path.isabs(self.socket_path):
@@ -199,14 +214,16 @@ class _PoolAccess(msgspec.Struct, frozen=True):
             if _peer_credentials(sock)[1] != info.st_uid:
                 raise KVCRServiceError("Guard socket changed owner")
             channel = FramedConnection(sock)
-            channel.send(_OpenPool(self.guard_index, self.token, _PROTOCOL_VERSION))
+            channel.send(
+                _OpenPool(self.guard_index, self.token, _PROTOCOL_VERSION, check_only)
+            )
             response, fds = channel.receive_with_fd(
                 _OPEN_RESPONSE_DECODER,
-                lambda reply: (0,) if isinstance(reply, _Error) else (1,),
+                lambda reply: (0,) if check_only or isinstance(reply, _Error) else (1,),
             )
             if isinstance(response, _Error):
-                raise KVCRServiceError(response.message)
-            return KVCRPoolAttachment.attach_fd(fds[0], response.spec)
+                raise _GuardLeaseRefused(response.message)
+            return response, fds
 
 
 def _verify_peer_pidfd(connection: socket.socket, worker_pidfd: int) -> None:

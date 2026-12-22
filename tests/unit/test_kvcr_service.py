@@ -288,6 +288,7 @@ def test_peer_pool_access_is_scoped_to_the_current_lease(tmp_path: Path) -> None
                 closing(access.attach(timeout=1.0)) as writer,
             ):
                 assert writer.data_address != target
+                access.check(timeout=1.0)
                 ctypes.c_ubyte.from_address(writer.data_address).value = 42
             assert ctypes.c_ubyte.from_address(target).value == 42
             assert _holders_of(harness.server._registry) == holders
@@ -300,6 +301,8 @@ def test_peer_pool_access_is_scoped_to_the_current_lease(tmp_path: Path) -> None
             assert replacement._pool_access.token != access.token
             with pytest.raises(KVCRServiceError):
                 access.attach(timeout=1.0).close()
+            with pytest.raises(guard_protocol._GuardLeaseRefused):
+                access.check(timeout=1.0)
             replacement._pool_access.attach(timeout=1.0).close()
         finally:
             replacement.release()
