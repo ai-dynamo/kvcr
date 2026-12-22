@@ -52,8 +52,8 @@ _PREPARE_LOG_INTERVAL_SECONDS = 10.0
 _RELEASE_LOG_INTERVAL_SECONDS = 1.0
 _STOP = object()
 
-# Context loss can stop the thread with native work outstanding. Keep the
-# NIXL agent, registrations and KVCR-owned resources alive until process exit.
+# Context loss or a cleanup timeout can leave native work outstanding.
+# Keep the agent, registrations and KVCR-owned resources alive until process exit.
 _NONQUIESCENT_PROGRESS: list["_KVCRProgress"] = []
 
 
@@ -833,11 +833,11 @@ class _KVCRProgress:
                     cleanup()
                 except BaseException as error:
                     failure = error
-            if isinstance(failure, _CudaContextLost):
+            lost_context = isinstance(failure, _CudaContextLost)
+            if self._failure is None or lost_context:
                 self._failure = failure
+            if lost_context or self._active_transfers:
                 _NONQUIESCENT_PROGRESS.append(self)
-            elif self._failure is None:
-                self._failure = failure
             if (
                 self._ready.is_set()
                 and self._failure is not None

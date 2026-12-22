@@ -1609,6 +1609,7 @@ def test_local_copy_timeout_retains_memory_until_completion(
 
 
 def test_close_retains_pending_local_copy_resources(monkeypatch) -> None:
+    monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
     monkeypatch.setattr(progress_module, "_OP_CLEANUP_TIMEOUT_SECONDS", 0.01)
     primary = ctypes.create_string_buffer(16)
     local = ctypes.create_string_buffer(16)

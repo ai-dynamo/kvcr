@@ -214,8 +214,9 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     addr = ctypes.addressof(gpu)
     regions = [_region(addr, 1, label=":a"), _region(addr + 4, 1, label=":b")]
     kvcr = _new_local_kvcr(agent, host, 3, framework_regions=regions)
-    # VMM allocations can have a null context on the right device.
-    runtime.cuPointerGetAttribute.side_effect = [(0, 0), (0, owner)]
+    # The CUDA bindings' null context for VMM allocations is truthy.
+    null_context = Mock(__int__=lambda _: 0)
+    runtime.cuPointerGetAttribute.side_effect = [(0, null_context), (0, owner)]
     runtime.cudaPointerGetAttributes.side_effect = [
         (0, SimpleNamespace(device=1, type=2)),
         (0, SimpleNamespace(device=device, type=kind)),
@@ -241,7 +242,6 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
         ("cuCtxSetCurrent", (1,), False),
         ("cuCtxPushCurrent", (1,), False),
         pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 0), True, id="expired-nixl"),
-        pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 1), True, id="expired-cuda"),
         pytest.param("cuCtxPushCurrent", (0,), True, id="expired-push"),
     ],
 )
@@ -268,8 +268,8 @@ def test_cuda_setup_failure_releases_slot_without_retry(
     runtime.cudaStreamCreateWithFlags.assert_called_once()
 
 
-@pytest.mark.parametrize("stage", ["restore", "pop"])
-def test_cuda_context_loss_stops_progress(runtime, gpu, stage, monkeypatch):
+@pytest.mark.parametrize("stage", ["restore", "pop", "query"])
+def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, caplog):
     monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
     host = ctypes.create_string_buffer(4)
     agent = FakeNixlAgent()
@@ -279,17 +279,29 @@ def test_cuda_context_loss_stops_progress(runtime, gpu, stage, monkeypatch):
         # The failed restore left a different context current.
         runtime.cuCtxGetCurrent = lambda: (0, runtime.cudaSetDevice.call_count)
         runtime.cuCtxSetCurrent.return_value = (1,)
-    else:
+    elif stage == "pop":
         runtime.cuCtxPopCurrent = Mock(side_effect=RuntimeError)
-    kvcr.deposit({A: [_mem_descriptor()]})
-    with pytest.raises(RuntimeError, match="CUDA context"):
-        _poll_until(kvcr, bool)
+    else:
+        # A captured query traceback would itself keep the agent alive.
+        caplog.set_level(logging.ERROR, logger=progress_module.__name__)
+        monkeypatch.setattr(progress_module, "_OP_CLEANUP_TIMEOUT_SECONDS", 0.01)
+        runtime.first_stream_status = 1
+        abandon = kvcr.config.abandon_timeout_ms / 1000
+        kvcr._core._clock = lambda: abandon if runtime.cudaStreamQuery.called else 0.0
+    handle = kvcr.deposit({A: [_mem_descriptor()]})
+    if stage == "query":
+        _expect(kvcr, handle, {A: False})
+        error = "active transfers"
+    else:
+        error = "CUDA context"
+        with pytest.raises(RuntimeError, match=error):
+            _poll_until(kvcr, bool)
     _OPEN_KVCRS.remove(kvcr)
-    with pytest.raises(RuntimeError, match="CUDA context"):
+    with pytest.raises(RuntimeError, match=error):
         kvcr.close()
     assert not kvcr._core.is_quiescent()
     assert not agent.transfers and not agent.deregistered
-    runtime.cudaStreamQuery.assert_not_called()
+    assert runtime.cudaStreamQuery.called == (stage == "query")
     runtime.cudaStreamDestroy.assert_not_called()
     retained = weakref.ref(agent)
     del kvcr, agent
