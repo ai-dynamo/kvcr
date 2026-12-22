@@ -4,9 +4,10 @@
 
 import ctypes
 import logging
+import mmap
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from _kvcr_test_utils import (
@@ -156,14 +157,12 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     assert all(0 < seconds < interval for seconds in sleeps)
 
 
-@pytest.mark.parametrize("case", ["disabled", "cuda12", "setup", "mixed", "backend"])
+@pytest.mark.parametrize("case", ["disabled", "cuda12", "mixed", "backend"])
 def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     if case == "disabled":
         monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
     elif case == "cuda12":
         runtime.CUDART_VERSION = 12090
-    elif case == "setup":
-        runtime.cudaStreamCreateWithFlags.side_effect = RuntimeError("no stream")
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     agent.state = "DONE"
@@ -184,6 +183,30 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     assert host.raw == b"aaaabbbb"
     runtime.cudaMemcpyBatchAsync.assert_not_called()
     assert agent.transfers == agent.released_xfers == [1]
+
+
+@pytest.mark.parametrize(
+    "call, error",
+    [
+        ("cudaStreamCreateWithFlags", (1, None)),
+        ("cuCtxSetCurrent", (1,)),
+        ("cuCtxPushCurrent", (1,)),
+    ],
+)
+def test_cuda_setup_failure_releases_slot_without_retry(runtime, gpu, call, error):
+    host = ctypes.create_string_buffer(4)
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(agent, host, 1, framework_regions=[region])
+    with patch.object(runtime, call, return_value=error):
+        _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: False})
+    runtime.cudaMemcpyBatchAsync.assert_not_called()
+    runtime.cudaStreamQuery.assert_not_called()
+    _expect(kvcr, kvcr.deposit({B: [_mem_descriptor(1)]}), {B: True})
+    assert host.raw == b"bbbb"
+    assert not agent.transfers
+    runtime.cudaStreamCreateWithFlags.assert_called_once()
 
 
 def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
@@ -246,7 +269,6 @@ def test_cuda_native_round_trip(monkeypatch):
         pytest.skip("requires CUDA 13 and a visible GPU")
     monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
     size, stride = 4096, 4160
-    host = torch.empty(4 * size, dtype=torch.uint8, pin_memory=True)
     expected = torch.randint(256, (4, stride), dtype=torch.uint8)
     gpu = expected.cuda(device=min(1, torch.cuda.device_count() - 1))
     torch.cuda.synchronize(gpu.device)
@@ -260,6 +282,8 @@ def test_cuda_native_round_trip(monkeypatch):
 
     monkeypatch.setattr(rt, "cudaMemcpyBatchAsync", copy)
     region = _region(gpu.data_ptr(), gpu.device.index, size, stride)
+    host = mmap.mmap(-1, 4 * size)
+    address = ctypes.addressof(ctypes.c_char.from_buffer(host))
     kvcr = KVCR(
         KVCRConfig(
             "target",
@@ -269,9 +293,7 @@ def test_cuda_native_round_trip(monkeypatch):
             abandon_timeout_ms=20000,
         ),
         KVCRBindings(key_adapter=_PrefixAdapter()),
-        KVCRBackendConfigs(
-            [region], LocalDramOptions([("", host.data_ptr(), host.numel())])
-        ),
+        KVCRBackendConfigs([region], LocalDramOptions([("", address, len(host))])),
     )
     try:
         _round_trip(kvcr)
@@ -280,3 +302,4 @@ def test_cuda_native_round_trip(monkeypatch):
         assert devices == [gpu.device.index] * 2
     finally:
         kvcr.close()
+        host.close()

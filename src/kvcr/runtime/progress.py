@@ -23,7 +23,7 @@ from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
 
 from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
-from .cuda import _CudaCopier, _CudaStream
+from .local_cuda import _CudaContextUnavailable, _CudaCopier, _CudaStream
 
 logger = logging.getLogger(__name__)
 _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
@@ -335,6 +335,8 @@ class _KVCRProgress:
             if self._cuda and backend == "UCX"
             else None
         )
+        # Only unsupported batches fall back. Retrying a CUDA runtime error
+        # could start a new transfer after the operation deadline.
         if batch is None:
             return self.submit_transfer(
                 "WRITE",
@@ -343,19 +345,25 @@ class _KVCRProgress:
                 remote_side_agent=self.nixl_agent_name,
                 backend=backend,
             )
+
         stream, sources, destinations, sizes = batch
         self._next_transfer_id += 1
         transfer_id = self._next_transfer_id
         state = _TransferState(stream, self.nixl_agent_name)
         self._active_transfers[transfer_id] = state
-        # No fallback after a possible launch, even on error.
         try:
             self._cuda.submit(stream, sources, destinations, sizes)
             stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+            return transfer_id, True
+        except _CudaContextUnavailable:
+            del self._active_transfers[transfer_id]
+            self._cuda.release(stream)
+            raise
         except Exception:
+            # A copy may have launched. Drain the stream before releasing buffers.
             logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
-        return transfer_id, state.outcome is not False
+            return transfer_id, False
 
     def submit_transfer(
         self,

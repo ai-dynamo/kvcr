@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 
 
+class _CudaContextUnavailable(RuntimeError):
+    """The stream's context could not be activated before the runtime call."""
+
+
 @dataclass(slots=True)
 class _CudaStream:
     device: int
@@ -139,37 +143,43 @@ class _CudaCopier:
     def _acquire(self, device: int) -> _CudaStream | None:
         if not 0 <= device < len(self._idle):
             return None
-        if self._idle[device]:
-            return self._idle[device].pop()
+        idle = self._idle[device]
+        if idle:
+            return idle.pop()
         # Restore the exact context used by NIXL, including no context.
         # Restoring a device ordinal can initialize an unrelated GPU.
-        try:
-            error, previous = self._driver.cuCtxGetCurrent()
-            if error or self._rt.cudaSetDevice(device)[0]:
-                return None
-            try:
-                error, context = self._driver.cuCtxGetCurrent()
-                if error:
-                    return None
-                error, stream = self._rt.cudaStreamCreateWithFlags(
-                    self._rt.cudaStreamNonBlocking
-                )
-            finally:
-                if self._driver.cuCtxSetCurrent(previous)[0]:
-                    logger.warning("Failed to restore CUDA context")
-        except Exception:
-            logger.debug("CUDA stream unavailable", exc_info=True)
-            return None
+        error, previous = self._driver.cuCtxGetCurrent()
         if error:
-            return None
-        return _CudaStream(device, stream, context)
+            raise RuntimeError(f"cuCtxGetCurrent failed: {error}")
+        try:
+            (error,) = self._rt.cudaSetDevice(device)
+            if error:
+                raise RuntimeError(f"cudaSetDevice failed: {error}")
+            error, context = self._driver.cuCtxGetCurrent()
+            if error:
+                raise RuntimeError(f"cuCtxGetCurrent failed: {error}")
+            error, stream = self._rt.cudaStreamCreateWithFlags(
+                self._rt.cudaStreamNonBlocking
+            )
+            if error:
+                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
+            # Keep ownership even if restoring the previous context fails.
+            idle.append(_CudaStream(device, stream, context))
+        finally:
+            (error,) = self._driver.cuCtxSetCurrent(previous)
+            if error:
+                raise RuntimeError(f"cuCtxSetCurrent failed: {error}")
+        return idle.pop()
 
     def _stream_call(self, stream: _CudaStream, fn: Callable, *args: Any) -> Any:
         # Even with an explicit stream, the runtime can initialize GPU 0
         # when the progress thread has no current context.
-        (error,) = self._driver.cuCtxPushCurrent(stream.context)
+        try:
+            (error,) = self._driver.cuCtxPushCurrent(stream.context)
+        except Exception as exc:
+            raise _CudaContextUnavailable("cuCtxPushCurrent failed") from exc
         if error:
-            raise RuntimeError(f"cuCtxPushCurrent failed: {error}")
+            raise _CudaContextUnavailable(f"cuCtxPushCurrent failed: {error}")
         try:
             (status,) = fn(*args, stream.handle)
             return status
@@ -194,8 +204,11 @@ class _CudaCopier:
             return False
         if error:
             raise RuntimeError(f"cudaStreamQuery failed: {error}")
-        self._idle[stream.device].append(stream)
+        self.release(stream)
         return True
+
+    def release(self, stream: _CudaStream) -> None:
+        self._idle[stream.device].append(stream)
 
     def close(self) -> None:
         for streams in self._idle:
