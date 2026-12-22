@@ -715,8 +715,7 @@ class _KVCRCore:
         if (
             isinstance(blocks, MemoryRefBatch)
             and local_dram is not None
-            and local_dram._backend == "UCX"
-            and self._progress._cuda is not None
+            and self._progress.cuda_copier_for(local_dram._backend) is not None
         ):
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {

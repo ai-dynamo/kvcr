@@ -358,6 +358,9 @@ class _KVCRProgress:
             return None
         return bool(outcome), state.telemetry
 
+    def cuda_copier_for(self, backend: str) -> _CudaCopier | None:
+        return self._cuda if backend == "UCX" else None
+
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
@@ -369,7 +372,7 @@ class _KVCRProgress:
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
-        cuda = self._cuda if backend == "UCX" else None
+        cuda = self.cuda_copier_for(backend)
         if cuda is not None:
             if isinstance(dst, _DeliveryBatch):
                 batch = cuda.prepare_delivery_batch(dst.rows, src)
@@ -391,13 +394,14 @@ class _KVCRProgress:
                 backend=backend,
             )
 
+        assert cuda is not None
         stream, sources, destinations, sizes = batch
         self._next_transfer_id += 1
         transfer_id = self._next_transfer_id
         state = _TransferState(stream, self.nixl_agent_name)
         self._active_transfers[transfer_id] = state
         try:
-            if self._cuda.submit(
+            if cuda.submit(
                 stream, sources, destinations, sizes, clock=clock, deadline=deadline
             ):
                 stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
@@ -411,7 +415,7 @@ class _KVCRProgress:
             return transfer_id, False
 
         del self._active_transfers[transfer_id]
-        self._cuda.release(stream)
+        cuda.release(stream)
         return None
 
     def submit_transfer(
