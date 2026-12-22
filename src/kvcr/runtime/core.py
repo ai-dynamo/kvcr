@@ -5,16 +5,19 @@
 import functools
 import hashlib
 import logging
+import operator
 import os
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
+from numpy.ma import MaskedArray, is_masked
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
@@ -35,9 +38,11 @@ from ..policy import G3LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
+    Blocks,
     CacheTier,
     InventoryEvent,
     MemoryRef,
+    MemoryRefBatch,
     OpEntryResult,
     OpHandle,
     OpResult,
@@ -83,6 +88,41 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+
+
+def _is_batch_sequence(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    )
+
+
+def _batch_indices(indices: Sequence[int] | np.ndarray, count: int) -> list[int]:
+    """Snapshot integer indices without coercing booleans or narrowing uint64."""
+    if isinstance(indices, (np.ndarray, memoryview)) and indices.ndim != 1:
+        raise ValueError("element_indices must be one-dimensional")
+    if not isinstance(indices, np.ndarray) and not _is_batch_sequence(indices):
+        raise ValueError(
+            "element_indices must be a sequence of integers or a 1-D NumPy array"
+        )
+    if len(indices) != count:
+        raise ValueError("element_indices length must match keys length")
+    if isinstance(indices, np.ndarray):
+        if indices.dtype.kind not in ("i", "u"):
+            raise ValueError("element_indices must contain integers")
+        if isinstance(indices, MaskedArray) and is_masked(indices):
+            raise ValueError("element_indices must not contain masked values")
+        return indices.tolist()
+
+    values = []
+    for index in indices:
+        # A 0-D array's __index__ can return the value even if masked.
+        if isinstance(index, (bool, np.bool_, np.ndarray)):
+            raise ValueError("element_indices must contain integers")
+        try:
+            values.append(operator.index(index))
+        except TypeError as exc:
+            raise ValueError("element_indices must contain integers") from exc
+    return values
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -665,17 +705,14 @@ class _KVCRCore:
 
     def deliver(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Blocks,
         request_id: str | None = None,
     ) -> OpHandle:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized = {
-            key: self._normalize_descriptors(descriptors)
-            for key, descriptors in blocks.items()
-        }
+        normalized = self._normalize_blocks(blocks)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -715,7 +752,7 @@ class _KVCRCore:
                     sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
                     > 1
                 ):
-                    self._joined_completions[op_handle] = (set(blocks), {})
+                    self._joined_completions[op_handle] = (set(normalized), {})
                 if rejected:
                     self._complete(op_handle, rejected)
                 if local_dram is not None and local_blocks:
@@ -732,7 +769,7 @@ class _KVCRCore:
                     self._remote_fw_dram.deliver(
                         op_handle, remote_blocks, request_id, deadline=deadline
                     )
-                elif not blocks:
+                elif not normalized:
                     self._complete(op_handle, {})
         except Exception:
             self._nvtx_operations.pop(op_handle, None)
@@ -746,7 +783,7 @@ class _KVCRCore:
 
     def deposit(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Blocks,
         no_evict: bool = False,
         hints: object | None = None,
         *,
@@ -755,57 +792,56 @@ class _KVCRCore:
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
-        if self._local_dram is not None:
-            blocks = {
-                key: self._normalize_descriptors(descriptors)
-                for key, descriptors in blocks.items()
-            }
-            if declaration is not None:
-                indices = {}
-                for index, label in enumerate(declaration):
-                    indices[label] = None if label in indices else index
-                if any(
-                    _layout_indices(
-                        declaration,
-                        [ref.label for ref in refs],
-                        indices_by_label=indices,
-                    )
-                    is None
-                    for refs in blocks.values()
-                ):
-                    raise ValueError(
-                        "deposit pieces must belong to the local key layout"
-                    )
+        local_dram = self._local_dram
+        if local_dram is None:
+            keys = (
+                self._batch_rows(blocks)
+                if isinstance(blocks, MemoryRefBatch)
+                else blocks
+            )
+            with self._state_lock:
+                self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
+            return op_handle
+
+        normalized = self._normalize_blocks(blocks)
+        if declaration is not None:
+            indices = {}
+            for index, label in enumerate(declaration):
+                indices[label] = None if label in indices else index
+            if any(
+                _layout_indices(
+                    declaration,
+                    [ref.label for ref in refs],
+                    indices_by_label=indices,
+                )
+                is None
+                for refs in normalized.values()
+            ):
+                raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
-            if self._local_dram is None:
-                self._complete(
-                    op_handle,
-                    dict.fromkeys(blocks, _FAILED_RESULT),
-                )
-            else:
-                self._local_dram._pools._drain_source_completions()
-                self._drain_invalidation()
-                if self._g3 is not None:
-                    for key, refs in blocks.items():
-                        if self._g3.is_ready(key):
-                            record = self._block_record_map[key]
-                            if declaration is not None:
-                                layout = declaration
-                            elif record.local_dram is not None:
-                                layout = record.local_dram.key_layout
-                            else:
-                                layout = tuple(ref.label for ref in refs)
-                            if not self._g3.is_ready(key, layout):
-                                raise ValueError(
-                                    "deposit layout must match existing G3 key layout"
-                                )
-                self._local_dram.deposit(
-                    op_handle,
-                    blocks,
-                    no_evict=no_evict,
-                    hints=hints,
-                    key_layout=declaration,
-                )
+            local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            if self._g3 is not None:
+                for key, refs in normalized.items():
+                    if self._g3.is_ready(key):
+                        record = self._block_record_map[key]
+                        if declaration is not None:
+                            layout = declaration
+                        elif record.local_dram is not None:
+                            layout = record.local_dram.key_layout
+                        else:
+                            layout = tuple(ref.label for ref in refs)
+                        if not self._g3.is_ready(key, layout):
+                            raise ValueError(
+                                "deposit layout must match existing G3 key layout"
+                            )
+            local_dram.deposit(
+                op_handle,
+                normalized,
+                no_evict=no_evict,
+                hints=hints,
+                key_layout=declaration,
+            )
         return op_handle
 
     def probe(
@@ -1449,6 +1485,45 @@ class _KVCRCore:
 
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
+
+    @staticmethod
+    def _batch_rows(batch: MemoryRefBatch) -> dict[BlockKey, int]:
+        if not _is_batch_sequence(batch.keys):
+            raise ValueError("keys must be a sequence of block keys")
+        if not _is_batch_sequence(batch.labels):
+            raise ValueError("labels must be a sequence of piece labels")
+
+        keys = tuple(batch.keys)
+        indices = _batch_indices(batch.element_indices, len(keys))
+        if indices and min(indices) < 0:
+            raise ValueError("memory reference element_index is outside its region")
+        rows = dict(zip(keys, indices, strict=True))
+        if len(rows) != len(keys):
+            raise ValueError("duplicate keys in MemoryRefBatch")
+        return rows
+
+    def _normalize_blocks(self, blocks: Blocks) -> dict[BlockKey, list[_TransferRef]]:
+        if not isinstance(blocks, MemoryRefBatch):
+            return {
+                key: self._normalize_descriptors(descriptors)
+                for key, descriptors in blocks.items()
+            }
+
+        rows = self._batch_rows(blocks)
+        if not rows:
+            return {}
+        labels = tuple(blocks.labels)
+        endpoint = blocks.end_point_name
+        # All rows share the registrations, so checking the largest index once
+        # validates the upper bound for every row in every selected region.
+        last_index = max(rows.values())
+        self._validate_descriptors(
+            [_TransferRef(endpoint, last_index, label) for label in labels]
+        )
+        return {
+            key: [_TransferRef(endpoint, index, label) for label in labels]
+            for key, index in rows.items()
+        }
 
     def _normalize_descriptors(
         self, descriptors: list[MemoryRef]
