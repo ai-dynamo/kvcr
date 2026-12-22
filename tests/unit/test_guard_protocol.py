@@ -13,7 +13,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, LocalDramOptions
+from kvcr.config import G3Options, G4Options, LocalDramOptions
 from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
@@ -28,6 +28,7 @@ from kvcr.service.protocol import (
     _Claim,
     _Error,
     _G3Config,
+    _G4Config,
     _Granted,
     _Heartbeat,
     _PoolDescriptor,
@@ -361,6 +362,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
             "pool_layouts": _POOL_LAYOUTS,
             "g3": None,
             "remote_fw_dram_backend": "UCX",
+            "g4": None,
         },
         "control_host": "127.0.0.1",
         "control_port": 5555,
@@ -376,6 +378,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "pool_layouts": _POOL_LAYOUTS,
         "g3": None,
         "remote_fw_dram_backend": "UCX",
+        "g4": None,
     }
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]
@@ -560,3 +563,37 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+def test_g4_config_round_trips_to_a_replacement_guard(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        backend="POSIX",
+        backend_options={"use_uring": "true"},
+        use_direct_io=False,
+    )
+    wire = _G4Config.from_options(options)
+    tier = _TierConfig(_POOL_LAYOUTS, None, g4=wire)
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    # A replacement Guard opens the same storage this worker configured.
+    assert restored.root == tmp_path.expanduser().resolve()
+    for field in options.__struct_fields__:
+        if field != "root":
+            assert getattr(restored, field) == getattr(options, field), field
+
+    # The claimant may start long after the claim, so a relative root, which
+    # resolves against whatever directory it happens to run in, is refused.
+    with pytest.raises(ValueError, match="absolute"):
+        _G4Config(root="relative/root")
+    with pytest.raises(ValueError, match="G4 file backend"):
+        _G4Config(root=str(tmp_path), backend="")
+
+
+def test_tier_config_without_g4_stays_backward_compatible() -> None:
+    tier = _TierConfig(_POOL_LAYOUTS, None)
+    assert tier.g4 is None
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+    assert decoded == tier
