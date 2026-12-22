@@ -13,7 +13,13 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, LocalDramOptions
+from kvcr.config import (
+    G3Options,
+    G4DocaMemosOptions,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+)
 from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
@@ -28,6 +34,7 @@ from kvcr.service.protocol import (
     _Claim,
     _Error,
     _G3Config,
+    _G4Config,
     _Granted,
     _Heartbeat,
     _PoolDescriptor,
@@ -38,6 +45,8 @@ from kvcr.service.protocol import (
 
 _GUARD_INDEX = 3
 _POOL_LAYOUTS = [("pool0", 1024), ("pool1", 3072)]
+# G4 spills one contiguous block per key, so its claims carry a single pool.
+_G4_POOL_LAYOUTS = [("", 4096)]
 _POOL_SIZES = (mmap.PAGESIZE, 2 * mmap.PAGESIZE)
 _GENERATION = "a" * 32
 _DEVICE = 2049
@@ -361,6 +370,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
             "pool_layouts": _POOL_LAYOUTS,
             "g3": None,
             "remote_fw_dram_backend": "UCX",
+            "g4": None,
         },
         "control_host": "127.0.0.1",
         "control_port": 5555,
@@ -376,6 +386,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "pool_layouts": _POOL_LAYOUTS,
         "g3": None,
         "remote_fw_dram_backend": "UCX",
+        "g4": None,
     }
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]
@@ -560,3 +571,174 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+def test_g4_config_round_trips_to_a_replacement_guard(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        backend="POSIX",
+        backend_options={"use_uring": "true"},
+        use_direct_io=False,
+    )
+    wire = _G4Config.from_options(options)
+    tier = _TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    # A replacement Guard opens the same storage this worker configured.
+    assert restored.root == tmp_path.expanduser().resolve()
+    for field in options.__struct_fields__:
+        if field != "root":
+            assert getattr(restored, field) == getattr(options, field), field
+
+    # The claimant may start long after the claim, so a relative root, which
+    # resolves against whatever directory it happens to run in, is refused.
+    with pytest.raises(ValueError, match="absolute"):
+        _G4Config(root="relative/root")
+    with pytest.raises(ValueError, match="G4 file backend"):
+        _G4Config(root=str(tmp_path), backend="")
+
+
+def test_tier_config_without_g4_stays_backward_compatible() -> None:
+    tier = _TierConfig(_POOL_LAYOUTS, None)
+    assert tier.g4 is None
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+    assert decoded == tier
+
+
+def test_g4_object_config_round_trips_with_its_credentials(tmp_path) -> None:
+    options = G4Options(
+        obj=G4ObjectOptions(
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+            prefix="tenant-a",
+            region="us-east-1",
+            accelerated=True,
+            backend_options={"num_threads": "4"},
+        )
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    # A replacement Guard needs the credentials to reach the same bucket.
+    assert restored.obj == options.obj
+    assert restored.root is None
+
+
+def test_g4_memos_config_round_trips_to_a_replacement_guard() -> None:
+    options = G4Options(
+        memos=G4DocaMemosOptions(
+            device_name="/dev/nvme0n1",
+            prefix="tenant-a",
+            num_tasks=8,
+            nguid="abcd",
+        )
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    assert decoded.g4.options().memos == options.memos
+
+
+def test_g4_config_carries_both_object_and_memos_targets() -> None:
+    options = G4Options(
+        obj=G4ObjectOptions(
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+            prefix="tenant-a",
+        ),
+        memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="tenant-a"),
+    )
+    restored = _G4Config.from_options(options).options()
+    # A deposit mirrored to both targets must stay mirrored after a handover.
+    assert restored.obj == options.obj
+    assert restored.memos == options.memos
+
+
+def test_g4_write_options_round_trip_and_need_one_pool(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        prefix="tenant-a",
+        max_write_batch=8,
+        max_inflight_writes=4,
+        write_workers=2,
+        spill_ahead_blocks=3,
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    for field in ("prefix", "max_write_batch", "max_inflight_writes"):
+        assert getattr(restored, field) == getattr(options, field), field
+    assert restored.write_workers == 2
+    assert restored.spill_ahead_blocks == 3
+
+    # A spill writes one contiguous block per key, so a claim that splits the
+    # block across pools could not be served after a handover either.
+    with pytest.raises(ValueError, match="one pool"):
+        _TierConfig(_POOL_LAYOUTS, None, g4=wire)
+    with pytest.raises(ValueError, match="write_workers"):
+        _G4Config(root=str(tmp_path), write_workers=9, max_inflight_writes=4)
+
+
+def test_g4_read_and_breaker_options_round_trip(tmp_path) -> None:
+    options = G4Options(
+        root=tmp_path,
+        prefix="tenant-a",
+        max_query_keys=7,
+        max_read_batch=2,
+        max_inflight_reads=1,
+        read_workers=3,
+        max_cached_keys=8,
+        max_persisted_keys=9,
+        max_pending_queries=2,
+        max_pending_query_keys=10,
+        max_pending_fills=3,
+        max_pending_read_bytes=4096,
+        direct_delivery=False,
+        trust_own_writes=True,
+        poll_interval_seconds=0.25,
+        breaker_failures=0,
+        breaker_min_backoff_seconds=0.5,
+        breaker_max_backoff_seconds=4.0,
+    )
+    wire = _G4Config.from_options(options)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(_TierConfig(_G4_POOL_LAYOUTS, None, g4=wire)),
+        type=_TierConfig,
+    )
+    assert decoded.g4 == wire
+    restored = decoded.g4.options()
+    assert restored.root == tmp_path.expanduser().resolve()
+    # Every other option must survive: a field added to G4Options but not to
+    # _G4Config would silently fall back to its default after a handover.
+    for field in options.__struct_fields__:
+        if field != "root":
+            assert getattr(restored, field) == getattr(options, field), field
+
+    with pytest.raises(ValueError, match="max_pending_fills"):
+        _G4Config(root=str(tmp_path), max_pending_fills=0)
+    with pytest.raises(ValueError, match="breaker"):
+        _G4Config(
+            root=str(tmp_path),
+            breaker_min_backoff_seconds=9.0,
+            breaker_max_backoff_seconds=1.0,
+        )
