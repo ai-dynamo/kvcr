@@ -64,7 +64,7 @@ def test_expired_copy_logs_without_submitting(caplog):
     copy = SimpleNamespace(transfer_id=None, clock=lambda: 1, deadline=1, op_id=7)
     progress = Mock()
     assert _LocalCopyOp.progress(copy, progress, None) == (True, True)
-    progress.submit_transfer.assert_not_called()
+    progress.submit_local_copy.assert_not_called()
     assert "local_copy_expired_before_submit op=7" in caplog.text
 
 
@@ -1609,6 +1609,7 @@ def test_local_copy_timeout_retains_memory_until_completion(
 
 
 def test_close_retains_pending_local_copy_resources(monkeypatch) -> None:
+    monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
     monkeypatch.setattr(progress_module, "_OP_CLEANUP_TIMEOUT_SECONDS", 0.01)
     primary = ctypes.create_string_buffer(16)
     local = ctypes.create_string_buffer(16)
