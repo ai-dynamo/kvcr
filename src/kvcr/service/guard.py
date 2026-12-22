@@ -213,7 +213,12 @@ class _RecoveryState:
         pools = tuple(descriptors)
         mirror = self.mirror
         if mirror is None:
-            mirror = read_handback(self.attachment, self._compatibility_digest, pools)
+            mirror = read_handback(
+                self.attachment,
+                self._compatibility_digest,
+                pools,
+                keep_last_access=False,
+            )
         self.pools = pools
         self.mirror = mirror
 
