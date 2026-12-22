@@ -42,18 +42,20 @@ from .memory import (
     _unlink_if_identity,
 )
 from .protocol import (
-    _CLAIM_DECODER,
     _HOLD_DECODER,
     _MIN_HEARTBEAT_TIMEOUT_SECONDS,
     _PROTOCOL_VERSION,
+    _REQUEST_DECODER,
     PidfdLiveness,
     _Claim,
-    _claim_fd_counts,
     _Error,
     _Granted,
     _Heartbeat,
+    _OpenPool,
     _PoolDescriptor,
+    _PoolOpened,
     _Released,
+    _request_fd_counts,
     _TierConfig,
 )
 
@@ -321,8 +323,11 @@ class _RequestHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         try:
             request, worker_fds = self.channel.receive_with_fd(
-                _CLAIM_DECODER, _claim_fd_counts
+                _REQUEST_DECODER, _request_fd_counts
             )
+            if isinstance(request, _OpenPool):
+                self._open_for_writer(request)
+                return
             worker_pidfd = worker_fds[0] if worker_fds else None
         except (EOFError, OSError):
             return
@@ -375,6 +380,21 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                 with contextlib.suppress(OSError):
                     os.close(file_descriptor)
         self._await_release(guard_index, lease)
+
+    def _open_for_writer(self, request: _OpenPool) -> None:
+        try:
+            guard = self.server.registry._guard(request.guard_index)
+            fd = _open_pool_fd(guard._spec)
+            try:
+                # Opening the file may have raced a release or a new claim.
+                guard.check_writer(request.token)
+                self.channel.send_with_fd(
+                    _PoolOpened(guard._spec, _PROTOCOL_VERSION), fd
+                )
+            finally:
+                os.close(fd)
+        except KVCRServiceError as error:
+            self._send_error(error)
 
     def _await_release(self, guard_index: int, lease: "_Lease") -> None:
         """Keep the lease alive with heartbeats until its release.
@@ -491,6 +511,7 @@ class _ThreadingUnixServer(
                 _PROTOCOL_VERSION,
                 dead_incarnations=guard.dead_incarnations,
                 heartbeat_enabled=guard.heartbeat_enabled,
+                writer_token=lease.writer_token,
             ),
             (request.guard_index, listener_fd, lease),
         )

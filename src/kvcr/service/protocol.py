@@ -8,6 +8,7 @@ import logging
 import mmap
 import os
 import socket
+import stat
 import struct
 import threading
 import uuid
@@ -18,7 +19,6 @@ from typing import Annotated, Literal
 
 import msgspec
 
-from ..backends.local_disk import _normalize_g3_backend_options
 from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
 from ..runtime.control_channels import (
     FramedConnection,
@@ -128,6 +128,18 @@ class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     version: ProtocolVersion
     dead_incarnations: tuple[str, ...] = ()
     heartbeat_enabled: bool = False
+    writer_token: bytes | None = None
+
+
+class _OpenPool(msgspec.Struct, frozen=True, tag="open_pool"):
+    guard_index: Annotated[int, msgspec.Meta(ge=0)]
+    token: bytes
+    version: ProtocolVersion
+
+
+class _PoolOpened(msgspec.Struct, frozen=True, tag="pool_opened"):
+    spec: KVCRPoolSpec
+    version: ProtocolVersion
 
 
 class _Released(msgspec.Struct, frozen=True, tag="released"):
@@ -139,8 +151,8 @@ class _Error(msgspec.Struct, frozen=True, tag="error"):
     version: ProtocolVersion
 
 
-def _claim_fd_counts(_claim: _Claim) -> tuple[int, ...]:
-    return (0, 1)  # the worker's pidfd, when it has one
+def _request_fd_counts(request: _Claim | _OpenPool) -> tuple[int, ...]:
+    return (0, 1) if isinstance(request, _Claim) else (0,)
 
 
 def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
@@ -148,10 +160,53 @@ def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
     return (0,) if isinstance(response, _Error) else (2,)
 
 
-_CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
+_REQUEST_DECODER = msgspec.msgpack.Decoder(_Claim | _OpenPool)
 _HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
 _CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+_OPEN_RESPONSE_DECODER = msgspec.msgpack.Decoder(_PoolOpened | _Error)
 _RELEASE_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Released | _Error)
+
+
+def _peer_credentials(connection: socket.socket) -> tuple[int, int, int]:
+    raw = connection.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+    )
+    return struct.unpack("3i", raw)
+
+
+class _PoolAccess(msgspec.Struct, frozen=True):
+    """Let a trusted local writer borrow the pool without claiming its lease."""
+
+    socket_path: str
+    guard_index: int
+    token: bytes
+
+    def attach(self, timeout: float) -> KVCRPoolAttachment:
+        # The endpoint came from a peer. Only send the token to a private
+        # service socket owned by this user.
+        if not os.path.isabs(self.socket_path):
+            raise KVCRServiceError("expected an absolute Guard socket path")
+        info = os.lstat(self.socket_path)
+        if (
+            not stat.S_ISSOCK(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise KVCRServiceError("invalid Guard service socket")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(self.socket_path)
+            if _peer_credentials(sock)[1] != info.st_uid:
+                raise KVCRServiceError("Guard socket changed owner")
+            channel = FramedConnection(sock)
+            channel.send(_OpenPool(self.guard_index, self.token, _PROTOCOL_VERSION))
+            response, fds = channel.receive_with_fd(
+                _OPEN_RESPONSE_DECODER,
+                lambda reply: (0,) if isinstance(reply, _Error) else (1,),
+            )
+            if isinstance(response, _Error):
+                raise KVCRServiceError(response.message)
+            return KVCRPoolAttachment.attach_fd(fds[0], response.spec)
 
 
 def _verify_peer_pidfd(connection: socket.socket, worker_pidfd: int) -> None:
@@ -162,12 +217,7 @@ def _verify_peer_pidfd(connection: socket.socket, worker_pidfd: int) -> None:
     the namespace reads as 0; both fail closed.
     """
     try:
-        peer_pid = struct.unpack(
-            "3i",
-            connection.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
-            ),
-        )[0]
+        peer_pid = _peer_credentials(connection)[0]
         with open(f"/proc/self/fdinfo/{worker_pidfd}") as info:
             worker_pid = next(
                 (int(line.split()[1]) for line in info if line.startswith("Pid:")),
@@ -185,6 +235,7 @@ class PidfdLiveness:
     def __init__(self, pidfd: int) -> None:
         self._pidfd = pidfd
         self.incarnation: str | None = None
+        self.writer_token = os.urandom(16)
         self._close_lock = threading.Lock()
 
     @classmethod
@@ -243,6 +294,7 @@ class KVCRPoolHold:
     _incarnation: str | None = None
     _dead_incarnations: tuple[str, ...] = ()
     _heartbeat_enabled: bool = False
+    _pool_access: _PoolAccess | None = field(default=None, repr=False)
     _release_attempted: bool = field(default=False, init=False, repr=False)
     _heartbeat_stop: threading.Event = field(
         default_factory=threading.Event, init=False
@@ -316,6 +368,9 @@ class KVCRClient:
         remote_fw_dram_backend: str = "UCX",
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
+        # The disk backend imports progress, which also uses the pool protocol.
+        from ..backends.local_disk import _normalize_g3_backend_options
+
         g3_config = g3 and {
             "paths": [str(path.expanduser().resolve()) for path in g3.paths],
             "capacity_bytes_per_file": g3.capacity_bytes_per_file,
@@ -386,6 +441,15 @@ class KVCRClient:
                 _incarnation=request.incarnation,
                 _dead_incarnations=response.dead_incarnations,
                 _heartbeat_enabled=response.heartbeat_enabled,
+                _pool_access=(
+                    _PoolAccess(
+                        os.path.abspath(self._socket_path),
+                        guard_index,
+                        response.writer_token,
+                    )
+                    if response.writer_token is not None
+                    else None
+                ),
             )
         except BaseException as error:
             # Release the lease only after local access has stopped, or the

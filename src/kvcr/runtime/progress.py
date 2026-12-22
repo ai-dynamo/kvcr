@@ -442,7 +442,7 @@ class _KVCRProgress:
             del self._active_transfers[transfer_id]
             return None
         except Exception as exc:
-            if isinstance(exc, _CudaContextUnavailable) and not stream.imports:
+            if isinstance(exc, _CudaContextUnavailable) and not stream.has_imports:
                 logger.warning("CUDA context activation failed", exc_info=True)
                 cuda.release(stream)
                 del self._active_transfers[transfer_id]
@@ -478,6 +478,7 @@ class _KVCRProgress:
                 dst,
                 ipc,
                 lambda ref: _resolve_region(ref, regions, owner),
+                pools=regions[1].values(),
                 clock=clock,
                 deadline=deadline,
             )

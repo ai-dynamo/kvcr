@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import ctypes
 import errno
 import fcntl
 import logging
@@ -15,7 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -269,6 +270,39 @@ def test_socket_is_private(tmp_path: Path) -> None:
     """Only the service owner can access its Unix socket."""
     with _running_server(tmp_path) as harness:
         assert stat.S_IMODE(harness.server.socket_path.stat().st_mode) == 0o600
+
+
+def test_peer_pool_access_is_scoped_to_the_current_lease(tmp_path: Path) -> None:
+    with _running_server(tmp_path) as harness:
+        args = (0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind())
+        hold = harness.client.claim(*args)
+        access = hold._pool_access
+        holders = _holders_of(harness.server._registry)
+        try:
+            _, target, _ = hold.local_dram.pools[0]
+            with (
+                patch(
+                    "kvcr.service.memory.KVCRPoolAttachment.attach",
+                    side_effect=AssertionError("peer opened the pool by path"),
+                ),
+                closing(access.attach(timeout=1.0)) as writer,
+            ):
+                assert writer.data_address != target
+                ctypes.c_ubyte.from_address(writer.data_address).value = 42
+            assert ctypes.c_ubyte.from_address(target).value == 42
+            assert _holders_of(harness.server._registry) == holders
+        finally:
+            hold.release()
+
+        # The file survives release. A peer needs a fresh grant to map it again.
+        replacement = harness.client.claim(*args)
+        try:
+            assert replacement._pool_access.token != access.token
+            with pytest.raises(KVCRServiceError):
+                access.attach(timeout=1.0).close()
+            replacement._pool_access.attach(timeout=1.0).close()
+        finally:
+            replacement.release()
 
 
 def test_client_claims_with_worker_pidfd_when_peer_option_is_unavailable(

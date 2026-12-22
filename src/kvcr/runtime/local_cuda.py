@@ -4,6 +4,7 @@
 
 import ctypes
 import logging
+import mmap
 import os
 import uuid
 from bisect import bisect_right
@@ -17,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from ..service.memory import KVCRPoolAttachment
+from ..service.protocol import _PoolAccess
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
@@ -30,6 +33,10 @@ _IpcIdentity = tuple[bytes, bytes]
 _NVML_P2P_CAPS_INDEX_WRITE = 1
 _NVML_P2P_CAPS_INDEX_NVLINK = 2
 _NVML_P2P_STATUS_UNKNOWN = 6
+# A sparse batch must not pin an entire multi-GiB pool on the progress thread.
+_GUARD_WINDOW_BYTES = 64 << 20
+# A slow local service should yield to NIXL without stalling other transfers.
+_GUARD_OPEN_TIMEOUT = 0.005
 
 
 def _ipc_identity() -> _IpcIdentity | None:
@@ -100,9 +107,34 @@ class _IpcAllocation(msgspec.Struct, frozen=True, array_like=True):
         return 0 <= region.addr - self.base <= self.size - extent
 
 
-class _IpcWrite(msgspec.Struct, frozen=True):
+def _is_ipc_peer(local: _IpcIdentity | None, peer: _IpcIdentity | None) -> bool:
+    return bool(
+        local
+        and peer
+        and local[0] == peer[0]
+        and len(peer[1]) == 16
+        and local[1] != peer[1]
+    )
+
+
+class _IpcWrite(msgspec.Struct, frozen=True, omit_defaults=True):
     identity: _IpcIdentity
     allocations: tuple[_IpcAllocation, ...]
+    guard: _PoolAccess | None = None
+
+    @classmethod
+    def for_guard(cls, access: _PoolAccess | None) -> "_IpcWrite | None":
+        # A CPU-only destination doesn't need CUDA bindings or a visible GPU.
+        if (
+            access is None
+            or os.getenv("KVCR_CUDA_IPC") != "1"
+            or os.getenv("KVCR_LOCAL_CUDA_BATCH") == "0"
+            or (identity := _ipc_identity()) is None
+        ):
+            return None
+        # TODO: Fence outstanding GPU writers before Guard takeover reuses
+        # uncommitted slots after a destination crash.
+        return cls(identity, (), access)
 
 
 class _IpcImports:
@@ -157,6 +189,11 @@ class _CudaStream:
     context: Any
     fast_poll_until: float = 0.0
     imports: dict[bytes, int] = field(default_factory=dict)
+    guard: tuple[KVCRPoolAttachment, int] | None = None
+
+    @property
+    def has_imports(self) -> bool:
+        return bool(self.imports) or self.guard is not None
 
 
 # VRAM, DRAM and their effective strides, resolved once per label.
@@ -237,6 +274,8 @@ class _CudaCopier:
         src: Sequence["_TransferRef"],
         dst: Sequence["_TransferRef"],
         peer: tuple[_ResolveRegion, _IpcImports, _CudaStream] | None = None,
+        *,
+        resolve_host: _ResolveRegion | None = None,
     ) -> _CudaBatch | None:
         """Resolve a single-device batch in copy order, respecting region strides."""
         if not src or len(src) != len(dst):
@@ -248,6 +287,7 @@ class _CudaCopier:
         else:
             resolve_gpu, imports, stream = peer
         framework_host = peer is not None and host[0].framework
+        resolve_host = resolve_host or self._resolve_region
         device = None
         resolved: dict[str, _RegionPair] = {}
         gpu_addrs, host_addrs, sizes = [], [], []
@@ -264,7 +304,9 @@ class _CudaCopier:
             pair = resolved.get(label)
             gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
             if pair is None:
-                pair = self._region_pair(resolve_gpu(gpu_ref), host_ref, device)
+                pair = self._region_pair(
+                    resolve_gpu(gpu_ref), resolve_host(host_ref), device
+                )
                 if pair is None:
                     return None
                 vram, dram, gpu_stride, host_stride = pair
@@ -307,7 +349,9 @@ class _CudaCopier:
             if label != ref.label or ref.framework:
                 return None
             pair = self._region_pair(
-                self._resolve_region(first.ref(label)), ref, device
+                self._resolve_region(first.ref(label)),
+                self._resolve_region(ref),
+                device,
             )
             if pair is None:
                 return None
@@ -342,12 +386,12 @@ class _CudaCopier:
         sizes = [vram.size for vram, _, _, _ in resolved] * len(rows)
         return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
 
+    @staticmethod
     def _region_pair(
-        self, vram: RegionDescriptor, host: "_TransferRef", device: int | None
+        vram: RegionDescriptor, dram: RegionDescriptor, device: int | None
     ) -> _RegionPair | None:
         if vram.mem_type != "VRAM" or (device is not None and vram.device_Id != device):
             return None
-        dram = self._resolve_region(host)
         if dram.mem_type != "DRAM" or vram.size != dram.size:
             return None
         return vram, dram, vram.stride or vram.size, dram.stride or dram.size
@@ -472,14 +516,7 @@ class _CudaCopier:
         return idle.pop()
 
     def is_ipc_peer(self, peer: _IpcIdentity | None) -> bool:
-        local = self.ipc_identity
-        return bool(
-            local
-            and peer
-            and local[0] == peer[0]
-            and len(peer[1]) == 16
-            and local[1] != peer[1]
-        )
+        return _is_ipc_peer(self.ipc_identity, peer)
 
     def export_ipc(
         self, destinations: Sequence[Sequence["_TransferRef"]]
@@ -556,23 +593,32 @@ class _CudaCopier:
         ipc: _IpcWrite,
         resolve_peer: _ResolveRegion,
         *,
+        pools: Collection[RegionDescriptor],
         clock: Callable[[], float],
         deadline: float,
     ) -> _CudaBatch | None:
         """Prepare a peer write, releasing partial imports before fallback."""
-        if (
-            not self.is_ipc_peer(ipc.identity)
-            or not src
-            or not dst
-            or not dst[0].framework
-            or not ipc.allocations
-        ):
-            return None
-        first = self._resolve_region(src[0])
-        if first.mem_type != "DRAM":
+        if not self.is_ipc_peer(ipc.identity) or not src or not dst:
             return None
         stream = None
         try:
+            if ipc.guard is not None:
+                if ipc.allocations or dst[0].framework or not src[0].framework:
+                    return None
+                batch = self.prepare_batch(src, dst, resolve_host=resolve_peer)
+                if batch is None:
+                    return None
+                stream, sources, addresses, sizes = batch
+                with self._activate(stream.context):
+                    destinations = self._import_guard(
+                        stream, ipc.guard, pools, addresses, sizes, clock, deadline
+                    )
+                return stream, sources, destinations, sizes
+            if not dst[0].framework or not ipc.allocations:
+                return None
+            first = self._resolve_region(src[0])
+            if first.mem_type != "DRAM":
+                return None
             imports = _IpcImports(ipc, resolve_peer(dst[0]), clock, deadline)
             stream = self._acquire_ipc(imports.device_uuid)
             if stream is None:
@@ -589,6 +635,51 @@ class _CudaCopier:
             except Exception as error:
                 raise _IpcCleanupPending(stream) from error
         return None
+
+    def _import_guard(
+        self,
+        stream: _CudaStream,
+        access: _PoolAccess,
+        pools: Collection[RegionDescriptor],
+        addresses: list[int],
+        sizes: list[int],
+        clock: Callable[[], float],
+        deadline: float,
+    ) -> list[int]:
+        # Guard places all pools contiguously after the journal. Preserve
+        # unused tails between pools by using their registered addresses.
+        base = min(r.addr for r in pools)
+        spans = sorted(zip(addresses, sizes))
+        offset = (spans[0][0] - base) // mmap.PAGESIZE * mmap.PAGESIZE
+        end = spans[-1][0] + spans[-1][1] - base
+        if (
+            offset < 0
+            or end - offset > _GUARD_WINDOW_BYTES
+            or any(a + n > b for (a, n), (b, _) in pairwise(spans))
+        ):
+            raise ValueError("invalid or scattered Guard destinations")
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError("expired before Guard mapping")
+        pool = access.attach(min(remaining, _GUARD_OPEN_TIMEOUT))
+        try:
+            if end > pool._spec.data_bytes:
+                raise ValueError("destination exceeds Guard pool")
+            data = pool.data_address
+            ptr = data + offset
+            destinations = [data + (addr - base) for addr in addresses]
+            if clock() >= deadline:
+                raise TimeoutError("expired before Guard registration")
+            (error,) = self._rt.cudaHostRegister(
+                ptr, end - offset, self._rt.cudaHostRegisterDefault
+            )
+            if error:
+                raise RuntimeError(f"cudaHostRegister failed: {error}")
+        except BaseException:
+            pool.close()
+            raise
+        stream.guard = pool, ptr
+        return destinations
 
     def _acquire_ipc(self, device_uuid: bytes) -> _CudaStream | None:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
@@ -706,18 +797,25 @@ class _CudaCopier:
                 return False
             if error:
                 raise RuntimeError(f"cudaStreamQuery failed: {error}")
-            if stream.imports:
+            if stream.has_imports:
                 self._close_imports(stream)
         self._idle[stream.device].append(stream)
         return True
 
     def release(self, stream: _CudaStream) -> None:
-        if stream.imports:
+        if stream.has_imports:
             with self._activate(stream.context):
                 self._close_imports(stream)
         self._idle[stream.device].append(stream)
 
     def _close_imports(self, stream: _CudaStream) -> None:
+        if stream.guard is not None:
+            pool, ptr = stream.guard
+            (error,) = self._rt.cudaHostUnregister(ptr)
+            if error:
+                raise RuntimeError(f"cudaHostUnregister failed: {error}")
+            pool.close()
+            stream.guard = None
         imports = stream.imports
         # Keep each mapping until its close succeeds so progress can retry.
         while imports:

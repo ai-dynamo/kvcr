@@ -464,6 +464,21 @@ class _Guard:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
         self._end_lease(lease, "release")
 
+    def check_writer(self, token: bytes) -> None:
+        """A pool survives handback, but permission to write it must not."""
+        with self._phase_lock:
+            lease = self._pool_lease.current
+            if (
+                self._refusing()
+                or self._closing
+                or self._phase is not _Phase.PRIMARY
+                or self._reserved is not None
+                or lease is None
+                or lease.writer_token != token
+                or self._pool_lease.poll_pidfd(lease) is not None
+            ):
+                raise KVCRServiceError("no matching live Guard claim")
+
     def heartbeat(self, lease: "_Lease") -> None:
         """Record a beat from the current primary, arming the timeout."""
         with self._phase_lock:

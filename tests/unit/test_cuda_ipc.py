@@ -34,6 +34,8 @@ from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
+from kvcr.service.memory import KVCRPoolAttachment, KVCRPoolSpec, _KVCRPoolOwner
+from kvcr.service.protocol import _PoolAccess
 from kvcr.types import BlockKey, OpEntryStatus, RegionDescriptor
 
 
@@ -506,6 +508,130 @@ def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch):
     assert copier.poll(stream)
     closed, failed, retried = rt.cudaIpcCloseMemHandle.call_args_list
     assert closed != failed and retried == failed
+
+
+@pytest.fixture
+def guard_pair(tmp_path, monkeypatch):
+    rt = _fake_cuda_runtime(monkeypatch)
+    rt.cudaGetDeviceCount = Mock(side_effect=[(0, 2), (0, 0)])
+    rt.cudaHostRegisterDefault = 0
+    rt.cudaHostRegister = Mock(return_value=(0,))
+    rt.cudaHostUnregister = Mock(return_value=(0,))
+    monkeypatch.setenv("KVCR_CUDA_IPC", "1")
+    monkeypatch.setattr(
+        local_cuda, "_ipc_identity", Mock(side_effect=[_SOURCE, _TARGET])
+    )
+    page = mmap.PAGESIZE
+    owner = _KVCRPoolOwner.allocate(
+        pool_id="pool_0",
+        pool_size_bytes=3 * page,
+        journal_bytes=2 * page,
+        pool_dir=tmp_path,
+    )
+    with closing(owner), closing(KVCRPoolAttachment.attach(owner.spec)) as attachment:
+        access = _PoolAccess("/guard.sock", 0, b"token")
+
+        def attach(request, timeout):
+            assert request == access and 0 < timeout < 1
+            return KVCRPoolAttachment.attach(owner.spec)
+
+        monkeypatch.setattr(_PoolAccess, "attach", attach)
+        pool = (ctypes.c_char * page).from_address(attachment.data_address)
+        pair = _Pair(gpu_source=True, target_pool=pool)
+        source, target = pair.source, pair.target
+        with closing(target.kvcr), closing(source.kvcr):
+            source.agent.state = "DONE"
+            source.primary[8:24] = b"a" * 16
+            backend = target.kvcr._core._remote_fw_dram
+            backend._guard_write = local_cuda._IpcWrite.for_guard(access)
+            yield pair, rt
+
+
+def test_cuda_guard_fetch_waits_for_stream_before_unmapping(guard_pair):
+    pair, rt = guard_pair
+    source, target = pair.source, pair.target
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, (123, 124)), "req")
+    rt.cudaStreamQuery.return_value = (rt.cudaError_t.cudaErrorNotReady,)
+    try:
+        first = target.kvcr.fetch((_IPC_KEY,), "req")
+        pair.until(lambda: rt.cudaStreamQuery.called or first in target.results)
+        assert first not in target.results and not source.agent.sent_notifs
+        rt.cudaHostUnregister.assert_not_called()
+    finally:
+        rt.cudaStreamQuery.return_value = (0,)
+    pair.until(lambda: first in target.results and pair.idle())
+    assert target.results[first][_IPC_KEY].success
+    mapped = rt.cudaHostRegister.call_args.args[0]
+    assert mapped != ctypes.addressof(target.local)
+    rt.cudaHostUnregister.assert_called_once_with(mapped)
+    # The next block lands at an offset within the same page.
+    source.primary[8:24] = b"b" * 16
+    key = BlockKey((124).to_bytes(8, "big"))
+    second = target.kvcr.fetch((key,), "req")
+    pair.until(lambda: second in target.results and pair.idle())
+    assert target.results[second][key].success
+    assert target.local[:32] == b"a" * 16 + b"b" * 16
+    assert rt.cudaMemcpyBatchAsync.call_count == 2 and not source.agent.transfers
+    mapped = rt.cudaHostRegister.call_args.args[0]
+    assert rt.cudaMemcpyBatchAsync.call_args.args[0] == [mapped + 16]
+    assert rt.cudaHostUnregister.call_count == 2
+    rt.cudaHostUnregister.assert_called_with(mapped)
+
+
+def test_cuda_guard_retries_unregister_without_replaying_write(guard_pair):
+    pair, rt = guard_pair
+    source, target = pair.source, pair.target
+    rt.cudaHostUnregister.side_effect = [(1,), (0,)]
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, (123,)), "req")
+    handle = target.kvcr.fetch((_IPC_KEY,), "req")
+    pair.until(lambda: handle in target.results and pair.idle())
+    assert not target.results[handle][_IPC_KEY].success
+    first, retry = rt.cudaHostUnregister.call_args_list
+    assert first == retry and not source.agent.transfers
+    rt.cudaMemcpyBatchAsync.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["disabled", "other_boot", "unavailable", "short", "range", "register", "expired"],
+)
+def test_cuda_guard_fetch_fallback_before_launch(guard_pair, monkeypatch, case):
+    pair, rt = guard_pair
+    source, target = pair.source, pair.target
+    cuda = source.kvcr._core._progress._cuda
+    if case == "disabled":
+        cuda.ipc_identity = None
+    elif case == "other_boot":
+        cuda.ipc_identity = (b"x" * 16, _SOURCE[1])
+    elif case == "unavailable":
+        monkeypatch.setattr(_PoolAccess, "attach", Mock(side_effect=TimeoutError))
+    elif case == "short":
+        monkeypatch.setattr(KVCRPoolSpec, "data_bytes", property(lambda _: 8))
+    elif case == "range":
+        monkeypatch.setattr(local_cuda, "_GUARD_WINDOW_BYTES", 8)
+    else:
+
+        def register(*_):
+            if case == "expired":
+                source.now = source.kvcr.config.operation_timeout_ms / 1000
+                return (0,)
+            return (1,)
+
+        rt.cudaHostRegister.side_effect = register
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, (123,)), "req")
+    handle = target.kvcr.fetch((_IPC_KEY,), "req")
+    pair.until(lambda: handle in target.results and pair.idle())
+    offered = "cuda_ipc" in _start_write_sent(target.control)
+    assert offered == (case not in ("disabled", "other_boot"))
+    assert rt.cudaHostRegister.called == (case in ("register", "expired"))
+    rt.cudaMemcpyBatchAsync.assert_not_called()
+    if case == "expired":
+        rt.cudaHostUnregister.assert_called_once()
+        assert target.results[handle][_IPC_KEY].status is OpEntryStatus.TIMEOUT
+        assert not source.agent.transfers and target.local[:16] == bytes(16)
+    else:
+        assert target.results[handle][_IPC_KEY].success
+        assert source.agent.transfers == [1] and target.local[:16] == b"a" * 16
 
 
 _KEY = BlockKey(b"k")

@@ -2336,7 +2336,9 @@ def _unserved_counts(records) -> dict[tuple[str, ...], int]:
 
 
 class _Peer:
-    def __init__(self, name, slots=2, key_adapter=None, config=None, *, gpu=False):
+    def __init__(
+        self, name, slots=2, key_adapter=None, config=None, *, gpu=False, pool=None
+    ):
         self.name = name
         if gpu:
             local_dram = None
@@ -2354,7 +2356,9 @@ class _Peer:
                 for label, offset in (("", 8), (":*", 8), (":v", 0))
             ]
         else:
-            self.local = ctypes.create_string_buffer(16 * slots)
+            self.local = (
+                pool if pool is not None else ctypes.create_string_buffer(16 * slots)
+            )
             local_dram = LocalDramOptions(
                 [("", ctypes.addressof(self.local), len(self.local))]
             )
@@ -2395,9 +2399,16 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self, source_config=None, *, gpu_target=False):
-        self.source = _Peer("source", config=source_config)
-        self.target = _Peer("target", gpu=gpu_target)
+    def __init__(
+        self,
+        source_config=None,
+        *,
+        gpu_target=False,
+        gpu_source=False,
+        target_pool=None,
+    ):
+        self.source = _Peer("source", config=source_config, gpu=gpu_source)
+        self.target = _Peer("target", gpu=gpu_target, pool=target_pool)
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
 
