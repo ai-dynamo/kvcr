@@ -27,26 +27,24 @@ on:
       stage_path:
         required: true
         type: string
-      # Callers keep the moving tags by default: the nightly lane in release.yml
-      # relies on that to track upstream; the release lane passes its pins.
       base_image:
         required: false
         type: string
-        default: vllm/vllm-openai:nightly
       dynamo_version:
         required: false
         type: string
-        default: nightly
   # Manual runs can override the vLLM image, Dynamo wheel, and KVCR ref.
   workflow_dispatch:
     inputs:
       base_image:
-        description: vLLM image reference; empty = the pull-request pin (PR_VLLM_IMAGE), vllm/vllm-openai:nightly = the moving nightly
+        description: Base image tag or digest. Leave blank for the release vLLM image.
         required: false
         type: string
         default: ""
       dynamo_version:
-        description: Dynamo wheel version; empty = the pull-request pin (PR_DYNAMO_VERSION), nightly = the newest dev wheel
+        description: >-
+          Enter a wheel version, "bundled" to use Dynamo from the base image,
+          or "nightly" for the latest dev wheel. Leave blank for the release version.
         required: false
         type: string
         default: ""
@@ -72,12 +70,9 @@ jobs:
       AWS_DEFAULT_REGION: us-west-2
       ECR_REPOSITORY: ai-dynamo/kvcr
       BUILDER_NAME: kvcr-${{ github.run_id }}-${{ github.run_attempt }}
-      # Pull-request builds (push events carry no inputs) and manual runs that
-      # leave the inputs empty use this pair, so a PR turns red only for its
-      # own change. It is the release pair from release.yml; bump them together
-      # (tests/unit/test_ci_pins.py compares the copies).
-      PR_VLLM_IMAGE: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
-      PR_DYNAMO_VERSION: 1.8.0
+      DYNAMO_NIGHTLY_IMAGE: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest
+      MANUAL_DEFAULT_VLLM_IMAGE: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
+      MANUAL_DEFAULT_DYNAMO_VERSION: 1.8.0
     outputs:
       digest: ${{ steps.published.outputs.digest }}
     steps:
@@ -156,12 +151,20 @@ jobs:
         id: source
         shell: bash
         env:
-          # workflow_call keeps the nightly defaults above, so the nightly lane
-          # still tracks upstream and the release lane passes its own pins.
-          BASE_IMAGE: ${{ inputs.base_image || env.PR_VLLM_IMAGE }}
-          DYNAMO_VERSION: ${{ inputs.dynamo_version || env.PR_DYNAMO_VERSION }}
+          BASE_IMAGE: ${{ inputs.base_image }}
+          DYNAMO_VERSION: ${{ inputs.dynamo_version }}
+          WHEEL: ${{ inputs.wheel }}
         run: |
           set -euo pipefail
+          # Reusable workflows inherit the caller's event. A staged wheel
+          # distinguishes a manual nightly or release from a direct dispatch.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -z "$WHEEL" ]]; then
+            BASE_IMAGE="${BASE_IMAGE:-$MANUAL_DEFAULT_VLLM_IMAGE}"
+            DYNAMO_VERSION="${DYNAMO_VERSION:-$MANUAL_DEFAULT_DYNAMO_VERSION}"
+          else
+            BASE_IMAGE="${BASE_IMAGE:-$DYNAMO_NIGHTLY_IMAGE}"
+            DYNAMO_VERSION="${DYNAMO_VERSION:-bundled}"
+          fi
           kvcr_sha=$(git -C kvcr-source rev-parse HEAD)
           # Resolve the base tag to an immutable digest with a registry query; the
           # builder has no docker daemon, so nothing is pulled locally. BuildKit
@@ -175,7 +178,8 @@ jobs:
           image_tag="${ECR_REGISTRY}/${ECR_REPOSITORY}:${kvcr_sha}"
           printf 'kvcr_sha=%s\nbase_image=%s\nimage_tag=%s\ndynamo_version=%s\n' \
             "$kvcr_sha" "$base_image" "$image_tag" "$DYNAMO_VERSION" >> "$GITHUB_OUTPUT"
-          printf 'Base image: `%s`\nDynamo wheel requested: `%s`\n' "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Requested base: `%s`\n\nResolved base: `%s`\n\nDynamo: `%s`\n\n' \
+            "$BASE_IMAGE" "$base_image" "$DYNAMO_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       # Built on the shared BuildKit builder and pushed straight to ECR; nothing
       # is loaded into a local docker daemon (the runner is a thin client without
