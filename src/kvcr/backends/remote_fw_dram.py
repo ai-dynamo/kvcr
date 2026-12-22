@@ -1125,7 +1125,9 @@ class _RemoteFWDram:
             and (previous is None or previous.supports_delivery_batch),
             ipc_incarnation=(
                 incarnation
-                if cuda is not None and cuda.is_ipc_peer(payload.ipc_identity)
+                if cuda is not None
+                and cuda.has_vram
+                and cuda.is_ipc_peer(payload.ipc_identity)
                 else None
             ),
         )
