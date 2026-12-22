@@ -46,7 +46,13 @@ from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
 from kvcr.service.protocol import KVCRPoolHold
-from kvcr.types import BlockKey, KVCRStartupError, MemoryRef, RegionDescriptor
+from kvcr.types import (
+    BlockKey,
+    KVCRStartupError,
+    MemoryRef,
+    OpEntryStatus,
+    RegionDescriptor,
+)
 
 
 def _fake_hold(**fields: Any) -> SimpleNamespace:
@@ -564,10 +570,16 @@ def test_fetch_requires_layout_for_a_named_single_pool() -> None:
         local_dram=LocalDramOptions([("named", ctypes.addressof(local), 16)]),
     )
 
+    key = BlockKey(b"key")
     with pytest.raises(ValueError, match="expected layout"):
-        kvcr.fetch((BlockKey(b"key"),))
-    kvcr.fetch((BlockKey(b"key"),), expected_layout=["named"])
-    kvcr.fetch((BlockKey(b"key"),), expected_layout=["named:part", "named:other:part:"])
+        kvcr.fetch((key,))
+    # probe() treats expected_layout as optional even when all pools are named.
+    probe_handle = kvcr.probe((key,))
+    assert list(kvcr.poll_completed()) == [
+        (probe_handle, _op_entries({key: (OpEntryStatus.UNAVAILABLE, "not_resident")}))
+    ]
+    kvcr.fetch((key,), expected_layout=["named"])
+    kvcr.fetch((key,), expected_layout=["named:part", "named:other:part:"])
     for layout in (
         ["named:"],
         ["named:*"],
@@ -576,9 +588,11 @@ def test_fetch_requires_layout_for_a_named_single_pool() -> None:
         [],
     ):
         with pytest.raises(ValueError):
-            kvcr.fetch((BlockKey(b"key"),), expected_layout=layout)
+            kvcr.fetch((key,), expected_layout=layout)
         with pytest.raises(ValueError):
             kvcr.deposit({}, expected_layout=layout)
+        with pytest.raises(ValueError):
+            kvcr.probe((key,), expected_layout=layout)
 
 
 def _assert_state_lock_available(core) -> None:

@@ -54,6 +54,9 @@ from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
+    _LAYOUT_MISMATCH_RESULT,
+    _NOT_RESIDENT_RESULT,
+    _SUCCESS_RESULT,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -506,12 +509,10 @@ class _KVCRCore:
             groups[layout, sizes] = keys
         return groups, failures
 
-    def _has_complete_local(self, key: BlockKey) -> bool:
-        record = self._block_record_map.get(key)
-        residency = record.local_dram if record is not None else None
+    @staticmethod
+    def _is_complete_local_residency(residency: _LocalDramResidency | None) -> bool:
         return (
             residency is not None
-            and not record.pending_invalidation
             and residency.state is _LocalDramState.READY
             and not residency.pending_labels
             and len(residency.slots) == len(residency.key_layout)
@@ -555,7 +556,7 @@ class _KVCRCore:
                     if self._remote_fw_dram.query(key, request_id):
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
-                    if not self._has_complete_local(key):
+                    if not self._is_complete_local_residency(residency):
                         statuses.append((QueryStatus.MISS, None))
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
@@ -637,6 +638,31 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
+    def _delivery_tier(
+        self,
+        key: BlockKey,
+        record: _BlockRecord | None,
+        request_id: str | None,
+        remote_keys: Collection[BlockKey],
+    ) -> CacheTier | None:
+        if record is None:
+            return CacheTier.REMOTE_G2
+        if record.pending_invalidation:
+            return None
+        residency = record.local_dram
+        if key in remote_keys and (
+            not self._is_complete_local_residency(residency)
+            or self._remote_fw_dram.query(key, request_id)
+        ):
+            return CacheTier.REMOTE_G2
+        if residency is not None and residency.state is not _LocalDramState.DISCARDING:
+            # TODO: Try an eligible peer when local G2 cannot serve the requested
+            # pieces, without requiring a prior probe.
+            return CacheTier.LOCAL_G2
+        if self._g3 is not None and record.g3 is not None:
+            return CacheTier.G3
+        return CacheTier.REMOTE_G2
+
     def deliver(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
@@ -666,20 +692,17 @@ class _KVCRCore:
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
                 for key, destination in normalized.items():
-                    record = self._block_record_map.get(key)
-                    if record is not None and record.pending_invalidation:
+                    tier = self._delivery_tier(
+                        key, self._block_record_map.get(key), request_id, remote_keys
+                    )
+                    if tier is None:
                         rejected[key] = _FAILED_RESULT
-                    elif key in remote_keys and (
-                        not self._has_complete_local(key)
-                        or self._remote_fw_dram.query(key, request_id)
-                    ):
+                    elif tier is CacheTier.REMOTE_G2:
                         remote_blocks[key] = destination
-                    elif self._is_local_resident(key):
+                    elif tier is CacheTier.LOCAL_G2:
                         local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
                     else:
-                        remote_blocks[key] = destination
+                        g3_blocks[key] = destination
 
                 if trace is not None:
                     trace.mark(
@@ -784,6 +807,81 @@ class _KVCRCore:
                     key_layout=declaration,
                 )
         return op_handle
+
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Check readiness on the current delivery route without reserving data."""
+        deadline = self._operation_deadline()
+        declaration = self._validate_expected_layout(expected_layout)
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        immediate_results: dict[BlockKey, OpEntryResult] | None = None
+        with self._state_lock:
+            initial_results: dict[BlockKey, OpEntryResult] = {}
+            probe_keys: list[BlockKey] = []
+            remote_keys = self._remote_delivery_keys.get(request_id, ())
+            for key in dict.fromkeys(keys):
+                record = self._block_record_map.get(key)
+                tier = self._delivery_tier(key, record, request_id, remote_keys)
+                if tier is None:
+                    initial_results[key] = _NOT_RESIDENT_RESULT
+                elif tier is CacheTier.LOCAL_G2:
+                    assert record is not None and record.local_dram is not None
+                    initial_results[key] = self._classify_local_probe_key(
+                        record.local_dram, declaration
+                    )
+                elif tier is CacheTier.G3:
+                    assert record is not None and record.g3 is not None
+                    layout = record.g3.layout
+                    initial_results[key] = (
+                        _SUCCESS_RESULT
+                        if declaration is None
+                        or declaration == layout
+                        or _layout_indices(layout, declaration) is not None
+                        else _LAYOUT_MISMATCH_RESULT
+                    )
+                elif request_id is not None:
+                    probe_keys.append(key)
+                else:
+                    initial_results[key] = _NOT_RESIDENT_RESULT
+            if not probe_keys:
+                immediate_results = initial_results
+            else:
+                immediate_results = self._remote_fw_dram.probe(
+                    op_handle,
+                    tuple(probe_keys),
+                    declaration or (),
+                    initial_results,
+                    request_id,
+                    deadline=deadline,
+                )
+        if immediate_results is not None:
+            self._complete(op_handle, immediate_results)
+        return op_handle
+
+    def _classify_local_probe_key(
+        self,
+        residency: _LocalDramResidency,
+        declaration: tuple[str, ...] | None,
+    ) -> OpEntryResult:
+        if declaration is None or declaration == residency.layout:
+            return (
+                _SUCCESS_RESULT
+                if self._is_complete_local_residency(residency)
+                else _NOT_RESIDENT_RESULT
+            )
+        if not residency.can_wait_for_pieces(declaration):
+            return _LAYOUT_MISMATCH_RESULT
+        if residency.state is not _LocalDramState.READY or (
+            residency.pending_labels
+            and not residency.pending_labels.isdisjoint(declaration)
+        ):
+            return _NOT_RESIDENT_RESULT
+        return _SUCCESS_RESULT
 
     def fetch(
         self,
@@ -1462,20 +1560,6 @@ class _KVCRCore:
         if record is None:
             record = self._block_record_map[key] = _BlockRecord()
         return record
-
-    def _is_local_resident(self, key: BlockKey) -> bool:
-        """Report local DRAM residency a new operation can still be served from.
-
-        A discarded fill still owns its slot, but its contents are gone, so the
-        block has to be sourced again from a lower tier.
-        """
-        record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and record.local_dram is not None
-            and record.local_dram.state is not _LocalDramState.DISCARDING
-        )
 
     def _decide_eviction(
         self, meta: BlockMeta, source: CacheTier, deadline: float

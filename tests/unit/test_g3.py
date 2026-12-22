@@ -21,6 +21,7 @@ from _kvcr_test_utils import (
     _invalidate,
     _mem_descriptor,
     _new_kvcr,
+    _op_entries,
     _poll_until,
     _recovered_record,
     _router_hint,
@@ -50,6 +51,7 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
+    OpEntryStatus,
     PlacementAction,
     QueryStatus,
     RegionDescriptor,
@@ -352,10 +354,35 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
-    # G3 fills the missing pieces of an incrementally deposited key.
+    # Probe the selected G3 layout without reading disk or contacting a peer.
     layout = ["full", "swa:a", "swa:b"]
+    with (
+        patch.object(kvcr._core._g3, "_start_read") as read_g3,
+        patch.object(kvcr._core._remote_fw_dram, "probe") as probe_peer,
+    ):
+        for probe_layout, expected in (
+            (None, True),
+            (layout, True),
+            (["swa:b"], True),
+            (["swa:missing"], (OpEntryStatus.FAILED, "layout_mismatch")),
+        ):
+            probe = kvcr.probe(
+                (first,), request_id="peer", expected_layout=probe_layout
+            )
+            assert dict(kvcr.poll_completed())[probe] == _op_entries({first: expected})
+        read_g3.assert_not_called()
+        probe_peer.assert_not_called()
+
+    # G3 fills the missing pieces of an incrementally deposited key.
     handle = kvcr.deposit({first: [_mem_descriptor(0, "full")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[handle][first].success
+    for probe_layout, expected in (
+        (["full"], True),
+        (layout, (OpEntryStatus.UNAVAILABLE, "not_resident")),
+        (None, (OpEntryStatus.UNAVAILABLE, "not_resident")),
+    ):
+        probe = kvcr.probe((first,), expected_layout=probe_layout)
+        assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
     handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})
     assert dict(_poll_until(kvcr, bool))[handle][first].success
     handle = kvcr.fetch((first,), expected_layout=layout)

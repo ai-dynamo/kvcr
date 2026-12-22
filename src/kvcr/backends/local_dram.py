@@ -841,7 +841,6 @@ class _LocalDram:
                     )
                 if len(pending) < pending_count:
                     residency.state = _LocalDramState.READY
-                    residency.prepare_label_index()
                     if not pending:
                         record.block_hash = self._get_router_hash(key, record)
                         self._kvcr._update_block_hash_index(key, record)

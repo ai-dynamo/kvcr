@@ -613,6 +613,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         (["", "swa:a", "swa", "swa"], [0, 1, 2, 3]),
         (["swa:a", ""], [1, 0]),
         (["swa", "swa"], [2, 3]),
+        (("swa", "swa"), [2, 3]),
         (["swa", "swa", ""], None),
         (["swa"], None),
         (["missing"], None),
