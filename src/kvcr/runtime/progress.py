@@ -413,7 +413,7 @@ class _KVCRProgress:
 
     @property
     def supports_compact_copy(self) -> bool:
-        return self._cuda is not None
+        return self._cuda is not None and self._cuda.has_vram
 
     def submit_local_copy(
         self,
@@ -426,7 +426,7 @@ class _KVCRProgress:
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
-        cuda = self._cuda
+        cuda = self._cuda if self.supports_compact_copy else None
         if cuda is not None:
             if compact is not None:
                 batch = cuda.prepare_compact_batch(compact)
