@@ -12,7 +12,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain
 from operator import itemgetter
 from pathlib import Path
@@ -32,6 +32,8 @@ _MAX_GEOMETRY_CACHE = 256
 _SLOT_INDEX = itemgetter(1)
 _PROCESS_TOKEN = uuid.uuid4()
 _IpcIdentity = tuple[bytes, bytes]
+_NVML_P2P_CAPS_INDEX_WRITE = 1
+_NVML_P2P_CAPS_INDEX_NVLINK = 2
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,43 @@ def _ipc_identity() -> _IpcIdentity | None:
     node = uuid.uuid5(boot, "kvcr.cuda_ipc")
     process = uuid.uuid5(_PROCESS_TOKEN, str(os.getpid()))
     return node.bytes, process.bytes
+
+
+def _nvlink_device(visible: dict[bytes, int], target: bytes) -> int | None:
+    """Find a visible GPU with NVLink write access to a hidden target."""
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        lookup = nvml.nvmlDeviceGetHandleByUUID
+        query = nvml.nvmlDeviceGetP2PStatus
+        shutdown = nvml.nvmlShutdown
+        if nvml.nvmlInit_v2():
+            return None
+    except (OSError, AttributeError):
+        return None
+
+    def handle(raw: bytes) -> ctypes.c_void_p | None:
+        name = f"GPU-{uuid.UUID(bytes=raw)}".encode("ascii")
+        device = ctypes.c_void_p()
+        return None if lookup(name, ctypes.byref(device)) else device
+
+    try:
+        dst = handle(target)
+        if not dst:
+            return None
+        for device_uuid, ordinal in visible.items():
+            src = handle(device_uuid)
+            if not src:
+                continue
+            # PCIe peer copies can report success without updating the target.
+            for capability in (_NVML_P2P_CAPS_INDEX_NVLINK, _NVML_P2P_CAPS_INDEX_WRITE):
+                status = ctypes.c_uint(-1)
+                if query(src, dst, capability, ctypes.byref(status)) or status.value:
+                    break
+            else:
+                return ordinal
+        return None
+    finally:
+        shutdown()
 
 
 class _IpcAllocation(msgspec.Struct, frozen=True, array_like=True):
@@ -184,6 +223,9 @@ class _CudaCopier:
         self._exports: dict[str, _IpcAllocation | None] = {}
         self._allocations: dict[int, _IpcAllocation] = {}
         self._devices: dict[bytes, int] = {}
+        self._nvlink_device = lru_cache(maxsize=128)(
+            partial(_nvlink_device, self._devices)
+        )
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
             runtime.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
@@ -672,7 +714,7 @@ class _CudaCopier:
         stream = None
         try:
             imports = _IpcImports(ipc, resolve_peer(dst[0]))
-            device = self.ipc_device(imports.device_uuid)
+            device = self._ipc_device(imports.device_uuid)
             if device is None or (stream := self._acquire(device)) is None:
                 return None
             with self._activate(stream.context):
@@ -689,17 +731,18 @@ class _CudaCopier:
                 raise _IpcCleanupPending(stream) from error
         return None
 
-    def ipc_device(self, device_uuid: bytes) -> int | None:
+    def _ipc_device(self, device_uuid: bytes) -> int | None:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
-        # With one visible GPU, CUDA can also import a hidden peer via P2P.
-        if len(self._idle) == 1:
-            return 0
+        if len(device_uuid) != 16:
+            return None
         if not self._devices:
             for ordinal in range(len(self._idle)):
                 error, device = self._driver.cuDeviceGetUuid(ordinal)
                 if not error:
                     self._devices[device.bytes] = ordinal
-        return self._devices.get(device_uuid)
+        if device_uuid in self._devices:
+            return self._devices[device_uuid]
+        return self._nvlink_device(device_uuid)
 
     def _import_view(
         self,
