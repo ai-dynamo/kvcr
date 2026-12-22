@@ -45,7 +45,11 @@ def runtime(monkeypatch):
         CUDART_VERSION=13000,
         cudaGetDeviceCount=lambda: (0, 2),
         cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
-        cuCtxGetCurrent=lambda: (0, None),
+        CUpointer_attribute=SimpleNamespace(CU_POINTER_ATTRIBUTE_CONTEXT=1),
+        cuPointerGetAttribute=Mock(return_value=(0, 11)),
+        cudaMemoryType=SimpleNamespace(cudaMemoryTypeDevice=2),
+        cudaPointerGetAttributes=Mock(),
+        cuCtxGetCurrent=lambda: (0, 11),
         cuCtxSetCurrent=Mock(return_value=(0,)),
         cuCtxPushCurrent=lambda context: (0,),
         cuCtxPopCurrent=lambda: (0, None),
@@ -106,6 +110,7 @@ def _round_trip(kvcr):
 
 def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
     caplog.set_level(logging.INFO, logger=progress_module.__name__)
+    runtime.cuCtxGetCurrent = Mock(side_effect=[(0, None), (0, 11)])
     host = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1)
@@ -121,6 +126,7 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
         runtime.cudaStreamNonBlocking
     )
     runtime.cuDevicePrimaryCtxGetState.assert_called_once_with(1)
+    runtime.cuPointerGetAttribute.assert_called_once_with(1, region.addr)
     runtime.cudaSetDevice.assert_called_once_with(1)
     runtime.cuCtxSetCurrent.assert_called_once_with(None)
 
@@ -192,9 +198,43 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
 
 
 @pytest.mark.parametrize(
+    "owner, device, kind",
+    [
+        pytest.param(22, 1, 2, id="custom-context"),
+        pytest.param(0, 0, 2, id="wrong-device"),
+        pytest.param(0, 1, 0, id="unknown-memory"),
+    ],
+)
+def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device, kind):
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    host = ctypes.create_string_buffer(12)
+    addr = ctypes.addressof(gpu)
+    regions = [_region(addr, 1, label=":a"), _region(addr + 4, 1, label=":b")]
+    kvcr = _new_local_kvcr(agent, host, 3, framework_regions=regions)
+    # VMM allocations can have a null context on the right device.
+    runtime.cuPointerGetAttribute.side_effect = [(0, 0), (0, owner)]
+    runtime.cudaPointerGetAttributes.side_effect = [
+        (0, SimpleNamespace(device=1, type=2)),
+        (0, SimpleNamespace(device=device, type=kind)),
+    ]
+    first = {A: [_mem_descriptor(0, ":a")]}
+    mixed = {B: [_mem_descriptor(1, ":a"), _mem_descriptor(1, ":b")]}
+    _expect(kvcr, kvcr.deposit(first), {A: True})
+    assert not agent.transfers
+    _expect(kvcr, kvcr.deposit(mixed), {B: True})
+    assert host.raw == b"aaaabbbb...."
+    assert agent.transfers == agent.released_xfers == [1]
+    _expect(kvcr, kvcr.deliver(first), {A: True})
+    assert runtime.cudaMemcpyBatchAsync.call_count == 2
+    runtime.cudaStreamCreateWithFlags.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "call, result, expire",
     [
         ("cuDevicePrimaryCtxGetState", (1, 0, 0), False),
+        ("cuPointerGetAttribute", (1, None), False),
         ("cudaStreamCreateWithFlags", (1, None), False),
         ("cuCtxSetCurrent", (1,), False),
         ("cuCtxPushCurrent", (1,), False),
