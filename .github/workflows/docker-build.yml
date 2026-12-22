@@ -77,7 +77,7 @@ jobs:
       # own change. It is the release pair from release.yml; bump them together
       # (tests/unit/test_ci_pins.py compares the copies).
       PR_VLLM_IMAGE: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
-      PR_DYNAMO_VERSION: 1.8.0.dev20261203
+      PR_DYNAMO_VERSION: 1.8.0
     outputs:
       digest: ${{ steps.published.outputs.digest }}
     steps:

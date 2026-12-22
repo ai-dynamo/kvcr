@@ -9,12 +9,13 @@ import os
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
@@ -38,6 +39,7 @@ from ..types import (
     CacheTier,
     InventoryEvent,
     MemoryRef,
+    MemoryRefBatch,
     OpEntryResult,
     OpHandle,
     OpResult,
@@ -54,6 +56,10 @@ from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
+    _LAYOUT_MISMATCH_RESULT,
+    _NOT_RESIDENT_RESULT,
+    _SUCCESS_RESULT,
+    _DeliveryRow,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -80,6 +86,42 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+
+
+def _is_batch_sequence(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray, memoryview)
+    )
+
+
+def _batch_indices(
+    indices: Sequence[int | np.integer] | np.ndarray, count: int
+) -> list[int]:
+    """Snapshot plain NumPy arrays or sequences of integer scalars."""
+    is_array = type(indices) is np.ndarray
+    if is_array:
+        if indices.ndim != 1:
+            raise ValueError("element_indices must be one-dimensional")
+    elif not _is_batch_sequence(indices):
+        raise ValueError(
+            "element_indices must be a sequence of integers or a plain 1-D NumPy array"
+        )
+    if len(indices) != count:
+        raise ValueError("element_indices length must match keys length")
+    if is_array:
+        if indices.dtype.kind not in ("i", "u"):
+            raise ValueError("element_indices must contain integers")
+        return indices.tolist()
+
+    values = []
+    for index in indices:
+        if type(index) is int:
+            values.append(index)
+        elif isinstance(index, np.integer) and index.dtype.kind in ("i", "u"):
+            values.append(int(index))
+        else:
+            raise ValueError("element_indices must contain integers")
+    return values
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
@@ -310,6 +352,11 @@ class _KVCRCore:
             if bindings.on_resilience_event is None
             else bindings.on_resilience_event
         )
+        self._schedule_poll_callback = bindings.schedule_poll
+        self._poll_schedule_lock = threading.Lock()
+        self._poll_schedule_enabled = False
+        self._poll_scheduled = False
+        self._in_poll = False
         self._local_dram = (
             _LocalDram(self, local_dram_config)
             if local_dram_config is not None
@@ -387,6 +434,9 @@ class _KVCRCore:
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
+            schedule_poll=(
+                self._request_poll if self._schedule_poll_callback is not None else None
+            ),
         )
 
     def start(self) -> None:
@@ -498,12 +548,10 @@ class _KVCRCore:
             groups[layout, sizes] = keys
         return groups, failures
 
-    def _has_complete_local(self, key: BlockKey) -> bool:
-        record = self._block_record_map.get(key)
-        residency = record.local_dram if record is not None else None
+    @staticmethod
+    def _is_complete_local_residency(residency: _LocalDramResidency | None) -> bool:
         return (
             residency is not None
-            and not record.pending_invalidation
             and residency.state is _LocalDramState.READY
             and not residency.pending_labels
             and len(residency.slots) == len(residency.key_layout)
@@ -547,7 +595,7 @@ class _KVCRCore:
                     if self._remote_fw_dram.query(key, request_id):
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
-                    if not self._has_complete_local(key):
+                    if not self._is_complete_local_residency(residency):
                         statuses.append((QueryStatus.MISS, None))
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
@@ -629,20 +677,53 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
-    # TODO: Add optional completion callbacks to movement APIs.
+    def _delivery_tier(
+        self,
+        key: BlockKey,
+        record: _BlockRecord | None,
+        request_id: str | None,
+        remote_keys: Collection[BlockKey],
+    ) -> CacheTier | None:
+        if record is None:
+            return CacheTier.REMOTE_G2
+        if record.pending_invalidation:
+            return None
+        residency = record.local_dram
+        if key in remote_keys and (
+            not self._is_complete_local_residency(residency)
+            or self._remote_fw_dram.query(key, request_id)
+        ):
+            return CacheTier.REMOTE_G2
+        if residency is not None and residency.state is not _LocalDramState.DISCARDING:
+            # TODO: Try an eligible peer when local G2 cannot serve the requested
+            # pieces, without requiring a prior probe.
+            return CacheTier.LOCAL_G2
+        if self._g3 is not None and record.g3 is not None:
+            return CacheTier.G3
+        return CacheTier.REMOTE_G2
+
     def deliver(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized = {
-            key: self._normalize_descriptors(descriptors)
-            for key, descriptors in blocks.items()
-        }
+        normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
+        if (
+            isinstance(blocks, MemoryRefBatch)
+            and local_dram is not None
+            and self._progress.cuda_copier_for(local_dram._backend) is not None
+        ):
+            rows, labels = self._validated_batch_rows(blocks)
+            normalized = {
+                key: _DeliveryRow(blocks.end_point_name, index, labels)
+                for key, index in rows.items()
+            }
+        else:
+            normalized = self._normalize_blocks(blocks)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -652,27 +733,31 @@ class _KVCRCore:
                 pushed = trace.push("op.deliver")
         try:
             with self._state_lock:
-                local_blocks: dict[BlockKey, list[_TransferRef]] = {}
+                local_blocks: dict[BlockKey, list[_TransferRef] | _DeliveryRow] = {}
                 g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 remote_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
                 remote_keys = self._remote_delivery_keys.get(request_id, ())
                 for key, destination in normalized.items():
-                    record = self._block_record_map.get(key)
-                    if record is not None and record.pending_invalidation:
+                    tier = self._delivery_tier(
+                        key, self._block_record_map.get(key), request_id, remote_keys
+                    )
+                    if tier is None:
                         rejected[key] = _FAILED_RESULT
-                    elif key in remote_keys and (
-                        not self._has_complete_local(key)
-                        or self._remote_fw_dram.query(key, request_id)
-                    ):
-                        remote_blocks[key] = destination
-                    elif self._is_local_resident(key):
+                    elif tier is CacheTier.LOCAL_G2:
                         local_blocks[key] = destination
-                    elif self._g3 is not None and self._g3.is_ready(key):
-                        g3_blocks[key] = destination
                     else:
-                        remote_blocks[key] = destination
+                        nonlocal_blocks = (
+                            remote_blocks if tier is CacheTier.REMOTE_G2 else g3_blocks
+                        )
+                        if isinstance(destination, _DeliveryRow):
+                            endpoint, index = destination.endpoint, destination.index
+                            destination = [
+                                _TransferRef(endpoint, index, label)
+                                for label in destination.labels
+                            ]
+                        nonlocal_blocks[key] = destination
 
                 if trace is not None:
                     trace.mark(
@@ -685,7 +770,7 @@ class _KVCRCore:
                     sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
                     > 1
                 ):
-                    self._joined_completions[op_handle] = (set(blocks), {})
+                    self._joined_completions[op_handle] = (set(normalized), {})
                 if rejected:
                     self._complete(op_handle, rejected)
                 if local_dram is not None and local_blocks:
@@ -702,7 +787,7 @@ class _KVCRCore:
                     self._remote_fw_dram.deliver(
                         op_handle, remote_blocks, request_id, deadline=deadline
                     )
-                elif not blocks:
+                elif not normalized:
                     self._complete(op_handle, {})
         except Exception:
             self._nvtx_operations.pop(op_handle, None)
@@ -716,7 +801,7 @@ class _KVCRCore:
 
     def deposit(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
         *,
@@ -725,58 +810,136 @@ class _KVCRCore:
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
-        if self._local_dram is not None:
-            blocks = {
-                key: self._normalize_descriptors(descriptors)
-                for key, descriptors in blocks.items()
-            }
-            if declaration is not None:
-                indices = {}
-                for index, label in enumerate(declaration):
-                    indices[label] = None if label in indices else index
-                if any(
-                    _layout_indices(
-                        declaration,
-                        [ref.label for ref in refs],
-                        indices_by_label=indices,
-                    )
-                    is None
-                    for refs in blocks.values()
-                ):
-                    raise ValueError(
-                        "deposit pieces must belong to the local key layout"
-                    )
+        local_dram = self._local_dram
+        if local_dram is None:
+            keys = (
+                self._batch_rows(blocks)
+                if isinstance(blocks, MemoryRefBatch)
+                else blocks
+            )
+            with self._state_lock:
+                self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
+            return op_handle
+
+        normalized = self._normalize_blocks(blocks)
+        if declaration is not None:
+            indices = {}
+            for index, label in enumerate(declaration):
+                indices[label] = None if label in indices else index
+            rows: Iterable[list[_TransferRef]] = normalized.values()
+            if isinstance(blocks, MemoryRefBatch):
+                # Every batch row has the same ordered labels.
+                rows = islice(rows, 1)
+            if any(
+                _layout_indices(
+                    declaration,
+                    [ref.label for ref in refs],
+                    indices_by_label=indices,
+                )
+                is None
+                for refs in rows
+            ):
+                raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
-            if self._local_dram is None:
-                self._complete(
-                    op_handle,
-                    dict.fromkeys(blocks, _FAILED_RESULT),
-                )
-            else:
-                self._local_dram._pools._drain_source_completions()
-                self._drain_invalidation()
-                if self._g3 is not None:
-                    for key, refs in blocks.items():
-                        if self._g3.is_ready(key):
-                            record = self._block_record_map[key]
-                            if declaration is not None:
-                                layout = declaration
-                            elif record.local_dram is not None:
-                                layout = record.local_dram.key_layout
-                            else:
-                                layout = tuple(ref.label for ref in refs)
-                            if not self._g3.is_ready(key, layout):
-                                raise ValueError(
-                                    "deposit layout must match existing G3 key layout"
-                                )
-                self._local_dram.deposit(
-                    op_handle,
-                    blocks,
-                    no_evict=no_evict,
-                    hints=hints,
-                    key_layout=declaration,
-                )
+            local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            if self._g3 is not None:
+                for key, refs in normalized.items():
+                    if self._g3.is_ready(key):
+                        record = self._block_record_map[key]
+                        if declaration is not None:
+                            layout = declaration
+                        elif record.local_dram is not None:
+                            layout = record.local_dram.key_layout
+                        else:
+                            layout = tuple(ref.label for ref in refs)
+                        if not self._g3.is_ready(key, layout):
+                            raise ValueError(
+                                "deposit layout must match existing G3 key layout"
+                            )
+            local_dram.deposit(
+                op_handle,
+                normalized,
+                no_evict=no_evict,
+                hints=hints,
+                key_layout=declaration,
+            )
         return op_handle
+
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Check readiness on the current delivery route without reserving data."""
+        deadline = self._operation_deadline()
+        declaration = self._validate_expected_layout(expected_layout)
+        op_handle = self._next_op_handle
+        self._next_op_handle += 1
+        immediate_results: dict[BlockKey, OpEntryResult] | None = None
+        with self._state_lock:
+            initial_results: dict[BlockKey, OpEntryResult] = {}
+            probe_keys: list[BlockKey] = []
+            remote_keys = self._remote_delivery_keys.get(request_id, ())
+            for key in dict.fromkeys(keys):
+                record = self._block_record_map.get(key)
+                tier = self._delivery_tier(key, record, request_id, remote_keys)
+                if tier is None:
+                    initial_results[key] = _NOT_RESIDENT_RESULT
+                elif tier is CacheTier.LOCAL_G2:
+                    assert record is not None and record.local_dram is not None
+                    initial_results[key] = self._classify_local_probe_key(
+                        record.local_dram, declaration
+                    )
+                elif tier is CacheTier.G3:
+                    assert record is not None and record.g3 is not None
+                    layout = record.g3.layout
+                    initial_results[key] = (
+                        _SUCCESS_RESULT
+                        if declaration is None
+                        or declaration == layout
+                        or _layout_indices(layout, declaration) is not None
+                        else _LAYOUT_MISMATCH_RESULT
+                    )
+                elif request_id is not None:
+                    probe_keys.append(key)
+                else:
+                    initial_results[key] = _NOT_RESIDENT_RESULT
+            if not probe_keys:
+                immediate_results = initial_results
+            else:
+                immediate_results = self._remote_fw_dram.probe(
+                    op_handle,
+                    tuple(probe_keys),
+                    declaration or (),
+                    initial_results,
+                    request_id,
+                    deadline=deadline,
+                )
+        if immediate_results is not None:
+            self._complete(op_handle, immediate_results)
+        return op_handle
+
+    def _classify_local_probe_key(
+        self,
+        residency: _LocalDramResidency,
+        declaration: tuple[str, ...] | None,
+    ) -> OpEntryResult:
+        if declaration is None or declaration == residency.layout:
+            return (
+                _SUCCESS_RESULT
+                if self._is_complete_local_residency(residency)
+                else _NOT_RESIDENT_RESULT
+            )
+        if not residency.can_wait_for_pieces(declaration):
+            return _LAYOUT_MISMATCH_RESULT
+        if residency.state is not _LocalDramState.READY or (
+            residency.pending_labels
+            and not residency.pending_labels.isdisjoint(declaration)
+        ):
+            return _NOT_RESIDENT_RESULT
+        return _SUCCESS_RESULT
 
     def fetch(
         self,
@@ -888,6 +1051,20 @@ class _KVCRCore:
     # TODO: Expose individual entry completions as they become available.
     def poll_completed(self) -> Iterable[OpResult]:
         self._progress.raise_if_failed()
+        if self._schedule_poll_callback is None:
+            return self._poll_once()
+        with self._poll_schedule_lock:
+            self._poll_scheduled = False
+            self._in_poll = True
+        try:
+            return self._poll_once()
+        finally:
+            with self._poll_schedule_lock:
+                self._in_poll = False
+            if self._has_queued_poll_work():
+                self._request_poll()
+
+    def _poll_once(self) -> list[OpResult]:
         self._notify_transfer_errors(self._progress.take_completed())
         progress_items = self._pending_progress_items
         self._pending_progress_items = []
@@ -910,6 +1087,44 @@ class _KVCRCore:
                 if trace is not None:
                     trace.returned()
         return completed
+
+    def enable_poll_scheduling(self) -> None:
+        if self._schedule_poll_callback is None:
+            return
+        with self._poll_schedule_lock:
+            if self._closed:
+                return
+            self._poll_schedule_enabled = True
+        if self._has_queued_poll_work():
+            self._request_poll()
+
+    def _has_queued_poll_work(self) -> bool:
+        return (
+            self._progress.has_poll_work()
+            or bool(self._pending_progress_items)
+            or bool(self._resilience_errors)
+            or bool(self._completion_queue)
+        )
+
+    # TODO: Wake the owner at the earliest actionable deadline for work waiting
+    # on the owner thread while preserving each operation's original deadline.
+    # TODO: Arrange an owner poll when a framework pin becomes ready (with a
+    # bounded retry while a pin or release is pending for polling adapters).
+    # TODO: Request an owner poll when source reader releases queue completions.
+    def _request_poll(self) -> None:
+        callback = self._schedule_poll_callback
+        if callback is None:
+            return
+        with self._poll_schedule_lock:
+            if not self._poll_schedule_enabled or self._in_poll or self._poll_scheduled:
+                return
+            self._poll_scheduled = True
+        try:
+            callback()
+        except Exception:
+            with self._poll_schedule_lock:
+                self._poll_scheduled = False
+            logger.warning("KVCR schedule_poll callback failed", exc_info=True)
 
     def _drain_invalidation(self) -> None:
         # Cheap when nothing is pending; otherwise a released or finished user
@@ -963,6 +1178,8 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
+        with self._poll_schedule_lock:
+            self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1291,6 +1508,52 @@ class _KVCRCore:
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
+    @staticmethod
+    def _batch_rows(batch: MemoryRefBatch) -> dict[BlockKey, int]:
+        if not _is_batch_sequence(batch.keys):
+            raise ValueError("keys must be a sequence of block keys")
+        if not _is_batch_sequence(batch.labels):
+            raise ValueError("labels must be a sequence of piece labels")
+
+        indices = _batch_indices(batch.element_indices, len(batch.keys))
+        if indices and min(indices) < 0:
+            raise ValueError("memory reference element_index is outside its region")
+        rows = dict(zip(batch.keys, indices, strict=True))
+        if len(rows) != len(indices):
+            raise ValueError("duplicate keys in MemoryRefBatch")
+        return rows
+
+    def _normalize_blocks(
+        self, blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch
+    ) -> dict[BlockKey, list[_TransferRef]]:
+        if not isinstance(blocks, MemoryRefBatch):
+            return {
+                key: self._normalize_descriptors(descriptors)
+                for key, descriptors in blocks.items()
+            }
+
+        rows, labels = self._validated_batch_rows(blocks)
+        endpoint = blocks.end_point_name
+        return {
+            key: [_TransferRef(endpoint, index, label) for label in labels]
+            for key, index in rows.items()
+        }
+
+    def _validated_batch_rows(
+        self, blocks: MemoryRefBatch
+    ) -> tuple[dict[BlockKey, int], tuple[str, ...]]:
+        rows = self._batch_rows(blocks)
+        if not rows:
+            return rows, ()
+        labels = tuple(blocks.labels)
+        # All rows share the registrations, so checking the largest index once
+        # validates the upper bound for every row in every selected region.
+        last_index = max(rows.values())
+        self._validate_descriptors(
+            [_TransferRef(blocks.end_point_name, last_index, label) for label in labels]
+        )
+        return rows, labels
+
     def _normalize_descriptors(
         self, descriptors: list[MemoryRef]
     ) -> list[_TransferRef]:
@@ -1402,20 +1665,6 @@ class _KVCRCore:
             record = self._block_record_map[key] = _BlockRecord()
         return record
 
-    def _is_local_resident(self, key: BlockKey) -> bool:
-        """Report local DRAM residency a new operation can still be served from.
-
-        A discarded fill still owns its slot, but its contents are gone, so the
-        block has to be sourced again from a lower tier.
-        """
-        record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and record.local_dram is not None
-            and record.local_dram.state is not _LocalDramState.DISCARDING
-        )
-
     def _decide_eviction(
         self, meta: BlockMeta, source: CacheTier, deadline: float
     ) -> tuple[PlacementDecision, bool]:
@@ -1498,6 +1747,12 @@ class _KVCRCore:
         if trace is not None:
             trace.completed(entries)
         self._completion_queue.append((op_handle, entries))
+        if (
+            self._schedule_poll_callback is not None
+            and not self._in_poll
+            and not self._poll_scheduled
+        ):
+            self._request_poll()
 
     # Timing and telemetry helpers.
 

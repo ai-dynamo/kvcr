@@ -16,6 +16,8 @@ from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
     _TIMEOUT_RESULT,
+    _DeliveryBatch,
+    _DeliveryRow,
     _KVCRProgress,
     _Op,
     _OpId,
@@ -113,7 +115,7 @@ class _PendingResidencyOp(_Op):
 @dataclass
 class _PendingDeliverOp(_Op):
     deadline: float
-    destinations: Mapping[BlockKey, list[_TransferRef]]
+    destinations: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
@@ -131,7 +133,7 @@ class _LocalCopyOp(_ProgressOp):
     ordered_keys: tuple[BlockKey, ...]
     local_indices: tuple[tuple[int, ...], ...]
     src_descriptors: tuple[_TransferRef, ...]
-    dst_descriptors: tuple[_TransferRef, ...]
+    dst_descriptors: tuple[_TransferRef, ...] | _DeliveryBatch
     deadline: float
     abandon_deadline: float
     backend: str
@@ -156,14 +158,16 @@ class _LocalCopyOp(_ProgressOp):
                 )
                 return True, True
             try:
-                transfer_id, submitted = progress.submit_transfer(
-                    "WRITE",
+                transfer = progress.submit_local_copy(
                     self.src_descriptors,
                     self.dst_descriptors,
-                    remote_side_agent=progress.nixl_agent_name,
-                    backend=self.backend,
+                    self.backend,
+                    clock=self.clock,
+                    deadline=self.deadline,
                 )
-                self.transfer_id = transfer_id
+                if transfer is None:
+                    return True, True
+                self.transfer_id, submitted = transfer
                 self.failure_latched = not submitted
                 if not submitted:
                     logger.debug(
@@ -648,7 +652,7 @@ class _LocalDram:
     def deliver(
         self,
         op_handle: OpHandle,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         *,
         deadline: float,
     ) -> None:
@@ -779,7 +783,9 @@ class _LocalDram:
             CacheTier.FW_G2,
             writer=copy.deposit_op,
             dst_descriptors=(
-                copy.dst_descriptors if self._kvcr.framework_control is not None else ()
+                cast(tuple[_TransferRef, ...], copy.dst_descriptors)
+                if self._kvcr.framework_control is not None
+                else ()
             ),
         )
 
@@ -841,7 +847,6 @@ class _LocalDram:
                     )
                 if len(pending) < pending_count:
                     residency.state = _LocalDramState.READY
-                    residency.prepare_label_index()
                     if not pending:
                         record.block_hash = self._get_router_hash(key, record)
                         self._kvcr._update_block_hash_index(key, record)
@@ -1040,6 +1045,7 @@ class _LocalDram:
         copy_keys: list[BlockKey] = []
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
+        delivery_rows: list[_DeliveryRow] = []
         now = self._kvcr._clock()
         for key in keys:
             if key in op.results or key in op.active_keys:
@@ -1051,7 +1057,12 @@ class _LocalDram:
             elif residency.state is _LocalDramState.DISCARDING or now >= op.deadline:
                 op.results[key] = _FAILED_RESULT
             else:
-                labels = [descriptor.label for descriptor in op.destinations[key]]
+                destination = op.destinations[key]
+                labels = (
+                    destination.labels
+                    if isinstance(destination, _DeliveryRow)
+                    else [descriptor.label for descriptor in destination]
+                )
                 residency.prepare_label_index()
                 indices = residency.ready_indices(labels)
                 if indices is None and not residency.can_wait_for_pieces(labels):
@@ -1066,7 +1077,10 @@ class _LocalDram:
                 op.active_keys.add(key)
                 copy_keys.append(key)
                 src_descriptors.extend(self._pools.source_refs(residency, indices))
-                dst_descriptors.extend(op.destinations[key])
+                if isinstance(destination, _DeliveryRow):
+                    delivery_rows.append(destination)
+                else:
+                    dst_descriptors.extend(destination)
 
         self._pools._update_capacity_pressure()
         if copy_keys:
@@ -1078,7 +1092,9 @@ class _LocalDram:
                     ordered_keys=tuple(copy_keys),
                     local_indices=(),  # The claim protects immutable source slots.
                     src_descriptors=tuple(src_descriptors),
-                    dst_descriptors=tuple(dst_descriptors),
+                    dst_descriptors=_DeliveryBatch(tuple(delivery_rows))
+                    if delivery_rows
+                    else tuple(dst_descriptors),
                     deadline=op.deadline,
                     abandon_deadline=op.deadline + self._abandon_grace,
                     backend=self._backend,

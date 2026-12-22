@@ -17,8 +17,8 @@
 /CLAUDE.md                               @mkhazraee @ziqifan617
 
 # Core runtime and shared unit tests
-/src/kvcr/                               @mkhazraee @aranadive
-/tests/unit/                             @mkhazraee @aranadive
+/src/kvcr/                               @mkhazraee @oandreeva-nv
+/tests/unit/                             @mkhazraee @oandreeva-nv
 
 # G3 and G4 storage
 /src/kvcr/backends/local_disk.py         @vvenkates27 @cheese-head

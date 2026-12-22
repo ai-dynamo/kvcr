@@ -158,10 +158,11 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, callback=None, *, expected_layout=None)  # blocks: dict[BlockKey, list[MemoryRef]]; completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
-kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None, callback=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
-kvcr.deliver(destinations, request_id=None, callback=None) -> OperationHandle # destinations: dict[BlockKey, list[MemoryRef]]
+kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
+kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
+kvcr.deliver(blocks, request_id=None) -> OperationHandle
 kvcr.release(release_handle_list) -> list[Result[None, Error]]      # release fetch/no-evict claims
 kvcr.align_sequence(ordered_keys: list[BlockKey], use_current_time=False) -> None
 
@@ -171,6 +172,7 @@ kvcr.close()                                                       # synchronous
 
 # KVCR -> Framework
 framework.capacity_needed([(pool_name, num_slots), ...])           # last-resort capacity pressure signal
+framework.schedule_poll()                                          # optional non-blocking request to run poll_completed() on the owner thread
 
 framework.request_pin(block_key_list) -> PinRequestId                             # enqueue a framework-owned source pin request
 framework.poll_pin_results() -> list[tuple[PinRequestId, PinResult]]               # drain completed requests; one pin may cover the full list
@@ -182,11 +184,15 @@ Frameworks register named buffers through `framework_regions` using `RegionDescr
 
 `deposit`, `deliver`, and framework pin results use `MemoryRef` values identifying an agent, concrete label, and element index. The label identifies the piece within a key and selects a framework buffer by exact name; a `pool:part` reference without an exact registration requires `pool:*`. A key may span multiple pools. `fetch` accepts the expected layout as an ordered list of labels and returns per-key status, KVCR-owned locations as `MemoryRef` values, and a release handle. Repeated pool names represent multiple elements from one pool. A single-pool caller may use the empty label.
 
+`deposit` and `deliver` accept a mapping from keys to `MemoryRef` lists or a `MemoryRefBatch`. Use the mapping when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
+
+For valid inputs describing the same ordered references, both forms use the same routing, admission, claims, and per-key completion rules.
+
 ### Operating flow
 
 **Using KVCR-owned DRAM**
 
-`deposit`/`deliver` - the framework initiates both; `deposit` pushes a block into the KVCR-owned pool and may retain an evictable copy, while `deliver` places a block into a framework-provided GPU or host-memory destination. Completion notifications or optional callbacks report the outcome. A successful deposit means the source memory is safe to reuse; a successful delivery means the destination is ready.
+`deposit`/`deliver` - the framework initiates both; `deposit` pushes a block into the KVCR-owned pool and may retain an evictable copy, while `deliver` places a block into a framework-provided GPU or host-memory destination. `poll_completed` drives owner-thread KVCR work and reports outcomes, optionally paired with `schedule_poll` to arrange a poll turn when work is ready. A successful deposit means the source memory is safe to reuse; a successful delivery means the destination is ready.
 
 Partial deposits use `expected_layout` to declare the full, fixed key layout. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete keys remain non-evictable; only complete keys are recovered and advertised to the router.
 
@@ -210,6 +216,10 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 `query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
+`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default or for the pieces specified by `expected_layout`. The operation returns a handle, and `poll_completed` reports a result per key.
+
+Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
+
 **Data movement and framework pins**
 
 `deposit` copies from framework-owned memory into the KVCR's pool, while `deliver` places data into a framework-provided destination. `deliver` does not name a source; source selection remains with the KVCR and router. The KVCR does not allocate or free framework memory.
@@ -224,7 +234,9 @@ A deployment may choose to use only framework-owned memory. In that case, it use
 
 **Completion and cancellation**
 
-`fetch`, `deposit`, and `deliver` accept batches and may report per-entry outcomes. When provided, a batch callback fires after the batch completes, while `poll_completed` exposes individual completions as they arrive.
+`fetch`, `deposit`, and `deliver` report per-entry outcomes through `poll_completed()`. Frameworks may register an optional `schedule_poll` hook to arrange a future poll on the KVCR owner thread whenever owner-side work is needed. The hook may run on another thread and must be non-blocking and non-reentrant.
+
+Notifications are coalesced and rescheduled when work remains. A poll may return no results while processing internal work.
 
 `abort` is best effort and may target selected entries. Shared acquisition or transfer work continues while other operations still depend on it.
 

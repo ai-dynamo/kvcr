@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Threaded progress and NIXL transfer lifecycle for KVCR backends."""
+"""Threaded progress and transfer lifecycle for KVCR backends."""
 
 import logging
 import os
@@ -23,13 +23,26 @@ from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
 
 from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
+from .local_cuda import (
+    _CudaContextLost,
+    _CudaContextUnavailable,
+    _CudaCopier,
+    _CudaStream,
+)
 
 logger = logging.getLogger(__name__)
 _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
 _FAILED_RESULT = OpEntryResult(OpEntryStatus.FAILED)
 _TIMEOUT_RESULT = OpEntryResult(OpEntryStatus.TIMEOUT, reason=Reason.DEADLINE.value)
 _DROPPED_RESULT = OpEntryResult(OpEntryStatus.DROPPED)
+_NOT_RESIDENT_RESULT = OpEntryResult(
+    OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
+)
+_LAYOUT_MISMATCH_RESULT = OpEntryResult(
+    OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+)
 _IDLE_WAIT_SECONDS = 0.001
+_CUDA_POLL_SECONDS = 0.00005
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
@@ -38,6 +51,10 @@ _STARTUP_TIMEOUT_SECONDS = 60.0
 _PREPARE_LOG_INTERVAL_SECONDS = 10.0
 _RELEASE_LOG_INTERVAL_SECONDS = 1.0
 _STOP = object()
+
+# Context loss or a cleanup timeout can leave native work outstanding.
+# Keep the agent, registrations and KVCR-owned resources alive until process exit.
+_NONQUIESCENT_PROGRESS: list["_KVCRProgress"] = []
 
 
 def _wait_for_wake(wake_fd: int, timeout: float) -> bool:
@@ -73,6 +90,29 @@ class _TransferRef(msgspec.Struct, frozen=True, gc=False):
     framework: bool = True
 
 
+class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
+    """Destination for one key whose pieces share a validated buffer index."""
+
+    endpoint: str
+    index: int
+    labels: tuple[str, ...]
+
+    def ref(self, label: str) -> _TransferRef:
+        return _TransferRef(self.endpoint, self.index, label)
+
+    def __iter__(self):
+        return (self.ref(label) for label in self.labels)
+
+
+class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
+    """Ordered delivery destinations sharing one endpoint and layout."""
+
+    rows: tuple[_DeliveryRow, ...]
+
+    def __iter__(self):
+        return chain.from_iterable(self.rows)
+
+
 def _resolve_region(
     ref: _TransferRef, regions: _RegionMaps, agent_name: str
 ) -> RegionDescriptor:
@@ -101,7 +141,7 @@ def _resolve_region(
 
 @dataclass(slots=True)
 class _TransferState:
-    """Hold one progress-owned NIXL transfer handle."""
+    """Hold a progress-owned NIXL handle or local CUDA stream."""
 
     handle: Any
     remote_side_agent: str
@@ -157,6 +197,7 @@ class _KVCRProgress:
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
+        schedule_poll: Callable[[], None] | None = None,
     ) -> None:
         if batch_size < 0:
             raise ValueError("batch_size must be non-negative")
@@ -167,6 +208,9 @@ class _KVCRProgress:
         self._batch_size = batch_size or sys.maxsize
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
+        self._cuda: _CudaCopier | None = None
+        self._logged_local_cuda = False
+        self._poll_cuda_soon = False
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -191,6 +235,7 @@ class _KVCRProgress:
         self._wait_for_input = wait_for_input
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
+        self._schedule_poll = schedule_poll
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -231,6 +276,33 @@ class _KVCRProgress:
         state = self._active_transfers.get(transfer_id)
         if state is None:
             raise KeyError(f"unknown transfer {transfer_id}")
+        if isinstance(state.handle, _CudaStream):
+            assert self._cuda is not None
+            stream = state.handle
+            try:
+                done = self._cuda.poll(stream)
+            except Exception:
+                # An error can be from earlier asynchronous work. Only a
+                # successful query proves these buffers can be returned.
+                if state.outcome is not False:
+                    logger.warning("CUDA copy progress failed", exc_info=True)
+                state.outcome = False
+                return None
+            if not done:
+                if state.outcome is None and time.monotonic() < stream.fast_poll_until:
+                    self._poll_cuda_soon = True
+                return None
+            del self._active_transfers[transfer_id]
+            if state.outcome is False:
+                return False, None
+            if not self._logged_local_cuda:
+                self._logged_local_cuda = True
+                logger.info(
+                    "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                    state.remote_side_agent,
+                    stream.device,
+                )
+            return True, None
         agent = self.nixl_agent
         outcome = state.outcome
         if outcome is None or (require_completion and not outcome):
@@ -285,6 +357,66 @@ class _KVCRProgress:
         if not self._release_transfer(transfer_id, state):
             return None
         return bool(outcome), state.telemetry
+
+    def cuda_copier_for(self, backend: str) -> _CudaCopier | None:
+        return self._cuda if backend == "UCX" else None
+
+    def submit_local_copy(
+        self,
+        src: Sequence[_TransferRef],
+        dst: Sequence[_TransferRef] | _DeliveryBatch,
+        backend: str,
+        *,
+        clock: Callable[[], float],
+        deadline: float,
+    ) -> tuple[int, bool] | None:
+        """Return None if the local copy could not be submitted."""
+        batch = None
+        cuda = self.cuda_copier_for(backend)
+        if cuda is not None:
+            if isinstance(dst, _DeliveryBatch):
+                batch = cuda.prepare_delivery_batch(dst.rows, src)
+            else:
+                batch = cuda.prepare_batch(src, dst)
+        # Only unsupported batches fall back. Retrying a CUDA runtime error
+        # could start a new transfer after the operation deadline.
+        if batch is None:
+            compact = isinstance(dst, _DeliveryBatch)
+            destinations = tuple(dst) if compact else dst
+            # Both CUDA preparation and rebuilding the references take time.
+            if (cuda is not None or compact) and clock() >= deadline:
+                return None
+            return self.submit_transfer(
+                "WRITE",
+                src,
+                destinations,
+                remote_side_agent=self.nixl_agent_name,
+                backend=backend,
+            )
+
+        assert cuda is not None
+        stream, sources, destinations, sizes = batch
+        self._next_transfer_id += 1
+        transfer_id = self._next_transfer_id
+        state = _TransferState(stream, self.nixl_agent_name)
+        self._active_transfers[transfer_id] = state
+        try:
+            if cuda.submit(
+                stream, sources, destinations, sizes, clock=clock, deadline=deadline
+            ):
+                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                return transfer_id, True
+        except _CudaContextUnavailable:
+            logger.warning("CUDA context activation failed", exc_info=True)
+        except Exception:
+            # A copy may have launched. Drain the stream before releasing buffers.
+            logger.warning("CUDA copy submission failed", exc_info=True)
+            state.outcome = False
+            return transfer_id, False
+
+        del self._active_transfers[transfer_id]
+        cuda.release(stream)
+        return None
 
     def submit_transfer(
         self,
@@ -607,9 +739,14 @@ class _KVCRProgress:
                 break
         return completed
 
+    def has_poll_work(self) -> bool:
+        return self._failure is not None or not self._completed.empty()
+
     def raise_if_failed(self) -> None:
-        if self._failure is not None:
-            raise self._failure
+        if (failure := self._failure) is not None:
+            if isinstance(failure, _CudaContextLost):
+                raise RuntimeError(str(failure)) from failure
+            raise failure
 
     def is_quiescent(self) -> bool:
         """Report whether nothing native can still touch backend resources.
@@ -687,19 +824,26 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
+                self._poll_cuda_soon = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
+                if self._poll_cuda_soon:
+                    # CUDA cannot wake the input pollers, which use whole
+                    # milliseconds. Yield briefly during the first poll interval.
+                    time.sleep(_CUDA_POLL_SECONDS)
+                    continue
                 if (
                     self._in_flight_ops
                     or self._active_transfers
                     or (self._needs_poll is not None and self._needs_poll())
                 ):
-                    # Keep polling when work cannot signal its completion.
+                    # Bound polling when work cannot signal its completion while
+                    # still waking immediately on submissions or control traffic.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    time.sleep(_IDLE_WAIT_SECONDS)
+                    self._wait_for_work(idle_wait)
                     continue
                 self._wait_for_work(idle_wait)
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)
@@ -708,21 +852,33 @@ class _KVCRProgress:
         finally:
             self._prepare_ready.set()
             self._log_startup_stage("cleanup")
-            try:
+            failure = self._failure
+            for cleanup in (
+                self._close_progress_ops,
+                self._flush_completed,
+                self._close,
+                self._close_nixl,
+            ):
+                # Leave registrations and operations pinned if we cannot
+                # safely call native code on this thread anymore.
+                if isinstance(failure, _CudaContextLost):
+                    break
                 try:
-                    self._close_progress_ops()
-                finally:
-                    try:
-                        self._completed_backlog.extend(self._flush())
-                        self._publish_completed(sys.maxsize)
-                    finally:
-                        try:
-                            self._close()
-                        finally:
-                            self._close_nixl()
-            except BaseException as error:
-                if self._failure is None:
-                    self._failure = error
+                    cleanup()
+                except BaseException as error:
+                    failure = error
+            lost_context = isinstance(failure, _CudaContextLost)
+            if self._failure is None or lost_context:
+                self._failure = failure
+            if lost_context or self._active_transfers:
+                _NONQUIESCENT_PROGRESS.append(self)
+            if (
+                self._ready.is_set()
+                and self._failure is not None
+                and not self._close_requested
+                and self._schedule_poll is not None
+            ):
+                self._schedule_poll()
             self._ready.set()
             # Both ends close once the worker and any in-flight wake release the pair.
             self._wake_pipe = None
@@ -740,12 +896,17 @@ class _KVCRProgress:
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
         read_fd = self._wake_pipe[0].fileno()
-        self._wait_for_input(read_fd, timeout)
+        if not self._wait_for_input(read_fd, timeout):
+            return
         try:
             while os.read(read_fd, 4096):
                 pass
         except BlockingIOError:
             pass
+
+    def _flush_completed(self) -> None:
+        self._completed_backlog.extend(self._flush())
+        self._publish_completed(sys.maxsize)
 
     def _close_progress_ops(self) -> None:
         self._stop_requested = True
@@ -804,6 +965,8 @@ class _KVCRProgress:
         while self._completed_backlog and count < limit:
             self._completed.put(self._completed_backlog.popleft())
             count += 1
+        if count and not self._close_requested and self._schedule_poll is not None:
+            self._schedule_poll()
         return count
 
     def _initialize_nixl(self) -> None:
@@ -835,8 +998,13 @@ class _KVCRProgress:
                     mem_type=region.mem_type,
                 )
             )
-        self.prepare_memory("", self._memory_regions)
-        self.prepare_memory(self.nixl_agent_name, self._memory_regions)
+        regions = self._memory_regions
+        owner = self.nixl_agent_name
+        self.prepare_memory("", regions)
+        self.prepare_memory(owner, regions)
+        self._cuda = _CudaCopier.create(
+            regions, lambda ref: _resolve_region(ref, regions, owner)
+        )
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)
@@ -848,6 +1016,9 @@ class _KVCRProgress:
             raise RuntimeError("cannot close NIXL with active transfers")
         if self._in_flight_ops:
             raise RuntimeError("cannot close NIXL with unresolved operations")
+        if self._cuda is not None:
+            self._cuda.close()
+            self._cuda = None
         for agent_name in list(self._prepared):
             self.release_prepared(agent_name)
         failure: BaseException | None = None

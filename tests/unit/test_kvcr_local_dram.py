@@ -17,6 +17,7 @@ from _kvcr_test_utils import (
     FakeNixlAgent,
     FakePrimaryPinning,
     _buffer_region,
+    _has_outstanding_operations,
     _key_history,
     _mem_descriptor,
     _new_kvcr,
@@ -64,7 +65,7 @@ def test_expired_copy_logs_without_submitting(caplog):
     copy = SimpleNamespace(transfer_id=None, clock=lambda: 1, deadline=1, op_id=7)
     progress = Mock()
     assert _LocalCopyOp.progress(copy, progress, None) == (True, True)
-    progress.submit_transfer.assert_not_called()
+    progress.submit_local_copy.assert_not_called()
     assert "local_copy_expired_before_submit op=7" in caplog.text
 
 
@@ -190,6 +191,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
     primary = ctypes.create_string_buffer(payload, len(payload))
     local = ctypes.create_string_buffer(len(payload))
     agent = FakeNixlAgent()
+    agent.state = "DONE"
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
@@ -206,11 +208,17 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
         for k, key in enumerate(keys)
     }
     blocks[keys[0]].reverse()
+
+    # Mapping rows can differ, so the second key needs its own layout check.
+    invalid = blocks | {keys[1]: [_mem_descriptor(3, ":other")]}
+    with pytest.raises(ValueError, match="local key layout"):
+        kvcr.deposit(invalid, expected_layout=layout)
+    assert not _has_outstanding_operations(kvcr)
+
     submit = Mock(wraps=kvcr._core._progress.submit)
     monkeypatch.setattr(kvcr._core._progress, "submit", submit)
     deposit = kvcr.deposit(blocks, expected_layout=layout)
     copy = submit.call_args.args[0]
-    agent.state = "DONE"
     assert dict(_poll_until(kvcr, bool))[deposit] == expected
     residency = kvcr._core._block_record_map[keys[1]].local_dram
     assert all(
@@ -613,6 +621,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         (["", "swa:a", "swa", "swa"], [0, 1, 2, 3]),
         (["swa:a", ""], [1, 0]),
         (["swa", "swa"], [2, 3]),
+        (("swa", "swa"), [2, 3]),
         (["swa", "swa", ""], None),
         (["swa"], None),
         (["missing"], None),
@@ -1608,6 +1617,7 @@ def test_local_copy_timeout_retains_memory_until_completion(
 
 
 def test_close_retains_pending_local_copy_resources(monkeypatch) -> None:
+    monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
     monkeypatch.setattr(progress_module, "_OP_CLEANUP_TIMEOUT_SECONDS", 0.01)
     primary = ctypes.create_string_buffer(16)
     local = ctypes.create_string_buffer(16)

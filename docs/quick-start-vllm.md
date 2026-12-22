@@ -3,7 +3,7 @@
 This guide builds and runs a container containing KV Cache Runner (KVCR), Dynamo, vLLM, and NIXL. It is for users who want to try the integrated stack without editing source code in any of those projects.
 
 > [!NOTE]
-> This guide uses the KVCR secondary-tier adapter included in vLLM 0.35.0. The container recipe pins the vLLM image and Dynamo nightly used for this guide.
+> This guide uses the KVCR secondary-tier adapter included in vLLM 0.35.0. The container recipe pins the vLLM image and Dynamo 1.8.0 release used for this guide.
 
 For source builds, editable installs, API development, or test workflows, use the [developer guide](dev-guide.md).
 

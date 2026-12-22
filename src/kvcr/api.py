@@ -33,6 +33,7 @@ from .types import (
     CacheTier,
     KVCRStartupError,
     MemoryRef,
+    MemoryRefBatch,
     OpHandle,
     OpResult,
     PinHandle,
@@ -76,8 +77,9 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     stats_factory: Callable[[], TelemetryStats] | None = None
     policy: "KVCachePolicy | None" = None
 
-    # Resilience failures and transfer lifecycle events; defaults to logging.
+    # Resilience and transfer lifecycle events (logged by default), and poll scheduling.
     on_resilience_event: Callable[[Exception], None] | None = None
+    schedule_poll: Callable[[], None] | None = None
 
 
 class KVCR:
@@ -133,6 +135,7 @@ class KVCR:
             raise
         self._core = core
         self._pool_hold = pool_hold
+        core.enable_poll_scheduling()
 
     @property
     def config(self) -> KVCRConfig:
@@ -166,7 +169,7 @@ class KVCR:
 
     def deliver(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
         """Asynchronously deliver whole blocks or named parts to caller destinations."""
@@ -174,7 +177,7 @@ class KVCR:
 
     def deposit(
         self,
-        blocks: Mapping[BlockKey, list[MemoryRef]],
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
         *,
@@ -194,6 +197,15 @@ class KVCR:
     ) -> OpHandle:
         """Asynchronously fetch blocks into KVCR-managed storage."""
         return self._core.fetch(keys, request_id, expected_layout, hints)
+
+    def probe(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+        expected_layout: list[str] | None = None,
+    ) -> OpHandle:
+        """Asynchronously check block availability without reserving data."""
+        return self._core.probe(keys, request_id, expected_layout)
 
     def release(
         self,
