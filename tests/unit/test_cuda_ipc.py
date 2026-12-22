@@ -150,7 +150,8 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
 def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     monkeypatch, make_blocks
 ):
-    # The importer has only one visible GPU. CUDA decides peer accessibility.
+    load = Mock(side_effect=OSError)
+    monkeypatch.setattr(ctypes, "CDLL", load)
     pair, rt = _ipc_pair(monkeypatch, source_devices=1)
     source, target = pair.source, pair.target
     send = target.control.send
@@ -172,9 +173,60 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert not target.results[handle][_IPC_KEY].success
     assert target.results[handle][pinned].success
     assert target.primary.raw == b"?" * 32 + b"a" * 16
+    load.assert_not_called()  # The source can see the target GPU directly.
     rt.cudaMemcpyBatchAsync.assert_called_once()
     rt.cudaIpcOpenMemHandle.assert_called_once()
     assert source.agent.transfers == [1]
+
+
+@pytest.mark.parametrize(
+    "case", ["nvlink", "second_gpu", "pcie", "no_write", "query_error", "missing"]
+)
+def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
+    pair, rt = _ipc_pair(monkeypatch, source_devices=2 if case == "second_gpu" else 1)
+    source, target = pair.source, pair.target
+
+    def device_uuid(ordinal):
+        # The source sees GPU A and optionally B. The target exports GPU C.
+        if threading.current_thread() is target.kvcr._core._progress._thread:
+            ordinal = 2
+        return 0, SimpleNamespace(bytes=bytes([ordinal + 1]) * 16)
+
+    rt.cuDeviceGetUuid = device_uuid
+
+    def handle(name, out):
+        out._obj.value = {
+            b"GPU-01010101-0101-0101-0101-010101010101": 1,
+            b"GPU-02020202-0202-0202-0202-020202020202": 2,
+            b"GPU-03030303-0303-0303-0303-030303030303": 3,
+        }[name]
+        return 0
+
+    def status(src, dst, capability, out):
+        assert dst.value == 3
+        pcie = case == "pcie" or (case == "second_gpu" and src.value == 1)
+        out._obj.value = {1: case == "no_write", 2: pcie}[capability]
+        return int(case == "query_error")
+
+    nvml = Mock(nvmlDeviceGetHandleByUUID=handle, nvmlDeviceGetP2PStatus=status)
+    nvml.nvmlInit_v2.return_value = 0
+    load = Mock(return_value=nvml, side_effect=OSError if case == "missing" else None)
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    for index in (0, 1):
+        op = target.kvcr.deliver({_IPC_KEY: [target.ref(index, ":k")]}, "req")
+        pair.until(lambda: op in target.results and pair.idle())
+        assert target.results[op][_IPC_KEY].success
+    assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
+    load.assert_called_once_with("libnvidia-ml.so.1")
+    if case != "missing":
+        nvml.nvmlShutdown.assert_called_once()
+    if case in ("nvlink", "second_gpu"):
+        rt.cudaSetDevice.assert_called_with(1 if case == "second_gpu" else 0)
+        assert rt.cudaIpcOpenMemHandle.call_count == 2
+        assert source.agent.transfers == [1]
+    else:
+        rt.cudaIpcOpenMemHandle.assert_not_called()
+        assert source.agent.transfers == [1, 2, 3]
 
 
 @pytest.mark.parametrize(

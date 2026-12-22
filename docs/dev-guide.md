@@ -163,7 +163,7 @@ Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by de
 
 To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
 
-Set `KVCR_CUDA_IPC=1` on both trusted peers to also try direct DRAM-to-GPU delivery between processes with the same Linux boot ID. Only a source without registered VRAM may initialize a GPU's primary context for IPC. An IPC handle grants access to the entire CUDA allocation, including data outside the registered view. KVCR keeps NIXL for notifications and falls back to it for data transfers if IPC setup is unavailable.
+Set `KVCR_CUDA_IPC=1` on both trusted peers to also try direct DRAM-to-GPU delivery between processes with the same Linux boot ID. KVCR matches the target GPU by UUID. If CUDA hides it from the source, KVCR requires NVML to confirm NVLink and write access from a visible GPU. Only a source without registered VRAM may initialize a GPU's primary context for IPC. An IPC handle grants access to the entire CUDA allocation, including data outside the registered view. KVCR keeps NIXL for notifications and falls back to it for data transfers if IPC setup is unavailable.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
