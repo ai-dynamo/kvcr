@@ -339,20 +339,11 @@ def test_g3_claim_normalizes_equivalent_backend_defaults(
 
 
 @pytest.mark.parametrize(
-    ("backend", "backend_options", "expected_tier_wire"),
+    "overrides",
     [
+        pytest.param({}, id="default-dram"),
         pytest.param(
-            "UCX",
-            None,
-            {"pool_layouts": _POOL_LAYOUTS, "g3": None},
-            id="default-dram",
-        ),
-        pytest.param(
-            "LIBFABRIC",
-            {"num_threads": "8"},
             {
-                "pool_layouts": _POOL_LAYOUTS,
-                "g3": None,
                 "remote_fw_dram_backend": "LIBFABRIC",
                 "remote_fw_dram_backend_options": {"num_threads": "8"},
             },
@@ -362,13 +353,12 @@ def test_g3_claim_normalizes_equivalent_backend_defaults(
 )
 def test_claim_and_release_round_trip_typed_messages_and_geometry(
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    backend_options: dict[str, str] | None,
-    expected_tier_wire: dict[str, Any],
+    overrides: dict[str, Any],
 ) -> None:
     """A claim/release round-trips typed wire messages, geometry, and ownership."""
     events: list[str] = []
-    tier = _TierConfig(_POOL_LAYOUTS, None, backend, backend_options or {})
+    tier = _TierConfig(_POOL_LAYOUTS, None, **overrides)
+    expected_tier_wire = {"pool_layouts": _POOL_LAYOUTS, "g3": None, **overrides}
     grant = msgspec.structs.replace(
         _grant(tier_config=tier), dead_incarnations=("dead-primary",)
     )
@@ -386,8 +376,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         _POOL_LAYOUTS,
         _DIGEST,
         ("127.0.0.1", 5555),
-        remote_fw_dram_backend=backend,
-        remote_fw_dram_backend_options=backend_options,
+        **overrides,
     )
 
     assert hold._incarnation
@@ -412,7 +401,8 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     pool_fd = connection.handed_fds[0]
     attach.assert_called_once_with(pool_fd, grant.spec)
     assert hold.local_dram == _local_dram(
-        backend=backend, backend_options=backend_options
+        backend=tier.remote_fw_dram_backend,
+        backend_options=tier.remote_fw_dram_backend_options,
     )
     # The endpoint a Guard will answer on, handed over with the grant.
     assert hold._control_listener_fd == connection.handed_fds[-1]
@@ -444,8 +434,6 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
 
 
 def test_tier_config_omits_default_dram_options_for_mixed_version_compat() -> None:
-    """Default DRAM options stay omitted on the wire for mixed-version interop."""
-
     class _LegacyTierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         pool_layouts: list[tuple[str, int]]
         g3: _G3Config | None

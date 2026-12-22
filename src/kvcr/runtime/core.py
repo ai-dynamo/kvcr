@@ -336,25 +336,6 @@ class _KVCRCore:
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
-        self._g3 = (
-            _G3(
-                self,
-                g3_config,
-                gcd(*(size for _, size in self.pool_layouts)),
-            )
-            if g3_config is not None and local_dram_config is not None
-            else None
-        )
-        # Built after the backends so hint handlers can bind to them.
-        self._independent_hint_handler = _IndependentHintHandler(self)
-        self._hints_dispatcher = HintDispatcher(self)
-        kvcr_regions = (
-            {region.label: region for region in self._local_dram._pools.memory_regions}
-            if self._local_dram is not None
-            else {}
-        )
-        self._memory_regions = (framework_regions, kvcr_regions)
-        _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
         dram_backends: dict[str, dict[str, str]] = {}
         if self.framework_control is not None:
             remote_backend = backend_configs.remote_fw_dram.backend
@@ -377,6 +358,25 @@ class _KVCRCore:
                 dram_backends[local_backend] = local_options
         if not dram_backends:
             raise ValueError("at least one DRAM backend must be configured")
+        self._g3 = (
+            _G3(
+                self,
+                g3_config,
+                gcd(*(size for _, size in self.pool_layouts)),
+            )
+            if g3_config is not None and local_dram_config is not None
+            else None
+        )
+        # Built after the backends so hint handlers can bind to them.
+        self._independent_hint_handler = _IndependentHintHandler(self)
+        self._hints_dispatcher = HintDispatcher(self)
+        kvcr_regions = (
+            {region.label: region for region in self._local_dram._pools.memory_regions}
+            if self._local_dram is not None
+            else {}
+        )
+        self._memory_regions = (framework_regions, kvcr_regions)
+        _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)

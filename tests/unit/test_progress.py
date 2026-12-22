@@ -890,9 +890,6 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
 def test_failed_nixl_init_releases_temporary_agent_resource(
     monkeypatch, fail_in: str
 ) -> None:
-    # Simulate a native NIXL agent owning a real listening socket: if the stored
-    # startup exception's traceback retains `agent`, rebinding its port fails
-    # with EADDRINUSE.
     bound_ports: list[int] = []
 
     class _SocketAgent:
@@ -930,8 +927,7 @@ def test_failed_nixl_init_releases_temporary_agent_resource(
     assert progress._nixl_agent is None
     assert len(bound_ports) == 1
 
-    # Rebinding the same port without SO_REUSEADDR proves the temporary agent
-    # and its listener socket were actually released while `_failure` remained set.
+    # Rebinding verifies that the stored exception didn't retain the listener.
     rebound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         rebound.bind(("127.0.0.1", bound_ports[0]))

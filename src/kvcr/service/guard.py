@@ -937,9 +937,8 @@ class _Guard:
             self._control = None
 
     def _refuse_incompatible(self, tier_config: _TierConfig) -> None:
-        """Refuse tiers other than the ones this pool group was claimed with.
-        The first claim fixes configuration for the service's lifetime: the
-        bytes stay, and a changed block size or G3 path order misnames every slot.
+        """Require matching pool layouts, G3 configuration and DRAM backend,
+        while allowing transport tuning between claims.
         """
         if self._configured is not None and (
             self._configured.pool_layouts != tier_config.pool_layouts

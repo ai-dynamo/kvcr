@@ -41,7 +41,7 @@ from kvcr.config import (
     RemoteFWDramOptions,
 )
 from kvcr.runtime import progress as kvcr_progress
-from kvcr.runtime.core import _BlockRecord, _KVCRCore
+from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
@@ -546,57 +546,41 @@ def test_kvcr_rejects_no_dram_backends() -> None:
 
 
 @pytest.mark.parametrize(
-    ("options", "match"),
+    ("local_opts", "remote_opts", "match"),
     [
-        pytest.param("not-a-mapping", "mapping", id="non-mapping"),
-        pytest.param({"": "1"}, "non-empty strings", id="empty-key"),
-        pytest.param({"num_threads": 2}, "must be a string", id="non-string-value"),
-    ],
-)
-def test_dram_backend_options_validation(options, match: str) -> None:
-    config = KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)])
-    bindings = KVCRBindings(
-        key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
-    )
-    with pytest.raises(ValueError, match=match):
-        _KVCRCore(
-            config,
-            bindings,
-            KVCRBackendConfigs(
-                remote_fw_dram=RemoteFWDramOptions(backend_options=options)
-            ),
-        )
-
-
-@pytest.mark.parametrize(
-    ("local_opts", "remote_opts"),
-    [
-        pytest.param({"num_threads": "2"}, {}, id="shared-local-only-conflict"),
+        pytest.param({}, "not-a-mapping", "mapping", id="non-mapping"),
+        pytest.param({}, {"": "1"}, "non-empty strings", id="empty-key"),
+        pytest.param({}, {"num_threads": 2}, "must be a string", id="non-string-value"),
+        pytest.param({"num_threads": "2"}, {}, "conflicting", id="local-only-conflict"),
         pytest.param(
             {"num_threads": "2"},
             {"num_threads": "4"},
-            id="shared-differing-conflict",
+            "conflicting",
+            id="differing-conflict",
         ),
     ],
 )
-def test_dram_backend_options_conflict_on_shared_backend(
-    local_opts: dict[str, str],
-    remote_opts: dict[str, str],
+def test_dram_backend_options_validation_and_conflicts(
+    tmp_path, local_opts, remote_opts, match: str
 ) -> None:
-    config = KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4096)])
-    bindings = KVCRBindings(
-        key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
-    )
-    backends = KVCRBackendConfigs(
-        local_dram=LocalDramOptions(
-            pools=[("", 0x1000, 4096)],
-            backend="UCX",
-            backend_options=local_opts,
-        ),
-        remote_fw_dram=RemoteFWDramOptions(backend="UCX", backend_options=remote_opts),
-    )
-    with pytest.raises(ValueError, match="conflicting backend_options"):
-        _KVCRCore(config, bindings, backends)
+    g3_path = tmp_path / "g3.data"
+    with pytest.raises(ValueError, match=match):
+        KVCR(
+            KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
+            KVCRBindings(
+                key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
+            ),
+            KVCRBackendConfigs(
+                local_dram=LocalDramOptions(
+                    [("", 0x1000, mmap.PAGESIZE)], "UCX", local_opts
+                ),
+                remote_fw_dram=RemoteFWDramOptions(
+                    backend="UCX", backend_options=remote_opts
+                ),
+                g3=G3Options(paths=(g3_path,), capacity_bytes_per_file=mmap.PAGESIZE),
+            ),
+        )
+    assert not g3_path.exists()
 
 
 def test_kvcr_rejects_ambiguous_pool_names() -> None:
@@ -734,38 +718,36 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("local", "remote", "expected_default", "expected_created"),
     [
-        pytest.param(("LOCAL", {}), None, {"LOCAL"}, [], id="local-only"),
-        pytest.param(
-            ("LOCAL", {}),
-            ("REMOTE", {}),
-            {"LOCAL", "REMOTE"},
-            [],
-            id="local-and-remote-defaults",
-        ),
-        pytest.param(
+        (("LOCAL", {}), None, {"LOCAL"}, []),
+        (("LOCAL", {}), ("REMOTE", {}), {"LOCAL", "REMOTE"}, []),
+        (
             ("UCCL", {"custom": "1"}),
             ("LIBFABRIC", {"split_batch_size": "16"}),
             set(),
             [
                 ("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"}),
-                ("UCCL", {"custom": "1", "num_cpus": "4"}),
+                ("UCCL", {"custom": "1"}),
             ],
-            id="distinct-with-thread-defaults",
         ),
-        pytest.param(
+        (
             ("LIBFABRIC", {}),
             ("LIBFABRIC", {"split_batch_size": "16"}),
             set(),
             [("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"})],
-            id="shared-inherits-remote",
         ),
-        pytest.param(
-            ("GDS_MT", {"thread_count": "2"}),
-            ("GDS_MT", {"thread_count": "2"}),
+        (
+            ("UCX", {"num_threads": "2"}),
+            ("UCX", {"num_threads": "2"}),
             set(),
-            [("GDS_MT", {"thread_count": "2"})],
-            id="shared-identical-explicit-threads",
+            [("UCX", {"num_threads": "2"})],
         ),
+    ],
+    ids=[
+        "local-only",
+        "defaults",
+        "distinct-options",
+        "shared-inherits-remote",
+        "shared-explicit-threads",
     ],
 )
 def test_nixl_lifecycle_stays_on_progress_thread(

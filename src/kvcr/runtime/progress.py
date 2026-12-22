@@ -35,15 +35,6 @@ _IDLE_WAIT_SECONDS = 0.001
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
 _NIXL_NUM_THREADS = 4
-# Match NIXL's nixl_agent_config(num_threads=...) plugin defaults when
-# initializing a backend via create_backend() to pass explicit options.
-_NIXL_THREAD_OPTION_BY_BACKEND: dict[str, str] = {
-    "UCX": "num_threads",
-    "OBJ": "num_threads",
-    "LIBFABRIC": "num_threads",
-    "GDS_MT": "thread_count",
-    "UCCL": "num_cpus",
-}
 _JOIN_TIMEOUT_SECONDS = 10.0
 _STARTUP_TIMEOUT_SECONDS = 60.0
 _PREPARE_LOG_INTERVAL_SECONDS = 10.0
@@ -860,16 +851,14 @@ class _KVCRProgress:
                 for backend, options in self._dram_backend_options.items():
                     if not options:
                         continue
+                    # TODO: pass backend options via nixl_agent_config once NIXL
+                    # supports it (https://github.com/ai-dynamo/nixl/blob/733c4287/src/api/python/_api.py#L174).
                     init = dict(options)
-                    thread_option = _NIXL_THREAD_OPTION_BY_BACKEND.get(backend)
-                    if thread_option is not None:
-                        init.setdefault(thread_option, str(_NIXL_NUM_THREADS))
+                    if backend in ("UCX", "LIBFABRIC"):
+                        init.setdefault("num_threads", str(_NIXL_NUM_THREADS))
                     agent.create_backend(backend, init)
             except BaseException as error:
-                # Clear traceback frames holding `agent` (e.g. `self` in
-                # `__init__` or `create_backend`) so the failed native agent
-                # and its listener socket are released even while `_failure`
-                # retains `error`.
+                # The stored traceback can retain the failed agent and its listener.
                 traceback.clear_frames(error.__traceback__)
                 del agent
                 raise

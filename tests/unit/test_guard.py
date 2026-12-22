@@ -566,8 +566,7 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         records[first].position = 2
         write_handback = Mock()
         guard._recovery._write_handback = write_handback
-        # Changing backend_options on the replacement claim keeps the pool warm
-        # and hands the new options to the standby Guard.
+        # Transport tuning must preserve the warm pool across claims.
         guard._adopt(new_channel(), updated_tier)
         assert write_handback.call_args.args[0] is records
         assert guard._recovery.mirror._records is records
