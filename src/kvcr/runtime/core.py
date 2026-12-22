@@ -39,7 +39,6 @@ from ..types import (
     InventoryEvent,
     MemoryRef,
     OpEntryResult,
-    OpEntryStatus,
     OpHandle,
     OpResult,
     PinHandle,
@@ -55,6 +54,8 @@ from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
+    _LAYOUT_MISMATCH_RESULT,
+    _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
     _KVCRProgress,
     _MemDescriptor,
@@ -82,12 +83,6 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
-_NOT_RESIDENT_RESULT = OpEntryResult(
-    OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
-)
-_LAYOUT_MISMATCH_RESULT = OpEntryResult(
-    OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
-)
 
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:

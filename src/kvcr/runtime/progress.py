@@ -29,6 +29,12 @@ _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
 _FAILED_RESULT = OpEntryResult(OpEntryStatus.FAILED)
 _TIMEOUT_RESULT = OpEntryResult(OpEntryStatus.TIMEOUT, reason=Reason.DEADLINE.value)
 _DROPPED_RESULT = OpEntryResult(OpEntryStatus.DROPPED)
+_NOT_RESIDENT_RESULT = OpEntryResult(
+    OpEntryStatus.UNAVAILABLE, reason=Reason.NOT_RESIDENT.value
+)
+_LAYOUT_MISMATCH_RESULT = OpEntryResult(
+    OpEntryStatus.FAILED, reason=Reason.LAYOUT_MISMATCH.value
+)
 _IDLE_WAIT_SECONDS = 0.001
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02

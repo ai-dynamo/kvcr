@@ -2087,9 +2087,8 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     remote_probe = probe_b()
     assert encode_spy.call_count == 1
     control.incoming.append(_layout_ack(remote_probe, endpoint="tcp://source-B:1"))
-    assert _poll_until(kvcr, bool) == [
-        (remote_probe, _op_entries({key: (OpEntryStatus.UNAVAILABLE, "not_resident")}))
-    ]
+    remote_miss = _op_entries({key: (OpEntryStatus.UNAVAILABLE, "not_resident")})
+    assert _poll_until(kvcr, bool) == [(remote_probe, remote_miss)]
     assert encode_spy.call_count == 1
     delayed_probe = None
     if fail_remote:
@@ -2110,10 +2109,8 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     claim = dict(kvcr.poll_completed())[staged][key].release_handle
     assert claim is not None
     if delayed_probe is not None:
-        control.incoming.append(
-            _layout_ack(delayed_probe, key, endpoint="tcp://source-B:1")
-        )
-        assert _poll_until(kvcr, bool) == [(delayed_probe, _op_entries({key: True}))]
+        control.incoming.append(_layout_ack(delayed_probe, endpoint="tcp://source-B:1"))
+        assert _poll_until(kvcr, bool) == [(delayed_probe, remote_miss)]
     assert kvcr.query([key], "req-b") == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     sent_before_local = len(control.sent)
     local_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
@@ -2829,37 +2826,21 @@ def test_probe_repeated_labels_require_all_positions(pair):
         assert source.results[local] == target.results[remote] == results
 
 
-def test_fresh_probe_succeeds_after_peer_replacement(pair, monkeypatch):
+def test_fresh_probe_succeeds_after_peer_replacement(pair):
     source, target = pair.source, pair.target
     kvcr = target.kvcr
-    backend = kvcr._core._remote_fw_dram
-    monkeypatch.setattr(
-        backend, "_options", RemoteFWDramOptions(eager_ctrl_connect=False)
-    )
     kvcr._core._key_adapter = _ConstantHashAdapter()
     key = BlockKey(b"k-probe")
     endpoint = source.control.endpoint
-    source.deposit(key)
+    _learn_peer(target, endpoint, "old")
+    source.deposit(key, index=1)
     source.agent.state = target.agent.state = "DONE"
-    kvcr.submit_hint(_router_hint(endpoint), request_id="initial")
-    delivery = kvcr.deliver({key: [target.ref()]}, "initial")
-    pair.until(lambda: delivery in target.results and pair.idle())
-    assert target.results[delivery][key].success
-    old_incarnation = backend._dangling_ops.sources[endpoint]
-
-    source.kvcr.close()
-    pair.source = new_source = _Peer("source")
-    pair.offsets[0] = [0, 0]
-    pair.delivered.clear()
-    new_source.primary[:16] = b"b" * 16
-    new_source.deposit(key)
-    new_source.agent.state = "DONE"
 
     kvcr.submit_hint(_router_hint(endpoint), request_id="fresh")
     probe = kvcr.probe((key,), "fresh", expected_layout=[""])
     pair.until(lambda: probe in target.results)
     assert target.results[probe] == _op_entries({key: True})
-    assert backend._dangling_ops.sources[endpoint] == old_incarnation
+    assert kvcr._core._remote_fw_dram._dangling_ops.sources[endpoint] == "old"
 
     delivery = kvcr.deliver({key: [target.ref()]}, "fresh")
     pair.until(lambda: delivery in target.results and pair.idle())

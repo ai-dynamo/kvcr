@@ -31,6 +31,8 @@ from ..runtime.core import (
     logger,
 )
 from ..runtime.progress import (
+    _LAYOUT_MISMATCH_RESULT,
+    _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
     _KVCRProgress,
     _OpId,
@@ -306,7 +308,7 @@ class _RemoteFWDram:
             return initial_results
         op = _TargetLayoutProbeOp(
             op_id=("layout_probe", op_handle),
-            keys=frozenset(keys),
+            keys=frozenset(),  # Probes hold no block dependencies.
             deadline=deadline,
             remote_ctrl_ep=hint.source,
             _backend=self,
@@ -678,15 +680,13 @@ class _RemoteFWDram:
             for key in op.ordered_keys:
                 results[key] = failed
         else:
-            missing = _failed_result(Reason.NOT_RESIDENT.value)
-            mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
             for key in op.ordered_keys:
                 if key in op.present_keys:
                     results[key] = _SUCCESS_RESULT
                 elif key in op.mismatched_keys:
-                    results[key] = mismatch
+                    results[key] = _LAYOUT_MISMATCH_RESULT
                 else:
-                    results[key] = missing
+                    results[key] = _NOT_RESIDENT_RESULT
         kvcr._complete(op_handle, results)
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
