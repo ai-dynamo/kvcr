@@ -34,6 +34,7 @@ from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _IpcTelemetry,
     _KVCRProgress,
     _OpId,
     _RegionMaps,
@@ -153,13 +154,17 @@ class _RemoteFWDram:
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
         self._telemetry_enabled = kvcr.config.enable_telemetry
-        self._remote_agents_by_target: dict[str, tuple[bytes, str, _RegionMaps]] = {}
+        self._remote_agents_by_target: dict[
+            str, tuple[bytes, str, _RegionMaps, str | None]
+        ] = {}
         # Bumped whenever a name's route is replaced: NIXL hands the same
         # handle back for a reused name, so queued operations from the dead
         # generation must be fenced by number, not by handle.
         self._route_generation: dict[str, int] = {}
         self._published_remote_count = 0
-        self._metadata_acked_sources: set[str] = set()
+        # An ACK permits reuse of metadata. Only the matching IPC-capable
+        # incarnation may receive an allocation handle with the next write.
+        self._metadata_acked_sources: dict[str, str | None] = {}
         self._metadata_retry_after: dict[str, float] = {}
         # When each source last answered this target, pruned once stale.
         self._source_answered_at: dict[str, float] = {}
@@ -715,7 +720,7 @@ class _RemoteFWDram:
                 if self._source_quiet(item.endpoint, self._kvcr._clock()):
                     # An old ack says nothing about whether the source still
                     # answers; ask again so the answer overlaps scheduling.
-                    self._metadata_acked_sources.discard(item.endpoint)
+                    self._metadata_acked_sources.pop(item.endpoint, None)
                 if (
                     item.endpoint in self._metadata_acked_sources
                     or self._kvcr._clock()
@@ -914,7 +919,7 @@ class _RemoteFWDram:
         return True
 
     def _invalidate_control_peer(self, endpoint: str) -> None:
-        self._metadata_acked_sources.discard(endpoint)
+        self._metadata_acked_sources.pop(endpoint, None)
         self._metadata_retry_after.pop(endpoint, None)
 
     def _source_answered(self, endpoint: str | None) -> None:
@@ -1067,7 +1072,12 @@ class _RemoteFWDram:
                     and op.source_incarnation is None
                 ):
                     op.source_incarnation = incarnation
-        self._metadata_acked_sources.add(source_endpoint)
+        cuda = progress.cuda_copier_for(self._options.backend)
+        self._metadata_acked_sources[source_endpoint] = (
+            incarnation
+            if cuda is not None and cuda.is_ipc_peer(payload.ipc_identity)
+            else None
+        )
         self._metadata_retry_after.pop(source_endpoint, None)
 
     def _ack_target_metadata(
@@ -1083,9 +1093,16 @@ class _RemoteFWDram:
         source_control_endpoint = payload.source_control_endpoint
         if not source_control_endpoint:
             return
+        cuda = progress.cuda_copier_for(self._options.backend, ipc_source=True)
         response = _TargetMetadataAck(
             sender_control_endpoint=source_control_endpoint,
             op_handle=payload.op_handle if isinstance(payload, _StartWrite) else None,
+            ipc_identity=(
+                cuda.ipc_identity
+                if cuda is not None
+                and callable(getattr(progress.nixl_agent, "send_notif", None))
+                else None
+            ),
         )
         if not self._send_control(progress, target_control_endpoint, response):
             # Kept, route and cache both: an operation this start_write queued
@@ -1195,7 +1212,13 @@ class _RemoteFWDram:
             )
             return
         self._dangling_ops.source_writes[write_id] = _SourceWriteStatus(
-            target_incarnation=payload.sender_incarnation
+            target_incarnation=payload.sender_incarnation,
+            cuda_ipc=(
+                payload.cuda_ipc
+                if expected == self._dangling_ops.incarnation
+                and self._options.backend == "UCX"
+                else None
+            ),
         )
         op_id = ("source", self._next_source_op_id)
         self._next_source_op_id += 1
@@ -1536,9 +1559,18 @@ class _RemoteFWDram:
             progress._disconnected_remote_agents.discard(cached[1])
             cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None:
-            cached_metadata, remote_agent, cached_regions = cached
+            cached_metadata, remote_agent, cached_regions, incarnation = cached
+            if (
+                target_metadata is None
+                and isinstance(payload, _StartWrite)
+                and payload.sender_incarnation != incarnation
+            ):
+                # A restarted target can reuse the name with different offsets.
+                raise ValueError("start_write requires current target metadata")
             if target_metadata is None or (
-                target_metadata == cached_metadata and regions == cached_regions
+                target_metadata == cached_metadata
+                and regions == cached_regions
+                and payload.sender_incarnation == incarnation
             ):
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
@@ -1592,6 +1624,7 @@ class _RemoteFWDram:
                 target_metadata,
                 remote_agent,
                 regions,
+                payload.sender_incarnation,
             )
         except Exception:
             self._record_progress_duration("peer_setup", started_at, "failed")
@@ -1638,6 +1671,12 @@ class _RemoteFWDram:
 
     def _record_transfer_telemetry(self, telemetry: Any | None) -> None:
         if not self._telemetry_enabled or telemetry is None:
+            return
+        if isinstance(telemetry, _IpcTelemetry):
+            self._record_progress_duration("transfer", telemetry.started_at, "success")
+            self._record_progress_counter(
+                TRANSFER_BYTES_METRIC, telemetry.total_bytes, ("source_write",)
+            )
             return
         try:
             self._progress_metrics.append(
@@ -1712,6 +1751,22 @@ class _RemoteFWDram:
         reason: str | None = None,
         unserved: Mapping[str, list[int]] | None = None,
     ) -> None:
+        self._send_notification(
+            progress,
+            remote_agent,
+            op_handle,
+            _write_done_notif(
+                op_handle, success, terminal=terminal, reason=reason, unserved=unserved
+            ),
+        )
+
+    def _send_notification(
+        self,
+        progress: _KVCRProgress,
+        remote_agent: str,
+        op_handle: OpHandle,
+        message: bytes,
+    ) -> None:
         agent = progress.nixl_agent
         send_notif = getattr(agent, "send_notif", None)
         if send_notif is None:
@@ -1721,16 +1776,7 @@ class _RemoteFWDram:
             )
             return
         try:
-            result = send_notif(
-                remote_agent,
-                _write_done_notif(
-                    op_handle,
-                    success,
-                    terminal=terminal,
-                    reason=reason,
-                    unserved=unserved,
-                ),
-            )
+            result = send_notif(remote_agent, message)
         except Exception:
             logger.warning(
                 "KVCR write_done notification failed for op=%d",

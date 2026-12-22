@@ -8,6 +8,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..runtime.core import logger
+from ..runtime.local_cuda import _IpcWrite
 from ..types import BlockKey, MemoryRef, OpHandle, Reason, TransferError
 from .remote_ops import _SourceWriteState, _WriteProbe, _WriteProbeAck
 
@@ -34,6 +35,7 @@ class _SourceWriteStatus:
     abandoned: bool = False
     target_incarnation: str | None = None
     accepted_keys: set[BlockKey] | None = None
+    cuda_ipc: _IpcWrite | None = None
 
 
 class _DanglingOps:
@@ -211,6 +213,9 @@ class _DanglingOps:
         if expected and payload.dead_incarnation == expected:
             # Guard verifies death of this process, not just an expired heartbeat.
             self.sources[endpoint] = incarnation
+            # A replacement cannot attest to the original CUDA stream or imports.
+            if op.ipc_exposed:
+                return
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,

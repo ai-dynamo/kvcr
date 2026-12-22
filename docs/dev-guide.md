@@ -163,6 +163,8 @@ Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by de
 
 To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
 
+Set `KVCR_CUDA_IPC=1` on both peers to try direct DRAM-to-GPU delivery on the same host, with NIXL as fallback. Use this only with trusted peers because IPC exposes the entire CUDA allocation. If the source dies, the destination may remain quarantined even after Guard promotion.
+
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
