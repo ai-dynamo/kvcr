@@ -8,7 +8,7 @@ import os
 import uuid
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import chain, pairwise
@@ -29,6 +29,7 @@ _PROCESS_TOKEN = uuid.uuid4()
 _IpcIdentity = tuple[bytes, bytes]
 _NVML_P2P_CAPS_INDEX_WRITE = 1
 _NVML_P2P_CAPS_INDEX_NVLINK = 2
+_NVML_P2P_STATUS_UNKNOWN = 6
 
 
 def _ipc_identity() -> _IpcIdentity | None:
@@ -47,15 +48,13 @@ def _ipc_identity() -> _IpcIdentity | None:
 
 def _nvlink_device(visible: dict[bytes, int], target: bytes) -> int | None:
     """Find a visible GPU with NVLink write access to a hidden target."""
-    try:
-        nvml = ctypes.CDLL("libnvidia-ml.so.1")
-        lookup = nvml.nvmlDeviceGetHandleByUUID
-        query = nvml.nvmlDeviceGetP2PStatus
-        shutdown = nvml.nvmlShutdown
-        if nvml.nvmlInit_v2():
-            return None
-    except (OSError, AttributeError):
-        return None
+    # Only cache a completed probe. Exceptions let the next delivery retry.
+    nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    lookup = nvml.nvmlDeviceGetHandleByUUID
+    query = nvml.nvmlDeviceGetP2PStatus
+    shutdown = nvml.nvmlShutdown
+    if nvml.nvmlInit_v2():
+        raise RuntimeError("nvmlInit_v2 failed")
 
     def handle(raw: bytes) -> ctypes.c_void_p | None:
         name = f"GPU-{uuid.UUID(bytes=raw)}".encode("ascii")
@@ -65,18 +64,26 @@ def _nvlink_device(visible: dict[bytes, int], target: bytes) -> int | None:
     try:
         dst = handle(target)
         if not dst:
-            return None
+            raise RuntimeError("NVML target lookup failed")
+        incomplete = False
         for device_uuid, ordinal in visible.items():
             src = handle(device_uuid)
             if not src:
+                incomplete = True
                 continue
             # PCIe peer copies can report success without updating the target.
             for capability in (_NVML_P2P_CAPS_INDEX_NVLINK, _NVML_P2P_CAPS_INDEX_WRITE):
-                status = ctypes.c_uint(-1)
-                if query(src, dst, capability, ctypes.byref(status)) or status.value:
+                status = ctypes.c_uint(_NVML_P2P_STATUS_UNKNOWN)
+                error = query(src, dst, capability, ctypes.byref(status))
+                if error or status.value >= _NVML_P2P_STATUS_UNKNOWN:
+                    incomplete = True
+                    break
+                if status.value:
                     break
             else:
                 return ordinal
+        if incomplete:
+            raise RuntimeError("incomplete NVML peer access probe")
         return None
     finally:
         shutdown()
@@ -181,7 +188,7 @@ class _CudaCopier:
         self.ipc_identity = (
             _ipc_identity() if os.getenv("KVCR_CUDA_IPC") == "1" else None
         )
-        self._exports: dict[str, _IpcAllocation | None] = {}
+        self._exports: dict[str, _IpcAllocation] = {}
         self._allocations: dict[int, _IpcAllocation] = {}
         self._devices: dict[bytes, int] = {}
         self._nvlink_device = lru_cache(maxsize=128)(
@@ -364,7 +371,9 @@ class _CudaCopier:
             return stream, host_addrs, gpu_addrs, sizes
         return stream, gpu_addrs, host_addrs, sizes
 
-    def _compatible(self, addr: int, device: int, context: Any) -> bool:
+    def _compatible(
+        self, addr: int, device: int, context: Any, *, current: bool = False
+    ) -> bool:
         # A custom context can coexist with the primary on the same GPU.
         # Registrations (including wildcard views) outlive the copier.
         owner = self._allocation_contexts.get(addr)
@@ -377,7 +386,7 @@ class _CudaCopier:
             if int(owner) == 0:
                 # VMM has no owning context. Some Python driver bindings
                 # report ordinal zero even on other GPUs, so ask the runtime.
-                with self._activate(context):
+                with nullcontext() if current else self._activate(context):
                     error, attrs = self._rt.cudaPointerGetAttributes(addr)
                 if error:
                     raise RuntimeError(f"cudaPointerGetAttributes failed: {error}")
@@ -505,11 +514,11 @@ class _CudaCopier:
         if region.label not in self._exports:
             try:
                 allocation = self._export_allocation(region)
-                if allocation is not None and not allocation.contains(region):
-                    allocation = None
+                if allocation is None or not allocation.contains(region):
+                    return None
             except Exception:
                 logger.debug("CUDA IPC export unavailable", exc_info=True)
-                allocation = None
+                return None
             self._exports[region.label] = allocation
         return self._exports[region.label]
 
@@ -517,7 +526,9 @@ class _CudaCopier:
         if not self._primary_active(region.device_Id):
             return None
         with self._device(region.device_Id) as context:
-            if not self._compatible(region.addr, region.device_Id, context):
+            if not self._compatible(
+                region.addr, region.device_Id, context, current=True
+            ):
                 return None
             error, base, size = self._driver.cuMemGetAddressRange(region.addr)
             if error:
@@ -533,8 +544,8 @@ class _CudaCopier:
                 return None
             raw = ctypes.string_at(handle.getPtr(), self._rt.CUDA_IPC_HANDLE_SIZE)
             allocation = _IpcAllocation(raw, base, size, device.bytes)
-            self._allocations[base] = allocation
-            return allocation
+        self._allocations[base] = allocation
+        return allocation
 
     def prepare_ipc(
         self,
@@ -578,13 +589,16 @@ class _CudaCopier:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
         if len(device_uuid) != 16:
             return None
-        if not self._devices:
+        if device_uuid in self._devices:
+            return self._devices[device_uuid]
+        if len(self._devices) < len(self._idle):
             for ordinal in range(len(self._idle)):
                 error, device = self._driver.cuDeviceGetUuid(ordinal)
                 if not error:
                     self._devices[device.bytes] = ordinal
-        if device_uuid in self._devices:
-            return self._devices[device_uuid]
+            # Only a complete scan can establish that the target is hidden.
+            if device_uuid in self._devices or len(self._devices) < len(self._idle):
+                return self._devices.get(device_uuid)
         return self._nvlink_device(device_uuid)
 
     def _import_view(

@@ -9,11 +9,12 @@ from contextlib import closing
 from functools import partial
 from itertools import cycle
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import msgspec
 import pytest
 from _kvcr_test_utils import (
+    _OPEN_KVCRS,
     _buffer_region,
     _decode_control_message,
     _fake_cuda_runtime,
@@ -22,13 +23,14 @@ from _kvcr_test_utils import (
     _PrefixAdapter,
     _router_hint,
     _start_write_sent,
+    _write_done_notification,
     free_port,
 )
 from test_kvcr_remote_target import _Pair
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-from kvcr.runtime import local_cuda
+from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.types import BlockKey, RegionDescriptor
 
@@ -84,6 +86,7 @@ def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=2
 
     def open_handle(handle, flags):
         assert handle.data == b"ticket" and flags == rt.cudaIpcMemLazyEnablePeerAccess
+        mapped.raw = target.primary.raw
         return 0, ctypes.addressof(mapped)
 
     def close_handle(addr):
@@ -179,8 +182,30 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert source.agent.transfers == [1]
 
 
+@pytest.mark.parametrize("case", ["export", "uuid"])
+def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
+    pair, rt = _ipc_pair(monkeypatch)
+    source, target = pair.source, pair.target
+    if case == "export":
+        rt.cudaIpcGetMemHandle.side_effect = [(1, None), DEFAULT]
+    else:
+        # The first scan misses the target, the second misses only its neighbor.
+        rt.cuDeviceGetUuid = Mock(
+            wraps=rt.cuDeviceGetUuid,
+            side_effect=[DEFAULT, (1, None), DEFAULT, DEFAULT, (1, None)],
+        )
+    for index in (0, 1):
+        op = target.kvcr.deliver({_IPC_KEY: [target.ref(index, ":k")]}, "req")
+        pair.until(lambda: op in target.results and pair.idle())
+        assert target.results[op][_IPC_KEY].success
+        assert rt.cudaIpcOpenMemHandle.call_count == index
+    assert source.agent.transfers == [1, 2]
+    assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
+
+
 @pytest.mark.parametrize(
-    "case", ["nvlink", "second_gpu", "pcie", "no_write", "query_error", "missing"]
+    "case",
+    ["nvlink", "second_gpu", "pcie", "no_write", "query_error", "unknown", "missing"],
 )
 def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     pair, rt = _ipc_pair(monkeypatch, source_devices=2 if case == "second_gpu" else 1)
@@ -204,9 +229,12 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
 
     def status(src, dst, capability, out):
         assert dst.value == 3
+        if case == "unknown" and load.call_count == 1:
+            out._obj.value = 6  # NVML_P2P_STATUS_UNKNOWN
+            return 0
         pcie = case == "pcie" or (case == "second_gpu" and src.value == 1)
         out._obj.value = {1: case == "no_write", 2: pcie}[capability]
-        return int(case == "query_error")
+        return int(case == "query_error" and load.call_count == 1)
 
     nvml = Mock(nvmlDeviceGetHandleByUUID=handle, nvmlDeviceGetP2PStatus=status)
     nvml.nvmlInit_v2.return_value = 0
@@ -217,13 +245,18 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
         pair.until(lambda: op in target.results and pair.idle())
         assert target.results[op][_IPC_KEY].success
     assert target.primary.raw == (b"?" * 8 + b"b" * 16) * 2
-    load.assert_called_once_with("libnvidia-ml.so.1")
+    assert load.call_count == (
+        2 if case in ("query_error", "unknown", "missing") else 1
+    )
     if case != "missing":
-        nvml.nvmlShutdown.assert_called_once()
+        assert nvml.nvmlShutdown.call_count == load.call_count
     if case in ("nvlink", "second_gpu"):
         rt.cudaSetDevice.assert_called_with(1 if case == "second_gpu" else 0)
         assert rt.cudaIpcOpenMemHandle.call_count == 2
         assert source.agent.transfers == [1]
+    elif case in ("query_error", "unknown"):
+        rt.cudaIpcOpenMemHandle.assert_called_once()
+        assert source.agent.transfers == [1, 2]
     else:
         rt.cudaIpcOpenMemHandle.assert_not_called()
         assert source.agent.transfers == [1, 2, 3]
@@ -237,6 +270,7 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
         "no_capability",
         "inactive",
         "custom_context",
+        "wrong_device",
         "open",
         "short_import",
         "conflict",
@@ -256,6 +290,12 @@ def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
         rt.cuDevicePrimaryCtxGetState.return_value = (0, 0, 0)
     elif case == "custom_context":
         rt.cuPointerGetAttribute.return_value = (0, 22)
+    elif case == "wrong_device":
+        rt.cuPointerGetAttribute.return_value = (0, 0)
+        rt.cudaPointerGetAttributes.return_value = (
+            0,
+            SimpleNamespace(device=0, type=2),
+        )
     elif case == "open":
         rt.cudaIpcOpenMemHandle.side_effect = None
         rt.cudaIpcOpenMemHandle.return_value = (1, None)
@@ -294,7 +334,8 @@ def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
     else:
         assert "cuda_ipc" not in _start_write_sent(target.control)
         rt.cudaIpcGetMemHandle.assert_not_called()
-        if case == "custom_context":
+        if case in ("custom_context", "wrong_device"):
+            rt.cuCtxPushCurrent.assert_not_called()
             rt.cuCtxSetCurrent.assert_called_once_with(11)
         else:
             rt.cudaSetDevice.assert_not_called()
@@ -350,6 +391,36 @@ def test_cuda_ipc_setup_cannot_extend_deadline(monkeypatch, stage):
     assert source.agent.transfers == [1]
     rt.cudaMemcpyBatchAsync.assert_not_called()
     assert rt.cudaIpcCloseMemHandle.called == (stage in ("import", "activate"))
+
+
+@pytest.mark.parametrize("stage", ["export", "acquire", "import"])
+def test_cuda_ipc_lost_context_stops_progress(monkeypatch, stage):
+    monkeypatch.setattr(progress, "_NONQUIESCENT_PROGRESS", [])
+    pair, rt = _ipc_pair(monkeypatch)
+    source, target = pair.source, pair.target
+    failed = target if stage == "export" else source
+    if stage == "import":
+        rt.cuCtxPopCurrent.side_effect = RuntimeError("driver failure")
+    else:
+        rt.cuCtxSetCurrent.side_effect = [(1,)] if stage == "export" else [(0,), (1,)]
+        # The failed restore left the selected device current.
+        rt.cuCtxGetCurrent = lambda: (0, rt.cudaSetDevice.call_count)
+        rt.cuPointerGetAttribute.return_value = (0, 1)
+    handle = target.kvcr.deliver({_IPC_KEY: [target.ref(0, ":k")]}, "req")
+    with pytest.raises(RuntimeError, match="CUDA context"):
+        pair.until(lambda: handle in target.results)
+    _OPEN_KVCRS.remove(failed.kvcr)
+    with pytest.raises(RuntimeError, match="CUDA context"):
+        failed.kvcr.close()
+    assert not failed.kvcr._core.is_quiescent()
+    assert source.agent.transfers == [1] and not source.agent.sent_notifs
+    rt.cudaMemcpyBatchAsync.assert_not_called()
+    assert rt.cudaIpcOpenMemHandle.called == (stage == "import")
+    rt.cudaIpcCloseMemHandle.assert_not_called()
+    if failed is source:
+        # Let the surviving fake peer shut down after the simulated source loss.
+        target.agent.notifs["peer"] = [_write_done_notification(handle, success=False)]
+        _poll_until(target.kvcr, bool)
 
 
 @pytest.mark.parametrize("stage", ["import", "submit", "after_launch"])
