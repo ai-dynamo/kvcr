@@ -34,6 +34,7 @@ from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _IpcTelemetry,
     _KVCRProgress,
     _OpId,
     _RegionMaps,
@@ -1562,11 +1563,10 @@ class _RemoteFWDram:
             if (
                 target_metadata is None
                 and isinstance(payload, _StartWrite)
-                and payload.cuda_ipc is not None
                 and payload.sender_incarnation != incarnation
             ):
-                # Never apply a previous process's offsets to a new IPC handle.
-                raise ValueError("CUDA IPC write requires current target metadata")
+                # A restarted target can reuse the name with different offsets.
+                raise ValueError("start_write requires current target metadata")
             if target_metadata is None or (
                 target_metadata == cached_metadata
                 and regions == cached_regions
@@ -1671,6 +1671,12 @@ class _RemoteFWDram:
 
     def _record_transfer_telemetry(self, telemetry: Any | None) -> None:
         if not self._telemetry_enabled or telemetry is None:
+            return
+        if isinstance(telemetry, _IpcTelemetry):
+            self._record_progress_duration("transfer", telemetry.started_at, "success")
+            self._record_progress_counter(
+                TRANSFER_BYTES_METRIC, telemetry.total_bytes, ("source_write",)
+            )
             return
         try:
             self._progress_metrics.append(

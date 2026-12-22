@@ -7,10 +7,10 @@ import logging
 import os
 import uuid
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache, partial
 from itertools import chain, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,9 +46,10 @@ def _ipc_identity() -> _IpcIdentity | None:
     return node.bytes, process.bytes
 
 
-def _nvlink_device(visible: dict[bytes, int], target: bytes) -> int | None:
-    """Find a visible GPU with NVLink write access to a hidden target."""
-    # Only cache a completed probe. Exceptions let the next delivery retry.
+def _nvlink_devices(
+    visible: dict[bytes, int], target: bytes
+) -> tuple[tuple[int, ...], bool]:
+    """Return GPUs with NVLink write access and whether the scan completed."""
     nvml = ctypes.CDLL("libnvidia-ml.so.1")
     lookup = nvml.nvmlDeviceGetHandleByUUID
     query = nvml.nvmlDeviceGetP2PStatus
@@ -65,26 +66,25 @@ def _nvlink_device(visible: dict[bytes, int], target: bytes) -> int | None:
         dst = handle(target)
         if not dst:
             raise RuntimeError("NVML target lookup failed")
-        incomplete = False
+        candidates = []
+        complete = True
         for device_uuid, ordinal in visible.items():
             src = handle(device_uuid)
             if not src:
-                incomplete = True
+                complete = False
                 continue
             # PCIe peer copies can report success without updating the target.
             for capability in (_NVML_P2P_CAPS_INDEX_NVLINK, _NVML_P2P_CAPS_INDEX_WRITE):
                 status = ctypes.c_uint(_NVML_P2P_STATUS_UNKNOWN)
                 error = query(src, dst, capability, ctypes.byref(status))
                 if error or status.value >= _NVML_P2P_STATUS_UNKNOWN:
-                    incomplete = True
+                    complete = False
                     break
                 if status.value:
                     break
             else:
-                return ordinal
-        if incomplete:
-            raise RuntimeError("incomplete NVML peer access probe")
-        return None
+                candidates.append(ordinal)
+        return tuple(candidates), complete
     finally:
         shutdown()
 
@@ -191,9 +191,7 @@ class _CudaCopier:
         self._exports: dict[str, _IpcAllocation] = {}
         self._allocations: dict[int, _IpcAllocation] = {}
         self._devices: dict[bytes, int] = {}
-        self._nvlink_device = lru_cache(maxsize=128)(
-            partial(_nvlink_device, self._devices)
-        )
+        self._nvlink_peers: OrderedDict[bytes, tuple[int, ...]] = OrderedDict()
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
             runtime.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
@@ -562,8 +560,8 @@ class _CudaCopier:
         stream = None
         try:
             imports = _IpcImports(ipc, resolve_peer(dst[0]))
-            device = self._ipc_device(imports.device_uuid)
-            if device is None or (stream := self._acquire(device)) is None:
+            stream = self._acquire_ipc(imports.device_uuid)
+            if stream is None:
                 return None
             with self._activate(stream.context):
                 batch = self.prepare_batch(src, dst, (resolve_peer, imports, stream))
@@ -578,12 +576,12 @@ class _CudaCopier:
                 raise _IpcCleanupPending(stream) from error
         return None
 
-    def _ipc_device(self, device_uuid: bytes) -> int | None:
+    def _acquire_ipc(self, device_uuid: bytes) -> _CudaStream | None:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
         if len(device_uuid) != 16:
             return None
         if device_uuid in self._devices:
-            return self._devices[device_uuid]
+            return self._acquire(self._devices[device_uuid])
         if len(self._devices) < len(self._idle):
             for ordinal in range(len(self._idle)):
                 error, device = self._driver.cuDeviceGetUuid(ordinal)
@@ -591,8 +589,20 @@ class _CudaCopier:
                     self._devices[device.bytes] = ordinal
             # Only a complete scan can establish that the target is hidden.
             if device_uuid in self._devices or len(self._devices) < len(self._idle):
-                return self._devices.get(device_uuid)
-        return self._nvlink_device(device_uuid)
+                return self._acquire(self._devices.get(device_uuid))
+        # Probe again after transient NVML failures. Active contexts can change
+        # independently of the topology, so only cache the candidate ordinals.
+        devices = self._nvlink_peers.get(device_uuid)
+        if devices is None:
+            devices, complete = _nvlink_devices(self._devices, device_uuid)
+            if complete:
+                if len(self._nvlink_peers) >= 128:
+                    self._nvlink_peers.popitem(last=False)
+                self._nvlink_peers[device_uuid] = devices
+        for device in devices:
+            if (stream := self._acquire(device)) is not None:
+                return stream
+        return None
 
     def _import_view(
         self,

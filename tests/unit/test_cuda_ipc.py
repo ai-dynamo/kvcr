@@ -32,6 +32,7 @@ from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
+from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
 from kvcr.types import BlockKey, RegionDescriptor
 
 
@@ -56,7 +57,14 @@ _SOURCE = (b"n" * 16, b"s" * 16)
 _TARGET = (b"n" * 16, b"t" * 16)
 
 
-def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=(1, 0)):
+def _ipc_pair(
+    monkeypatch,
+    identity=_SOURCE,
+    *,
+    mapped_size=48,
+    source_devices=(1, 0),
+    source_config=None,
+):
     rt = _fake_cuda_runtime(monkeypatch)
     rt.cudaGetDeviceCount = Mock(side_effect=[(0, len(source_devices)), (0, 2)])
     monkeypatch.setenv("KVCR_CUDA_IPC", "1")
@@ -102,7 +110,7 @@ def _ipc_pair(monkeypatch, identity=_SOURCE, *, mapped_size=48, source_devices=(
     rt.cudaIpcGetMemHandle = Mock(return_value=(0, Handle(b"ticket")))
     rt.cudaIpcOpenMemHandle = Mock(side_effect=open_handle)
     rt.cudaIpcCloseMemHandle = Mock(side_effect=close_handle)
-    pair = _Pair(gpu_target=True)
+    pair = _Pair(source_config=source_config, gpu_target=True)
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
     source.kvcr.deposit({_IPC_KEY: [source.ref(1, ":k"), source.ref(0, ":v")]})
@@ -132,7 +140,10 @@ def _edit_ipc_offer(monkeypatch, target, edit):
 
 
 def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
-    pair, rt = _ipc_pair(monkeypatch)
+    config = KVCRConfig(
+        nixl_agent_name="source", pool_layouts=[("", 16)], enable_telemetry=True
+    )
+    pair, rt = _ipc_pair(monkeypatch, source_config=config)
     source, target = pair.source, pair.target
     # This DRAM-only source needs CUDA solely for peer writes.
     assert source.kvcr._core._progress.cuda_copier_for("UCX") is None
@@ -152,6 +163,7 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
     pair.until(lambda: first in target.results and pair.idle())
     assert target.results[first][_IPC_KEY].success
     assert target.primary.raw == b"?" * 32 + b"b" * 16
+    target.primary[32:48] = b"?" * 16
     refs = [target.ref(0, ":v"), target.ref(1, ":k")]
     assert _deliver_and_wait(pair, refs).success
     assert target.primary.raw == b"a" * 16 + b"?" * 16 + b"b" * 16
@@ -168,6 +180,20 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
         rt.cudaIpcOpenMemHandle.call_count == rt.cudaIpcCloseMemHandle.call_count == 2
     )
     assert len(source.agent.sent_notifs) == 2
+
+    sizes, durations = [], []
+
+    def metrics_received():
+        for _, name, value, labels in source.kvcr.get_stats().records:
+            if name == TRANSFER_BYTES_METRIC and labels == ("source_write",):
+                sizes.append(value)
+            elif name == DURATION_METRIC and labels == ("transfer", "success"):
+                durations.append(value)
+        return len(sizes) >= 2
+
+    pair.until(metrics_received)
+    assert sizes == [16, 32]
+    assert len(durations) == 2 and min(durations) > 0
 
 
 def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
@@ -220,13 +246,17 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
 
 @pytest.mark.parametrize(
     "case",
-    ["nvlink", "second_gpu", "pcie", "no_write", "query_error", "unknown", "missing"],
+    ["inactive", "second_gpu", "pcie", "no_write", "query_error", "unknown", "missing"],
 )
 def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     # The target exports GPU 1, which is hidden from the source.
-    devices = (0, 2) if case == "second_gpu" else (0,)
+    devices = (0, 2) if case in ("second_gpu", "inactive", "query_error") else (0,)
     pair, rt = _ipc_pair(monkeypatch, source_devices=devices)
     source, target = pair.source, pair.target
+    if case in ("inactive", "query_error"):
+        # Both GPUs have NVLink, but the framework uses only the second primary.
+        source.kvcr._core._progress._cuda.has_vram = True
+        rt.cuDevicePrimaryCtxGetState.side_effect = lambda device: (0, 0, device == 1)
 
     def handle(name, out):
         out._obj.value = {
@@ -243,7 +273,7 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
             return 0
         pcie = case == "pcie" or (case == "second_gpu" and src.value == 1)
         out._obj.value = {1: case == "no_write", 2: pcie}[capability]
-        return int(case == "query_error" and load.call_count == 1)
+        return int(case == "query_error" and src.value == 3 and load.call_count == 1)
 
     nvml = Mock(nvmlDeviceGetHandleByUUID=handle, nvmlDeviceGetP2PStatus=status)
     nvml.nvmlInit_v2.return_value = 0
@@ -257,8 +287,8 @@ def test_cuda_ipc_hidden_gpu_requires_nvlink_writes(monkeypatch, case):
     )
     if case != "missing":
         assert nvml.nvmlShutdown.call_count == load.call_count
-    if case in ("nvlink", "second_gpu"):
-        rt.cudaSetDevice.assert_called_with(1 if case == "second_gpu" else 0)
+    if case in ("second_gpu", "inactive"):
+        rt.cudaSetDevice.assert_called_with(1)
         assert rt.cudaIpcOpenMemHandle.call_count == 2
         assert source.agent.transfers == [1]
     elif case in ("query_error", "unknown"):
@@ -342,7 +372,8 @@ def test_cuda_ipc_falls_back_before_launch(monkeypatch, case):
     rt.cudaMemcpyBatchAsync.assert_not_called()
 
 
-def test_cuda_ipc_refreshes_replaced_target_metadata(monkeypatch):
+@pytest.mark.parametrize("export_fails", [False, True])
+def test_cuda_ipc_refreshes_replaced_target_metadata(monkeypatch, export_fails):
     pair, rt = _ipc_pair(monkeypatch)
     source, target = pair.source, pair.target
     pair.until(lambda: bool(source.control.sent))
@@ -357,9 +388,11 @@ def test_cuda_ipc_refreshes_replaced_target_metadata(monkeypatch):
     old["target_regions"][0][":*"]["addr"] -= 8
     source.control.incoming.append(msgspec.msgpack.encode(old))
     pair.until(lambda: len(source.agent.remote_agents) == 2)
+    if export_fails:
+        rt.cudaIpcGetMemHandle.return_value = (1, None)
     assert _deliver_and_wait(pair, [target.ref(0, ":k")]).success
-    assert source.agent.remote_agents == [b"target", b"old", b"target"]
     assert target.primary.raw == b"?" * 8 + b"b" * 16 + b"?" * 24
+    assert source.agent.remote_agents == [b"target", b"old", b"target"]
     rt.cudaIpcOpenMemHandle.assert_not_called()
 
 
@@ -445,6 +478,20 @@ def test_cuda_ipc_quarantines_until_import_closes(monkeypatch, stage):
     assert events[-1].state == "quiesced"
     assert rt.cudaMemcpyBatchAsync.call_count == (1 if stage == "after_launch" else 0)
     assert source.agent.transfers == [1]
+
+
+def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch):
+    rt = _fake_cuda_runtime(monkeypatch)
+    monkeypatch.setenv("KVCR_CUDA_IPC", "1")
+    copier = local_cuda._CudaCopier.create(({}, {}), Mock())
+    stream = copier._acquire(0)
+    stream.imports = {b"k": 123, b"v": 456}
+    rt.cudaIpcCloseMemHandle = Mock(side_effect=[(0,), (1,), (0,)])
+    with pytest.raises(RuntimeError, match="cudaIpcCloseMemHandle"):
+        copier.poll(stream)
+    assert copier.poll(stream)
+    closed, failed, retried = rt.cudaIpcCloseMemHandle.call_args_list
+    assert closed != failed and retried == failed
 
 
 _KEY = BlockKey(b"k")

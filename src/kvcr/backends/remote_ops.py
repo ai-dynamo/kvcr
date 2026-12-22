@@ -815,6 +815,7 @@ class _SourceWriteOp(_RemoteOp):
                         status.cuda_ipc,
                         clock=backend._kvcr._clock,
                         deadline=self.deadline,
+                        capture_telemetry=backend._telemetry_enabled,
                     )
                     if transfer is None and backend._kvcr._clock() >= self.deadline:
                         status.submitted = False
@@ -901,13 +902,13 @@ class _SourceWriteOp(_RemoteOp):
         self.success = success and not cancelling
         failure_reason: str | None = None
         if self.success:
+            backend._record_transfer_telemetry(telemetry)
             if self.ipc_notification is not None:
                 # NIXL normally sends this as part of the WRITE. An IPC write
                 # is terminal only after its stream drains and all imports close.
                 backend._send_notification(
                     progress, self.remote_agent, self.op_handle, self.ipc_notification
                 )
-            backend._record_transfer_telemetry(telemetry)
             backend._record_progress_counter(
                 TRANSFER_BLOCKS_METRIC,
                 len(self.keys),

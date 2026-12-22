@@ -142,6 +142,11 @@ def _resolve_region(
     return region
 
 
+class _IpcTelemetry(msgspec.Struct, frozen=True):
+    started_at: float
+    total_bytes: int
+
+
 @dataclass(slots=True)
 class _TransferState:
     """Hold a progress-owned NIXL handle or local CUDA stream."""
@@ -308,7 +313,7 @@ class _KVCRProgress:
                     state.remote_side_agent,
                     stream.device,
                 )
-            return True, None
+            return True, state.telemetry
         agent = self.nixl_agent
         outcome = state.outcome
         if outcome is None or (require_completion and not outcome):
@@ -416,6 +421,7 @@ class _KVCRProgress:
         *,
         clock: Callable[[], float],
         deadline: float,
+        capture_telemetry: bool = False,
     ) -> tuple[int, bool] | None:
         cuda = self._cuda
         assert cuda is not None
@@ -423,6 +429,8 @@ class _KVCRProgress:
         self._next_transfer_id += 1
         transfer_id = self._next_transfer_id
         state = _TransferState(stream, agent)
+        if capture_telemetry:
+            state.telemetry = _IpcTelemetry(time.monotonic(), sum(sizes))
         self._active_transfers[transfer_id] = state
         try:
             if cuda.submit(
@@ -458,6 +466,7 @@ class _KVCRProgress:
         *,
         clock: Callable[[], float],
         deadline: float,
+        capture_telemetry: bool,
     ) -> tuple[int, bool] | None:
         """Return None only if no copy was launched and no imports remain."""
         if self._cuda is None or agent not in self._catalogs:
@@ -477,7 +486,13 @@ class _KVCRProgress:
             return self._next_transfer_id, False
         if batch is None:
             return None
-        return self._submit_cuda(batch, agent, clock=clock, deadline=deadline)
+        return self._submit_cuda(
+            batch,
+            agent,
+            clock=clock,
+            deadline=deadline,
+            capture_telemetry=capture_telemetry,
+        )
 
     def submit_transfer(
         self,
