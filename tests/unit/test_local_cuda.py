@@ -26,7 +26,7 @@ from _kvcr_test_utils import (
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import progress as progress_module
-from kvcr.types import BlockKey, RegionDescriptor
+from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
 
 A, B = BlockKey(b"a"), BlockKey(b"b")
 
@@ -141,6 +141,66 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog):
     runtime.cudaStreamDestroy.assert_called_once()
 
 
+def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime, gpu):
+    other_gpu = ctypes.create_string_buffer(b"eeee....ffff....gggg....hhhh....", 32)
+    host = ctypes.create_string_buffer(16)
+    agent = FakeNixlAgent()
+    kvcr = _new_local_kvcr(
+        agent,
+        host,
+        4,
+        framework_regions=[
+            _region(ctypes.addressof(gpu), 1),
+            _region(ctypes.addressof(other_gpu), 1, label=":b"),
+        ],
+    )
+    layout = [":a", ":b"]
+    _expect(
+        kvcr,
+        kvcr.deposit(
+            {A: [_mem_descriptor(0, ":a")], B: [_mem_descriptor(1, ":a")]},
+            expected_layout=layout,
+        ),
+        {A: True, B: True},
+    )
+    keys, labels, indices = [A, B], layout[::-1], [3, 2]
+    delivery = kvcr.deliver(
+        MemoryRefBatch(
+            end_point_name="target", keys=keys, labels=labels, element_indices=indices
+        )
+    )
+    assert not kvcr.poll_completed()
+    keys.clear()
+    labels.clear()
+    indices[:] = [0, 0]
+    deposit = kvcr.deposit(
+        {A: [_mem_descriptor(0, ":b")], B: [_mem_descriptor(1, ":b")]}
+    )
+    expected = _op_entries({A: True, B: True})
+    assert dict(_poll_until(kvcr, lambda entries: len(entries) == 2)) == {
+        delivery: expected,
+        deposit: expected,
+    }
+    assert gpu.raw == b"aaaa....bbbb....bbbb....aaaa...."
+    assert other_gpu.raw == b"eeee....ffff....ffff....eeee...."
+    assert not agent.transfers
+    assert [call.args[3] for call in runtime.cudaMemcpyBatchAsync.call_args_list] == [
+        2,
+        2,
+        4,
+    ]
+
+    # The compact path must still materialize the original refs for NIXL
+    # when CUDA cannot guarantee the ordering of overlapping writes.
+    agent.state = "DONE"
+    overlap = MemoryRefBatch(
+        end_point_name="target", keys=[A, B], labels=layout, element_indices=[0, 0]
+    )
+    _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
+    assert agent.transfers == agent.released_xfers == [1]
+    assert runtime.cudaMemcpyBatchAsync.call_count == 3
+
+
 def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     host = ctypes.create_string_buffer(4)
     region = _region(ctypes.addressof(gpu), 1, label="")
@@ -216,9 +276,13 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     kvcr = _new_local_kvcr(agent, host, 3, framework_regions=regions)
     # The CUDA bindings' null context for VMM allocations is truthy.
     null_context = Mock(__int__=lambda _: 0)
-    runtime.cuPointerGetAttribute.side_effect = [(0, null_context), (0, owner)]
+    runtime.cuPointerGetAttribute.side_effect = lambda _, ptr: (
+        0,
+        null_context if ptr == addr else owner,
+    )
     runtime.cudaPointerGetAttributes.side_effect = [
         (0, SimpleNamespace(device=1, type=2)),
+        (0, SimpleNamespace(device=device, type=kind)),
         (0, SimpleNamespace(device=device, type=kind)),
     ]
     first = {A: [_mem_descriptor(0, ":a")]}
@@ -229,6 +293,12 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     assert host.raw == b"aaaabbbb...."
     assert agent.transfers == agent.released_xfers == [1]
     _expect(kvcr, kvcr.deliver(first), {A: True})
+    compact = MemoryRefBatch(
+        end_point_name="target", keys=[B], labels=[":a", ":b"], element_indices=[2]
+    )
+    _expect(kvcr, kvcr.deliver(compact), {B: True})
+    assert agent.transfers == agent.released_xfers == [1, 2]
+    assert gpu.raw[16:24] == b"bbbb...."
     assert runtime.cudaMemcpyBatchAsync.call_count == 2
     runtime.cudaStreamCreateWithFlags.assert_called_once()
 

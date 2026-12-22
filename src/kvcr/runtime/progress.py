@@ -90,6 +90,29 @@ class _TransferRef(msgspec.Struct, frozen=True, gc=False):
     framework: bool = True
 
 
+class _FrameworkRow(msgspec.Struct, frozen=True, gc=False):
+    """A validated framework index shared by all pieces of a delivery key."""
+
+    endpoint: str
+    index: int
+    labels: tuple[str, ...]
+
+    def ref(self, label: str) -> _TransferRef:
+        return _TransferRef(self.endpoint, self.index, label)
+
+    def __iter__(self):
+        return (self.ref(label) for label in self.labels)
+
+
+class _FrameworkCopy(msgspec.Struct, frozen=True, gc=False):
+    """Copy-order destinations with one shared endpoint and layout."""
+
+    rows: tuple[_FrameworkRow, ...]
+
+    def __iter__(self):
+        return chain.from_iterable(self.rows)
+
+
 def _resolve_region(
     ref: _TransferRef, regions: _RegionMaps, agent_name: str
 ) -> RegionDescriptor:
@@ -338,7 +361,7 @@ class _KVCRProgress:
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef],
+        dst: Sequence[_TransferRef] | _FrameworkCopy,
         backend: str,
         *,
         clock: Callable[[], float],
@@ -346,17 +369,24 @@ class _KVCRProgress:
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
-        if self._cuda and backend == "UCX":
-            batch = self._cuda.prepare_batch(src, dst)
-            if batch is None and clock() >= deadline:
-                return None
+        cuda = self._cuda if backend == "UCX" else None
+        if cuda is not None:
+            if isinstance(dst, _FrameworkCopy):
+                batch = cuda.prepare_framework_copy(dst.rows, src)
+            else:
+                batch = cuda.prepare_batch(src, dst)
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
+            compact = isinstance(dst, _FrameworkCopy)
+            destinations = tuple(dst) if compact else dst
+            # Both CUDA preparation and rebuilding the references take time.
+            if (cuda is not None or compact) and clock() >= deadline:
+                return None
             return self.submit_transfer(
                 "WRITE",
                 src,
-                dst,
+                destinations,
                 remote_side_agent=self.nixl_agent_name,
                 backend=backend,
             )

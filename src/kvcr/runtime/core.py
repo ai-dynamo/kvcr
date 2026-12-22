@@ -59,6 +59,7 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _FrameworkRow,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -710,7 +711,20 @@ class _KVCRCore:
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized = self._normalize_blocks(blocks)
+        normalized: Mapping[BlockKey, list[_TransferRef] | _FrameworkRow]
+        if (
+            isinstance(blocks, MemoryRefBatch)
+            and local_dram is not None
+            and local_dram._backend == "UCX"
+            and self._progress._cuda is not None
+        ):
+            rows, labels = self._validated_batch_rows(blocks)
+            normalized = {
+                key: _FrameworkRow(blocks.end_point_name, index, labels)
+                for key, index in rows.items()
+            }
+        else:
+            normalized = self._normalize_blocks(blocks)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -720,7 +734,7 @@ class _KVCRCore:
                 pushed = trace.push("op.deliver")
         try:
             with self._state_lock:
-                local_blocks: dict[BlockKey, list[_TransferRef]] = {}
+                local_blocks: dict[BlockKey, list[_TransferRef] | _FrameworkRow] = {}
                 g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 remote_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 # Record pending-removal failures while other keys proceed.
@@ -732,12 +746,17 @@ class _KVCRCore:
                     )
                     if tier is None:
                         rejected[key] = _FAILED_RESULT
-                    elif tier is CacheTier.REMOTE_G2:
-                        remote_blocks[key] = destination
                     elif tier is CacheTier.LOCAL_G2:
                         local_blocks[key] = destination
                     else:
-                        g3_blocks[key] = destination
+                        nonlocal_blocks = (
+                            remote_blocks if tier is CacheTier.REMOTE_G2 else g3_blocks
+                        )
+                        nonlocal_blocks[key] = (
+                            list(destination)
+                            if isinstance(destination, _FrameworkRow)
+                            else destination
+                        )
 
                 if trace is not None:
                     trace.mark(
@@ -1512,21 +1531,27 @@ class _KVCRCore:
                 for key, descriptors in blocks.items()
             }
 
-        rows = self._batch_rows(blocks)
-        if not rows:
-            return {}
-        labels = tuple(blocks.labels)
+        rows, labels = self._validated_batch_rows(blocks)
         endpoint = blocks.end_point_name
-        # All rows share the registrations, so checking the largest index once
-        # validates the upper bound for every row in every selected region.
-        last_index = max(rows.values())
-        self._validate_descriptors(
-            [_TransferRef(endpoint, last_index, label) for label in labels]
-        )
         return {
             key: [_TransferRef(endpoint, index, label) for label in labels]
             for key, index in rows.items()
         }
+
+    def _validated_batch_rows(
+        self, blocks: MemoryRefBatch
+    ) -> tuple[dict[BlockKey, int], tuple[str, ...]]:
+        rows = self._batch_rows(blocks)
+        if not rows:
+            return rows, ()
+        labels = tuple(blocks.labels)
+        # All rows share the registrations, so checking the largest index once
+        # validates the upper bound for every row in every selected region.
+        last_index = max(rows.values())
+        self._validate_descriptors(
+            [_TransferRef(blocks.end_point_name, last_index, label) for label in labels]
+        )
+        return rows, labels
 
     def _normalize_descriptors(
         self, descriptors: list[MemoryRef]
