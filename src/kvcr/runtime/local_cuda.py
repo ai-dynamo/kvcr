@@ -243,14 +243,25 @@ class _CudaCopier:
                 raise _CudaContextLost("cannot pop CUDA context") from exc
 
     def submit(
-        self, stream: _CudaStream, src: list[int], dst: list[int], sizes: list[int]
-    ) -> None:
+        self,
+        stream: _CudaStream,
+        src: list[int],
+        dst: list[int],
+        sizes: list[int],
+        *,
+        clock: Callable[[], float],
+        deadline: float,
+    ) -> bool:
+        """Return False if the deadline passed before launch."""
         with self._activate(stream):
+            if clock() >= deadline:
+                return False
             (error,) = self._rt.cudaMemcpyBatchAsync(
                 dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
             )
         if error:
             raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
+        return True
 
     def poll(self, stream: _CudaStream) -> bool:
         with self._activate(stream):

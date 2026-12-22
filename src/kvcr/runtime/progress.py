@@ -52,6 +52,10 @@ _PREPARE_LOG_INTERVAL_SECONDS = 10.0
 _RELEASE_LOG_INTERVAL_SECONDS = 1.0
 _STOP = object()
 
+# Context loss can stop the thread with native work outstanding. Keep the
+# NIXL agent, registrations and KVCR-owned resources alive until process exit.
+_NONQUIESCENT_PROGRESS: list["_KVCRProgress"] = []
+
 
 def _wait_for_wake(wake_fd: int, timeout: float) -> bool:
     """Wait for input when only local submissions can arrive."""
@@ -340,13 +344,11 @@ class _KVCRProgress:
         clock: Callable[[], float],
         deadline: float,
     ) -> tuple[int, bool] | None:
-        """Return None if CUDA preparation used up the local copy's deadline."""
+        """Return None if the local copy could not be submitted."""
         batch = None
         if self._cuda and backend == "UCX":
             batch = self._cuda.prepare_batch(src, dst)
-            if clock() >= deadline:
-                if batch is not None:
-                    self._cuda.release(batch[0])
+            if batch is None and clock() >= deadline:
                 return None
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
@@ -365,18 +367,22 @@ class _KVCRProgress:
         state = _TransferState(stream, self.nixl_agent_name)
         self._active_transfers[transfer_id] = state
         try:
-            self._cuda.submit(stream, sources, destinations, sizes)
-            stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
-            return transfer_id, True
+            if self._cuda.submit(
+                stream, sources, destinations, sizes, clock=clock, deadline=deadline
+            ):
+                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                return transfer_id, True
         except _CudaContextUnavailable:
-            del self._active_transfers[transfer_id]
-            self._cuda.release(stream)
-            raise
+            logger.warning("CUDA context activation failed", exc_info=True)
         except Exception:
             # A copy may have launched. Drain the stream before releasing buffers.
             logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
             return transfer_id, False
+
+        del self._active_transfers[transfer_id]
+        self._cuda.release(stream)
+        return None
 
     def submit_transfer(
         self,
@@ -827,7 +833,10 @@ class _KVCRProgress:
                     cleanup()
                 except BaseException as error:
                     failure = error
-            if self._failure is None or isinstance(failure, _CudaContextLost):
+            if isinstance(failure, _CudaContextLost):
+                self._failure = failure
+                _NONQUIESCENT_PROGRESS.append(self)
+            elif self._failure is None:
                 self._failure = failure
             if (
                 self._ready.is_set()

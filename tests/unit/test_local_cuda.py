@@ -3,9 +3,11 @@
 """Local copies through the public deposit and delivery operations."""
 
 import ctypes
+import gc
 import logging
 import mmap
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -240,6 +242,7 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
         ("cuCtxPushCurrent", (1,), False),
         pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 0), True, id="expired-nixl"),
         pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 1), True, id="expired-cuda"),
+        pytest.param("cuCtxPushCurrent", (0,), True, id="expired-push"),
     ],
 )
 def test_cuda_setup_failure_releases_slot_without_retry(
@@ -266,7 +269,8 @@ def test_cuda_setup_failure_releases_slot_without_retry(
 
 
 @pytest.mark.parametrize("stage", ["restore", "pop"])
-def test_cuda_context_loss_stops_progress(runtime, gpu, stage):
+def test_cuda_context_loss_stops_progress(runtime, gpu, stage, monkeypatch):
+    monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
     host = ctypes.create_string_buffer(4)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")
@@ -276,9 +280,7 @@ def test_cuda_context_loss_stops_progress(runtime, gpu, stage):
         runtime.cuCtxGetCurrent = lambda: (0, runtime.cudaSetDevice.call_count)
         runtime.cuCtxSetCurrent.return_value = (1,)
     else:
-        runtime.cuCtxPopCurrent = Mock(
-            side_effect=[RuntimeError(), (0, None), (0, None)]
-        )
+        runtime.cuCtxPopCurrent = Mock(side_effect=RuntimeError)
     kvcr.deposit({A: [_mem_descriptor()]})
     with pytest.raises(RuntimeError, match="CUDA context"):
         _poll_until(kvcr, bool)
@@ -289,6 +291,10 @@ def test_cuda_context_loss_stops_progress(runtime, gpu, stage):
     assert not agent.transfers and not agent.deregistered
     runtime.cudaStreamQuery.assert_not_called()
     runtime.cudaStreamDestroy.assert_not_called()
+    retained = weakref.ref(agent)
+    del kvcr, agent
+    gc.collect()
+    assert retained() is not None
 
 
 def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
