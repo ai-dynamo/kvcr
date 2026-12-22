@@ -240,31 +240,28 @@ class _TargetLayoutProbeOp(_RemoteOp):
     def progress(
         self, progress: _KVCRProgress, event: object | None
     ) -> tuple[bool, bool]:
-        backend = self._backend
-        if self.sent_epoch is None:
-            if backend._kvcr._clock() >= self.deadline:
-                self.failure_reason = Reason.DEADLINE
-                return True, True
-            epoch, _ = backend._source_versions.get(self.remote_ctrl_ep, (0, None))
-            if not backend._send_control(
-                progress,
-                self.remote_ctrl_ep,
-                _LayoutProbe(
-                    op_handle=self.op_id[1],
-                    keys=self.ordered_keys,
-                    key_layout=self.key_layout,
-                ),
-            ):
-                self.failure_reason = Reason.CONTROL_ERROR
-                return True, True
-            self.sent_epoch = epoch
-            return False, True
-        if self.reply_incarnation is not None or self.failure_reason is not None:
+        if self.reply_incarnation is not None:
             return True, True
+        backend = self._backend
         if backend._kvcr._clock() >= self.deadline:
             self.failure_reason = Reason.DEADLINE
             return True, True
-        return False, False
+        if self.sent_epoch is not None:
+            return False, False
+        epoch, _ = backend._source_versions.get(self.remote_ctrl_ep, (0, None))
+        if not backend._send_control(
+            progress,
+            self.remote_ctrl_ep,
+            _LayoutProbe(
+                op_handle=self.op_id[1],
+                keys=self.ordered_keys,
+                key_layout=self.key_layout,
+            ),
+        ):
+            self.failure_reason = Reason.CONTROL_ERROR
+            return True, True
+        self.sent_epoch = epoch
+        return False, True
 
 
 @dataclass

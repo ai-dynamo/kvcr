@@ -314,6 +314,8 @@ class _LocalDramPools:
                 if residency.refs
                 else tuple(self._descriptors(residency.slots))
             )
+        # Probes read the layout and label index without taking state.lock.
+        residency.prepare_label_index()
         state = self._source_state
         with state.lock:
             if refs is not None:
@@ -324,29 +326,22 @@ class _LocalDramPools:
         self,
         keys: tuple[BlockKey, ...],
         expected_layout: tuple[str, ...],
-    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]] | None:
-        """Classify published G2 keys, or return None to retry lock contention."""
+    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]]:
+        """Classify published G2 keys independently, without claiming slots."""
         # TODO: Also inspect partially deposited blocks with ready pieces;
         # _source_state.index only publishes complete keys, so probing a ready
         # piece of a partial remote block conservatively reports a miss.
-        state = self._source_state
-        if not state.lock.acquire(blocking=False):
-            return None
-        try:
-            if not expected_layout:
-                return tuple(
-                    key for key in keys if state.index.get(key) is not None
-                ), ()
-            # Layouts and their label indices are fixed for a published residency.
-            published = [
-                (key, residency)
-                for key in keys
-                if (residency := state.index.get(key)) is not None
-            ]
-        finally:
-            state.lock.release()
+        # On CPython an unlocked bytes-key dict lookup holds a strong reference
+        # even after withdrawal. Read only the immutable layout metadata;
+        # transfers still acquire a reader claim under the lock.
+        index = self._source_state.index
+        if not expected_layout:
+            return tuple(key for key in keys if index.get(key) is not None), ()
         present, mismatched = [], []
-        for key, residency in published:
+        for key in keys:
+            residency = index.get(key)
+            if residency is None:
+                continue
             if residency.layout == expected_layout or residency.can_wait_for_pieces(
                 expected_layout
             ):

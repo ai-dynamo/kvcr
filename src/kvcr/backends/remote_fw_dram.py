@@ -14,7 +14,6 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
-from collections import deque
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -78,8 +77,6 @@ from .remote_sources import _RemoteSources, _SourcePinOp
 if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
-
-_MAX_DEFERRED_LAYOUT_PROBES = 64
 
 
 @dataclass(frozen=True)
@@ -151,7 +148,6 @@ class _RemoteFWDram:
 
         # Progress-thread state: G2 control and outbound events.
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
-        self._deferred_layout_probes: deque[tuple[_LayoutProbe, float]] = deque()
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
         self._telemetry_enabled = kvcr.config.enable_telemetry
@@ -167,8 +163,9 @@ class _RemoteFWDram:
         self._source_answered_at: dict[str, float] = {}
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
-        # Published by progress as one immutable snapshot for owner-side probes.
-        self._source_versions: dict[str, tuple[int, str | None]] = {}
+        # Progress publishes each observed peer version for owner-side probes,
+        # even when that peer has not yet acknowledged transfer metadata.
+        self._source_versions: dict[str, tuple[int, str]] = {}
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
@@ -260,12 +257,19 @@ class _RemoteFWDram:
         request_id: str | None,
         hint: _RequestHint,
         evict_on_finish: bool,
-    ) -> tuple[BlockKey, ...]:
-        if evict_on_finish:
-            return tuple(key for key in keys if self.query(key, request_id))
-        if hint.missing_keys:
-            return tuple(key for key in keys if key not in hint.missing_keys)
-        return tuple(keys)
+    ) -> tuple[tuple[BlockKey, ...], dict[BlockKey, str]]:
+        if not evict_on_finish and not hint.missing_keys:
+            return tuple(keys), {}
+        eligible = []
+        unserved = {}
+        for key in keys:
+            if key in hint.missing_keys:
+                unserved[key] = Reason.REMEMBERED_MISS.value
+            elif evict_on_finish and not self.query(key, request_id):
+                unserved[key] = Reason.HINT_UNAVAILABLE.value
+            else:
+                eligible.append(key)
+        return tuple(eligible), unserved
 
     def probe(
         self,
@@ -298,20 +302,15 @@ class _RemoteFWDram:
             self._record_probe_duration(started_at, _outcome(reason.value))
             return initial_results
         assert hint is not None and hint.source is not None
-        keys = self._hinted_pull_keys(
+        keys, unserved = self._hinted_pull_keys(
             probe_keys, request_id, hint, hint.evict_on_finish
         )
-        if len(keys) != len(probe_keys):
-            eligible = set(keys)
-            for key in probe_keys:
-                if key not in eligible:
-                    initial_results[key] = _failed_result(
-                        Reason.REMEMBERED_MISS.value
-                        if key in hint.missing_keys
-                        else Reason.HINT_UNAVAILABLE.value
-                    )
+        for key, why in unserved.items():
+            initial_results[key] = _failed_result(why)
         if not keys:
-            outcome = "miss" if hint.missing_keys.issuperset(probe_keys) else "failed"
+            outcome = (
+                "miss" if hint.missing_keys.issuperset(probe_keys) else "unavailable"
+            )
             self._record_probe_duration(started_at, outcome)
             return initial_results
         op = _TargetLayoutProbeOp(
@@ -345,10 +344,9 @@ class _RemoteFWDram:
         started_at = kvcr._timer()
         scope = "remote_fetch" if local_fill else "remote_deliver"
         current_hint = None
-        # Keys left out of the request, kept so a failed pull still reports why.
-        unserved: dict[BlockKey, str] = {}
         if named_source is not None:
             source, keys = named_source.source, tuple(blocks)
+            unserved: dict[BlockKey, str] = {}
         else:
             current_hint = self._request_hints.get(request_id)
             if current_hint is not None and (
@@ -367,7 +365,7 @@ class _RemoteFWDram:
                     scope, started_at, blocks, Reason.HINT_UNAVAILABLE
                 )
             source = current_hint.source
-            keys = self._hinted_pull_keys(
+            keys, unserved = self._hinted_pull_keys(
                 blocks, request_id, current_hint, evict_on_finish
             )
             if not keys:
@@ -377,17 +375,10 @@ class _RemoteFWDram:
                     started_at,
                     blocks,
                     Reason.HINT_UNAVAILABLE,
-                    remembered=sum(key in current_hint.missing_keys for key in blocks),
+                    remembered=sum(
+                        why == Reason.REMEMBERED_MISS.value for why in unserved.values()
+                    ),
                 )
-            if len(keys) != len(blocks):
-                kept = set(keys)
-                unserved = {
-                    key: Reason.REMEMBERED_MISS.value
-                    if key in current_hint.missing_keys
-                    else Reason.HINT_UNAVAILABLE.value
-                    for key in blocks
-                    if key not in kept
-                }
             if current_hint.submitted_at is not None:
                 self._request_hints[request_id] = replace(
                     current_hint, submitted_at=None
@@ -794,22 +785,11 @@ class _RemoteFWDram:
             ):
                 events[op_id] = refusal
         self._refused_writes.clear()
-        observed_work |= bool(events)
-        deferred = self._deferred_layout_probes
-        if deferred and not progress._stop_requested:
-            # At most one deferred lookup per iteration; unrelated writes and
-            # operation deadlines must make progress under reader contention.
-            probe, deadline = deferred[0]
-            if self._kvcr._clock() >= deadline or self._try_reply_layout_probe(
-                progress, probe
-            ):
-                deferred.popleft()
-                observed_work = True
-        return events, observed_work
+        return events, observed_work or bool(events)
 
     def needs_progress_poll(self) -> bool:
         # Releasing the reader lock does not wake the progress thread.
-        return bool(self._pending_local_sources or self._deferred_layout_probes)
+        return bool(self._pending_local_sources)
 
     def flush_progress(self) -> list[object]:
         remote_count = len(self._remote_agents_by_target)
@@ -840,7 +820,6 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
-        self._deferred_layout_probes.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
             close_control()
@@ -894,15 +873,7 @@ class _RemoteFWDram:
             elif isinstance(payload, _WriteProbeAck):
                 self._dangling_ops.handle_probe_ack(progress, payload)
             elif isinstance(payload, _LayoutProbe):
-                # A saturated retry queue leaves the target to enforce its
-                # deadline; lock contention is not evidence of a cache miss.
-                if (
-                    not self._try_reply_layout_probe(progress, payload)
-                    and len(self._deferred_layout_probes) < _MAX_DEFERRED_LAYOUT_PROBES
-                ):
-                    self._deferred_layout_probes.append(
-                        (payload, self._kvcr._operation_deadline())
-                    )
+                self._handle_layout_probe(progress, payload)
             elif isinstance(payload, _LayoutProbeAck):
                 self._handle_layout_probe_ack(progress, payload)
             handled = True
@@ -1008,26 +979,23 @@ class _RemoteFWDram:
             if now - answered < window
         }
 
-    def _try_reply_layout_probe(
+    def _handle_layout_probe(
         self, progress: _KVCRProgress, payload: _LayoutProbe
-    ) -> bool:
+    ) -> None:
         reply_to = payload.sender_control_endpoint
         if not reply_to:
-            return True
+            return
         source_endpoint = payload.source_control_endpoint or (
             self._control.endpoint if self._control is not None else None
         )
         # TODO: Query framework-owned blocks through an optional read-only
         # probe_blocks() binding when G2 cannot satisfy the request.
         local = self._kvcr._local_dram
-        result = (
+        present, mismatched = (
             local._pools.check_layouts(payload.keys, payload.key_layout)
             if local is not None
             else ((), ())
         )
-        if result is None:
-            return False
-        present, mismatched = result
         self._send_control(
             progress,
             reply_to,
@@ -1038,15 +1006,12 @@ class _RemoteFWDram:
                 mismatched_keys=mismatched,
             ),
         )
-        return True
 
-    def _update_source_incarnation(
-        self, endpoint: str, incarnation: str | None
-    ) -> None:
-        if incarnation is None:
-            self._dangling_ops.sources.pop(endpoint, None)
-        else:
-            self._dangling_ops.sources[endpoint] = incarnation
+    def _update_source_incarnation(self, endpoint: str, incarnation: str) -> None:
+        self._observe_source_incarnation(endpoint, incarnation)
+        self._dangling_ops.sources[endpoint] = incarnation
+
+    def _observe_source_incarnation(self, endpoint: str, incarnation: str) -> None:
         epoch, current = self._source_versions.get(endpoint, (0, None))
         if incarnation != current:
             self._source_versions[endpoint] = (epoch + 1, incarnation)
@@ -1094,27 +1059,30 @@ class _RemoteFWDram:
         op = progress._in_flight_ops.get(("target", op_handle))
         if not isinstance(op, _TargetPullOp) or op.remote_ctrl_ep != endpoint:
             return
-        # Whatever answered is not the process our metadata was loaded into, so
-        # drop the snapshot and let the next request republish it.
+        # A refusal may come from the same worker. Invalidate the metadata
+        # separately from recording any change to the observed identity.
         self._invalidate_control_peer(endpoint)
-        # Refresh the generation for future writes, not already in-flight ones.
-        # A delayed refusal must not evict a generation learned after this op,
-        # and a same-incarnation metadata refresh does not indicate a restart.
         refused_incarnation = op.source_incarnation
-        incarnation = payload.sender_incarnation
+        incarnation = payload.sender_incarnation or None
+        retry_reason = payload.reason in (
+            Reason.METADATA_REQUIRED.value,
+            Reason.SOURCE_RESTARTED.value,
+        )
         refreshing_same_worker = (
             payload.reason == Reason.METADATA_REQUIRED.value
             and bool(incarnation)
             and refused_incarnation == incarnation
         )
+        if not refreshing_same_worker:
+            # Keep write metadata invalid until ACK, but count an identified
+            # replacement now so its eventual ACK does not count it again.
+            if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
+                self._dangling_ops.sources.pop(endpoint, None)
+            _, observed = self._source_versions.get(endpoint, (0, None))
+            if incarnation and observed in (None, refused_incarnation):
+                self._observe_source_incarnation(endpoint, incarnation)
         if (
-            not refreshing_same_worker
-            and self._dangling_ops.sources.get(endpoint) == refused_incarnation
-        ):
-            self._update_source_incarnation(endpoint, None)
-        if (
-            payload.reason
-            in (Reason.METADATA_REQUIRED.value, Reason.SOURCE_RESTARTED.value)
+            retry_reason
             and incarnation
             and not op.retried
             and op.state is _TargetPullState.WAITING_WRITE_DONE

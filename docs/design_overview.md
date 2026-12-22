@@ -212,9 +212,9 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 `query()` immediately reports availability based on local KVCR knowledge. `probe()` asynchronously checks the source `deliver()` would select at submission: local G2, local G3, or a hinted peer's G2. It checks for a complete block when `expected_layout` is omitted, or for the requested pieces when supplied. A local G3 probe uses the recorded layout without reading disk. A remote probe checks published KVCR-owned G2 only, so it can miss data available through framework pins or a partial remote deposit.
 
-`probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key. Probing does not reserve memory, acquire pins, transfer block data, or change later routing. If delivery would wait for a missing local piece, the probe reports it as unavailable without trying another source. Both availability and the route may change before delivery.
+`probe()` returns an operation handle. Once all keys are resolved, `poll_completed()` reports a result per key, not an atomic snapshot of the batch. Probing does not reserve memory, acquire pins, transfer block data, or change later routing. If delivery would wait for a missing local piece, the probe reports it as unavailable without trying another source. Both availability and the route may change before delivery.
 
-If KVCR observes a peer replacement after sending a remote probe and before reporting its reply, it rejects the reply with `ABORTED / source_restarted`. If the deadline expires before KVCR accepts a reply, it reports `TIMEOUT / deadline`. Probe replies do not update the peer metadata used for transfers.
+If KVCR observes a peer replacement through transfer control messages, including Guard confirmations, after sending a remote probe and before reporting its reply, it rejects the reply with `ABORTED / source_restarted`. If the deadline expires before KVCR accepts a reply, it reports `TIMEOUT / deadline`. Probe replies alone do not establish a replacement or update transfer metadata. Separate probes reported in one `poll_completed()` call can reflect different worker processes at the same endpoint.
 
 **Data movement and framework pins**
 

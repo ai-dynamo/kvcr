@@ -514,14 +514,6 @@ class _KVCRCore:
             groups[layout, sizes] = keys
         return groups, failures
 
-    def _has_complete_local(self, key: BlockKey) -> bool:
-        record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and self._is_complete_local_residency(record.local_dram)
-        )
-
     @staticmethod
     def _is_complete_local_residency(residency: _LocalDramResidency | None) -> bool:
         return (
@@ -569,7 +561,7 @@ class _KVCRCore:
                     if self._remote_fw_dram.query(key, request_id):
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
-                    if not self._has_complete_local(key):
+                    if not self._is_complete_local_residency(residency):
                         statuses.append((QueryStatus.MISS, None))
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
