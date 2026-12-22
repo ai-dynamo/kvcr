@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import chain
 from operator import itemgetter
 from pathlib import Path
@@ -131,7 +132,15 @@ class _IpcWrite(msgspec.Struct, frozen=True):
 class _IpcImports:
     """Search the offered ranges by peer address for one delivery."""
 
-    def __init__(self, ipc: _IpcWrite, first: RegionDescriptor):
+    def __init__(
+        self,
+        ipc: _IpcWrite,
+        first: RegionDescriptor,
+        clock: Callable[[], float],
+        deadline: float,
+    ):
+        self.clock = clock
+        self.deadline = deadline
         self.allocations = ipc.allocations
         self.bases: list[int] = []
         self.wildcards: dict[str, RegionDescriptor] = {}
@@ -173,6 +182,8 @@ class _CudaStream:
     imports: dict[bytes, int] = field(default_factory=dict)
 
 
+# VRAM, DRAM and their effective strides, resolved once per label.
+_RegionPair = tuple[RegionDescriptor, RegionDescriptor, int, int]
 _CudaBatch = tuple[_CudaStream, _Vector, _Vector, _Vector]
 
 
@@ -361,7 +372,7 @@ class _CudaCopier:
             resolve_gpu, imports, stream = peer
         framework_host = peer is not None and host[0].framework
         device = None
-        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
+        resolved: dict[str, _RegionPair] = {}
         gpu_addrs, host_addrs, sizes, vram_addrs = [], [], [], []
         for gpu_ref, host_ref in zip(gpu, host):
             label = gpu_ref.label
@@ -379,15 +390,16 @@ class _CudaCopier:
                 pair = self._region_pair(resolve_gpu(gpu_ref), host_ref, device)
                 if pair is None:
                     return None
-                vram, dram = pair
+                vram, dram, gpu_stride, host_stride = pair
                 device = vram.device_Id
                 if peer is not None:
                     vram = self._import_view(stream, imports, vram, label)
+                    pair = vram, dram, gpu_stride, host_stride
                 else:
                     vram_addrs.append(vram.addr)
-                resolved[label] = vram, dram
+                resolved[label] = pair
             else:
-                vram, dram = pair
+                vram, dram, gpu_stride, host_stride = pair
                 if (
                     type(gpu_index) is not int
                     or not 0 <= gpu_index < vram.count
@@ -397,8 +409,8 @@ class _CudaCopier:
                     raise ValueError(
                         "memory reference element_index is outside its region"
                     )
-            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
-            host_addrs.append(dram.addr + host_index * (dram.stride or dram.size))
+            gpu_addrs.append(vram.addr + gpu_index * gpu_stride)
+            host_addrs.append(dram.addr + host_index * host_stride)
             sizes.append(vram.size)
         return self._finish_batch(
             device,
@@ -430,10 +442,10 @@ class _CudaCopier:
             )
             if pair is None:
                 return None
-            vram, dram = pair
+            vram, dram, gpu_stride, _ = pair
             device = vram.device_Id
             gpu_bases.append(vram.addr)
-            gpu_strides.append(vram.stride or vram.size)
+            gpu_strides.append(gpu_stride)
             dram_bases.append(dram.addr)
             dram_sizes.append(dram.size)
             gpu_counts.append(vram.count)
@@ -499,13 +511,13 @@ class _CudaCopier:
 
     def _region_pair(
         self, vram: RegionDescriptor, host: "_TransferRef", device: int | None
-    ) -> tuple[RegionDescriptor, RegionDescriptor] | None:
+    ) -> _RegionPair | None:
         if vram.mem_type != "VRAM" or (device is not None and vram.device_Id != device):
             return None
         dram = self._resolve_region(host)
         if dram.mem_type != "DRAM" or vram.size != dram.size:
             return None
-        return vram, dram
+        return vram, dram, vram.stride or vram.size, dram.stride or dram.size
 
     def _finish_batch(
         self,
@@ -700,6 +712,9 @@ class _CudaCopier:
         dst: Sequence["_TransferRef"],
         ipc: _IpcWrite,
         resolve_peer: _ResolveRegion,
+        *,
+        clock: Callable[[], float],
+        deadline: float,
     ) -> _CudaBatch | None:
         """Prepare a peer write, releasing partial imports before fallback."""
         if (
@@ -715,7 +730,7 @@ class _CudaCopier:
             return None
         stream = None
         try:
-            imports = _IpcImports(ipc, resolve_peer(dst[0]))
+            imports = _IpcImports(ipc, resolve_peer(dst[0]), clock, deadline)
             stream = self._acquire_ipc(imports.device_uuid)
             if stream is None:
                 return None
@@ -781,6 +796,9 @@ class _CudaCopier:
                 raise ValueError("invalid CUDA IPC handle length")
             handle = rt.cudaIpcMemHandle_t()
             ctypes.memmove(handle.getPtr(), raw, len(raw))
+            # Each new mapping must be closed even if the copy never launches.
+            if ipc.clock() >= ipc.deadline:
+                raise TimeoutError("expired before CUDA IPC import")
             error, ptr = rt.cudaIpcOpenMemHandle(
                 handle, rt.cudaIpcMemLazyEnablePeerAccess
             )
@@ -863,25 +881,30 @@ class _CudaCopier:
     def poll(self, stream: _CudaStream) -> bool:
         with self._activate(stream.context):
             (error,) = self._rt.cudaStreamQuery(stream.handle)
-        if error == self._rt.cudaError_t.cudaErrorNotReady:
-            return False
-        if error:
-            raise RuntimeError(f"cudaStreamQuery failed: {error}")
-        self.release(stream)
+            if error == self._rt.cudaError_t.cudaErrorNotReady:
+                return False
+            if error:
+                raise RuntimeError(f"cudaStreamQuery failed: {error}")
+            if stream.imports:
+                self._close_imports(stream)
+        self._idle[stream.device].append(stream)
         return True
 
     def release(self, stream: _CudaStream) -> None:
-        imports = stream.imports
-        if imports:
+        if stream.imports:
             with self._activate(stream.context):
-                # Keep each mapping until its close succeeds so progress can retry.
-                while imports:
-                    ptr = next(reversed(imports.values()))
-                    (error,) = self._rt.cudaIpcCloseMemHandle(ptr)
-                    if error:
-                        raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
-                    imports.popitem()
+                self._close_imports(stream)
         self._idle[stream.device].append(stream)
+
+    def _close_imports(self, stream: _CudaStream) -> None:
+        imports = stream.imports
+        # Keep each mapping until its close succeeds so progress can retry.
+        while imports:
+            ptr = next(reversed(imports.values()))
+            (error,) = self._rt.cudaIpcCloseMemHandle(ptr)
+            if error:
+                raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
+            imports.popitem()
 
     def close(self) -> None:
         self._compact_geometry.cache_clear()

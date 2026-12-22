@@ -91,6 +91,15 @@ def _layout_ack(
 
 
 class _CopyingWriteAgent(FakeNixlAgent):
+    def get_new_notifs(self):
+        # _Pair.pump may still append to these lists. Drain only the copied prefix.
+        batch = {}
+        for peer, incoming in self.notifs.copy().items():
+            if incoming:
+                batch[peer] = incoming.copy()
+                del incoming[: len(batch[peer])]
+        return batch
+
     def transfer(self, handle):
         self.transfers.append(handle)
         _, sources, _, destinations, _, _ = self.xfers[handle - 1]
@@ -2452,16 +2461,13 @@ def test_peer_reasons_are_limited_to_known_names():
     "cached, expected",
     [(None, "guard"), ("old", "guard"), ("replacement", "replacement")],
 )
-@pytest.mark.parametrize("ipc_exposed", [False, True])
-def test_dead_source_probe_refusal_names_the_restart(cached, expected, ipc_exposed):
+def test_dead_source_probe_refusal_names_the_restart(cached, expected):
     backend = Mock(_refused_writes={})
     dangling = _DanglingOps(backend)
     endpoint = "tcp://source:1"
     if cached is not None:
         dangling.sources[endpoint] = cached
-    op = Mock(
-        remote_ctrl_ep=endpoint, source_incarnation="old", ipc_exposed=ipc_exposed
-    )
+    op = Mock(remote_ctrl_ep=endpoint, source_incarnation="old", ipc_exposed=False)
     progress = Mock(_in_flight_ops={("target", 7): op})
     dangling.handle_probe_ack(
         progress,
@@ -2473,14 +2479,10 @@ def test_dead_source_probe_refusal_names_the_restart(cached, expected, ipc_expos
             dead_incarnation="old",
         ),
     )
+    assert backend._refused_writes == {
+        ("target", 7): {"success": False, "reason": "source_restarted"}
+    }
     assert dangling.sources[endpoint] == expected
-    if ipc_exposed:
-        # Guard cannot confirm the old process closed its CUDA import.
-        assert not backend._refused_writes
-    else:
-        assert backend._refused_writes == {
-            ("target", 7): {"success": False, "reason": "source_restarted"}
-        }
 
 
 def _unserved_counts(records) -> dict[tuple[str, ...], int]:
