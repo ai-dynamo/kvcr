@@ -25,6 +25,7 @@ from ..backends.local_dram_pools import (
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.local_cuda import _IpcWrite
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
 from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
@@ -568,6 +569,7 @@ def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool) -> None:
         core._local_dram._pools, RecoveryJournal(hold._attachment), core._g3
     )
     install_recovery_records(core, claimed.recovered.take_records())
+    core._remote_fw_dram._guard_write = _IpcWrite.for_guard(hold._pool_access)
     hold.hand_listener_to(claimed.adopt_listener)
 
 

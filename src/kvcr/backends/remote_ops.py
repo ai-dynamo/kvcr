@@ -87,6 +87,7 @@ class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     ipc_identity: _IpcIdentity | None = msgspec.field(
         default=None, name="ipc_allocations_v1"
     )
+    guard_write: bool = msgspec.field(default=False, name="guard_fd_v1")
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):
@@ -359,18 +360,21 @@ class _TargetPullOp(_RemoteOp):
                 backend._metadata_acked_sources.pop(self.remote_ctrl_ep, None)
             quiet = backend._source_quiet(self.remote_ctrl_ep, now)
             ipc = None
+            ack = backend._metadata_acked_sources.get(self.remote_ctrl_ep)
             if (
                 not quiet
-                and not self.local_fill
+                and ack is not None
                 and self.source_incarnation
-                and backend._metadata_acked_sources.get(self.remote_ctrl_ep)
-                == self.source_incarnation
+                and ack.sender_incarnation == self.source_incarnation
                 and not self.ipc_attempted
                 and now < self.deadline
             ):
                 # If export outlasts the ACK, use NIXL after refreshing it.
                 self.ipc_attempted = True
-                ipc = progress.export_ipc(self.dst_descriptors)
+                if not self.local_fill:
+                    ipc = progress.export_ipc(self.dst_descriptors)
+                elif ack.guard_write and not self.g2_only:
+                    ipc = backend._guard_write
                 now = backend._kvcr._clock()
                 quiet = backend._source_quiet(self.remote_ctrl_ep, now)
             if now >= self.deadline:
@@ -908,7 +912,7 @@ class _SourceWriteOp(_RemoteOp):
             backend._record_transfer_telemetry(telemetry)
             if self.ipc_notification is not None:
                 # NIXL normally sends this as part of the WRITE. An IPC write
-                # is terminal only after its stream drains and all imports close.
+                # is terminal once its stream drains and per-transfer imports close.
                 backend._send_notification(
                     progress, self.remote_agent, self.op_handle, self.ipc_notification
                 )

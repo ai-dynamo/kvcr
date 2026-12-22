@@ -478,6 +478,8 @@ class _KVCRProgress:
                 dst,
                 ipc,
                 lambda ref: _resolve_region(ref, regions, owner),
+                agent=agent,
+                pools=regions[1].values(),
                 clock=clock,
                 deadline=deadline,
             )
@@ -680,6 +682,8 @@ class _KVCRProgress:
             for state in self._active_transfers.values()
         ):
             raise RuntimeError("cannot release prepared memory with active transfers")
+        if self._cuda is not None:
+            self._cuda.release_guard(agent_name)
         prepared = self._prepared.get(agent_name, {})
         for mem_type, (handle, _) in list(prepared.items()):
             if self.nixl_agent.release_dlist_handle(handle) is False:
@@ -951,7 +955,8 @@ class _KVCRProgress:
             lost_context = isinstance(failure, _CudaContextLost)
             if self._failure is None or lost_context:
                 self._failure = failure
-            if lost_context or self._active_transfers:
+            # A failed CUDA teardown can still own registered Guard mappings.
+            if lost_context or self._active_transfers or self._cuda is not None:
                 _NONQUIESCENT_PROGRESS.append(self)
             if (
                 self._ready.is_set()

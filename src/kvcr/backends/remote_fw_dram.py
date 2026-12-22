@@ -30,6 +30,7 @@ from ..runtime.core import (
     _validate_memory_regions,
     logger,
 )
+from ..runtime.local_cuda import _IpcWrite, _is_ipc_peer
 from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
@@ -162,9 +163,10 @@ class _RemoteFWDram:
         # generation must be fenced by number, not by handle.
         self._route_generation: dict[str, int] = {}
         self._published_remote_count = 0
-        # An ACK permits reuse of metadata. Only the matching IPC-capable
-        # incarnation may receive an allocation handle with the next write.
-        self._metadata_acked_sources: dict[str, str | None] = {}
+        self._guard_write: _IpcWrite | None = None
+        # Membership permits metadata reuse. Only keep the capabilities of
+        # peers that can receive a local memory offer.
+        self._metadata_acked_sources: dict[str, _TargetMetadataAck | None] = {}
         self._metadata_retry_after: dict[str, float] = {}
         # When each source last answered this target, pruned once stale.
         self._source_answered_at: dict[str, float] = {}
@@ -1073,10 +1075,11 @@ class _RemoteFWDram:
                 ):
                     op.source_incarnation = incarnation
         cuda = progress.cuda_copier_for(self._options.backend)
+        local = cuda.ipc_identity if cuda is not None else None
+        if self._guard_write is not None and self._options.backend == "UCX":
+            local = self._guard_write.identity
         self._metadata_acked_sources[source_endpoint] = (
-            incarnation
-            if cuda is not None and cuda.is_ipc_peer(payload.ipc_identity)
-            else None
+            payload if _is_ipc_peer(local, payload.ipc_identity) else None
         )
         self._metadata_retry_after.pop(source_endpoint, None)
 
@@ -1094,15 +1097,15 @@ class _RemoteFWDram:
         if not source_control_endpoint:
             return
         cuda = progress.cuda_copier_for(self._options.backend, ipc_source=True)
+        if not callable(getattr(progress.nixl_agent, "send_notif", None)):
+            cuda = None
         response = _TargetMetadataAck(
             sender_control_endpoint=source_control_endpoint,
             op_handle=payload.op_handle if isinstance(payload, _StartWrite) else None,
-            ipc_identity=(
-                cuda.ipc_identity
-                if cuda is not None
-                and callable(getattr(progress.nixl_agent, "send_notif", None))
-                else None
-            ),
+            ipc_identity=cuda.ipc_identity if cuda is not None else None,
+            guard_write=cuda is not None
+            and cuda.has_vram
+            and cuda.ipc_identity is not None,
         )
         if not self._send_control(progress, target_control_endpoint, response):
             # Kept, route and cache both: an operation this start_write queued

@@ -165,6 +165,8 @@ To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` befor
 
 Set `KVCR_CUDA_IPC=1` on both peers to try direct DRAM-to-GPU delivery on the same host, with NIXL as fallback. Use this only with trusted peers because IPC exposes the entire CUDA allocation. If the source dies, the destination may remain quarantined even after Guard promotion.
 
+The same flag enables experimental GPU-to-Guard writes during `fetch`. Both workers must reach the same private KVCR-Service socket at the same path. The GPU writer registers the peer's entire DRAM pool on first use and keeps it registered until peer removal or shutdown. KVCR checks the lease before each write. An explicit refusal fails the write. Setup timeouts or registration failures fall back to NIXL. Only enable this where you can prevent takeover during writes. If the destination crashes, a surviving writer could overwrite a slot reused by its replacement.
+
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
