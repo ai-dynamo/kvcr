@@ -53,8 +53,10 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     """Framework references sharing one endpoint and ordered piece layout.
 
     Each unique ``keys[i]`` uses ``element_indices[i]`` for every label, in order.
-    Supply one index per key as an integer sequence or a 1-D integer NumPy
-    array. Byte strings and bytearrays are invalid index sequences.
+    Supply one index per key as a sequence of built-in ``int`` values or NumPy
+    signed/unsigned integer scalars, or as a plain 1-D NumPy array of either
+    integer dtype. Booleans, byte strings, bytearrays, and memoryviews are not
+    valid index inputs.
 
     KVCR snapshots the references during submission. Keep the referenced
     buffers valid until the operation finishes under the usual transfer rules.
@@ -63,7 +65,7 @@ class MemoryRefBatch(msgspec.Struct, frozen=True, kw_only=True):
     end_point_name: str
     keys: Sequence[BlockKey]
     labels: Sequence[str]
-    element_indices: Sequence[int] | np.ndarray
+    element_indices: Sequence[int | np.integer] | np.ndarray
 
 
 Blocks = Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch

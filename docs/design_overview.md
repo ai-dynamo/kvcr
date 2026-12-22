@@ -186,7 +186,9 @@ Frameworks register named buffers through `framework_regions` using `RegionDescr
 
 `deposit` and `deliver` accept either form of `kvcr.types.Blocks`. Use a mapping from keys to `MemoryRef` lists when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
 
-Each `keys[i]` uses `element_indices[i]` for every label in the batch. Keys must be unique. Supply the indices as an integer sequence or a one-dimensional integer NumPy array of the same length as `keys`. After submission returns, the caller can reuse the sequences and index array. The referenced buffers follow the usual transfer lifetime rules.
+Each `keys[i]` uses `element_indices[i]` for every label in the batch. Keys must be unique. Supply the indices as a sequence of built-in Python integers or NumPy integer scalars, or as a plain one-dimensional integer NumPy array. The indices must have the same length as `keys`. After submission returns, the caller can reuse the sequences and index array. The referenced buffers follow the usual transfer lifetime rules.
+
+For valid inputs describing the same ordered references, both forms use the same routing, admission, claims, and per-key completion rules.
 
 ### Operating flow
 

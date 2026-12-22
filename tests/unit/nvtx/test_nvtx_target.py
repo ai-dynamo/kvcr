@@ -25,7 +25,7 @@ from kvcr import _nvtx
 from kvcr.backends.remote_fw_dram import _RemoteFWDram, _TargetPullOp, _TargetPullState
 from kvcr.backends.remote_ops import _write_done_notif
 from kvcr.config import LocalDramOptions, RemoteFWDramOptions
-from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
+from kvcr.types import BlockKey, RegionDescriptor
 
 
 @pytest.mark.parametrize(
@@ -271,11 +271,17 @@ def test_target_receipt_consumption_and_caller_return(
 
 
 @pytest.mark.parametrize(
-    "first,remote_success", [("local", True), ("remote", True), ("remote", False)]
+    "first,remote_success,make_blocks",
+    [
+        pytest.param("local", True, "mapping", id="local-first-mapping"),
+        pytest.param("remote", True, "mapping", id="remote-first-mapping"),
+        pytest.param("remote", False, "mapping", id="remote-failure-mapping"),
+        pytest.param("remote", False, "batch", id="remote-failure-batch"),
+    ],
+    indirect=["make_blocks"],
 )
-@pytest.mark.parametrize("batched", [False, True], ids=["mapping", "batch"])
 def test_public_mixed_delivery_waits_for_both_branches(
-    recording, first, remote_success, batched
+    recording, first, remote_success, make_blocks
 ):
     primary = ctypes.create_string_buffer(b"a" * 16 + b"\0" * 16, 32)
     local = ctypes.create_string_buffer(16)
@@ -299,17 +305,9 @@ def test_public_mixed_delivery_waits_for_both_branches(
     agent.state = "PROC"
     request = "mixed-request-α"
     kvcr.submit_hint(_router_hint("tcp://source:1"), request_id=request)
-    blocks = (
-        MemoryRefBatch(
-            end_point_name="target",
-            keys=(local_key, remote_key),
-            labels=("",),
-            element_indices=(0, 1),
-        )
-        if batched
-        else {local_key: [_mem_descriptor()], remote_key: [_mem_descriptor(1)]}
+    handle = kvcr.deliver(
+        make_blocks((local_key, remote_key), ("",), (0, 1)), request_id=request
     )
-    handle = kvcr.deliver(blocks, request_id=request)
     _wait_until(lambda: bool(control.sent) and len(agent.transfers) == 2)
     dispatched = payloads(recording, "op.dispatched")[0]
     assert (

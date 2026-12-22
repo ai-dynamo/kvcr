@@ -5,7 +5,6 @@
 import functools
 import hashlib
 import logging
-import operator
 import os
 import threading
 import time
@@ -17,7 +16,6 @@ from typing import TYPE_CHECKING
 
 import msgspec
 import numpy as np
-from numpy.ma import MaskedArray, is_masked
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
@@ -92,36 +90,37 @@ _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
 
 def _is_batch_sequence(value: object) -> bool:
     return isinstance(value, Sequence) and not isinstance(
-        value, (str, bytes, bytearray)
+        value, (str, bytes, bytearray, memoryview)
     )
 
 
-def _batch_indices(indices: Sequence[int] | np.ndarray, count: int) -> list[int]:
-    """Snapshot integer indices without coercing booleans or narrowing uint64."""
-    if isinstance(indices, (np.ndarray, memoryview)) and indices.ndim != 1:
-        raise ValueError("element_indices must be one-dimensional")
-    if not isinstance(indices, np.ndarray) and not _is_batch_sequence(indices):
+def _batch_indices(
+    indices: Sequence[int | np.integer] | np.ndarray, count: int
+) -> list[int]:
+    """Snapshot plain NumPy arrays or sequences of integer scalars."""
+    is_array = type(indices) is np.ndarray
+    if is_array:
+        if indices.ndim != 1:
+            raise ValueError("element_indices must be one-dimensional")
+    elif not _is_batch_sequence(indices):
         raise ValueError(
-            "element_indices must be a sequence of integers or a 1-D NumPy array"
+            "element_indices must be a sequence of integers or a plain 1-D NumPy array"
         )
     if len(indices) != count:
         raise ValueError("element_indices length must match keys length")
-    if isinstance(indices, np.ndarray):
+    if is_array:
         if indices.dtype.kind not in ("i", "u"):
             raise ValueError("element_indices must contain integers")
-        if isinstance(indices, MaskedArray) and is_masked(indices):
-            raise ValueError("element_indices must not contain masked values")
         return indices.tolist()
 
     values = []
     for index in indices:
-        # A 0-D array's __index__ can return the value even if masked.
-        if isinstance(index, (bool, np.bool_, np.ndarray)):
+        if type(index) is int:
+            values.append(index)
+        elif isinstance(index, np.integer) and index.dtype.kind in ("i", "u"):
+            values.append(int(index))
+        else:
             raise ValueError("element_indices must contain integers")
-        try:
-            values.append(operator.index(index))
-        except TypeError as exc:
-            raise ValueError("element_indices must contain integers") from exc
     return values
 
 
@@ -1493,12 +1492,11 @@ class _KVCRCore:
         if not _is_batch_sequence(batch.labels):
             raise ValueError("labels must be a sequence of piece labels")
 
-        keys = tuple(batch.keys)
-        indices = _batch_indices(batch.element_indices, len(keys))
+        indices = _batch_indices(batch.element_indices, len(batch.keys))
         if indices and min(indices) < 0:
             raise ValueError("memory reference element_index is outside its region")
-        rows = dict(zip(keys, indices, strict=True))
-        if len(rows) != len(keys):
+        rows = dict(zip(batch.keys, indices, strict=True))
+        if len(rows) != len(indices):
             raise ValueError("duplicate keys in MemoryRefBatch")
         return rows
 

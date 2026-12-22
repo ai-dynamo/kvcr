@@ -51,7 +51,6 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
-    MemoryRefBatch,
     OpEntryStatus,
     PlacementAction,
     QueryStatus,
@@ -309,25 +308,14 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert len(g3._free_slots) == g3._total_slots - 4
 
 
-@pytest.mark.parametrize("batched", [False, True], ids=["mapping", "batch"])
-def test_delivery_combines_local_and_g3_pieces(tmp_path, batched):
+def test_delivery_combines_local_and_g3_pieces(tmp_path, make_blocks):
     kvcr, primary, _, keys = _multi_pool_g3(tmp_path)
     resident = keys[:2]
     assert kvcr.query(resident) == [
         (QueryStatus.FETCHABLE, CacheTier.G3),
         (QueryStatus.HIT, CacheTier.LOCAL_G2),
     ]
-    blocks = (
-        MemoryRefBatch(
-            end_point_name="target",
-            keys=resident,
-            labels=("swa:b",),
-            element_indices=(4, 5),
-        )
-        if batched
-        else {key: [_mem_descriptor(i, "swa:b")] for i, key in enumerate(resident, 4)}
-    )
-    handle = kvcr.deliver(blocks)
+    handle = kvcr.deliver(make_blocks(resident, ("swa:b",), (4, 5)))
     [(completed, results)] = _poll_until(kvcr, bool)
     assert completed == handle
     assert results.keys() == set(resident) and all(r.success for r in results.values())

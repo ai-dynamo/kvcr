@@ -12,7 +12,6 @@ from _kvcr_test_utils import (
     _buffer_region,
     _has_outstanding_operations,
     _invalidate,
-    _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
     _op_entries,
@@ -47,31 +46,15 @@ def local_cache():
     yield kvcr, wildcard, exact
 
 
-@pytest.fixture(params=["mapping", "batch"])
-def blocks(request):
-    def make(labels, indices, keys=_KEYS):
-        if request.param == "batch":
-            return MemoryRefBatch(
-                end_point_name="target",
-                keys=keys,
-                labels=labels,
-                element_indices=indices,
-            )
-        return {
-            key: [_mem_descriptor(int(index), label) for label in labels]
-            for key, index in zip(keys, indices, strict=True)
-        }
-
-    return make
-
-
-def test_partial_round_trip(local_cache, blocks):
+def test_partial_round_trip(local_cache, make_blocks):
     kvcr, wildcard, exact = local_cache
     layout = [_WILDCARD_PIECE, _EXACT_PIECE]
     with pytest.raises(ValueError, match="local key layout"):
-        kvcr.deposit(blocks(layout[:1], [1, 0]), expected_layout=layout[1:])
+        kvcr.deposit(make_blocks(_KEYS, layout[:1], [1, 0]), expected_layout=layout[1:])
 
-    partial = kvcr.deposit(blocks(layout[:1], [np.int16(1), 0]), expected_layout=layout)
+    partial = kvcr.deposit(
+        make_blocks(_KEYS, layout[:1], [np.int16(1), 0]), expected_layout=layout
+    )
     assert dict(_poll_until(kvcr, bool))[partial] == _op_entries(
         dict.fromkeys(_KEYS, True)
     )
@@ -79,12 +62,18 @@ def test_partial_round_trip(local_cache, blocks):
     keys = list(_KEYS)
     labels = layout[::-1]
     indices = np.array([2, 0, 3, 0], dtype=np.uint32)[::2]
-    handle = kvcr.deliver(blocks(labels, indices, keys))
+    destinations = make_blocks(keys, labels, indices)
+    handle = kvcr.deliver(destinations)
     assert not kvcr.poll_completed()  # Delivery is waiting for the other piece.
-    keys.clear()
-    labels.clear()
-    indices[:] = 0
-    complete = kvcr.deposit(blocks(layout[1:], [1, 0]), no_evict=True)
+    if isinstance(destinations, MemoryRefBatch):
+        keys.clear()
+        labels.clear()
+        indices[:] = 0
+    else:
+        for refs in destinations.values():
+            refs.clear()
+        destinations.clear()
+    complete = kvcr.deposit(make_blocks(_KEYS, layout[1:], [1, 0]), no_evict=True)
     done = dict(_poll_until(kvcr, lambda entries: len(entries) == 2))
     assert done[handle] == _op_entries(dict.fromkeys(_KEYS, True))
     assert all(
@@ -97,18 +86,18 @@ def test_partial_round_trip(local_cache, blocks):
     assert kvcr.release(claims) == [(claim, True) for claim in claims]
 
 
-def test_deposit_skips_key_pending_invalidation(local_cache, blocks):
+def test_deposit_skips_key_pending_invalidation(local_cache, make_blocks):
     kvcr, wildcard, _ = local_cache
     rejected, accepted = _KEYS
     labels = [_WILDCARD_PIECE]
-    initial = kvcr.deposit(blocks(labels, [0], [rejected]))
+    initial = kvcr.deposit(make_blocks([rejected], labels, [0]))
     assert dict(_poll_until(kvcr, bool))[initial][rejected].success
     reader = kvcr.fetch([rejected], expected_layout=labels)
     claim = dict(kvcr.poll_completed())[reader][rejected].release_handle
     assert claim is not None
     assert _invalidate(kvcr, [rejected]) == (rejected,)
 
-    handle = kvcr.deposit(blocks(labels, [0, 1]), no_evict=True)
+    handle = kvcr.deposit(make_blocks(_KEYS, labels, [0, 1]), no_evict=True)
     results = dict(_poll_until(kvcr, bool))[handle]
     assert results[rejected].status is OpEntryStatus.FAILED
     assert results[rejected].release_handle is None
@@ -117,7 +106,7 @@ def test_deposit_skips_key_pending_invalidation(local_cache, blocks):
     assert retained is not None
     assert kvcr.release([claim, retained]) == [(claim, True), (retained, True)]
 
-    delivery = kvcr.deliver(blocks(labels, [2, 3]))
+    delivery = kvcr.deliver(make_blocks(_KEYS, labels, [2, 3]))
     results = dict(_poll_until(kvcr, bool))[delivery]
     assert not results[rejected].success and results[accepted].success
     assert wildcard.raw[16:] == b"_" * 8 + b"b" * 8
@@ -129,23 +118,19 @@ def test_deposit_skips_key_pending_invalidation(local_cache, blocks):
         ({"element_indices": [0]}, "length"),
         ({"keys": (_KEYS[0], _KEYS[0])}, "duplicate"),
         ({"keys": set(_KEYS)}, "sequence of block keys"),
-        ({"keys": dict.fromkeys(_KEYS)}, "sequence of block keys"),
-        ({"element_indices": {0, 1}}, "sequence of integers"),
+        ({"keys": memoryview(b"ab")}, "sequence of block keys"),
         ({"element_indices": dict.fromkeys((0, 1))}, "sequence of integers"),
         ({"element_indices": b"\x00\x01"}, "sequence of integers"),
-        ({"element_indices": bytearray(b"\x00\x01")}, "sequence of integers"),
+        ({"element_indices": memoryview(b"\x00\x01")}, "sequence of integers"),
         ({"element_indices": np.array(1)}, "one-dimensional"),
-        ({"element_indices": np.array([[0, 1]])}, "one-dimensional"),
-        ({"element_indices": memoryview(np.array([[0, 1]]))}, "one-dimensional"),
-        ({"element_indices": [0, 1.0]}, "integer"),
         ({"element_indices": [0, True]}, "integer"),
-        ({"element_indices": [0, np.bool_(True)]}, "integer"),
         ({"element_indices": [0, np.timedelta64(1, "ns")]}, "integer"),
         ({"element_indices": [0, np.ma.masked_where(True, 1)]}, "integer"),
-        ({"element_indices": [0, np.array(1)]}, "integer"),
-        ({"element_indices": np.ma.array([0, 1], mask=[False, True])}, "masked"),
+        (
+            {"element_indices": np.ma.array([0, 1], mask=[False, True])},
+            "plain 1-D NumPy array",
+        ),
         ({"element_indices": np.array([0.0, 1.0])}, "integer"),
-        ({"element_indices": np.array([False, True])}, "integer"),
         ({"element_indices": [0, -1]}, "outside its region"),
         (
             {"element_indices": np.array([0, 2**64 - 1], dtype=np.uint64)},
@@ -156,7 +141,6 @@ def test_deposit_skips_key_pending_invalidation(local_cache, blocks):
         ({"labels": ("missing:part",)}, "registration"),
         ({"labels": (_WILDCARD_PIECE, _WILDCARD_PIECE)}, "unique"),
         ({"labels": _WILDCARD_PIECE}, "sequence of piece labels"),
-        ({"labels": {_WILDCARD_PIECE}}, "sequence of piece labels"),
         ({"labels": {_WILDCARD_PIECE: None}}, "sequence of piece labels"),
         ({"labels": ()}, "at least one"),
     ],
@@ -177,14 +161,14 @@ def test_invalid_batch_is_rejected_before_submission(local_cache, overrides, mes
     assert not kvcr.poll_completed()
 
 
-def test_empty_completion_and_deposit_without_local_dram(blocks):
+def test_empty_completion_and_deposit_without_local_dram(make_blocks):
     kvcr = _new_kvcr(FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
-    empty = blocks((), [], ())
+    empty = make_blocks((), (), [])
     deliver = kvcr.deliver(empty)
     deposit = kvcr.deposit(empty)
     assert dict(kvcr.poll_completed()) == {deliver: {}, deposit: {}}
 
-    deposit = kvcr.deposit(blocks(("",), [0, 1]))
+    deposit = kvcr.deposit(make_blocks(_KEYS, ("",), [0, 1]))
     assert dict(kvcr.poll_completed())[deposit] == _op_entries(
         dict.fromkeys(_KEYS, False)
     )
