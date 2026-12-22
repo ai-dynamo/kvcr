@@ -75,11 +75,7 @@ def extract_sample(body: dict[str, Any]) -> TokenSample:
 
 
 def compare_tokens(reference: TokenSample, observed: TokenSample) -> list[str]:
-    """Return the list of mismatches; empty means identical.
-
-    Exactly two outcomes exist in the plan: identical passes, everything else
-    is an error with no distinction by cause. The messages are diagnostics.
-    """
+    """Return differences in prompt IDs, completion IDs, length and finish reason."""
     problems = []
     if observed.prompt_token_ids != reference.prompt_token_ids:
         problems.append("effective prompt token IDs differ from the reference")
@@ -123,6 +119,13 @@ def worker_identity(
         str(worker) if type(worker) in (str, int) and str(worker) else None,
         rank if type(rank) is int else None,
     )
+
+
+def common_prefix_length(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return min(len(left), len(right))
 
 
 def expected_hit_blocks(

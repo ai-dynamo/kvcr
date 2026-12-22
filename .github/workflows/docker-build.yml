@@ -225,3 +225,16 @@ jobs:
       image_digest: ${{ needs.build.outputs.digest }}
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+  gpu-verdict:
+    name: GPU E2E verdict
+    if: always()
+    needs: [build, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful build and complete E2E matrix
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: test "$BUILD_RESULT" = success && test "$E2E_RESULT" = success

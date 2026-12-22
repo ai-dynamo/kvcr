@@ -46,19 +46,15 @@ For security disclosures, do **not** open a public issue or pull request - see
 Before opening a PR, run lint and unit tests:
 
 ```bash
-uv run ruff check src tests
-uv run pytest tests/unit -q
+uv run ruff check src tests .ci
+uv run pytest tests/unit .ci/tests -q
 ```
 
 CI runs both checks automatically.
 
 GPU E2E tests require maintainer approval with `/ok to test <commit-sha>`
-on the PR. The Docker Build workflow builds and publishes the test image,
-then runs the two-GPU test to verify cross-rank KV cache reuse.
-
-Check the "Verify cross-rank KVCR reuse" step for results.
-Full logs and responses are available in the `kvcr-vllm-e2e-<attempt>`
-artifact.
+on the PR. The Docker Build workflow builds the image and runs the two-GPU vLLM matrix. See [GPU CI](docs/ci.md)
+for coverage, local execution and test artifacts.
 
 ## Signing Your Work
 
