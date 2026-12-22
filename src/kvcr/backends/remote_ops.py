@@ -223,9 +223,10 @@ class _RemoteOp(_ProgressOp):
 
 
 @dataclass
-class _TargetLayoutProbeOp(_RemoteOp):
+class _TargetLayoutProbeOp(_ProgressOp):
     """In-flight metadata-only remote layout probe owned by target progress."""
 
+    deadline: float
     remote_ctrl_ep: str
     _backend: "_RemoteFWDram" = field(repr=False, compare=False)
     ordered_keys: tuple[BlockKey, ...] = ()

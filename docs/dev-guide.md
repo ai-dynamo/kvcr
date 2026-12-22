@@ -535,12 +535,9 @@ Each block keeps its own result. When nothing was delivered, the operation's dur
 
 ### Availability probe limitations
 
-Remote `probe()` checks only complete, published KVCR-owned G2 blocks. It may
-report a miss for partially deposited blocks or data available through framework
-pins. Local G3 probes inspect recorded metadata without reading disk.
+Remote `probe()` checks only complete, published KVCR-owned G2 blocks. It may report a miss for partially deposited blocks or data available through framework pins. Local G3 probes inspect recorded metadata without reading disk.
 
-A probe checks only the selected delivery source. Older peers that do not
-support probing ignore the request, resulting in a timeout.
+A probe checks only the selected delivery source. Older peers that do not support probing ignore the request, resulting in a timeout.
 
 ### Operations time out or fail slowly
 

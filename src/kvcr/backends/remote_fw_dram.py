@@ -280,7 +280,6 @@ class _RemoteFWDram:
     ) -> dict[BlockKey, OpEntryResult] | None:
         """Start a metadata-only remote probe; return immediate results on fast-fail."""
         kvcr = self._kvcr
-        started_at = kvcr._timer()
         hint = self._request_hints.get(request_id) if request_id is not None else None
         reason = None
         if (
@@ -296,7 +295,6 @@ class _RemoteFWDram:
             failed = _failed_result(reason.value)
             for key in probe_keys:
                 initial_results[key] = failed
-            self._record_probe_duration(started_at, _outcome(reason.value))
             return initial_results
         assert hint is not None and hint.source is not None
         keys, unserved = self._hinted_pull_keys(
@@ -305,15 +303,10 @@ class _RemoteFWDram:
         for key, why in unserved.items():
             initial_results[key] = _failed_result(why)
         if not keys:
-            outcome = (
-                "miss" if hint.missing_keys.issuperset(probe_keys) else "unavailable"
-            )
-            self._record_probe_duration(started_at, outcome)
             return initial_results
         op = _TargetLayoutProbeOp(
             op_id=("layout_probe", op_handle),
             keys=frozenset(keys),
-            started_at=started_at,
             deadline=deadline,
             remote_ctrl_ep=hint.source,
             _backend=self,
@@ -684,30 +677,17 @@ class _RemoteFWDram:
             failed = _failed_result(reason.value)
             for key in op.ordered_keys:
                 results[key] = failed
-            outcome = _outcome(reason.value)
         else:
             missing = _failed_result(Reason.NOT_RESIDENT.value)
             mismatch = _failed_result(Reason.LAYOUT_MISMATCH.value)
-            has_miss = False
-            has_mismatch = False
             for key in op.ordered_keys:
                 if key in op.present_keys:
                     results[key] = _SUCCESS_RESULT
                 elif key in op.mismatched_keys:
                     results[key] = mismatch
-                    has_mismatch = True
                 else:
                     results[key] = missing
-                    has_miss = True
-            outcome = "miss" if has_miss else ("failed" if has_mismatch else "success")
         kvcr._complete(op_handle, results)
-        self._record_probe_duration(op.started_at, outcome)
-
-    def _record_probe_duration(self, started_at: float | None, outcome: str) -> None:
-        try:
-            self._kvcr._record_duration("remote_layout_probe", started_at, outcome)
-        except Exception:
-            logger.warning("KVCR probe telemetry failed", exc_info=True)
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
         if op.local_fill:
@@ -1011,7 +991,7 @@ class _RemoteFWDram:
             return
         if self._kvcr._clock() >= probe.deadline:
             return
-        probe.present_keys = probe.keys.intersection(payload.present_keys)
+        probe.present_keys = frozenset(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
         probe.replied = True
 

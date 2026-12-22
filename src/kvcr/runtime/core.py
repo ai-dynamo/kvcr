@@ -650,9 +650,11 @@ class _KVCRCore:
         request_id: str | None,
         remote_keys: Collection[BlockKey],
     ) -> CacheTier | None:
-        if record is not None and record.pending_invalidation:
+        if record is None:
+            return CacheTier.REMOTE_G2
+        if record.pending_invalidation:
             return None
-        residency = record.local_dram if record is not None else None
+        residency = record.local_dram
         if key in remote_keys and (
             not self._is_complete_local_residency(residency)
             or self._remote_fw_dram.query(key, request_id)
@@ -662,7 +664,7 @@ class _KVCRCore:
             # TODO: Try an eligible peer when local G2 cannot serve the requested
             # pieces, without requiring a prior probe.
             return CacheTier.LOCAL_G2
-        if self._g3 is not None and record is not None and record.g3 is not None:
+        if self._g3 is not None and record.g3 is not None:
             return CacheTier.G3
         return CacheTier.REMOTE_G2
 
@@ -831,7 +833,7 @@ class _KVCRCore:
                 record = self._block_record_map.get(key)
                 tier = self._delivery_tier(key, record, request_id, remote_keys)
                 if tier is None:
-                    initial_results[key] = _FAILED_RESULT
+                    initial_results[key] = _NOT_RESIDENT_RESULT
                 elif tier is CacheTier.LOCAL_G2:
                     assert record is not None and record.local_dram is not None
                     initial_results[key] = self._classify_local_probe_key(
@@ -871,16 +873,12 @@ class _KVCRCore:
         residency: _LocalDramResidency,
         declaration: tuple[str, ...] | None,
     ) -> OpEntryResult:
-        if declaration is None:
+        if declaration is None or declaration == residency.layout:
             return (
                 _SUCCESS_RESULT
                 if self._is_complete_local_residency(residency)
                 else _NOT_RESIDENT_RESULT
             )
-        if declaration == residency.layout and self._is_complete_local_residency(
-            residency
-        ):
-            return _SUCCESS_RESULT
         if not residency.can_wait_for_pieces(declaration):
             return _LAYOUT_MISMATCH_RESULT
         if residency.state is not _LocalDramState.READY or (
