@@ -156,10 +156,16 @@ class _LocalCopyOp(_ProgressOp):
                 )
                 return True, True
             try:
-                transfer_id, submitted = progress.submit_local_copy(
-                    self.src_descriptors, self.dst_descriptors, self.backend
+                transfer = progress.submit_local_copy(
+                    self.src_descriptors,
+                    self.dst_descriptors,
+                    self.backend,
+                    clock=self.clock,
+                    deadline=self.deadline,
                 )
-                self.transfer_id = transfer_id
+                if transfer is None:
+                    return True, True
+                self.transfer_id, submitted = transfer
                 self.failure_latched = not submitted
                 if not submitted:
                     logger.debug(

@@ -23,6 +23,10 @@ class _CudaContextUnavailable(RuntimeError):
     """The stream's context could not be activated before the runtime call."""
 
 
+class _CudaContextLost(BaseException):
+    """Bypass per-operation error handlers. Even NIXL cleanup is unsafe."""
+
+
 @dataclass(slots=True)
 class _CudaStream:
     device: int
@@ -173,9 +177,19 @@ class _CudaCopier:
             # Keep ownership even if restoring the previous context fails.
             idle.append(_CudaStream(device, stream, context))
         finally:
-            (error,) = self._driver.cuCtxSetCurrent(previous)
-            if error:
-                raise RuntimeError(f"cuCtxSetCurrent failed: {error}")
+            try:
+                (error,) = self._driver.cuCtxSetCurrent(previous)
+                if error:
+                    raise RuntimeError(f"cuCtxSetCurrent failed: {error}")
+            except Exception as exc:
+                # CUDA can report an earlier error even if the restore worked.
+                try:
+                    error, current = self._driver.cuCtxGetCurrent()
+                except Exception as check:
+                    raise _CudaContextLost("cannot verify CUDA context") from check
+                if error or current != previous:
+                    raise _CudaContextLost("cannot restore CUDA context") from exc
+                raise
         return idle.pop()
 
     def _stream_call(self, stream: _CudaStream, fn: Callable, *args: Any) -> Any:
@@ -191,9 +205,13 @@ class _CudaCopier:
             (status,) = fn(*args, stream.handle)
             return status
         finally:
-            error, _ = self._driver.cuCtxPopCurrent()
-            if error:
-                raise RuntimeError(f"cuCtxPopCurrent failed: {error}")
+            # Retrying a failed pop could remove the caller's context.
+            try:
+                error, _ = self._driver.cuCtxPopCurrent()
+                if error:
+                    raise RuntimeError(f"cuCtxPopCurrent failed: {error}")
+            except Exception as exc:
+                raise _CudaContextLost("cannot pop CUDA context") from exc
 
     def submit(
         self, stream: _CudaStream, src: list[int], dst: list[int], sizes: list[int]

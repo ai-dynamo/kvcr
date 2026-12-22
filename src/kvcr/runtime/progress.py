@@ -23,7 +23,12 @@ from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
 
 from .. import _nvtx
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
-from .local_cuda import _CudaContextUnavailable, _CudaCopier, _CudaStream
+from .local_cuda import (
+    _CudaContextLost,
+    _CudaContextUnavailable,
+    _CudaCopier,
+    _CudaStream,
+)
 
 logger = logging.getLogger(__name__)
 _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
@@ -327,14 +332,22 @@ class _KVCRProgress:
         return bool(outcome), state.telemetry
 
     def submit_local_copy(
-        self, src: Sequence[_TransferRef], dst: Sequence[_TransferRef], backend: str
-    ) -> tuple[int, bool]:
-        """Only a local deposit or delivery can use process-local pointers."""
-        batch = (
-            self._cuda.prepare_batch(src, dst)
-            if self._cuda and backend == "UCX"
-            else None
-        )
+        self,
+        src: Sequence[_TransferRef],
+        dst: Sequence[_TransferRef],
+        backend: str,
+        *,
+        clock: Callable[[], float],
+        deadline: float,
+    ) -> tuple[int, bool] | None:
+        """Return None if CUDA preparation used up the local copy's deadline."""
+        batch = None
+        if self._cuda and backend == "UCX":
+            batch = self._cuda.prepare_batch(src, dst)
+            if clock() >= deadline:
+                if batch is not None:
+                    self._cuda.release(batch[0])
+                return None
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
@@ -690,8 +703,10 @@ class _KVCRProgress:
         return self._failure is not None or not self._completed.empty()
 
     def raise_if_failed(self) -> None:
-        if self._failure is not None:
-            raise self._failure
+        if (failure := self._failure) is not None:
+            if isinstance(failure, _CudaContextLost):
+                raise RuntimeError(str(failure)) from failure
+            raise failure
 
     def is_quiescent(self) -> bool:
         """Report whether nothing native can still touch backend resources.
@@ -797,21 +812,23 @@ class _KVCRProgress:
         finally:
             self._prepare_ready.set()
             self._log_startup_stage("cleanup")
-            try:
+            failure = self._failure
+            for cleanup in (
+                self._close_progress_ops,
+                self._flush_completed,
+                self._close,
+                self._close_nixl,
+            ):
+                # Leave registrations and operations pinned if we cannot
+                # safely call native code on this thread anymore.
+                if isinstance(failure, _CudaContextLost):
+                    break
                 try:
-                    self._close_progress_ops()
-                finally:
-                    try:
-                        self._completed_backlog.extend(self._flush())
-                        self._publish_completed(sys.maxsize)
-                    finally:
-                        try:
-                            self._close()
-                        finally:
-                            self._close_nixl()
-            except BaseException as error:
-                if self._failure is None:
-                    self._failure = error
+                    cleanup()
+                except BaseException as error:
+                    failure = error
+            if self._failure is None or isinstance(failure, _CudaContextLost):
+                self._failure = failure
             if (
                 self._ready.is_set()
                 and self._failure is not None
@@ -843,6 +860,10 @@ class _KVCRProgress:
                 pass
         except BlockingIOError:
             pass
+
+    def _flush_completed(self) -> None:
+        self._completed_backlog.extend(self._flush())
+        self._publish_completed(sys.maxsize)
 
     def _close_progress_ops(self) -> None:
         self._stop_requested = True

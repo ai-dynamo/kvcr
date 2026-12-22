@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from _kvcr_test_utils import (
+    _OPEN_KVCRS,
     FakeNixlAgent,
     _mem_descriptor,
     _new_local_kvcr,
@@ -191,28 +192,63 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
 
 
 @pytest.mark.parametrize(
-    "call, error",
+    "call, result, expire",
     [
-        ("cuDevicePrimaryCtxGetState", (1, 0, 0)),
-        ("cudaStreamCreateWithFlags", (1, None)),
-        ("cuCtxSetCurrent", (1,)),
-        ("cuCtxPushCurrent", (1,)),
+        ("cuDevicePrimaryCtxGetState", (1, 0, 0), False),
+        ("cudaStreamCreateWithFlags", (1, None), False),
+        ("cuCtxSetCurrent", (1,), False),
+        ("cuCtxPushCurrent", (1,), False),
+        pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 0), True, id="expired-nixl"),
+        pytest.param("cuDevicePrimaryCtxGetState", (0, 0, 1), True, id="expired-cuda"),
     ],
 )
-def test_cuda_setup_failure_releases_slot_without_retry(runtime, gpu, call, error):
+def test_cuda_setup_failure_releases_slot_without_retry(
+    runtime, gpu, call, result, expire
+):
     host = ctypes.create_string_buffer(4)
     agent = FakeNixlAgent()
     agent.state = "DONE"
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(agent, host, 1, framework_regions=[region])
-    with patch.object(runtime, call, return_value=error):
+    with patch.object(runtime, call, return_value=result) as setup:
+        if expire:
+            deadline = kvcr.config.operation_timeout_ms / 1000
+            kvcr._core._clock = lambda: deadline if setup.called else 0.0
         _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: False})
+        setup.assert_called_once()
+    assert host.raw == bytes(4)
     runtime.cudaMemcpyBatchAsync.assert_not_called()
     runtime.cudaStreamQuery.assert_not_called()
     _expect(kvcr, kvcr.deposit({B: [_mem_descriptor(1)]}), {B: True})
     assert host.raw == b"bbbb"
     assert not agent.transfers
     runtime.cudaStreamCreateWithFlags.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["restore", "pop"])
+def test_cuda_context_loss_stops_progress(runtime, gpu, stage):
+    host = ctypes.create_string_buffer(4)
+    agent = FakeNixlAgent()
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(agent, host, 1, framework_regions=[region])
+    if stage == "restore":
+        # The failed restore left a different context current.
+        runtime.cuCtxGetCurrent = lambda: (0, runtime.cudaSetDevice.call_count)
+        runtime.cuCtxSetCurrent.return_value = (1,)
+    else:
+        runtime.cuCtxPopCurrent = Mock(
+            side_effect=[RuntimeError(), (0, None), (0, None)]
+        )
+    kvcr.deposit({A: [_mem_descriptor()]})
+    with pytest.raises(RuntimeError, match="CUDA context"):
+        _poll_until(kvcr, bool)
+    _OPEN_KVCRS.remove(kvcr)
+    with pytest.raises(RuntimeError, match="CUDA context"):
+        kvcr.close()
+    assert not kvcr._core.is_quiescent()
+    assert not agent.transfers and not agent.deregistered
+    runtime.cudaStreamQuery.assert_not_called()
+    runtime.cudaStreamDestroy.assert_not_called()
 
 
 def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
