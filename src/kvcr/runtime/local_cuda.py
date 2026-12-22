@@ -51,6 +51,8 @@ class _CudaCopier:
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
+        self._registered_pools: list[int] = []
+        self._pool_context: Any = None
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
             runtime.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
@@ -81,6 +83,38 @@ class _CudaCopier:
         except Exception:
             logger.debug("CUDA batch copies unavailable", exc_info=True)
             return None
+
+    def register_pools(self, regions: "_RegionMaps") -> None:
+        """Pin local DRAM once. NIXL registration alone may leave it pageable."""
+        if os.getenv("KVCR_LOCAL_CUDA_REGISTER") == "0":
+            return
+        framework, pools = regions
+        vram = [r for r in framework.values() if r.mem_type == "VRAM"]
+        gpu_pools = {r.label.partition(":")[0] for r in vram}
+        devices = {r.device_Id for r in vram}
+        try:
+            device = next((d for d in devices if self._primary_active(d)), None)
+            if device is None:
+                return
+            with self._device(device) as context:
+                self._pool_context = context
+                for name, pool in pools.items():
+                    if name not in gpu_pools:
+                        continue
+                    (error,) = self._rt.cudaHostRegister(
+                        pool.addr,
+                        pool.size * pool.count,
+                        self._rt.cudaHostRegisterPortable,
+                    )
+                    # A caller may already own the registration. Release only ours.
+                    if error:
+                        logger.debug(
+                            "cudaHostRegister skipped pool %r: %s", name, error
+                        )
+                    else:
+                        self._registered_pools.append(pool.addr)
+        except Exception:
+            logger.debug("CUDA host registration unavailable", exc_info=True)
 
     def prepare_batch(
         self, src: Sequence["_TransferRef"], dst: Sequence["_TransferRef"]
@@ -230,7 +264,7 @@ class _CudaCopier:
             if int(owner) == 0:
                 # VMM has no owning context. Some Python driver bindings
                 # report ordinal zero even on other GPUs, so ask the runtime.
-                with self._activate(stream):
+                with self._activate(stream.context):
                     error, attrs = self._rt.cudaPointerGetAttributes(addr)
                 if error:
                     raise RuntimeError(f"cudaPointerGetAttributes failed: {error}")
@@ -243,14 +277,16 @@ class _CudaCopier:
             self._allocation_contexts[addr] = owner
         return owner == stream.context
 
-    def _create_stream(self, device: int) -> bool:
+    def _primary_active(self, device: int) -> bool:
         # cudaSetDevice would create a second context if the framework
         # uses only a custom context.
         error, _, active = self._driver.cuDevicePrimaryCtxGetState(device)
         if error:
             raise RuntimeError(f"cuDevicePrimaryCtxGetState failed: {error}")
-        if not active:
-            return False
+        return bool(active)
+
+    @contextmanager
+    def _device(self, device: int) -> Iterator[Any]:
         # Restore the exact context used by NIXL, including no context.
         # Restoring a device ordinal can initialize an unrelated GPU.
         error, previous = self._driver.cuCtxGetCurrent()
@@ -263,13 +299,7 @@ class _CudaCopier:
             error, context = self._driver.cuCtxGetCurrent()
             if error:
                 raise RuntimeError(f"cuCtxGetCurrent failed: {error}")
-            error, stream = self._rt.cudaStreamCreateWithFlags(
-                self._rt.cudaStreamNonBlocking
-            )
-            if error:
-                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
-            # Keep ownership even if restoring the previous context fails.
-            self._idle[device].append(_CudaStream(device, stream, context))
+            yield context
         finally:
             try:
                 (error,) = self._driver.cuCtxSetCurrent(previous)
@@ -284,14 +314,26 @@ class _CudaCopier:
                 if error or current != previous:
                     raise _CudaContextLost("cannot restore CUDA context") from exc
                 raise
+
+    def _create_stream(self, device: int) -> bool:
+        if not self._primary_active(device):
+            return False
+        with self._device(device) as context:
+            error, stream = self._rt.cudaStreamCreateWithFlags(
+                self._rt.cudaStreamNonBlocking
+            )
+            if error:
+                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
+            # Keep ownership even if restoring the previous context fails.
+            self._idle[device].append(_CudaStream(device, stream, context))
         return True
 
     @contextmanager
-    def _activate(self, stream: _CudaStream) -> Iterator[None]:
+    def _activate(self, context: Any) -> Iterator[None]:
         # Even with an explicit stream, the runtime can initialize GPU 0
         # when the progress thread has no current context.
         try:
-            (error,) = self._driver.cuCtxPushCurrent(stream.context)
+            (error,) = self._driver.cuCtxPushCurrent(context)
         except Exception as exc:
             raise _CudaContextUnavailable("cuCtxPushCurrent failed") from exc
         if error:
@@ -318,7 +360,7 @@ class _CudaCopier:
         deadline: float,
     ) -> bool:
         """Return False if the deadline passed before launch."""
-        with self._activate(stream):
+        with self._activate(stream.context):
             if clock() >= deadline:
                 return False
             (error,) = self._rt.cudaMemcpyBatchAsync(
@@ -329,7 +371,7 @@ class _CudaCopier:
         return True
 
     def poll(self, stream: _CudaStream) -> bool:
-        with self._activate(stream):
+        with self._activate(stream.context):
             (error,) = self._rt.cudaStreamQuery(stream.handle)
         if error == self._rt.cudaError_t.cudaErrorNotReady:
             return False
@@ -342,11 +384,18 @@ class _CudaCopier:
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:
+        if self._registered_pools:
+            with self._activate(self._pool_context):
+                while self._registered_pools:
+                    (error,) = self._rt.cudaHostUnregister(self._registered_pools[-1])
+                    if error:
+                        raise RuntimeError(f"cudaHostUnregister failed: {error}")
+                    self._registered_pools.pop()
         for streams in self._idle:
             while streams:
                 stream = streams.pop()
                 try:
-                    with self._activate(stream):
+                    with self._activate(stream.context):
                         (error,) = self._rt.cudaStreamDestroy(stream.handle)
                     if error:
                         logger.warning("cudaStreamDestroy failed: %s", error)
