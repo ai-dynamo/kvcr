@@ -37,9 +37,23 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
         raise ValueError("pool_layouts cannot use an empty name with multiple pools")
 
 
+def _normalize_backend_options(options: Mapping[str, str]) -> dict[str, str]:
+    if not isinstance(options, Mapping):
+        raise ValueError("backend_options must be a mapping of string keys to strings")
+    normalized: dict[str, str] = {}
+    for key, value in options.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("backend_options keys must be non-empty strings")
+        if not isinstance(value, str):
+            raise ValueError(f"backend_options value for {key!r} must be a string")
+        normalized[key] = value
+    return normalized
+
+
 class LocalDramOptions(msgspec.Struct, frozen=True):
     pools: LocalDramRegions
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 # Early pinning optimization was considered, but its complexity outweighed the benefit.
@@ -48,6 +62,7 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 class G3Options(msgspec.Struct, frozen=True, kw_only=True):

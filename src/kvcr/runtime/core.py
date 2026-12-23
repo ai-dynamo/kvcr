@@ -28,6 +28,7 @@ from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
     TelemetryStats,
+    _normalize_backend_options,
     _validate_pool_layouts,
 )
 from ..hints.dispatcher import HintDispatcher
@@ -377,6 +378,28 @@ class _KVCRCore:
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
+        dram_backends: dict[str, dict[str, str]] = {}
+        if self.framework_control is not None:
+            remote_backend = backend_configs.remote_fw_dram.backend
+            dram_backends[remote_backend] = _normalize_backend_options(
+                backend_configs.remote_fw_dram.backend_options
+            )
+        if self._local_dram is not None:
+            local_backend = local_dram_config.backend
+            local_options = _normalize_backend_options(
+                local_dram_config.backend_options
+            )
+            if local_backend in dram_backends:
+                if local_options and local_options != dram_backends[local_backend]:
+                    raise ValueError(
+                        f"conflicting backend_options for shared DRAM backend "
+                        f"{local_backend!r}: local_dram.backend_options must be "
+                        "empty or identical to remote_fw_dram.backend_options"
+                    )
+            else:
+                dram_backends[local_backend] = local_options
+        if not dram_backends:
+            raise ValueError("at least one DRAM backend must be configured")
         self._g3 = (
             _G3(
                 self,
@@ -396,13 +419,6 @@ class _KVCRCore:
         )
         self._memory_regions = (framework_regions, kvcr_regions)
         _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
-        dram_backends: set[str] = set()
-        if self._local_dram is not None:
-            dram_backends.add(local_dram_config.backend)
-        if self.framework_control is not None:
-            dram_backends.add(backend_configs.remote_fw_dram.backend)
-        if not dram_backends:
-            raise ValueError("at least one DRAM backend must be configured")
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)
@@ -429,7 +445,7 @@ class _KVCRCore:
             close_progress,
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
-            dram_backends=list(dram_backends),
+            dram_backends=dram_backends,
             memory_regions=self._memory_regions,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,

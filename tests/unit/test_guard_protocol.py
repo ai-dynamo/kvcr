@@ -229,12 +229,18 @@ def _grant_with_pool(index: int = 0, **changes) -> _Granted:
     return _grant(pools=tuple(pools))
 
 
-def _local_dram(address: int = 1234) -> LocalDramOptions:
+def _local_dram(
+    address: int = 1234,
+    backend: str = "UCX",
+    backend_options: dict[str, str] | None = None,
+) -> LocalDramOptions:
     return LocalDramOptions(
         [
             (pool.name, address + pool.offset_bytes, pool.size_bytes)
             for pool in _WIRE_POOLS
-        ]
+        ],
+        backend,
+        {} if backend_options is None else backend_options,
     )
 
 
@@ -332,12 +338,30 @@ def test_g3_claim_normalizes_equivalent_backend_defaults(
     _assert_closed(*connection.handed_fds)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="default-dram"),
+        pytest.param(
+            {
+                "remote_fw_dram_backend": "LIBFABRIC",
+                "remote_fw_dram_backend_options": {"num_threads": "8"},
+            },
+            id="custom-dram-options",
+        ),
+    ],
+)
 def test_claim_and_release_round_trip_typed_messages_and_geometry(
     monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, Any],
 ) -> None:
     """A claim/release round-trips typed wire messages, geometry, and ownership."""
     events: list[str] = []
-    grant = msgspec.structs.replace(_grant(), dead_incarnations=("dead-primary",))
+    tier = _TierConfig(_POOL_LAYOUTS, None, **overrides)
+    expected_tier_wire = {"pool_layouts": _POOL_LAYOUTS, "g3": None, **overrides}
+    grant = msgspec.structs.replace(
+        _grant(tier_config=tier), dead_incarnations=("dead-primary",)
+    )
     decoded = protocol_module._CLAIM_RESPONSE_DECODER.decode(
         msgspec.msgpack.encode(grant)
     )
@@ -348,7 +372,11 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     monkeypatch.setattr(protocol_module.KVCRPoolAttachment, "attach_fd", attach)
 
     hold = KVCRClient("/unused").claim(
-        _GUARD_INDEX, _POOL_LAYOUTS, _DIGEST, ("127.0.0.1", 5555)
+        _GUARD_INDEX,
+        _POOL_LAYOUTS,
+        _DIGEST,
+        ("127.0.0.1", 5555),
+        **overrides,
     )
 
     assert hold._incarnation
@@ -357,11 +385,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "type": "claim",
         "guard_index": _GUARD_INDEX,
         "compatibility_digest": _DIGEST,
-        "tier_config": {
-            "pool_layouts": _POOL_LAYOUTS,
-            "g3": None,
-            "remote_fw_dram_backend": "UCX",
-        },
+        "tier_config": expected_tier_wire,
         "control_host": "127.0.0.1",
         "control_port": 5555,
         "version": 1,
@@ -372,15 +396,14 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     assert grant_wire["type"] == "granted"
     assert grant_wire["version"] == 1
     assert grant_wire["guard_index"] == _GUARD_INDEX
-    assert grant_wire["tier_config"] == {
-        "pool_layouts": _POOL_LAYOUTS,
-        "g3": None,
-        "remote_fw_dram_backend": "UCX",
-    }
+    assert grant_wire["tier_config"] == expected_tier_wire
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]
     attach.assert_called_once_with(pool_fd, grant.spec)
-    assert hold.local_dram == _local_dram()
+    assert hold.local_dram == _local_dram(
+        backend=tier.remote_fw_dram_backend,
+        backend_options=tier.remote_fw_dram_backend_options,
+    )
     # The endpoint a Guard will answer on, handed over with the grant.
     assert hold._control_listener_fd == connection.handed_fds[-1]
 
@@ -408,6 +431,25 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "receive",
         "connection.close",
     ]
+
+
+def test_tier_config_omits_default_dram_options_for_mixed_version_compat() -> None:
+    class _LegacyTierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+        pool_layouts: list[tuple[str, int]]
+        g3: _G3Config | None
+        remote_fw_dram_backend: str = "UCX"
+
+    legacy = _LegacyTierConfig(_POOL_LAYOUTS, None)
+    decoded_new = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(legacy), type=_TierConfig
+    )
+    assert decoded_new == _TierConfig(_POOL_LAYOUTS, None)
+    assert (
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(decoded_new), type=_LegacyTierConfig
+        )
+        == legacy
+    )
 
 
 @pytest.mark.parametrize(
