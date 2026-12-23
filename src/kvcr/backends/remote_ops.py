@@ -34,6 +34,7 @@ class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
     target_agent_metadata: bytes | None = None
     target_regions: _RegionMaps | msgspec.UnsetType = msgspec.UNSET
     # Sent with target_agent_metadata; the receiver checks them before loading it.
+    # Also sent with _KeysToFetch, for a Guard that has no pool layout yet.
     compatibility_digest: str | None = None
     pool_layouts: list[tuple[str, int]] | None = None
     sender_incarnation: str | None = None

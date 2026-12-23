@@ -895,6 +895,7 @@ class _RemoteFWDram:
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata
             payload.target_regions = progress._memory_regions
+        if includes_metadata or isinstance(payload, _KeysToFetch):
             payload.compatibility_digest = self._options.compatibility_digest
             payload.pool_layouts = self._pool_layouts
         try:

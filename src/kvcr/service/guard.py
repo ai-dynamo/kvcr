@@ -18,8 +18,11 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
+import msgspec
+
 from ..api import KVCRBindings
 from ..backends.local_disk import _G3Residency
+from ..backends.remote_ops import _CONTROL_DECODER, _KeysToFetch
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
@@ -377,6 +380,7 @@ class _Guard:
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        capacity_control: ZmqPeerControlChannel | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -390,8 +394,11 @@ class _Guard:
         self._refusing = refusing
         self._pool_lease = _PoolLease(guard_index)
         self._dead_incarnations: set[str] = set()
-        # Owned by the current primary.
-        self._control: ZmqPeerControlChannel | None = None
+        # Without a claimant, the Guard answers on its own channel and takes its
+        # pool layout from the first worker that offers it blocks.
+        self._capacity_only = capacity_control is not None
+        # Otherwise owned by the current primary.
+        self._control = capacity_control
         self._configured: _TierConfig | None = None
         self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
         self._core = None
@@ -448,6 +455,8 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        if self._capacity_only:
+            self._control.initialize()
         self._thread.start()
 
     def claim(
@@ -551,6 +560,10 @@ class _Guard:
         with self._phase_lock:
             if self._closing:
                 raise KVCRServiceError("KVCR pool registry is closed")
+            if self._capacity_only:
+                raise KVCRServiceError(
+                    f"KVCR Guard {self._guard_index} is capacity-only"
+                )
             if self._failure is not None:
                 raise self._failure
             if self._reserved is not None:
@@ -960,6 +973,8 @@ class _Guard:
                     self._orphans.remove(orphan)
             if self._serving:
                 self._core.poll_completed()
+            elif self._capacity_only:
+                self._poll_first_writer()
             else:
                 if self._core is not None:
                     # Preparation runs in the background; report its failure here.
@@ -971,6 +986,54 @@ class _Guard:
         except BaseException as error:  # noqa: BLE001 - promotion/close observes it
             self._record_background_failure(error)
         return False
+
+    def _poll_first_writer(self) -> None:
+        """Serve from the first offer whose blocks this Guard can store.
+
+        Only offers up to that one are checked here. The pull that a later offer
+        starts is checked by the worker, in the metadata exchange.
+        """
+        offers = []
+        for message, _ in self._control.recv():
+            try:
+                offer = _CONTROL_DECODER.decode(message)
+            except (TypeError, msgspec.DecodeError):
+                continue
+            if isinstance(offer, _KeysToFetch) and (
+                self._configured is not None or self._pin_layout(offer)
+            ):
+                offers.append(offer)
+        if not offers:
+            return
+        self._prepare_core()
+        self._core.start()
+        self._serving = True
+        logger.info(
+            "KVCR_EVENT guard_capacity_configured guard=%d control=%s layouts=%s",
+            self._guard_index,
+            self._control.endpoint,
+            self._configured.pool_layouts,
+        )
+        for offer in offers:
+            self._core._independent_hint_handler.receive(offer)
+
+    def _pin_layout(self, offer: _KeysToFetch) -> bool:
+        """Take the pool layout from an offer, or refuse the offer."""
+        try:
+            if offer.compatibility_digest != self._recovery._compatibility_digest:
+                raise ValueError("compatibility digest does not match")
+            configured = _TierConfig(offer.pool_layouts, None)
+            self._recovery.configure(configured.pool_layouts)
+        except ValueError as error:
+            logger.warning(
+                "KVCR Guard %d refused an offer from %s: %s",
+                self._guard_index,
+                offer.sender_control_endpoint,
+                error,
+            )
+            return False
+        self._configured = configured
+        return True
 
     def _record_background_failure(self, error: BaseException) -> None:
         with self._phase_lock:

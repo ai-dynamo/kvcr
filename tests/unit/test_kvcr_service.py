@@ -1526,6 +1526,24 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
     assert parsed.pool_sizes_bytes == expected
 
 
+def test_capacity_only_options_go_together() -> None:
+    port, host = ["--control-port", "7000"], ["--control-advertise-host", "guard"]
+    one_guard = ["--guard-count", "1"]
+    args = _service_args("1")
+    assert _parse_args(args).control_port is None
+    parsed = _parse_args(args + one_guard + port + host)
+    assert (parsed.control_host, parsed.control_port) == ("0.0.0.0", 7000)
+    assert parsed.control_advertise_host == "guard"
+    for invalid in (
+        one_guard + port,
+        one_guard + host,
+        port + host,  # The base arguments ask for two Guards.
+        one_guard + ["--control-port", "65536"] + host,
+    ):
+        with pytest.raises(SystemExit):
+            _parse_args(args + invalid)
+
+
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:
     monkeypatch.setenv("KVCR_LOG_LEVEL", "warning")
     assert _parse_args(_service_args("1")).log_level == "WARNING"

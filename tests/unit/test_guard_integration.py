@@ -24,12 +24,14 @@ from _kvcr_test_utils import (
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
+    _record_hint_results,
     _recovered_record,
     _router_hint,
     _use_nixl_agent,
     _wait_until,
     free_port,
 )
+from test_hints_fetch import _envelope, _independent
 
 from kvcr import KVCR, KVCRBindings, KVCRClient
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
@@ -38,8 +40,10 @@ from kvcr.config import (
     KVCRBackendConfigs,
     KVCRConfig,
     KVCRGuardConfig,
+    LocalDramOptions,
     RemoteFWDramOptions,
 )
+from kvcr.hints.results import HintStatus
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.service.guard import _Guard
@@ -227,6 +231,28 @@ def _primary_child(
     else:
         print("ready", flush=True)
     time.sleep(60)
+
+
+def _offering_primary_child(
+    socket_path: str, control_port: str, target_endpoint: str
+) -> None:
+    """Claim the pool, offer one block to a peer, then poll until killed."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    agent = _FileBackedNixlAgent()
+    agent.state = "DONE"
+    source = ctypes.create_string_buffer(b"B" * page_size, page_size)
+    kvcr = _make_kvcr(
+        socket_path, None, control_port, "offering", agent=agent, framework=source
+    )
+    key = BlockKey(b"resident-b")
+    operation = kvcr.deposit({key: [_mem_descriptor(end_point_name="offering")]})
+    assert dict(_poll_until(kvcr, bool))[operation][key].success
+    hint = _independent("offer", target_endpoint, [ord("b")], "kv.prefetch")
+    kvcr.submit_hint(_envelope(hint))
+    print("ready", flush=True)
+    while True:
+        kvcr.poll_completed()
+        time.sleep(0.001)
 
 
 def _group_primary_child(socket_path: str, control_port: str) -> None:
@@ -791,6 +817,104 @@ def test_promoted_guard_serves_only_pulls_with_the_service_digest(
             assert target_memory.raw == b"B" * page_size
         else:
             assert not guard_agent.xfers
+    finally:
+        target.close()
+
+
+def test_offered_pull_retries_against_the_promoted_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
+) -> None:
+    """The offering worker dies before the pull; its Guard serves the retry."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    control_port = free_port()
+    source_endpoint = f"tcp://127.0.0.1:{control_port}"
+    guard_agent = _FileBackedNixlAgent()
+    guard_agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", guard_agent.create)
+    service, spawn = live_service
+
+    control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+    offered = threading.Event()
+    pulls_quoting: list[str] = []
+    recv, send = control.recv, control.send
+
+    def watch_recv() -> list[tuple[bytes, float]]:
+        messages = recv()
+        for message, _ in messages:
+            if msgspec.msgpack.decode(message)["type"] == "keys_to_fetch":
+                offered.set()
+        return messages
+
+    def watch_send(endpoint: str, message: bytes) -> bool:
+        payload = msgspec.msgpack.decode(message)
+        if payload["type"] == "start_write":
+            pulls_quoting.append(payload.get("source_incarnation"))
+        return send(endpoint, message)
+
+    monkeypatch.setattr(control, "recv", watch_recv)
+    monkeypatch.setattr(control, "send", watch_send)
+    target_agent = FakeNixlAgent(b"target-md")
+    target_memory = ctypes.create_string_buffer(page_size)
+    target = _new_kvcr(
+        target_agent,
+        FakePrimaryPinning(),
+        control,
+        KVCRConfig(nixl_agent_name="target", pool_layouts=[("", page_size)]),
+        key_adapter=_KEY_ADAPTER,
+        remote_options=RemoteFWDramOptions(compatibility_digest=_DIGEST),
+        local_dram=LocalDramOptions([("", ctypes.addressof(target_memory), page_size)]),
+    )
+    # A frozen clock keeps the primary's last answer fresh, so the pull goes
+    # out quoting it and only the refusal can name the Guard.
+    target._core._clock = lambda: 0.0
+    reports = _record_hint_results(monkeypatch, target)
+    try:
+        primary = spawn(
+            "_offering_primary_child",
+            service.socket_path,
+            control_port,
+            control.endpoint,
+        )
+        _await_marker(primary, "ready")
+        # A request hint connects to the primary, so the target learns its process.
+        target.submit_hint(_router_hint(source_endpoint, (ord("b"),)), "connect")
+        sources = target._core._remote_fw_dram._dangling_ops.sources
+        _wait_until(
+            lambda: source_endpoint in sources and offered.is_set(),
+            timeout=_TIMEOUT_SECONDS,
+        )
+        primary_incarnation = sources[source_endpoint]
+        guard = service._registry._guards[0]
+        primary.kill()
+        primary.wait(timeout=_TIMEOUT_SECONDS)
+        _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+
+        # The offer is acted on only here, by the owner thread.
+        outcomes: list = []
+
+        def settled() -> bool:
+            if guard_agent.released_xfers:
+                # The fakes share no transport: hand over the write's notification.
+                name = guard._core.nixl_agent_name
+                target_agent.notifs[name] = [guard_agent.xfers[0][5]]
+            target.poll_completed()
+            outcomes[:] = [
+                report
+                for report in reports
+                if report.action_id == "offer"
+                and report.status is not HintStatus.ACCEPTED
+            ]
+            return bool(outcomes)
+
+        _wait_until(settled, timeout=_TIMEOUT_SECONDS)
+        assert outcomes[0].status is HintStatus.COMPLETED, outcomes[0]
+        assert target_memory.raw == b"B" * page_size
+        assert pulls_quoting == [
+            primary_incarnation,
+            guard._core._remote_fw_dram._dangling_ops.incarnation,
+        ]
     finally:
         target.close()
 
