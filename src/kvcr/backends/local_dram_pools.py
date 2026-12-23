@@ -6,7 +6,7 @@ import logging
 import queue
 import threading
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Literal, cast
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 def _layout_indices(
     layout: tuple[str, ...],
-    requested: list[str],
+    requested: Sequence[str],
     *,
     indices_by_label: dict[str, int | None] | None = None,
 ) -> list[int] | None:
@@ -50,7 +50,11 @@ def _layout_indices(
     if len(labels) != len(requested):
         # Repeated pools are positional: require every occurrence in layout order.
         indices = [index for index, label in enumerate(layout) if label in labels]
-        return indices if [layout[index] for index in indices] == requested else None
+        return (
+            indices
+            if tuple(layout[index] for index in indices) == tuple(requested)
+            else None
+        )
     if indices_by_label is not None:
         indices = [indices_by_label.get(label) for label in requested]
         return None if None in indices else cast(list[int], indices)
@@ -160,7 +164,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
                 indices[label] = None if label in indices else index
             self.indices_by_label = indices
 
-    def ready_indices(self, requested: list[str]) -> list[int] | None:
+    def ready_indices(self, requested: Sequence[str]) -> list[int] | None:
         if self.pending_labels and not self.pending_labels.isdisjoint(requested):
             return None
         return _layout_indices(
@@ -171,7 +175,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         # A fetch supplies the whole key layout even when filling only missing pieces.
         return not key_layout and pieces < len(self.key_layout)
 
-    def can_wait_for_pieces(self, requested: list[str]) -> bool:
+    def can_wait_for_pieces(self, requested: Sequence[str]) -> bool:
         return (
             _layout_indices(
                 self.layout, requested, indices_by_label=self.indices_by_label
@@ -310,11 +314,41 @@ class _LocalDramPools:
                 if residency.refs
                 else tuple(self._descriptors(residency.slots))
             )
+        # Probes read the layout and label index without taking state.lock.
+        residency.prepare_label_index()
         state = self._source_state
         with state.lock:
             if refs is not None:
                 residency.refs = refs
             state.index[key] = residency
+
+    def check_layouts(
+        self,
+        keys: tuple[BlockKey, ...],
+        expected_layout: tuple[str, ...],
+    ) -> tuple[tuple[BlockKey, ...], tuple[BlockKey, ...]]:
+        """Classify published G2 keys independently, without claiming slots."""
+        # TODO: Also inspect partially deposited blocks with ready pieces;
+        # _source_state.index only publishes complete keys, so probing a ready
+        # piece of a partial remote block conservatively reports a miss.
+        # On CPython an unlocked bytes-key dict lookup holds a strong reference
+        # even after withdrawal. Read only the immutable layout metadata;
+        # transfers still acquire a reader claim under the lock.
+        index = self._source_state.index
+        if not expected_layout:
+            return tuple(key for key in keys if index.get(key) is not None), ()
+        present, mismatched = [], []
+        for key in keys:
+            residency = index.get(key)
+            if residency is None:
+                continue
+            if residency.layout == expected_layout or residency.can_wait_for_pieces(
+                expected_layout
+            ):
+                present.append(key)
+            else:
+                mismatched.append(key)
+        return tuple(present), tuple(mismatched)
 
     def acquire_readers(
         self,
@@ -574,7 +608,6 @@ class _LocalDramPools:
             # Byte counts depend on the receiving core's pool geometry.
             residency._cached_size = None
             residency.refs = {}
-            residency.prepare_label_index()
             self._publish_source(key, residency)
         self._free_slots = {
             pool_name: deque(

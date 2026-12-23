@@ -34,6 +34,8 @@ Choose variations that reach different code or change the outcome. When a decisi
 
 For a suspected bug, give the shortest reachable event sequence, expected and actual outcomes, and the user-visible consequence. Try to disprove it by finding the guard or cleanup elsewhere. When a small test can settle a disputed race, drive the real entry point with a fake clock, an event, or controlled transport completion. Check that the fake or synchronization point forces the intended batch or ordering. Bound waits and make sure the test fails if it misses that condition. If confirming it would take a substantial new harness, say which ordering is unverified and name the smallest check that would settle it. A proposed reproducer must use an actor permitted to make the call.
 
+Before enforcing a stronger guarantee, identify which caller needs it and what goes wrong without it. Does the existing contract already allow that outcome? Keep speculative requirements and independent improvements out of the change.
+
 Trace new fields, helpers, and classes to their consumers. Do the names make clear who owns each decision? What behavior or measured benefit would a simpler version lose? Look for state already owned elsewhere or data expanded only to be summarized again. For example, grouped failure reasons already give the count for each reason. For a single-use helper, check whether its name clarifies a decision or isolates a responsibility that would be harder to follow inline.
 
 When a PR adds a queue, timer, or operation class, trace the closest existing operation. Which differences in ownership or lifetime require separate handling? A new message type can often reuse the existing progress loop for completion, deadlines, and shutdown.
@@ -53,5 +55,7 @@ For performance, compare work per key, batch, or poll across the common path and
 For a hot-path lock, identify the threads that need it and the update or resource lifetime it protects. Could a single owner serialize the update, or a held reference keep the resource alive through its last use? If the lock is needed, look for owner-only work that can move outside it. Trace what can change after unlock and which bookkeeping must finish before callbacks or shutdown.
 
 Lead with a merge recommendation. A blocker is a reachable contract violation or material regression the PR introduces, exposes, or worsens on a supported path, including opt-in modes. For a fallback the design permits, show a material change in its frequency or cost. Tie each blocker to its consequence, location, and smallest correction or regression check. “No blockers” is a valid verdict.
+
+Check review suggestions against the original requirements and performance goals before implementing them. Preserve established constraints when simplifying code or documentation. Revisit settled decisions when the implementation changes or new evidence warrants it. Avoid another review round solely to choose between equivalent styles.
 
 Report consequential verification gaps. Suggest a cleanup when you can name what it simplifies or which test can absorb the same coverage. If a proposed cut loses coverage, name the behavior it would leave untested. On a re-review, distinguish resolved findings from remaining ones. Return feedback to the requester unless they explicitly ask you to post it.

@@ -159,6 +159,10 @@ The callback names above represent services implemented by the framework adapter
 
 Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds on the source to protect a key in KVCR-owned DRAM during a partial peer delivery and for that interval after each successful partial delivery. The default is `0`, which disables this protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
 
+Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to NIXL before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL.
+
+To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
+
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
@@ -532,6 +536,12 @@ The status describes the operation, not the reporting worker, and it only answer
 | `control_error`, `invalid_notification` | `FAILED` | `failed` | Drop the route; WARNING log |
 
 Each block keeps its own result. When nothing was delivered, the operation's duration label comes from the most common reason the source gave; when some blocks were delivered it is `partial`. For example, 8 blocks all reported `pin_failed` give `failed` and 8 × `FAILED`/`pin_failed`; 5 written and 3 `not_resident` give `partial`, 5 × `SUCCESS` and 3 × `UNAVAILABLE`/`not_resident`. The target is the only side that counts undelivered blocks (`kvcr_unserved_blocks{scope, reason}`), because it requested every block exactly once and sees early rejections the source never hears about; the source reports its own `source_write{result}` label and logs its own faults. NVTX adds status `10 MISS` for a source that answered but held none of the blocks, never for a missing route.
+
+### Availability probe limitations
+
+Remote `probe()` checks only complete, published KVCR-owned G2 blocks. It may report a miss for partially deposited blocks or data available through framework pins. Local G3 probes inspect recorded metadata without reading disk.
+
+A probe checks only the selected delivery source. Older peers that do not support probing ignore the request, resulting in a timeout.
 
 ### Operations time out or fail slowly
 

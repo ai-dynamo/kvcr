@@ -14,3 +14,5 @@ When exploring a performance improvement, use the [performance exploration guide
 Once the change works, use the PR review guide to review the diff against its base. An independent review is especially useful when correctness depends on which thread or peer acts first.
 
 If review leads to a fix, replay the scenario that exposed it and check the affected callers and tests. Revisit the wider diff if the fix changes ownership, timing, or behavior across components.
+
+When preparing or updating a PR, use the [PR writing guide](.agents/skills/pr-writing/SKILL.md). Check that the title, description, comments, and public docstrings reflect the final implementation. Keep the design overview focused on intended behavior and architecture.

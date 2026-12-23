@@ -105,6 +105,22 @@ class _WriteProbeAck(_PeerMessage, tag="write_probe_ack"):
     dead_incarnation: str | None = None
 
 
+class _LayoutProbe(_PeerMessage, tag="layout_probe"):
+    """Check peer block availability and optional piece requirements."""
+
+    op_handle: OpHandle
+    keys: tuple[BlockKey, ...]
+    key_layout: tuple[str, ...] = ()
+
+
+class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
+    """Reply classifying probed keys into matching and layout-mismatched sets."""
+
+    op_handle: OpHandle
+    present_keys: tuple[BlockKey, ...] = ()
+    mismatched_keys: tuple[BlockKey, ...] = ()
+
+
 _ControlMessage = (
     _StartWrite
     | _Invalidate
@@ -115,6 +131,8 @@ _ControlMessage = (
     | _WriteAccepted
     | _WriteProbe
     | _WriteProbeAck
+    | _LayoutProbe
+    | _LayoutProbeAck
 )
 _CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
 
@@ -202,6 +220,48 @@ class _RemoteOp(_ProgressOp):
 
     started_at: float | None
     deadline: float
+
+
+@dataclass
+class _TargetLayoutProbeOp(_ProgressOp):
+    """In-flight metadata-only remote layout probe owned by target progress."""
+
+    deadline: float
+    remote_ctrl_ep: str
+    _backend: "_RemoteFWDram" = field(repr=False, compare=False)
+    ordered_keys: tuple[BlockKey, ...] = ()
+    key_layout: tuple[str, ...] = ()
+    initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
+    present_keys: frozenset[BlockKey] = frozenset()
+    mismatched_keys: frozenset[BlockKey] = frozenset()
+    sent: bool = False
+    replied: bool = False
+    failure_reason: Reason | None = None
+
+    def progress(
+        self, progress: _KVCRProgress, event: object | None
+    ) -> tuple[bool, bool]:
+        if self.replied:
+            return True, True
+        backend = self._backend
+        if backend._kvcr._clock() >= self.deadline:
+            self.failure_reason = Reason.DEADLINE
+            return True, True
+        if self.sent:
+            return False, False
+        if not backend._send_control(
+            progress,
+            self.remote_ctrl_ep,
+            _LayoutProbe(
+                op_handle=self.op_id[1],
+                keys=self.ordered_keys,
+                key_layout=self.key_layout,
+            ),
+        ):
+            self.failure_reason = Reason.CONTROL_ERROR
+            return True, True
+        self.sent = True
+        return False, True
 
 
 @dataclass

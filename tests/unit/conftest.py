@@ -4,9 +4,10 @@
 import logging
 
 import pytest
-from _kvcr_test_utils import _OPEN_KVCRS
+from _kvcr_test_utils import _OPEN_KVCRS, _mem_descriptor
 
 from kvcr.service import memmap
+from kvcr.types import MemoryRefBatch
 
 
 def pytest_addoption(parser):
@@ -26,6 +27,24 @@ def _close_open_kvcrs():
 @pytest.fixture(autouse=True)
 def _no_hugetlb(monkeypatch):
     monkeypatch.setattr(memmap, "_hugetlbfs_mounts", lambda: [])
+
+
+@pytest.fixture(params=["mapping", "batch"])
+def make_blocks(request):
+    def make(keys, labels, indices):
+        if request.param == "batch":
+            return MemoryRefBatch(
+                end_point_name="target",
+                keys=keys,
+                labels=labels,
+                element_indices=indices,
+            )
+        return {
+            key: [_mem_descriptor(int(index), label) for label in labels]
+            for key, index in zip(keys, indices, strict=True)
+        }
+
+    return make
 
 
 @pytest.fixture()
