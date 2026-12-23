@@ -53,6 +53,7 @@ from .recovery_journal import (
     read_handback,
     write_recovery_snapshot,
 )
+from .residency import _ResidencyFeed
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +382,7 @@ class _Guard:
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
         capacity_control: ZmqPeerControlChannel | None = None,
+        residency_feed: _ResidencyFeed | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -399,6 +401,7 @@ class _Guard:
         self._capacity_only = capacity_control is not None
         # Otherwise owned by the current primary.
         self._control = capacity_control
+        self._residency_feed = residency_feed  # Capacity-only.
         self._configured: _TierConfig | None = None
         self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
         self._core = None
@@ -973,6 +976,8 @@ class _Guard:
                     self._orphans.remove(orphan)
             if self._serving:
                 self._core.poll_completed()
+                if self._residency_feed is not None:
+                    self._residency_feed.write()
             elif self._capacity_only:
                 self._poll_first_writer()
             else:
@@ -1006,6 +1011,8 @@ class _Guard:
         if not offers:
             return
         self._prepare_core()
+        if self._residency_feed is not None:
+            self._residency_feed.attach(self._core, self._control.endpoint)
         self._core.start()
         self._serving = True
         logger.info(

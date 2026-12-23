@@ -97,6 +97,7 @@ Figure 1 summarizes the component boundaries.
 - Hosts a backup KVCR with its own NIXL agent; after fencing the failed active owner, the backup may serve already committed KVCR-owned KV data
 - Preserves committed state for hot start and transfers ownership back to a restarted in-process KVCR through a fenced handoff
 - Does not preserve framework-owned memory
+- Can instead run in a capacity-only mode, which adds KVCR-owned DRAM that no in-process KVCR attaches to and provides no recovery; see the [developer guide](dev-guide.md#capacity-only-guard)
 
 ### Memory Ownership and Recovery
 

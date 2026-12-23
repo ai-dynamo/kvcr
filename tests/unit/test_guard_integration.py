@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -507,6 +507,97 @@ def test_promoted_guard_serves_real_nixl_transfers(
         assert guard._serving is False
     finally:
         replacement.close()
+
+
+def test_capacity_guard_takes_and_returns_a_block_over_real_nixl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _zmq_context: None
+) -> None:
+    """With nothing faked, a block moves into a capacity-only Guard and back."""
+    monkeypatch.setattr(
+        kvcr_progress, "_STARTUP_TIMEOUT_SECONDS", _REAL_NIXL_TIMEOUT_SECONDS
+    )
+    if not _real_nixl_available():
+        pytest.skip("no runnable NIXL agent on this machine")
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    layout = _real_nixl_layout(False)
+    payload = bytes(range(256)) * (page_size // 256)
+    # The block is deposited from the first page and returns to the second.
+    framework = ctypes.create_string_buffer(payload, 2 * page_size)
+    pool = ctypes.create_string_buffer(page_size)
+    pinning = FakePrimaryPinning()
+    guard_control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+    with (
+        closing(
+            _KVCRService(
+                tmp_path / "service.sock",
+                tmp_path,
+                guard_count=1,
+                pool_sizes_bytes=(page_size,),
+                journal_bytes=2 * page_size,
+                compatibility_digest=_DIGEST,
+                capacity_control=guard_control,
+            )
+        ) as service,
+        closing(
+            KVCR(
+                KVCRConfig(
+                    nixl_agent_name="real-worker",
+                    pool_layouts=layout,
+                    nixl_listen_port=0,
+                    operation_timeout_ms=_REAL_NIXL_TIMEOUT_SECONDS * 1000,
+                    abandon_timeout_ms=_REAL_NIXL_TIMEOUT_SECONDS * 2000,
+                ),
+                KVCRBindings(
+                    pinning.request_pin,
+                    pinning.poll_pin_results,
+                    pinning.release_pin,
+                    key_adapter=_KEY_ADAPTER,
+                    framework_control=ZmqPeerControlChannel(
+                        "127.0.0.1", free_port(), "127.0.0.1"
+                    ),
+                ),
+                KVCRBackendConfigs(
+                    framework_regions=_real_nixl_regions(
+                        ctypes.addressof(framework), layout, count=2
+                    ),
+                    local_dram=LocalDramOptions(
+                        [("", ctypes.addressof(pool), page_size)]
+                    ),
+                    remote_fw_dram=RemoteFWDramOptions(
+                        eager_ctrl_connect=False, compatibility_digest=_DIGEST
+                    ),
+                ),
+            )
+        ) as worker,
+    ):
+        key = BlockKey(b"resident-b")
+
+        def finish(operation) -> None:
+            completed = _poll_until(worker, bool, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
+            assert dict(completed)[operation][key].success
+
+        finish(worker.deposit({key: _real_nixl_refs("real-worker", layout)}))
+        # A move, so that the worker keeps no copy it could read back instead.
+        offer = _independent("offer", guard_control.endpoint, [ord("b")], "kv.move")
+        worker.submit_hint(_envelope(offer))
+        guard = service._registry._guards[0]
+
+        def moved() -> bool:
+            # The worker reports a miss as soon as the move starts, so ask the Guard.
+            worker.poll_completed()
+            return (
+                guard._serving
+                and guard._core.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+                and not _has_outstanding_operations(worker)
+            )
+
+        _wait_until(moved, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
+        assert worker.query((key,)) == [(QueryStatus.MISS, None)]
+
+        worker.submit_hint(_router_hint(guard_control.endpoint, (ord("b"),)), "back")
+        refs = _real_nixl_refs("real-worker", layout, element_index=1)
+        finish(worker.deliver({key: refs}, request_id="back"))
+        assert framework.raw[page_size:] == payload
 
 
 @pytest.mark.parametrize("live_service", [2], indirect=True)
