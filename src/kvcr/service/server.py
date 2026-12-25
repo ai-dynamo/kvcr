@@ -748,9 +748,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--control-advertise-host", help="host where peers reach a capacity-only Guard"
     )
     parser.add_argument(
-        "--residency-copy-feed-path",
-        type=Path,
-        help="file in which a capacity-only Guard lists the vLLM blocks it holds",
+        "--residency-port",
+        type=int,
+        help="port on which a capacity-only Guard publishes the vLLM blocks it holds",
     )
     parser.add_argument(
         "--vllm-group-count",
@@ -798,15 +798,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--control-port requires --guard-count 1")
         if not 1 <= args.control_port <= 65535:
             parser.error("--control-port must be between 1 and 65535")
-    if (args.residency_copy_feed_path is None) != (args.vllm_group_count is None):
-        parser.error(
-            "--residency-copy-feed-path and --vllm-group-count require each other"
-        )
-    if args.residency_copy_feed_path is not None:
+    if (args.residency_port is None) != (args.vllm_group_count is None):
+        parser.error("--residency-port and --vllm-group-count require each other")
+    if args.residency_port is not None:
         if args.control_port is None:
-            parser.error("--residency-copy-feed-path requires --control-port")
+            parser.error("--residency-port requires --control-port")
         if args.vllm_group_count != 1:
-            parser.error("--residency-copy-feed-path requires --vllm-group-count 1")
+            parser.error("--residency-port requires --vllm-group-count 1")
+        if not 1 <= args.residency_port <= 65535:
+            parser.error("--residency-port must be between 1 and 65535")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -889,8 +889,8 @@ def main() -> None:
                         else None
                     ),
                     residency_feed=(
-                        _ResidencyFeed(args.residency_copy_feed_path)
-                        if args.residency_copy_feed_path is not None
+                        _ResidencyFeed(args.control_host, args.residency_port)
+                        if args.residency_port is not None
                         else None
                     ),
                 )

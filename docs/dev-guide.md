@@ -255,7 +255,7 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--control-port` | Run one [capacity-only Guard](#capacity-only-guard) that serves this port without a claimant; requires `--guard-count 1` and `--control-advertise-host` |
 | `--control-host` | Address a capacity-only Guard binds; defaults to `0.0.0.0` |
 | `--control-advertise-host` | Host at which peers reach a capacity-only Guard, such as the pod IP |
-| `--residency-copy-feed-path` | File in which a capacity-only Guard [lists the vLLM blocks it holds](#residency-feed); requires `--control-port` and `--vllm-group-count 1` |
+| `--residency-port` | Port, on the `--control-host` address, where a capacity-only Guard [publishes the vLLM blocks it holds](#residency-feed); off by default; requires `--control-port` and `--vllm-group-count 1` |
 | `--vllm-group-count` | Number of KV cache groups in the vLLM workers (`KVCacheConfig.kv_cache_groups`); required with the residency feed, which accepts only 1 |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
 | `--startup-timeout-seconds` | Guard core startup budget; defaults to 60 s. Raise it for large pools, whose registration takes longer. |
@@ -300,21 +300,19 @@ This mode refuses claims and has no recovery: a restarted Guard starts empty. It
 
 ##### Residency feed
 
-With `--residency-copy-feed-path` and `--vllm-group-count 1`, the Guard tells a process that shares a directory with it, such as a router event publisher, which vLLM blocks it can serve. After it accepts its first offer, it atomically replaces the file about once a second, whether or not anything changed:
+With `--residency-port 7001` and `--vllm-group-count 1`, the KVCR Guard tells other processes, such as a router event publisher, which vLLM blocks it can serve. It binds a ZMQ `PUB` socket on that port, and the service does not start if the port is taken. After the KVCR Guard accepts its first offer, it sends the full list about once a second, whether or not anything changed and even if the list is empty. Subscribe with an empty topic. Each message is one frame that holds a msgpack map:
 
-```json
-{"guard_endpoint": "tcp://10.0.0.5:7000", "guard_incarnation": "5f0c...", "complete_native_ids": [10944118617442981928]}
-```
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `guard_endpoint` | string | Control endpoint that workers pull from, such as `tcp://10.0.0.5:7000` |
+| `guard_incarnation` | string | 32 hexadecimal characters; a new value means a new, empty KVCR Guard |
+| `complete_native_ids` | array of unsigned 64-bit integers | Block hashes, in no particular order |
 
-`complete_native_ids` is the full list, in no particular order, not a change since the last file. Each ID is an unsigned 64-bit block hash. An ID is listed while the Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. The list holds at most 16,384 IDs; beyond that the Guard still serves the oldest blocks but no longer lists them, and logs one warning the first time this happens. Oldest means stored longest ago, even if the block is still in use, and because Dynamo matches contiguous prefixes, a worker that lacks an unlisted prefix gets no hint for the listed blocks that follow it; this costs cache hits, not correctness. Blocks that share a hash are not listed; after one is evicted, the other stays unlisted until it is stored again.
+Each message replaces the previous one, so a lost message needs no recovery. A subscriber must drop every ID that is missing from the next message, and drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must drop all IDs, close its `SUB` socket, create a new one, and rebuild from the next list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations. The KVCR Guard never waits for a subscriber. It queues at most one unsent message for a slow one and drops newer messages until that one is sent. That limit covers only the KVCR Guard's own queue: older lists can still sit in TCP or subscriber buffers, so reading on from the old socket could restore blocks that are gone.
 
-Put the file in an existing directory that only the Guard and its reader use. The reader must:
+An ID is listed while the KVCR Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. After one of two blocks that share a hash is evicted, the other stays unlisted until it is stored again. The list holds at most 16,384 IDs. Beyond that, the KVCR Guard still serves the blocks stored longest ago but no longer lists them, and logs one warning the first time this happens. A router that matches contiguous prefixes then gives no hint for listed blocks that follow an unlisted one; this costs cache hits, not correctness.
 
-- Withdraw every ID that is missing from the next file.
-- Withdraw all IDs when the file is missing, or when its modification time is more than a few seconds old. The Guard stops writing when it fails or exits, does not remove the file, and can pause during long operations. If the file becomes fresh again, start from its full list.
-- Treat a new `guard_incarnation` as a new, empty Guard, and drop the IDs of the previous one.
-
-The feed supports only vLLM workers with one KV cache group, because an ID is only a block hash and cannot say which group its block belongs to, and because workers offer blocks by hash, which is ambiguous when blocks of several groups share it. The service refuses to start if `--vllm-group-count` is missing or not 1. If the Guard stores a block of another group although the count is 1, it logs a warning and the list stays empty until the service restarts.
+The feed supports only vLLM workers with one KV cache group, because a block hash cannot say which group its block belongs to. The service refuses to start if `--vllm-group-count` is missing or not 1. If the KVCR Guard stores a block of another group although the count is 1, it logs a warning and the list stays empty until the service restarts.
 
 #### Crash recovery
 
