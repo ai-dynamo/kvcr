@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,12 +24,14 @@ from _kvcr_test_utils import (
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
+    _record_hint_results,
     _recovered_record,
     _router_hint,
     _use_nixl_agent,
     _wait_until,
     free_port,
 )
+from test_hints_fetch import _envelope, _independent
 
 from kvcr import KVCR, KVCRBindings, KVCRClient
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
@@ -38,8 +40,10 @@ from kvcr.config import (
     KVCRBackendConfigs,
     KVCRConfig,
     KVCRGuardConfig,
+    LocalDramOptions,
     RemoteFWDramOptions,
 )
+from kvcr.hints.results import HintStatus
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.service.guard import _Guard
@@ -227,6 +231,28 @@ def _primary_child(
     else:
         print("ready", flush=True)
     time.sleep(60)
+
+
+def _offering_primary_child(
+    socket_path: str, control_port: str, target_endpoint: str
+) -> None:
+    """Claim the pool, offer one block to a peer, then poll until killed."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    agent = _FileBackedNixlAgent()
+    agent.state = "DONE"
+    source = ctypes.create_string_buffer(b"B" * page_size, page_size)
+    kvcr = _make_kvcr(
+        socket_path, None, control_port, "offering", agent=agent, framework=source
+    )
+    key = BlockKey(b"resident-b")
+    operation = kvcr.deposit({key: [_mem_descriptor(end_point_name="offering")]})
+    assert dict(_poll_until(kvcr, bool))[operation][key].success
+    hint = _independent("offer", target_endpoint, [ord("b")], "kv.prefetch")
+    kvcr.submit_hint(_envelope(hint))
+    print("ready", flush=True)
+    while True:
+        kvcr.poll_completed()
+        time.sleep(0.001)
 
 
 def _group_primary_child(socket_path: str, control_port: str) -> None:
@@ -422,7 +448,9 @@ def test_promoted_guard_serves_real_nixl_transfers(
             framework_regions=_real_nixl_regions(
                 ctypes.addressof(target_memory), layout
             ),
-            remote_fw_dram=RemoteFWDramOptions(eager_ctrl_connect=False),
+            remote_fw_dram=RemoteFWDramOptions(
+                eager_ctrl_connect=False, compatibility_digest=_DIGEST
+            ),
         ),
     )
     try:
@@ -479,6 +507,97 @@ def test_promoted_guard_serves_real_nixl_transfers(
         assert guard._serving is False
     finally:
         replacement.close()
+
+
+def test_capacity_guard_takes_and_returns_a_block_over_real_nixl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _zmq_context: None
+) -> None:
+    """With nothing faked, a block moves into a capacity-only Guard and back."""
+    monkeypatch.setattr(
+        kvcr_progress, "_STARTUP_TIMEOUT_SECONDS", _REAL_NIXL_TIMEOUT_SECONDS
+    )
+    if not _real_nixl_available():
+        pytest.skip("no runnable NIXL agent on this machine")
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    layout = _real_nixl_layout(False)
+    payload = bytes(range(256)) * (page_size // 256)
+    # The block is deposited from the first page and returns to the second.
+    framework = ctypes.create_string_buffer(payload, 2 * page_size)
+    pool = ctypes.create_string_buffer(page_size)
+    pinning = FakePrimaryPinning()
+    guard_control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+    with (
+        closing(
+            _KVCRService(
+                tmp_path / "service.sock",
+                tmp_path,
+                guard_count=1,
+                pool_sizes_bytes=(page_size,),
+                journal_bytes=2 * page_size,
+                compatibility_digest=_DIGEST,
+                capacity_control=guard_control,
+            )
+        ) as service,
+        closing(
+            KVCR(
+                KVCRConfig(
+                    nixl_agent_name="real-worker",
+                    pool_layouts=layout,
+                    nixl_listen_port=0,
+                    operation_timeout_ms=_REAL_NIXL_TIMEOUT_SECONDS * 1000,
+                    abandon_timeout_ms=_REAL_NIXL_TIMEOUT_SECONDS * 2000,
+                ),
+                KVCRBindings(
+                    pinning.request_pin,
+                    pinning.poll_pin_results,
+                    pinning.release_pin,
+                    key_adapter=_KEY_ADAPTER,
+                    framework_control=ZmqPeerControlChannel(
+                        "127.0.0.1", free_port(), "127.0.0.1"
+                    ),
+                ),
+                KVCRBackendConfigs(
+                    framework_regions=_real_nixl_regions(
+                        ctypes.addressof(framework), layout, count=2
+                    ),
+                    local_dram=LocalDramOptions(
+                        [("", ctypes.addressof(pool), page_size)]
+                    ),
+                    remote_fw_dram=RemoteFWDramOptions(
+                        eager_ctrl_connect=False, compatibility_digest=_DIGEST
+                    ),
+                ),
+            )
+        ) as worker,
+    ):
+        key = BlockKey(b"resident-b")
+
+        def finish(operation) -> None:
+            completed = _poll_until(worker, bool, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
+            assert dict(completed)[operation][key].success
+
+        finish(worker.deposit({key: _real_nixl_refs("real-worker", layout)}))
+        # A move, so that the worker keeps no copy it could read back instead.
+        offer = _independent("offer", guard_control.endpoint, [ord("b")], "kv.move")
+        worker.submit_hint(_envelope(offer))
+        guard = service._registry._guards[0]
+
+        def moved() -> bool:
+            # The worker reports a miss as soon as the move starts, so ask the Guard.
+            worker.poll_completed()
+            return (
+                guard._serving
+                and guard._core.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+                and not _has_outstanding_operations(worker)
+            )
+
+        _wait_until(moved, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
+        assert worker.query((key,)) == [(QueryStatus.MISS, None)]
+
+        worker.submit_hint(_router_hint(guard_control.endpoint, (ord("b"),)), "back")
+        refs = _real_nixl_refs("real-worker", layout, element_index=1)
+        finish(worker.deliver({key: refs}, request_id="back"))
+        assert framework.raw[page_size:] == payload
 
 
 @pytest.mark.parametrize("live_service", [2], indirect=True)
@@ -614,7 +733,9 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
                 abandon_timeout_ms=10_000,
             ),
             key_adapter=_KEY_ADAPTER,
-            remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
+            remote_options=RemoteFWDramOptions(
+                eager_ctrl_connect=False, compatibility_digest=_DIGEST
+            ),
             framework_regions=[
                 RegionDescriptor(
                     addr=ctypes.addressof(target_memory), count=3, size=page_size
@@ -711,6 +832,182 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
         continue_promotion.set()
         if target is not None:
             target.close()
+
+
+@pytest.mark.parametrize(
+    ("digest", "reason"), [(_DIGEST, None), ("other", "layout_mismatch")]
+)
+def test_promoted_guard_serves_only_pulls_with_the_service_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
+    digest: str,
+    reason: str | None,
+) -> None:
+    """A Guard checks a pull against the digest its dead primary claimed with."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    control_port = free_port()
+    guard_agent = _FileBackedNixlAgent()
+    guard_agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", guard_agent.create)
+    service, spawn = live_service
+
+    primary = spawn(
+        "_primary_child",
+        service.socket_path,
+        tmp_path / "g3.data",
+        control_port,
+        "primary",
+    )
+    _await_marker(primary, "ready")
+    guard = service._registry._guards[0]
+    primary.kill()
+    primary.wait(timeout=_TIMEOUT_SECONDS)
+    _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+
+    target_agent = FakeNixlAgent(b"target-md")
+    target_memory = ctypes.create_string_buffer(page_size)
+    target = _new_kvcr(
+        target_agent,
+        FakePrimaryPinning(),
+        ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1"),
+        KVCRConfig(
+            nixl_agent_name="target",
+            pool_layouts=[("", page_size)],
+            operation_timeout_ms=5000,
+            abandon_timeout_ms=10_000,
+        ),
+        key_adapter=_KEY_ADAPTER,
+        remote_options=RemoteFWDramOptions(
+            eager_ctrl_connect=False, compatibility_digest=digest
+        ),
+        framework_regions=[
+            RegionDescriptor(addr=ctypes.addressof(target_memory), size=page_size)
+        ],
+    )
+    try:
+        key = BlockKey(b"resident-b")
+        hint = _router_hint(f"tcp://127.0.0.1:{control_port}", (ord("b"),))
+        target.submit_hint(hint, request_id="pull")
+        operation = target.deliver({key: [_mem_descriptor()]}, request_id="pull")
+        completed: list = []
+
+        def settled() -> bool:
+            if guard_agent.released_xfers:
+                # The fakes share no transport: hand over the write's notification.
+                name = guard._core.nixl_agent_name
+                target_agent.notifs[name] = [guard_agent.xfers[0][5]]
+            completed.extend(target.poll_completed())
+            return bool(completed)
+
+        _wait_until(settled, timeout=_TIMEOUT_SECONDS)
+        result = dict(completed)[operation][key]
+        assert (result.success, result.reason) == (reason is None, reason)
+        if reason is None:
+            assert target_memory.raw == b"B" * page_size
+        else:
+            assert not guard_agent.xfers
+    finally:
+        target.close()
+
+
+def test_offered_pull_retries_against_the_promoted_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    live_service: tuple[_KVCRService, Callable[..., subprocess.Popen[str]]],
+) -> None:
+    """The offering worker dies before the pull; its Guard serves the retry."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    control_port = free_port()
+    source_endpoint = f"tcp://127.0.0.1:{control_port}"
+    guard_agent = _FileBackedNixlAgent()
+    guard_agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", guard_agent.create)
+    service, spawn = live_service
+
+    control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+    offered = threading.Event()
+    pulls_quoting: list[str] = []
+    recv, send = control.recv, control.send
+
+    def watch_recv() -> list[tuple[bytes, float]]:
+        messages = recv()
+        for message, _ in messages:
+            if msgspec.msgpack.decode(message)["type"] == "keys_to_fetch":
+                offered.set()
+        return messages
+
+    def watch_send(endpoint: str, message: bytes) -> bool:
+        payload = msgspec.msgpack.decode(message)
+        if payload["type"] == "start_write":
+            pulls_quoting.append(payload.get("source_incarnation"))
+        return send(endpoint, message)
+
+    monkeypatch.setattr(control, "recv", watch_recv)
+    monkeypatch.setattr(control, "send", watch_send)
+    target_agent = FakeNixlAgent(b"target-md")
+    target_memory = ctypes.create_string_buffer(page_size)
+    target = _new_kvcr(
+        target_agent,
+        FakePrimaryPinning(),
+        control,
+        KVCRConfig(nixl_agent_name="target", pool_layouts=[("", page_size)]),
+        key_adapter=_KEY_ADAPTER,
+        remote_options=RemoteFWDramOptions(compatibility_digest=_DIGEST),
+        local_dram=LocalDramOptions([("", ctypes.addressof(target_memory), page_size)]),
+    )
+    # A frozen clock keeps the primary's last answer fresh, so the pull goes
+    # out quoting it and only the refusal can name the Guard.
+    target._core._clock = lambda: 0.0
+    reports = _record_hint_results(monkeypatch, target)
+    try:
+        primary = spawn(
+            "_offering_primary_child",
+            service.socket_path,
+            control_port,
+            control.endpoint,
+        )
+        _await_marker(primary, "ready")
+        # A request hint connects to the primary, so the target learns its process.
+        target.submit_hint(_router_hint(source_endpoint, (ord("b"),)), "connect")
+        sources = target._core._remote_fw_dram._dangling_ops.sources
+        _wait_until(
+            lambda: source_endpoint in sources and offered.is_set(),
+            timeout=_TIMEOUT_SECONDS,
+        )
+        primary_incarnation = sources[source_endpoint]
+        guard = service._registry._guards[0]
+        primary.kill()
+        primary.wait(timeout=_TIMEOUT_SECONDS)
+        _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+
+        # The offer is acted on only here, by the owner thread.
+        outcomes: list = []
+
+        def settled() -> bool:
+            if guard_agent.released_xfers:
+                # The fakes share no transport: hand over the write's notification.
+                name = guard._core.nixl_agent_name
+                target_agent.notifs[name] = [guard_agent.xfers[0][5]]
+            target.poll_completed()
+            outcomes[:] = [
+                report
+                for report in reports
+                if report.action_id == "offer"
+                and report.status is not HintStatus.ACCEPTED
+            ]
+            return bool(outcomes)
+
+        _wait_until(settled, timeout=_TIMEOUT_SECONDS)
+        assert outcomes[0].status is HintStatus.COMPLETED, outcomes[0]
+        assert target_memory.raw == b"B" * page_size
+        assert pulls_quoting == [
+            primary_incarnation,
+            guard._core._remote_fw_dram._dangling_ops.incarnation,
+        ]
+    finally:
+        target.close()
 
 
 def test_replacement_primary_takes_the_cache_back_from_a_guard(

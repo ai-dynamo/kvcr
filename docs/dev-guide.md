@@ -233,7 +233,7 @@ uv run kvcr-service \
   --compatibility-digest example-model-layout
 ```
 
-The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
+The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, HTTP health options, and [capacity-only mode](#capacity-only-guard) are optional.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
@@ -252,6 +252,11 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--guard-count` | Number of Guard-owned pool groups available by index |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
 | `--compatibility-digest` | Exact digest every claimant must provide |
+| `--control-port` | Run one [capacity-only Guard](#capacity-only-guard) that serves this port without a claimant; requires `--guard-count 1` and `--control-advertise-host` |
+| `--control-host` | Address a capacity-only Guard binds; defaults to `0.0.0.0` |
+| `--control-advertise-host` | Host at which peers reach a capacity-only Guard, such as the pod IP |
+| `--residency-port` | Port, on the `--control-host` address, where a capacity-only Guard [publishes the vLLM blocks it holds](#residency-feed); off by default; requires `--control-port` and `--vllm-group-count 1` |
+| `--vllm-group-count` | Number of KV cache groups in the vLLM workers (`KVCacheConfig.kv_cache_groups`); required with the residency feed, which accepts only 1 |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
 | `--startup-timeout-seconds` | Guard core startup budget; defaults to 60 s. Raise it for large pools, whose registration takes longer. |
 | `--log-level` | Service and Guard logging threshold; defaults to `$KVCR_LOG_LEVEL` or `INFO` |
@@ -268,7 +273,46 @@ A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest
 
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.
 
+Peer pulls use the same digest. A worker takes it from `KVCRGuardConfig`, `RemoteFWDramOptions.compatibility_digest` or `KVCR_COMPATIBILITY_DIGEST`; values set in more than one place must be equal and none may be blank. A worker sends the digest and its pool layouts with its NIXL metadata when it connects to a source, and the source, including a promoted Guard, refuses its pulls with `layout_mismatch` if either differs. A worker with a digest and one without refuse each other, so set the digest on every peer, including workers without a Guard, that exchanges blocks with a worker that has one. If neither has a digest, nothing is checked. A `kv.move` of a block the destination already holds starts no pull for that block, so the sender drops it unchecked. KVCR only compares digests for equality, so the value must encode everything that affects the stored bytes, such as model, KV dtype, block layout and tensor-parallel shard layout.
+
 Pool mappings and the `KVCRPoolHold` must not be used by forked children; create the shareable framework-control listener after the final fork. The service requires `pidfd_open` (Linux 5.3+). On kernels without `SO_PEERPIDFD`, the worker passes its own pidfd over the claim socket. The service fences each group by the claimant's pidfd until process exit. Closing the claim socket, including across exec, does not release a live claimant's lease. `KVCRPoolHold.release()` unmaps the group locally, explicitly releases the lease, and waits for acknowledgement.
+
+#### Capacity-only Guard
+
+A capacity-only Guard adds KV cache capacity without a worker that claims it. It starts empty, takes in the blocks that workers send it with [`kv.prefetch` or `kv.move`](design_overview.md#independent-hints), and serves them to other workers that name it in a `kv.fetch` hint:
+
+```bash
+uv run kvcr-service \
+  --socket-path /run/kvcr/memory.sock \
+  --pool-dir /dev/shm/kvcr \
+  --guard-count 1 \
+  --pool-sizes-gb 48 \
+  --compatibility-digest example-model-layout \
+  --control-port 7000 \
+  --control-advertise-host 10.0.0.5
+```
+
+Set the same compatibility digest on every worker that exchanges blocks with it. The Guard does not know the pool layout at startup. An offer of blocks carries the worker's digest and pool layout, and the first offer whose digest matches and whose layout fits the Guard's pools fixes the layout until the service restarts. The Guard logs a warning for each offer it refuses before that. It does not check later offers itself: it pulls the offered blocks, and the offering worker refuses that pull if the digest or layout differs.
+
+The Guard registers its pools with NIXL when it accepts the first offer, so the first transfer waits for the registration. Raise `--startup-timeout-seconds` for large pools; `/ready` can return 503 until the registration finishes. Before the first offer the Guard answers no pulls, so a pull that names it runs to its deadline.
+
+This mode refuses claims and has no recovery: a restarted Guard starts empty. It uses UCX and does not serve G3.
+
+##### Residency feed
+
+With `--residency-port 7001` and `--vllm-group-count 1`, the KVCR Guard tells other processes, such as a router event publisher, which vLLM blocks it can serve. It binds a ZMQ `PUB` socket on that port, and the service does not start if the port is taken. After the KVCR Guard accepts its first offer, it sends the full list about once a second, whether or not anything changed and even if the list is empty. Subscribe with an empty topic. Each message is one frame that holds a msgpack map:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `guard_endpoint` | string | Control endpoint that workers pull from, such as `tcp://10.0.0.5:7000` |
+| `guard_incarnation` | string | 32 hexadecimal characters; a new value means a new, empty KVCR Guard |
+| `complete_native_ids` | array of unsigned 64-bit integers | Block hashes, in no particular order |
+
+Each message replaces the previous one, so a lost message needs no recovery. A subscriber must drop every ID that is missing from the next message, and drop all IDs when `guard_incarnation` changes. After 3 seconds without a message, it must drop all IDs, close its `SUB` socket, create a new one, and rebuild from the next list: the KVCR Guard stops sending when it fails or exits, and can pause during long operations. The KVCR Guard never waits for a subscriber. It queues at most one unsent message for a slow one and drops newer messages until that one is sent. That limit covers only the KVCR Guard's own queue: older lists can still sit in TCP or subscriber buffers, so reading on from the old socket could restore blocks that are gone.
+
+An ID is listed while the KVCR Guard holds all pieces of its block, has not started to remove it, and holds no other block with the same hash. After one of two blocks that share a hash is evicted, the other stays unlisted until it is stored again. The list holds at most 16,384 IDs. Beyond that, the KVCR Guard still serves the blocks stored longest ago but no longer lists them, and logs one warning the first time this happens. A router that matches contiguous prefixes then gives no hint for listed blocks that follow an unlisted one; this costs cache hits, not correctness.
+
+The feed supports only vLLM workers with one KV cache group, because a block hash cannot say which group its block belongs to. The service refuses to start if `--vllm-group-count` is missing or not 1. If the KVCR Guard stores a block of another group although the count is 1, it logs a warning and the list stays empty until the service restarts.
 
 #### Crash recovery
 

@@ -252,6 +252,8 @@ class ZmqPeerControlChannel:
         self.endpoint = f"tcp://{self._advertise_host}:{int(port)}"
 
     def initialize(self) -> None:
+        if self._socket is not None:
+            return  # A Guard without a claimant reads before its core exists.
         if self._listener is None:
             self._listener = socket.create_server((self._bind_host, self._bind_port))
         self._ctx = zmq.Context.instance()
