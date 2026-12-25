@@ -943,9 +943,10 @@ class _KVCRProgress:
             submissions.append(item)
 
         backend_items: list[object] = []
+        new_ops: list[_ProgressOp] = []
         for item in submissions:
             if isinstance(item, _ProgressOp):
-                self._in_flight_ops[item.op_id] = item
+                new_ops.append(item)
             else:
                 backend_items.append(item)
 
@@ -956,6 +957,20 @@ class _KVCRProgress:
             backend_work |= op_work
             if done and self._in_flight_ops.get(op_id) is op:
                 self._in_flight_ops.pop(op_id)
+                completed_ops.append(op)
+        if completed_ops:
+            self._completed_backlog.extend(completed_ops)
+            published += self._publish_completed(self._batch_size - published)
+            completed_ops.clear()
+        for op in new_ops:
+            self._in_flight_ops[op.op_id] = op
+        for op in new_ops:
+            if self._in_flight_ops.get(op.op_id) is not op:
+                continue
+            done, op_work = op.progress(self, events.pop(op.op_id, None))
+            backend_work |= op_work
+            if done and self._in_flight_ops.get(op.op_id) is op:
+                self._in_flight_ops.pop(op.op_id)
                 completed_ops.append(op)
         completed = self._flush()
         completed.extend(completed_ops)

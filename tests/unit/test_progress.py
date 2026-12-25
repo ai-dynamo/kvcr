@@ -1197,3 +1197,46 @@ def test_cuda_completion_keeps_other_copies_polling_briefly(monkeypatch, failed)
     progress._run()
     progress.raise_if_failed()
     assert waits == ([0.001] * 3 if failed else [50e-6, 50e-6, 0.001])
+
+
+def test_run_one_iteration_publishes_existing_completions_before_new_ops() -> None:
+    events: list[str] = []
+
+    class _Op:
+        def __init__(self, op_id: tuple[str, int], done: bool, tag: str) -> None:
+            self.op_id = op_id
+            self._done = done
+            self._tag = tag
+
+        def progress(self, progress, event):
+            events.append(self._tag)
+            if self._tag == "new":
+                events.append(f"completed_seen={progress._completed.qsize()}")
+            return self._done, True
+
+        def close(self, progress):
+            return True
+
+    # Reuse the _ProgressOp base check via inheritance.
+    from kvcr.runtime.progress import _ProgressOp
+
+    class _FakeOp(_Op, _ProgressOp):
+        pass
+
+    progress = _KVCRProgress(
+        lambda _: None,
+        lambda _, __: ({}, False),
+        list,
+        lambda: None,
+    )
+    existing = _FakeOp(("op", 1), True, "existing")
+    new = _FakeOp(("op", 2), True, "new")
+    progress._in_flight_ops[existing.op_id] = existing
+    progress._submissions.put(new)
+
+    assert progress._run_one_iteration() is True
+    assert events == ["existing", "new", "completed_seen=1"]
+    assert [progress._completed.get_nowait(), progress._completed.get_nowait()] == [
+        existing,
+        new,
+    ]
