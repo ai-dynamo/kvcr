@@ -597,17 +597,26 @@ def test_independent_transfer_preserves_carrier_and_releases_claims(
     assert len(pair.source_reports) == len(pair.target_reports) == 1
 
 
-@pytest.mark.parametrize("digest", ["model-a", "other", None])
-def test_move_of_a_held_block_needs_the_same_digest(pair, digest):
+@pytest.mark.parametrize(
+    "digest,pool,moves",
+    [
+        ("model-a", "", True),
+        ("other", "", False),
+        (None, "", False),
+        ("model-a", "other", False),
+    ],
+)
+def test_move_of_a_held_block_needs_the_same_digest(pair, digest, pool, moves):
     """The hit starts no pull, so only the destination can refuse the move."""
     _set_digest(pair.source, digest)
+    pair.source.kvcr._core._remote_fw_dram._pool_layouts = [(pool, 16)]
     _set_digest(pair.target, "model-a")
     pair.target.deposit(_KEY)
     _submit(pair, "kv.move")
     pair.until(lambda: pair.target_reports)
     [result] = pair.target_reports
     sent = [_decode_control_message(raw)["type"] for _, raw in pair.target.control.sent]
-    if digest == "model-a":
+    if moves:
         assert result.status is HintStatus.COMPLETED
         pair.until(lambda: pair.source.kvcr.query((_KEY,)) == [_MISS])
     else:

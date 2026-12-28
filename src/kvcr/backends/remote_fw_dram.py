@@ -1002,7 +1002,7 @@ class _RemoteFWDram:
 
     def _compatible(self, payload: _PeerMessage) -> bool:
         """Whether a peer that sent its metadata stores blocks as this one does."""
-        if payload.target_agent_metadata is None:
+        if payload.target_agent_metadata is None and type(payload) is not _KeysToFetch:
             return True  # Checked when the peer sent its metadata.
         digest = self._options.compatibility_digest
         return payload.compatibility_digest == digest and (
