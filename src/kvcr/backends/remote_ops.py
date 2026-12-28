@@ -575,8 +575,12 @@ class _TargetPullOp(_RemoteOp):
 class _NvtxState:
     requested_blocks: int = -1
     target_incarnation: str | None = None
+    # The target's control endpoint, to tag the write same-host or cross-node.
+    target_endpoint: str | None = None
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
     trace_initialized: bool = False
+    # "managed" or "framework" per selected source, in descriptor order.
+    source_kinds: tuple[str, ...] = ()
 
 
 @dataclass

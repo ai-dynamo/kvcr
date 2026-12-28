@@ -329,6 +329,8 @@ class _KVCRCore:
             self._capacity_needed_callback = None
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
+        if self._nvtx is not None:
+            self._nvtx.identity(self.nixl_agent_name)
         self._nvtx_operations = {}
         self._g3 = (
             _G3(
@@ -803,79 +805,92 @@ class _KVCRCore:
         self._next_op_handle += 1
         local_dram = self._local_dram
         ordered_keys = tuple(dict.fromkeys(keys))
-        with self._state_lock:
-            if local_dram is None:
-                self._complete(
-                    op_handle,
-                    dict.fromkeys(ordered_keys, _FAILED_RESULT),
-                )
-                return op_handle
+        if self._nvtx is not None:
+            trace = self._nvtx.fetch_operation(
+                self, op_handle, request_id, len(ordered_keys)
+            )
+            if trace is not None:
+                self._nvtx_operations[op_handle] = trace
+        try:
+            with self._state_lock:
+                if local_dram is None:
+                    self._complete(
+                        op_handle,
+                        dict.fromkeys(ordered_keys, _FAILED_RESULT),
+                    )
+                    return op_handle
 
-            local_dram._pools._drain_source_completions()
-            self._drain_invalidation()
-            named_source = (
-                _NamedSource(
-                    source_endpoint,
-                    declaration,
-                    set(ordered_keys) if move else None,
-                    block_hashes=source_hashes,
-                    handed_off=hint_fetch.hint.handed_off if hint_fetch else None,
+                local_dram._pools._drain_source_completions()
+                self._drain_invalidation()
+                named_source = (
+                    _NamedSource(
+                        source_endpoint,
+                        declaration,
+                        set(ordered_keys) if move else None,
+                        block_hashes=source_hashes,
+                        handed_off=hint_fetch.hint.handed_off if hint_fetch else None,
+                    )
+                    if source_endpoint is not None
+                    else None
                 )
-                if source_endpoint is not None
-                else None
-            )
-            sources = {}
-            for key in ordered_keys:
-                record = self._block_record_map.get(key)
-                residency = record.local_dram if record is not None else None
-                if (
-                    residency is not None
-                    and residency.ready_indices(requested) is not None
-                ):
-                    continue
-                if named_source is not None:
-                    sources[key] = CacheTier.REMOTE_G2
-                elif self._g3 is not None and self._g3.is_ready(key):
-                    if not self._g3.is_ready(key, declaration):
-                        raise ValueError(
-                            "fetch layout must match existing G3 key layout"
-                        )
-                    sources[key] = CacheTier.G3
-                elif request_id is not None and self._remote_fw_dram.query(
-                    key, request_id
-                ):
-                    sources[key] = CacheTier.REMOTE_G2
-            evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
-            deadline = self._operation_deadline()
-            if hint_fetch is not None:
-                self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
-            destinations = local_dram.fetch(
-                op_handle,
-                ordered_keys,
-                sources,
-                request_id,
-                deadline,
-                hints=hints,
-                layout=requested,
-                evict_on_finish=evict,
-                key_layout=declaration,
-                named_source=named_source,
-                results=hint_fetch.results if hint_fetch else None,
-            )
-            for source in (CacheTier.G3, CacheTier.REMOTE_G2):
-                self._start_local_fill(
-                    source,
-                    {
-                        key: destination
-                        for key, destination in destinations.items()
-                        if sources[key] is source
-                    },
+                sources = {}
+                for key in ordered_keys:
+                    record = self._block_record_map.get(key)
+                    residency = record.local_dram if record is not None else None
+                    if (
+                        residency is not None
+                        and residency.ready_indices(requested) is not None
+                    ):
+                        continue
+                    if named_source is not None:
+                        sources[key] = CacheTier.REMOTE_G2
+                    elif self._g3 is not None and self._g3.is_ready(key):
+                        if not self._g3.is_ready(key, declaration):
+                            raise ValueError(
+                                "fetch layout must match existing G3 key layout"
+                            )
+                        sources[key] = CacheTier.G3
+                    elif request_id is not None and self._remote_fw_dram.query(
+                        key, request_id
+                    ):
+                        sources[key] = CacheTier.REMOTE_G2
+                evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
+                deadline = self._operation_deadline()
+                if hint_fetch is not None:
+                    self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
+                destinations = local_dram.fetch(
+                    op_handle,
+                    ordered_keys,
+                    sources,
                     request_id,
                     deadline,
+                    hints=hints,
+                    layout=requested,
                     evict_on_finish=evict,
+                    key_layout=declaration,
                     named_source=named_source,
+                    results=hint_fetch.results if hint_fetch else None,
                 )
-        return op_handle
+                for source in (CacheTier.G3, CacheTier.REMOTE_G2):
+                    self._start_local_fill(
+                        source,
+                        {
+                            key: destination
+                            for key, destination in destinations.items()
+                            if sources[key] is source
+                        },
+                        request_id,
+                        deadline,
+                        evict_on_finish=evict,
+                        named_source=named_source,
+                    )
+            return op_handle
+        except Exception:
+            # A fetch that raised never returns a result: close its trace here.
+            trace = self._nvtx_operations.pop(op_handle, None)
+            if trace is not None:
+                trace.end(trace.range_name)
+            raise
 
     def release(self, handles: Collection[ReleaseHandle]) -> list[ReleaseResult]:
         if self._local_dram is None:
@@ -902,13 +917,13 @@ class _KVCRCore:
         self._independent_hint_handler.poll()
         completed = self._completion_queue
         self._completion_queue = []
-        if self._independent_hint_handler._pending_operations:
-            completed = self._independent_hint_handler.finish(completed)
         if self._nvtx_operations:
             for handle, _ in completed:
                 trace = self._nvtx_operations.pop(handle, None)
                 if trace is not None:
                     trace.returned()
+        if self._independent_hint_handler._pending_operations:
+            completed = self._independent_hint_handler.finish(completed)
         return completed
 
     def _drain_invalidation(self) -> None:

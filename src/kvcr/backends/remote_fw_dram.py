@@ -355,6 +355,7 @@ class _RemoteFWDram:
                     else 0
                 ),
                 range_name="target.remote",
+                peer_endpoint=source,
             )
             if current_hint is not None and current_hint.trace is not None:
                 current_hint.trace.mark("hint.used", op_handle=op_handle)
@@ -1096,6 +1097,7 @@ class _RemoteFWDram:
             nvtx_state=_NvtxState(
                 requested_blocks=len(keys),
                 target_incarnation=payload.sender_incarnation,
+                target_endpoint=payload.sender_control_endpoint,
             )
             if self._nvtx is not None
             else None,
@@ -1258,6 +1260,9 @@ class _RemoteFWDram:
             source_write.dst_descriptors = dst_descriptors
             source_write.completed_indices = completed_indices
             source_write.local_sources = sources
+            if source_write.nvtx_state is not None:
+                # Every block here is served from KVCR-managed DRAM.
+                source_write.nvtx_state.source_kinds = ("managed",) * len(sources)
             # Retain cleanup ownership before native submission can start.
             progress._in_flight_ops[source_write.op_id] = source_write
         except BaseException:

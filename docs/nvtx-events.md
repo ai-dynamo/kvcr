@@ -42,3 +42,20 @@ Incidental remote local-fill events retain negative handles and `local_fill=1`; 
 Additional status codes: 7 rejected, 8 ambiguous, 9 unresolved, 10 miss (the source or framework answered but held none of the blocks; nothing broke). The `reason` field is the lower-case name from `kvcr.types.Reason` as zero-padded ASCII bytes (24); decode it up to the first NUL. The names are also the `write_done` reasons and `kvcr_unserved_blocks` labels; a target accepts only these names from a peer. Partial and zero-block results carry the most common reason the source reported for its unserved blocks; a failed target result carries the source's reported failure reason when it is a known reason. Unknown remote/framework causes remain unknown rather than guessed.
 
 Nonempty source, pin and target requests with zero completed blocks report MISS when the reason is a miss (not resident, remembered miss, or unknown) and FAILED otherwise, such as a pin failure or layout mismatch; positive incomplete results report PARTIAL. This is a diagnostic convention and does not change control notifications or transfer ownership.
+
+`source.memory.<kind>` and `target.memory.<kind>`, with `<kind>` one of `dram`, `vram` and `file`, repeat the completion of `source.write.completed` and `target.write_done.received` under a name that carries the verified memory kind. They have the same status, reason, completed block and byte counts, so a metrics backend separates traffic by memory kind from the event name alone. They are emitted at medium detail only, and only when the kind is known. The source worker knows its source memory and the target worker its destination memory, so each side emits only its own mark; no single event pairs the two.
+
+`source.kind.managed` and `source.kind.framework` split a successful `source.write.completed` by who owns the memory it read: KVCR-managed DRAM, or framework memory read through a framework pin. Each carries the status and reason of the completion and the blocks and bytes read from that owner, so a write that used both emits both. Medium detail only.
+
+`source.peer.<agent>` repeats `source.write.completed` under the NIXL agent name of the target worker it wrote to, with the same status, reason, block and byte counts, so a metrics backend separates a source's traffic by target worker. Each worker marks `worker.identity.<agent>` once at startup with its own agent name; that mark's metric resource attributes (pod, node) say which worker an agent name belongs to. In both, the agent name has every character other than letters, digits, `_`, `.` and `-` replaced by `_`, and is cut to 48 characters. Agent names are new each time a worker starts, so these names are not stable across runs. Medium detail only.
+
+A transfer's completion and range are also repeated under a name that ends in its locality and size, so a metrics backend can split one run's transfers by both from the name alone. `<locality>` is `same-host` or `cross-node`; `<size>` buckets the requested blocks as `1`, `2-7`, `8-31`, `32-127` or `128+`. The repeated mark has the same status, reason, completed block and byte counts, and the repeated range starts and ends with the original. Medium detail only.
+
+| Transfer | Repeated mark | Repeated range |
+| --- | --- | --- |
+| Target pull from one source | `target.write_done.received.<locality>.<size>` | `target.remote.<locality>.<size>` |
+| Source write | `source.write.completed.<locality>.<size>` | `source.write.<locality>.<size>` |
+| Fetch | `op.fetch.completion_returned.<size>` | `op.fetch.lifecycle.<size>` |
+| Deliver | `op.completion_returned.<size>` | `op.deliver.lifecycle.<size>` |
+
+Operations are named by size only, and their pulls by locality too. A deliver has not chosen its sources when it starts. A fetch may find its blocks already in KVCR DRAM and pull nothing, even when the caller names a source on another node. Locality compares the host part of the two workers' advertised control endpoints, without name resolution, so workers must advertise their hosts the same way (all IP addresses or all names). When it is unknown, the name carries only the size.

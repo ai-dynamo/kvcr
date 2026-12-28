@@ -174,6 +174,7 @@ class _RemoteSources:
         local_sources = kvcr._local_dram_sources_by_op.get(op_id, {})
         completed_indices = []
         selected_sources = []
+        source_kinds = []
         evictions: dict[tuple[str, ...], list[BlockKey]] = {}
         unserved: dict[str, list[int]] = {}
         mismatched = 0
@@ -244,6 +245,7 @@ class _RemoteSources:
             ):
                 evictions.setdefault(layout, []).append(key)
             completed_indices.append(index)
+            source_kinds.append("managed" if residency is not None else "framework")
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)
                 if residency is not None
@@ -263,6 +265,7 @@ class _RemoteSources:
                 failure_reason = Reason.INVALID_RESULT
                 completed_indices.clear()
                 selected_sources.clear()
+                source_kinds.clear()
         if mismatched:
             logger.warning(
                 "KVCR start_write layout mismatch op=%d keys=%d",
@@ -300,6 +303,8 @@ class _RemoteSources:
         self._source_pin_ops.pop(op_id, None)
         kvcr._remove_block_dependencies(source_pin)
 
+        if source_pin.nvtx_state is not None:
+            source_pin.nvtx_state.source_kinds = tuple(source_kinds)
         source_write = _SourceWriteOp(
             state=(
                 _SourceWriteState.READY_TO_WRITE

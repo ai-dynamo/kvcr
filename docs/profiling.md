@@ -144,6 +144,10 @@ All annotations use the `KVCR` domain: pin events use `framework_pin`, and lifec
 | `source.pin.waiter` | Association between that pin and one source operation/target operation handle. |
 | `source.pin.completed` | KVCR observed a usable/failed result, deadline, cancellation, or shutdown. Exactly one terminal observation per pin trace. |
 | `source.pin.detached` | One source operation stopped waiting; other waiters may remain. Medium detail only. |
+| `source.memory.<kind>`, `target.memory.<kind>` | The source or target completion repeated under its verified memory kind (`dram`, `vram`, `file`). Medium detail only; see the [event reference](nvtx-events.md). |
+| `source.kind.managed`, `source.kind.framework` | A successful source write split by who owns the memory it read, KVCR-managed DRAM or a framework pin, with that owner's blocks and bytes. Medium detail only; see the [event reference](nvtx-events.md). |
+| `source.peer.<agent>`, `worker.identity.<agent>` | A source write repeated under the target worker's agent name, and one mark per worker naming its own agent, to map agent names to pods. Agent names change each time a worker starts. Medium detail only; see the [event reference](nvtx-events.md). |
+| `<completion or range>.<locality>.<size>` | A transfer's completion and range repeated under its locality (`same-host`, `cross-node`) and requested-block bucket (`1` to `128+`), such as `target.remote.cross-node.8-31`. Medium detail only; see the [event reference](nvtx-events.md). |
 
 The wait range includes the callback and observed asynchronous wait, including delay until KVCR polls the framework. It is not the framework's internal execution time. A cancellation marker reports KVCR's decision; it does not establish native transfer quiescence or permission to reuse a buffer. Late results are still discarded/released by the existing lifecycle and do not emit a second completion.
 
