@@ -161,6 +161,7 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
     partial_delivery_grace_ms: int = 0
+    register_dram_for_gpu: bool = True
 
 
 class KVCRGuardConfig(msgspec.Struct, frozen=True):

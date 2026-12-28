@@ -47,7 +47,7 @@ def runtime(monkeypatch):
 
     rt = SimpleNamespace(
         CUDART_VERSION=13000,
-        cudaGetDeviceCount=lambda: (0, 2),
+        cudaGetDeviceCount=Mock(return_value=(0, 2)),
         cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
         CUpointer_attribute=SimpleNamespace(CU_POINTER_ATTRIBUTE_CONTEXT=1),
         cuPointerGetAttribute=Mock(return_value=(0, 11)),
@@ -77,7 +77,6 @@ def runtime(monkeypatch):
         sys.modules, "cuda.bindings", SimpleNamespace(runtime=rt, driver=rt)
     )
     monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
-    monkeypatch.delenv("KVCR_LOCAL_CUDA_REGISTER", raising=False)
     yield rt
     # Let close drain pending copies even if an assertion failed.
     rt.first_stream_status = 0
@@ -118,16 +117,10 @@ def _round_trip(kvcr):
     _expect(kvcr, kvcr.deliver(deliver), {A: True, B: True}, timeout=10)
 
 
-@pytest.mark.parametrize(
-    "registration", ["default", "disabled", "already-pinned", "failed"]
-)
-def test_cuda_round_trip_strides_and_wildcard(
-    runtime, gpu, caplog, monkeypatch, registration
-):
+@pytest.mark.parametrize("registration", ["default", "already-pinned", "failed"])
+def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration):
     caplog.set_level(logging.INFO, logger="kvcr.runtime")
-    if registration == "disabled":
-        monkeypatch.setenv("KVCR_LOCAL_CUDA_REGISTER", "0")
-    elif registration == "already-pinned":
+    if registration == "already-pinned":
         runtime.cudaHostRegister.return_value = (
             runtime.cudaError_t.cudaErrorHostMemoryAlreadyRegistered,
         )
@@ -141,12 +134,9 @@ def test_cuda_round_trip_strides_and_wildcard(
     assert ("registration pools=1" in caplog.text) == (registration == "default")
     assert ("cudaHostRegister failed" in caplog.text) == (registration == "failed")
     _round_trip(kvcr)
-    if registration == "disabled":
-        runtime.cudaHostRegister.assert_not_called()
-    else:
-        runtime.cudaHostRegister.assert_called_once_with(
-            ctypes.addressof(host), len(host), runtime.cudaHostRegisterPortable
-        )
+    runtime.cudaHostRegister.assert_called_once_with(
+        ctypes.addressof(host), len(host), runtime.cudaHostRegisterPortable
+    )
     message = "KVCR local cudaMemcpyBatchAsync completed agent=target device=1"
     assert caplog.messages.count(message) == 1
     assert host.raw == b"ccccaaaaddddbbbb"
@@ -156,11 +146,10 @@ def test_cuda_round_trip_strides_and_wildcard(
     runtime.cudaStreamCreateWithFlags.assert_called_once_with(
         runtime.cudaStreamNonBlocking
     )
-    setups = 1 if registration == "disabled" else 2
-    assert runtime.cuDevicePrimaryCtxGetState.call_args_list == [call(1)] * setups
+    assert runtime.cuDevicePrimaryCtxGetState.call_args_list == [call(1)] * 2
     runtime.cuPointerGetAttribute.assert_called_once_with(1, region.addr)
-    assert runtime.cudaSetDevice.call_args_list == [call(1)] * setups
-    assert runtime.cuCtxSetCurrent.call_args_list == [call(None)] * setups
+    assert runtime.cudaSetDevice.call_args_list == [call(1)] * 2
+    assert runtime.cuCtxSetCurrent.call_args_list == [call(None)] * 2
     runtime.cudaHostUnregister.assert_not_called()
 
     # CUDA can reorder writes to the same destination.
@@ -184,6 +173,7 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
         agent,
         host,
         4,
+        register_dram_for_gpu=False,
         framework_regions=[
             _region(ctypes.addressof(gpu), 1),
             _region(ctypes.addressof(other_gpu), 1, label=":b"),
@@ -219,6 +209,7 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
     assert gpu.raw == b"aaaa....bbbb....bbbb....aaaa...."
     assert other_gpu.raw == b"eeee....ffff....ffff....eeee...."
     assert not agent.transfers
+    runtime.cudaHostRegister.assert_not_called()
     assert [call.args[3] for call in runtime.cudaMemcpyBatchAsync.call_args_list] == [
         2,
         2,
@@ -279,16 +270,16 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
         _region(addr, 1, label=":a"),
         _region(addr, 0 if case == "mixed" else 1, label=":b"),
     ]
+    backend = "LIBFABRIC" if case == "backend" else "UCX"
     kvcr = _new_local_kvcr(
-        agent,
-        host,
-        2,
-        local_dram_backend="CUSTOM" if case == "backend" else "UCX",
-        framework_regions=regions,
+        agent, host, 2, local_dram_backend=backend, framework_regions=regions
     )
     blocks = {A: [_mem_descriptor(0, ":a")], B: [_mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
     assert host.raw == b"aaaabbbb"
+    assert agent.xfer_backends == [[backend]]
+    if case == "backend":
+        runtime.cudaGetDeviceCount.assert_not_called()
     if case != "mixed":
         runtime.cudaSetDevice.assert_not_called()
         runtime.cudaHostRegister.assert_not_called()
@@ -379,19 +370,21 @@ def test_cuda_setup_failure_releases_slot_without_retry(
 @pytest.mark.parametrize("stage", ["restore", "pop", "query", "unregister"])
 def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, caplog):
     monkeypatch.setattr(progress_module, "_NONQUIESCENT_PROGRESS", [])
-    host = ctypes.create_string_buffer(8)
+    host = ctypes.create_string_buffer(12)
     addr = ctypes.addressof(host)
     agent = FakeNixlAgent()
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
         None,
-        KVCRConfig("target", [("full", 4), ("swa", 4)]),
+        KVCRConfig("target", [("full", 4), ("swa", 4), ("cpu", 4)]),
         framework_regions=[
             _region(ctypes.addressof(gpu), 1, label="full"),
             _region(ctypes.addressof(gpu) + 4, 1, label="swa"),
         ],
-        local_dram=LocalDramOptions([("full", addr, 4), ("swa", addr + 4, 4)]),
+        local_dram=LocalDramOptions(
+            [("full", addr, 4), ("swa", addr + 4, 4), ("cpu", addr + 8, 4)]
+        ),
     )
     if stage == "restore":
         # The failed restore left a different context current.
@@ -426,6 +419,8 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     assert not agent.transfers and not agent.deregistered
     assert runtime.cudaStreamQuery.called == (stage in ("query", "unregister"))
     if stage == "unregister":
+        registered = [c.args[0] for c in runtime.cudaHostRegister.call_args_list]
+        assert sorted(registered) == [addr, addr + 4]
         runtime.cudaHostUnregister.assert_has_calls(
             [call(addr), call(addr + 4)], any_order=True
         )
@@ -498,7 +493,6 @@ def test_cuda_native_round_trip(monkeypatch):
     if rt.CUDART_VERSION < 13000 or not torch.cuda.is_available():
         pytest.skip("requires CUDA 13 and a visible GPU")
     monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
-    monkeypatch.delenv("KVCR_LOCAL_CUDA_REGISTER", raising=False)
     size, stride = 4096, 4160
     expected = torch.randint(256, (4, stride), dtype=torch.uint8)
     gpu = expected.cuda(device=min(1, torch.cuda.device_count() - 1))

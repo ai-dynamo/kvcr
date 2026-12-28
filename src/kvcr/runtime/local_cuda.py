@@ -87,8 +87,6 @@ class _CudaCopier:
 
     def register_pools(self, regions: "_RegionMaps") -> None:
         """Pin local DRAM once. NIXL registration alone may leave it pageable."""
-        if os.getenv("KVCR_LOCAL_CUDA_REGISTER") == "0":
-            return
         rt = self._rt
         started = time.monotonic()
         registered_bytes = 0

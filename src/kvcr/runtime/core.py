@@ -252,6 +252,8 @@ class _KVCRCore:
             )
         if not 0 <= self.config.capacity_low_watermark_percent <= 100:
             raise ValueError("capacity_low_watermark_percent must be between 0 and 100")
+        if type(self.config.register_dram_for_gpu) is not bool:
+            raise ValueError("register_dram_for_gpu must be a boolean")
 
         self.nixl_agent_name = self.config.nixl_agent_name
         self._key_history_enabled = os.getenv(
@@ -384,6 +386,7 @@ class _KVCRCore:
             dram_backends[remote_backend] = _normalize_backend_options(
                 backend_configs.remote_fw_dram.backend_options
             )
+        local_backend = None
         if self._local_dram is not None:
             local_backend = local_dram_config.backend
             local_options = _normalize_backend_options(
@@ -447,7 +450,8 @@ class _KVCRCore:
             nixl_listen_port=self.config.nixl_listen_port,
             dram_backends=dram_backends,
             memory_regions=self._memory_regions,
-            local_dram_backend=local_dram_config.backend if local_dram_config else None,
+            local_dram_backend=local_backend,
+            register_dram_for_gpu=config.register_dram_for_gpu,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
@@ -731,8 +735,7 @@ class _KVCRCore:
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
         if (
             isinstance(blocks, MemoryRefBatch)
-            and local_dram is not None
-            and self._progress.cuda_copier_for(local_dram._backend) is not None
+            and self._progress.supports_delivery_batch
         ):
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {

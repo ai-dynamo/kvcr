@@ -136,7 +136,6 @@ class _LocalCopyOp(_ProgressOp):
     dst_descriptors: tuple[_TransferRef, ...] | _DeliveryBatch
     deadline: float
     abandon_deadline: float
-    backend: str
     clock: _Clock = field(repr=False, compare=False)
     started_at: float | None = field(repr=False, compare=False)
     transfer_id: int | None = None
@@ -161,7 +160,6 @@ class _LocalCopyOp(_ProgressOp):
                 transfer = progress.submit_local_copy(
                     self.src_descriptors,
                     self.dst_descriptors,
-                    self.backend,
                     clock=self.clock,
                     deadline=self.deadline,
                 )
@@ -269,7 +267,6 @@ class _LocalDram:
         self._pools = _LocalDramPools(
             kvcr, region, resume_capacity_waiters=self._resume_capacity_waiters
         )
-        self._backend = region.backend
         self._pending_residency_ops: dict[_OpId, _PendingResidencyOp] = {}
         self._pending_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
         self._capacity_waiters: deque[_CapacityWaiter] = deque()
@@ -480,7 +477,6 @@ class _LocalDram:
                     dst_descriptors=tuple(dst_descriptors),
                     deadline=op.deadline,
                     abandon_deadline=op.deadline + self._abandon_grace,
-                    backend=self._backend,
                     clock=self._kvcr._clock,
                     started_at=self._kvcr._timer(),
                     deposit_op=op,
@@ -1097,7 +1093,6 @@ class _LocalDram:
                     else tuple(dst_descriptors),
                     deadline=op.deadline,
                     abandon_deadline=op.deadline + self._abandon_grace,
-                    backend=self._backend,
                     clock=self._kvcr._clock,
                     started_at=self._kvcr._timer(),
                 )

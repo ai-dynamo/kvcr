@@ -652,6 +652,7 @@ def _new_local_kvcr(
     framework_regions: list[RegionDescriptor] | None = None,
     on_resilience_event=None,
     schedule_poll=None,
+    register_dram_for_gpu=True,
 ) -> KVCR:
     pinning = FakePrimaryPinning()
     with _use_nixl_agent(agent):
@@ -661,6 +662,7 @@ def _new_local_kvcr(
                 pool_layouts=[("", len(local) // slot_count)],
                 nixl_listen_port=1,
                 capacity_low_watermark_percent=capacity_low_watermark_percent,
+                register_dram_for_gpu=register_dram_for_gpu,
             ),
             KVCRBindings(
                 pinning.request_pin,
