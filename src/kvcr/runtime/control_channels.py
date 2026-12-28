@@ -27,6 +27,10 @@ _FRAME_HEADER = struct.Struct("!I")
 _MAX_FRAME_BYTES = 1 << 20
 _TIMEOUT_SECONDS = 60.0
 _MAX_RECV_BATCH = 64
+# A socket takes two descriptors and a peer that connects to us one more, so this
+# many peers fit the common limit of 1024. With more, sockets are opened again.
+_MAX_OUTGOING = 256
+_EVICTED_LINGER_MS = 1000
 _MAX_FDS = 2
 _ENCODER = msgspec.msgpack.Encoder()
 _T = TypeVar("_T")
@@ -276,8 +280,13 @@ class ZmqPeerControlChannel:
     def send(self, endpoint: str, message: bytes) -> bool:
         if self._ctx is None:
             raise RuntimeError("KVCR control channel is not initialized")
-        socket = self._outgoing.get(endpoint)
+        # Put back below as the newest, so the first one was unused for longest.
+        socket = self._outgoing.pop(endpoint, None)
         if socket is None:
+            if len(self._outgoing) >= _MAX_OUTGOING:
+                oldest = self._outgoing.pop(next(iter(self._outgoing)))
+                # In the background, let messages that are still queued go out.
+                oldest.close(linger=_EVICTED_LINGER_MS)
             try:
                 socket = self._ctx.socket(zmq.PUSH)
             except zmq.ZMQError as error:
@@ -290,7 +299,7 @@ class ZmqPeerControlChannel:
                 logger.warning("KVCR control connect failed to %s", endpoint)
                 socket.close()
                 return False
-            self._outgoing[endpoint] = socket
+        self._outgoing[endpoint] = socket
         try:
             socket.send(message, flags=zmq.NOBLOCK)
         except zmq.Again:

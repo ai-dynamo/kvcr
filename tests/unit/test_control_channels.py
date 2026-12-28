@@ -16,6 +16,7 @@ import zmq
 from _kvcr_test_utils import free_port, listening_socket
 
 from kvcr import ZmqPeerControlChannel
+from kvcr.runtime import control_channels
 from kvcr.runtime.control_channels import (
     _FRAME_HEADER,
     _MAX_FRAME_BYTES,
@@ -291,6 +292,43 @@ def test_send_at_the_socket_limit_fails_without_raising(monkeypatch) -> None:
         channel.initialize()  # Takes the only socket.
         assert not channel.send("tcp://127.0.0.1:1", b"message")
     context.term()
+
+
+def test_send_keeps_only_the_most_recently_used_sockets(
+    channel: ZmqPeerControlChannel, monkeypatch
+) -> None:
+    monkeypatch.setattr(control_channels, "_MAX_OUTGOING", 2, raising=False)
+    context = zmq.Context.instance()
+    with (
+        closing(context.socket(zmq.PULL)) as first,
+        closing(context.socket(zmq.PULL)) as second,
+        closing(context.socket(zmq.PULL)) as third,
+    ):
+        peers = {f"tcp://127.0.0.1:{free_port()}": p for p in (first, second, third)}
+        for peer in peers.values():
+            peer.linger, peer.rcvtimeo = 0, 2000
+        a, b, c = peers
+        opened = []
+
+        def send(endpoint: str, message: bytes) -> None:
+            assert channel.send(endpoint, message)
+            opened.append(channel._outgoing[endpoint])
+            assert sum(not socket.closed for socket in set(opened)) <= 2
+
+        # Nobody listens at b yet, so its message is still queued when c, the
+        # newest, takes the place of b: a was used again in between.
+        first.bind(a)
+        third.bind(c)
+        for endpoint, message in ((a, b"1"), (b, b"queued"), (a, b"2"), (c, b"new")):
+            send(endpoint, message)
+        assert [first.recv(), first.recv(), third.recv()] == [b"1", b"2", b"new"]
+        assert list(channel._outgoing) == [a, c]
+
+        second.bind(b)
+        assert second.recv() == b"queued"
+        send(b, b"back")
+        assert second.recv() == b"back"
+        assert list(channel._outgoing) == [c, b]
 
 
 def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
