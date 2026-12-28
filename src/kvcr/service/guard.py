@@ -1003,7 +1003,7 @@ class _Guard:
         for message, _ in self._control.recv():
             try:
                 payload = _CONTROL_DECODER.decode(message)
-            except (TypeError, msgspec.DecodeError):
+            except Exception:  # Also invalid UTF-8 and too deep nesting.
                 continue
             if isinstance(payload, _StartWrite) and payload.sender_control_endpoint:
                 # Dropped here, and a previous Guard at this address never read

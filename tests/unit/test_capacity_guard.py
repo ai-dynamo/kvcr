@@ -4,6 +4,7 @@
 
 import ctypes
 import os
+import threading
 from contextlib import closing, contextmanager
 from unittest.mock import Mock
 
@@ -35,6 +36,7 @@ from kvcr.backends.remote_ops import (
 )
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.service import guard as guard_module
+from kvcr.service import server as server_module
 from kvcr.service.server import _KVCRService
 from kvcr.types import BlockKey, CacheTier, QueryStatus
 
@@ -235,6 +237,8 @@ def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     peer.control.incoming.extend(
         [
             b"junk",
+            b"\x81\xa4type\xa1\xff",  # Invalid UTF-8.
+            b"\x81\xa5extra" + b"\x91" * 100_000 + b"\xc0",  # Nested too deeply.
             msgspec.msgpack.encode(_TargetMetadata()),
             _offer(digest=None),
             _offer(digest="other"),
@@ -331,6 +335,26 @@ def test_restarted_service_serves_the_same_port_as_a_new_guard(monkeypatch, tmp_
             incarnations.add(request["sender_incarnation"])
         context.term()  # Returns once every socket has released its port.
     assert len(incarnations) == 2
+
+
+def test_service_stops_if_its_guard_failed_during_startup(monkeypatch, tmp_path):
+    """The Guard reads its port before the server can be told of a failure."""
+    create = server_module._ThreadingUnixServer.__init__
+
+    def create_late(server, socket_path, registry, digest):
+        reported = threading.Event()
+        registry.on_uncontained_failure = lambda error: reported.set()
+        registry._guards[0]._poll_first_writer = Mock(side_effect=OSError("early"))
+        assert reported.wait(5)
+        create(server, socket_path, registry, digest)
+
+    monkeypatch.setattr(server_module._ThreadingUnixServer, "__init__", create_late)
+    with closing(_service(tmp_path, free_port())) as service:
+        stop = threading.Timer(5, service.shutdown)
+        stop.start()
+        with pytest.raises(OSError, match="early"):
+            service.serve_forever()
+        stop.cancel()
 
 
 def test_service_does_not_start_if_the_control_port_is_taken(tmp_path):

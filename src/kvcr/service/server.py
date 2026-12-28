@@ -464,6 +464,10 @@ class _ThreadingUnixServer(
 
     def service_actions(self) -> None:
         self._last_progress = time.monotonic()
+        # A Guard can fail before its callback reaches this server.
+        for guard in list(self.registry._guards.values()):
+            if guard._failure is not None:
+                raise guard._failure
 
     def dispatch(
         self,
