@@ -2508,8 +2508,9 @@ def test_restarted_peer_with_another_digest_is_refused(pair, restarted):
     assert len(pair.source.agent.xfers) == writes
 
 
-def test_mismatched_target_metadata_fails_the_pull_at_once(pair):
+def test_mismatched_target_metadata_fails_the_pull_at_once(pair, caplog):
     """The refusal answers the waiting pull, so it does not run to its deadline."""
+    caplog.set_level(logging.INFO, logger="kvcr.runtime.core")
     _set_digest(pair.source, "model-a")
     _set_digest(pair.target, "other")
 
@@ -2528,6 +2529,15 @@ def test_mismatched_target_metadata_fails_the_pull_at_once(pair):
         ("target_metadata", "other"),
         ("start_write", "other"),
     ]
+
+    # The source names the peer once, however many pulls it refuses.
+    assert _pull(pair, "again").reason == "layout_mismatch"
+    endpoint = pair.target.control.endpoint
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if "digests differ" in r.getMessage()
+    ] == [(logging.INFO, f"KVCR refusing {endpoint}: compatibility digests differ")]
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):
