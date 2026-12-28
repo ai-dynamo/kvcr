@@ -4,6 +4,7 @@
 
 import logging
 import os
+import time
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -88,6 +89,9 @@ class _CudaCopier:
         """Pin local DRAM once. NIXL registration alone may leave it pageable."""
         if os.getenv("KVCR_LOCAL_CUDA_REGISTER") == "0":
             return
+        rt = self._rt
+        started = time.monotonic()
+        registered_bytes = 0
         framework, pools = regions
         vram = [r for r in framework.values() if r.mem_type == "VRAM"]
         gpu_pools = {r.label.partition(":")[0] for r in vram}
@@ -95,26 +99,34 @@ class _CudaCopier:
         try:
             device = next((d for d in devices if self._primary_active(d)), None)
             if device is None:
+                logger.info("CUDA registration skipped: no active primary context")
                 return
             with self._device(device) as context:
                 self._pool_context = context
                 for name, pool in pools.items():
                     if name not in gpu_pools:
                         continue
-                    (error,) = self._rt.cudaHostRegister(
-                        pool.addr,
-                        pool.size * pool.count,
-                        self._rt.cudaHostRegisterPortable,
+                    size = pool.size * pool.count
+                    (error,) = rt.cudaHostRegister(
+                        pool.addr, size, rt.cudaHostRegisterPortable
                     )
                     # A caller may already own the registration. Release only ours.
-                    if error:
-                        logger.debug(
-                            "cudaHostRegister skipped pool %r: %s", name, error
-                        )
-                    else:
+                    if not error:
                         self._registered_pools.append(pool.addr)
+                        registered_bytes += size
+                    elif error != rt.cudaError_t.cudaErrorHostMemoryAlreadyRegistered:
+                        logger.warning(
+                            "cudaHostRegister failed for pool %r: %s", name, error
+                        )
         except Exception:
-            logger.debug("CUDA host registration unavailable", exc_info=True)
+            logger.warning("CUDA host registration failed", exc_info=True)
+        if registered_bytes:
+            logger.info(
+                "KVCR CUDA host registration pools=%d size=%.3f GiB elapsed=%.3fs",
+                len(self._registered_pools),
+                registered_bytes / (1 << 30),
+                time.monotonic() - started,
+            )
 
     def prepare_batch(
         self, src: Sequence["_TransferRef"], dst: Sequence["_TransferRef"]
@@ -384,13 +396,6 @@ class _CudaCopier:
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:
-        if self._registered_pools:
-            with self._activate(self._pool_context):
-                while self._registered_pools:
-                    (error,) = self._rt.cudaHostUnregister(self._registered_pools[-1])
-                    if error:
-                        raise RuntimeError(f"cudaHostUnregister failed: {error}")
-                    self._registered_pools.pop()
         for streams in self._idle:
             while streams:
                 stream = streams.pop()
@@ -401,3 +406,21 @@ class _CudaCopier:
                         logger.warning("cudaStreamDestroy failed: %s", error)
                 except Exception:
                     logger.warning("cudaStreamDestroy failed", exc_info=True)
+
+        if not self._registered_pools:
+            return
+        failure = None
+        pending = []
+        with self._activate(self._pool_context):
+            for addr in reversed(self._registered_pools):
+                try:
+                    (error,) = self._rt.cudaHostUnregister(addr)
+                    if error:
+                        raise RuntimeError(f"cudaHostUnregister failed: {error}")
+                except Exception as exc:
+                    pending.append(addr)
+                    if failure is None:
+                        failure = exc
+            self._registered_pools = pending
+        if failure is not None:
+            raise failure
