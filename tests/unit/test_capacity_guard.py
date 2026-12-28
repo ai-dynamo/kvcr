@@ -13,7 +13,7 @@ import zmq
 from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
-    _decode_control_message,
+    _record_hint_results,
     _router_hint,
     _use_nixl_agent,
     _wait_until,
@@ -149,25 +149,25 @@ def test_serving_guard_refuses_a_pull_with_another_digest(holding, digest):
 
 
 @pytest.mark.parametrize("digest", [None, "other"])
-def test_serving_guard_gets_no_block_offered_with_another_digest(holding, digest):
-    """The worker refuses when the Guard asks for the block it offered."""
-    reader, core = holding.source, holding.target.guard._core
+def test_serving_guard_gets_no_block_offered_with_another_digest(
+    holding, digest, monkeypatch
+):
+    """The Guard starts no pull, so it evicts nothing to make room."""
+    reader, guard = holding.source, holding.target
+    core = guard.guard._core
     _set_digest(reader, digest)
-    reader.deposit(_LATER_KEY)
-    reader.agent.state = "DONE"
-    writes = len(reader.agent.xfers)
-    offer = _independent("later", "tcp://guard:1", [2], "kv.prefetch")
+    later = (_LATER_KEY, BlockKey((3).to_bytes(8, "big")))
+    for index, key in enumerate(later):
+        reader.deposit(key, index)
+    reports = _record_hint_results(monkeypatch, guard.guard)
+    # Two blocks for the Guard's one free slot: a pull would evict block 1.
+    offer = _independent("later", "tcp://guard:1", [2, 3], "kv.prefetch")
     reader.kvcr.submit_hint(_envelope(offer))
 
-    def refusals():
-        sent = [_decode_control_message(raw) for _, raw in reader.control.sent]
-        return [m["reason"] for m in sent if m["type"] == "write_refused"]
-
-    holding.until(lambda: refusals() or len(reader.agent.xfers) > writes)
-    assert refusals() == ["layout_mismatch"]
-    holding.until(lambda: not core._independent_hint_handler._pending_operations)
-    assert len(reader.agent.xfers) == writes
-    assert core.query((_KEY, _LATER_KEY)) == [_HIT, _MISS]
+    holding.until(lambda: reports)
+    assert [report.reason for report in reports] == ["layout_mismatch"]
+    assert reader.control.endpoint not in [to for to, _ in guard.control.sent]
+    assert core.query((_KEY, *later)) == [_HIT, _MISS, _MISS]
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
@@ -193,7 +193,7 @@ def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     assert guard._configured is None and not guard._serving
     guard_module._KVCRCore.assert_not_called()
 
-    # Once the layout is pinned, the worker checks the pull instead.
+    # Once the layout is pinned, the core checks each offer instead.
     later = _offer(layouts=[("", 8)], digest="other")
     peer.control.incoming.extend([_offer(), later])
     peer.poll_completed()
