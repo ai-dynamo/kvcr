@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import msgspec
 
+from .. import _nvtx
 from ..config import LocalDramOptions
 from ..runtime.policy_runtime import _EvictionQueue
 from ..runtime.progress import _OpId, _TransferRef
@@ -849,6 +850,7 @@ class _LocalDramPools:
                 False,
             )
         if self._capacity_eviction_key is not None:
+            self._trace_capacity("dram.alloc.waiting", _nvtx.Status.PENDING)
             return None, [], True
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
@@ -901,6 +903,7 @@ class _LocalDramPools:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
+                    self._trace_capacity("dram.alloc.failed", _nvtx.Status.FAILED)
                     return None, [], False
                 record = self._kvcr._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
@@ -934,6 +937,7 @@ class _LocalDramPools:
                     break
                 if eviction_pending:
                     self._capacity_eviction_key = key
+                    self._trace_capacity("dram.alloc.waiting", _nvtx.Status.PENDING)
                     return None, [], True
                 if decision[0] is PlacementAction.KEEP:
                     continue
@@ -951,6 +955,7 @@ class _LocalDramPools:
                 for key, record, residency, _ in victims
             ):
                 # Accept transient admission failure to avoid another policy scan.
+                self._trace_capacity("dram.alloc.failed", _nvtx.Status.FAILED)
                 return None, [], False
             for key, _, _, _ in victims:
                 state.withdraw(key)
@@ -965,6 +970,13 @@ class _LocalDramPools:
             self._kvcr._on_remove(self._kvcr._block_meta(key, record, size_bytes))
             self._kvcr._prune_block_record(key)
             self._free(residency.slots)
+        if victims:
+            self._trace_capacity(
+                "dram.evict",
+                _nvtx.Status.SUCCESS,
+                completed_blocks=len(victims),
+                completed_bytes=sum(victim[3] for victim in victims),
+            )
         return (
             [
                 (label, self._free_slots[label.partition(":")[0]].popleft())
@@ -1052,6 +1064,12 @@ class _LocalDramPools:
                 self._regions[pool][2] * count for pool, count in residency.pool_counts
             )
         return residency._cached_size
+
+    def _trace_capacity(self, name: str, status: "_nvtx.Status", **counts: int) -> None:
+        # Only the rare outcomes: allocation from free slots emits nothing.
+        tracer = getattr(self._kvcr, "_nvtx", None)
+        if tracer is not None:
+            tracer.event(name, status, **counts)
 
     def _update_capacity_pressure(self) -> None:
         if self._kvcr._capacity_needed_callback is None:

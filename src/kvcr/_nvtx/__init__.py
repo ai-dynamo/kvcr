@@ -479,13 +479,13 @@ class _PinTracer(_PayloadEmitter):
             except Exception:
                 pass
 
-    def event(self, name, **counts):
+    def event(self, name, status=Status.SUCCESS, **counts):
         """Count one occurrence, such as a reused peer connection or pin."""
         try:
             self._emit(
                 name,
                 next(self._ids),
-                {"status": Status.SUCCESS, **counts},
+                {"status": status, **counts},
                 method=self.domain.mark,
             )
         except Exception:
@@ -692,11 +692,13 @@ class _LifecycleTrace:
                 if completed
                 else 0,
             )
-            self.mark(
-                f"{self.completion_prefix}.completion_queued",
-                once=True,
-                **self.completion_fields,
-            )
+            queued = f"{self.completion_prefix}.completion_queued"
+            first = queued not in self._observed
+            self.mark(queued, once=True, **self.completion_fields)
+            if first:
+                # From queued to returned: how long a finished operation waits
+                # for the caller to collect it. Ends with the lifecycle range.
+                self.start(f"{self.completion_prefix}.completion_wait")
         except Exception:
             pass
 
@@ -859,6 +861,7 @@ class _LifecycleTrace:
                 "op.rejected",
                 "op.shutdown_unreturned",
             ):
+                self.end(f"{self.completion_prefix}.completion_wait")
                 self.end(self.range_name)
 
     def push(self, name, **fields):
