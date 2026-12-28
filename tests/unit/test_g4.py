@@ -830,6 +830,14 @@ def _complete(kvcr, handle):
     return dict(_poll_until(kvcr, lambda events: handle in dict(events)))[handle]
 
 
+def _probe_done(kvcr, keys, request_id=None):
+    """Run a probe to completion, which saves its answers for ``query``."""
+    handle = kvcr.probe(tuple(keys), request_id)
+    return dict(_poll_until(kvcr, lambda events: handle in dict(events), timeout=30))[
+        handle
+    ]
+
+
 def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
     registrations = []
     releases = []
@@ -1234,8 +1242,8 @@ def test_g4_parallel_size_checks_find_a_key_under_any_size(tmp_path):
             (QueryStatus.FETCHABLE, CacheTier.G4),
             (QueryStatus.MISS, None),
         ]
-        runner.query(keys)
-        _poll_until(runner, lambda _: runner.query(keys) == expected)
+        _probe_done(runner, keys)
+        assert runner.query(keys) == expected
         # The size that held each key is remembered.
         assert g4._size_of(small) == 8 and g4._size_of(big) == 16
 
@@ -1275,14 +1283,8 @@ def test_g4_round_trips_a_block_of_every_pool(tmp_path):
     try:
         # The target has never seen these keys, so it finds each under its size.
         wanted = tuple(keys.values())
-        target.query(wanted)
-        _poll_until(
-            target,
-            lambda _: (
-                target.query(wanted) == [(QueryStatus.FETCHABLE, CacheTier.G4)] * 2
-            ),
-            timeout=30,
-        )
+        _probe_done(target, wanted)
+        assert target.query(wanted) == [(QueryStatus.FETCHABLE, CacheTier.G4)] * 2
         fetched = {
             label: _wait(target, target.fetch((keys[label],), expected_layout=[label]))
             for label, _size in _POOLS
@@ -1348,12 +1350,8 @@ def test_g4_round_trips_a_block_of_two_slots(tmp_path):
     outputs = {label: ctypes.create_string_buffer(size) for label, size in _SLOTS}
     target, target_name, _target_g2 = _pools_runner(tmp_path, outputs, pools=_SLOTS)
     try:
-        target.query((key,))
-        _poll_until(
-            target,
-            lambda _: target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)],
-            timeout=30,
-        )
+        _probe_done(target, (key,))
+        assert target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
         fetched = _wait(target, target.fetch((key,), expected_layout=layout))
         assert target.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
         _wait(
@@ -1405,12 +1403,8 @@ def test_g4_delivers_a_block_of_two_slots_through_g2_staging(tmp_path):
         tmp_path, outputs, pools=_SLOTS, direct_delivery=False
     )
     try:
-        target.query((key,))
-        _poll_until(
-            target,
-            lambda _: target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)],
-            timeout=30,
-        )
+        _probe_done(target, (key,))
+        assert target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
         # No prior fetch: the delivery itself stages the whole block through G2.
         _wait(
             target,
@@ -1456,12 +1450,8 @@ def test_g4_block_without_its_tail_slot_is_not_loaded(tmp_path):
     outputs = {label: ctypes.create_string_buffer(16) for label in layout}
     target, _name, _target_g2 = _pools_runner(tmp_path, outputs, pools=_SLOTS)
     try:
-        target.query((key,))
-        _poll_until(
-            target,
-            lambda _: target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)],
-            timeout=30,
-        )
+        _probe_done(target, (key,))
+        assert target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
         handle = target.fetch((key,), expected_layout=layout)
         result = dict(_poll_until(target, lambda done: handle in dict(done)))[handle]
         assert not result[key].success
@@ -1812,26 +1802,20 @@ def _reader_runner(root: Path, destination, *, local=None, telemetry=False, **op
     )
 
 
-def _check_until(kvcr, key, expected):
-    _poll_until(kvcr, lambda _: kvcr.query((key,)) == [expected])
-
-
-def test_query_answers_retry_until_the_storage_check_finishes(tmp_path) -> None:
+def test_query_answers_from_what_a_probe_saved(tmp_path) -> None:
     present, absent = BlockKey(b"present"), BlockKey(b"absent")
     _put_file(tmp_path, present, b"p" * _SIZE)
     destination = ctypes.create_string_buffer(_SIZE)
     with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        # Query never calls storage, so an unprobed key is a miss.
+        assert kvcr.query((present, absent)) == [(QueryStatus.MISS, None)] * 2
+        assert not kvcr._core._g4._querying
+        results = _probe_done(kvcr, (present, absent))
+        assert results[present].success and not results[absent].success
         assert kvcr.query((present, absent)) == [
-            (QueryStatus.FETCHING, CacheTier.G4),
-            (QueryStatus.FETCHING, CacheTier.G4),
+            (QueryStatus.FETCHABLE, CacheTier.G4),
+            (QueryStatus.MISS, None),
         ]
-        _poll_until(
-            kvcr,
-            lambda _: (
-                kvcr.query((present, absent))
-                == [(QueryStatus.FETCHABLE, CacheTier.G4), (QueryStatus.MISS, None)]
-            ),
-        )
 
 
 def test_query_batches_are_capped_so_early_keys_do_not_wait(tmp_path) -> None:
@@ -1842,14 +1826,12 @@ def test_query_batches_are_capped_so_early_keys_do_not_wait(tmp_path) -> None:
         gate, run = threading.Event(), g4._run_query
         g4._run_query = lambda batch: (gate.wait(10), run(batch))[1]
         try:
-            assert kvcr.query(tuple(keys)) == [(QueryStatus.FETCHING, CacheTier.G4)] * 5
+            kvcr.probe(tuple(keys))
             assert sorted(len(batch) for batch in g4._queries.values()) == [1, 2, 2]
         finally:
             gate.set()
-        _poll_until(
-            kvcr,
-            lambda _: kvcr.query(tuple(keys)) == [(QueryStatus.MISS, None)] * 5,
-        )
+        _poll_until(kvcr, lambda _: not g4._querying)
+        assert kvcr.query(tuple(keys)) == [(QueryStatus.MISS, None)] * 5
 
 
 def test_query_batches_beyond_the_pending_limit_are_dropped(tmp_path) -> None:
@@ -1862,7 +1844,7 @@ def test_query_batches_beyond_the_pending_limit_are_dropped(tmp_path) -> None:
         gate, run = threading.Event(), g4._run_query
         g4._run_query = lambda batch: (gate.wait(10), run(batch))[1]
         try:
-            kvcr.query(tuple(keys))
+            kvcr.probe(tuple(keys))
             assert [len(batch) for batch in g4._queries.values()] == [2, 2]
             assert g4._events["query_capacity"] == 2
         finally:
@@ -1878,8 +1860,8 @@ def test_query_reports_a_short_file_as_a_miss(tmp_path) -> None:
     path.write_bytes(b"s" * 4)
     destination = ctypes.create_string_buffer(_SIZE)
     with closing(_reader_runner(tmp_path, destination)) as kvcr:
-        kvcr.query((key,))
-        _check_until(kvcr, key, (QueryStatus.MISS, None))
+        _probe_done(kvcr, (key,))
+        assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
         assert kvcr._core._g4._available[key][0] is False
 
 
@@ -1922,7 +1904,7 @@ def test_query_counts_an_expired_answer_when_it_is_checked_again(
         events = _record_g4_events(monkeypatch, g4)
         for expired in (0, 1):
             stored = g4._available.get(key)
-            assert kvcr.query((key,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+            kvcr.probe((key,))
             _poll_until(kvcr, lambda _: g4._available.get(key) is not stored)
             assert events["query_answer_expired"] == expired
 
@@ -1935,7 +1917,7 @@ def test_query_counts_answers_evicted_from_the_cache(tmp_path, monkeypatch) -> N
     ) as kvcr:
         g4 = kvcr._core._g4
         events = _record_g4_events(monkeypatch, g4)
-        kvcr.query(keys)
+        kvcr.probe(keys)
         _poll_until(kvcr, lambda _: not g4._querying)
         assert events["query_key_evicted"] == 1
         assert list(g4._available) == list(keys[1:])
@@ -1964,14 +1946,14 @@ def test_query_logs_a_slow_check_once_per_interval(
         g4 = kvcr._core._g4
         gate = _hold_query_checks(monkeypatch, g4)
         try:
-            kvcr.query((key,), request_id="req-1")
+            kvcr.probe((key,), request_id="req-1")
             # Backdate the check instead of waiting out the 5 s threshold.
             g4._query_started[key] -= 6
             with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
-                kvcr.query((key,), request_id="req-2")
-                kvcr.query((key,), request_id="req-3")
+                kvcr.probe((key,), request_id="req-2")
+                kvcr.probe((key,), request_id="req-3")
                 g4._slow_query_logged_at -= 6
-                kvcr.query((key,), request_id="req-4")
+                kvcr.probe((key,), request_id="req-4")
         finally:
             gate.set()
     lines = _slow_check_lines(caplog)
@@ -1992,14 +1974,12 @@ def test_query_logs_a_slow_check_while_the_breaker_is_open(
         g4 = kvcr._core._g4
         gate = _hold_query_checks(monkeypatch, g4)
         try:
-            kvcr.query((key,))
+            kvcr.probe((key,))
             g4._query_started[key] -= 6
             # A hung storage call holds the breaker open.
             monkeypatch.setattr(g4._breaker, "state", lambda now: "open")
             with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
-                assert kvcr.query((key,), request_id="req-1") == [
-                    (QueryStatus.MISS, None)
-                ]
+                kvcr.probe((key,), request_id="req-1")
         finally:
             gate.set()
     digest = hashlib.sha256(key).hexdigest()
@@ -2019,13 +1999,13 @@ def test_query_telemetry_off_counts_and_logs_nothing(
         events = _record_g4_events(monkeypatch, g4)
         with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
             for _ in range(2):
-                kvcr.query(keys)
+                kvcr.probe(keys)
                 _poll_until(kvcr, lambda _: not g4._querying)
             gate = _hold_query_checks(monkeypatch, g4)
             try:
-                kvcr.query(keys[:1])
+                kvcr.probe(keys[:1])
                 g4._query_started[keys[0]] -= 6
-                kvcr.query(keys[:1], request_id="req-1")
+                kvcr.probe(keys[:1], request_id="req-1")
             finally:
                 gate.set()
     assert events["check_missing"] == 6
@@ -2065,8 +2045,8 @@ def test_failed_read_answers_miss_until_the_ttl_ends(tmp_path, monkeypatch) -> N
     path = _put_file(tmp_path, key, b"v" * _SIZE)
     destination = ctypes.create_string_buffer(_SIZE)
     with closing(_reader_runner(tmp_path, destination)) as kvcr:
-        kvcr.query((key,))
-        _check_until(kvcr, key, (QueryStatus.FETCHABLE, CacheTier.G4))
+        _probe_done(kvcr, (key,))
+        assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
         path.unlink()
         handle = kvcr.deliver({key: [_mem_descriptor(0)]})
         assert not _complete(kvcr, handle)[key].success
@@ -2080,8 +2060,9 @@ def test_trusted_own_writes_skip_the_presence_check(tmp_path) -> None:
     destination = ctypes.create_string_buffer(_SIZE)
     with closing(_reader_runner(tmp_path, destination, trust_own_writes=True)) as kvcr:
         g4 = kvcr._core._g4
-        assert kvcr.query((key,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
-        _check_until(kvcr, key, (QueryStatus.MISS, None))
+        # Query reads the cache only, so it starts no check.
+        assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
+        assert not g4._querying
         g4._remember_written(key, _SIZE)
         g4._available.clear()
         assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
@@ -2150,8 +2131,8 @@ def test_spilled_block_is_fetched_by_a_new_process(tmp_path) -> None:
 
     target, target_name = new_runner(target_pool, output, 1)
     try:
-        target.query((key,))
-        _check_until(target, key, (QueryStatus.FETCHABLE, CacheTier.G4))
+        _probe_done(target, (key,))
+        assert target.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
         fetched = complete(target, target.fetch((key,)))
         assert target.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
         complete(
@@ -2376,7 +2357,7 @@ def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
         # A root that stops being a directory makes every check fail.
         tmp_path.rmdir()
         key = BlockKey(b"unreachable")
-        kvcr.query((key,))
+        kvcr.probe((key,))
         _poll_until(kvcr, lambda _: g4._breaker.state(time.monotonic()) == "open")
         assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
         handle = kvcr.deliver({key: [_mem_descriptor(0)]})

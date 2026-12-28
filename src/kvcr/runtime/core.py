@@ -727,17 +727,15 @@ class _KVCRCore:
         discarding = _LocalDramState.DISCARDING
         keys = tuple(keys)
         g4_keys: set[BlockKey] = set()
-        g4_unknown: set[BlockKey] = set()
         if self._g4 is not None:
-            # Probe storage only for keys no nearer tier already serves.
-            g4_keys, g4_unknown = self._g4.query_state(
+            # Read only what a probe or a write saved. Query never calls storage.
+            g4_keys = self._g4.query(
                 tuple(
                     key
                     for key in keys
                     if not self._is_local_resident(key)
                     and not (self._g3 is not None and self._g3.is_ready(key))
-                ),
-                request_id,
+                )
             )
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
@@ -815,10 +813,6 @@ class _KVCRCore:
                 remote_keys.add(key)
             elif key in g4_keys:
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.G4))
-            elif key in g4_unknown:
-                # The storage check is still running. Ask the framework to retry
-                # instead of reporting a miss it would act on.
-                statuses.append((QueryStatus.FETCHING, CacheTier.G4))
             else:
                 statuses.append(_QUERY_MISS)
         if self._query_diagnostics is not None:

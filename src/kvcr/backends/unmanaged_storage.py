@@ -1639,8 +1639,12 @@ class _G4:
         # Availability probes waiting for their presence checks: handle, keys,
         # deadline and request id.
         self._probes: list[
-            tuple[OpHandle, tuple[BlockKey, ...], float, str | None]
+            tuple[OpHandle, tuple[BlockKey, ...], float, str | None, float]
         ] = []
+        # Answers kept for waiting probes, so a small cache cannot evict an
+        # answer before its probe reads it: key -> (present, answered at).
+        self._probe_answers: dict[BlockKey, tuple[bool, float]] = {}
+        self._probe_waiters: Counter[BlockKey] = Counter()
         self._events: Counter[str] = Counter()
         self._telemetry_lock = threading.Lock()
         self._timings: deque[tuple[str, float, str]] = deque()
@@ -1795,16 +1799,43 @@ class _G4:
         )
 
     def query(self, keys: tuple[BlockKey, ...]) -> set[BlockKey]:
-        """Return the keys known to be in G4. See ``query_state``."""
-        return self.query_state(keys)[0]
+        """Return the keys the cache knows to be in G4, without touching storage.
 
-    def query_state(
-        self, keys: tuple[BlockKey, ...], request_id: str | None = None
+        A key that is not cached is not reported. ``probe`` checks storage and
+        saves the answer here.
+        """
+        if not self._query_readers or self._stopping.is_set():
+            return set()
+        now = time.monotonic()
+        found = set()
+        for key in dict.fromkeys(keys):
+            if not self.accepts(key):
+                continue
+            failed_until = self._read_failed.get(key)
+            if failed_until is not None:
+                if now < failed_until:
+                    self._event("read_failed_skipped")
+                    continue
+                del self._read_failed[key]
+            if self._config.trust_own_writes and key in self._persisted:
+                self._persisted.move_to_end(key)
+                found.add(key)
+                self._event("check_skipped_known")
+                continue
+            known = self._available.get(key)
+            if known is not None and now < known[1] and known[0]:
+                found.add(key)
+        return found
+
+    def check_state(
+        self, keys: tuple[BlockKey, ...], request_id: str | None, since: float
     ) -> tuple[set[BlockKey], set[BlockKey]]:
-        """Enqueue unknown presence checks without blocking the framework.
+        """Check storage for ``keys``, ignoring answers older than ``since``.
 
-        Returns the keys known to be in G4 and the keys whose check has not
-        finished. The caller answers the second set with a retry, not a miss.
+        Enqueues a presence check for each key without an answer from after
+        ``since``, without blocking the caller. Returns the keys found in
+        storage and the keys whose check has not finished. A finished check is
+        saved in the cache that ``query`` reads.
         """
         if not self._query_readers or self._stopping.is_set():
             return set(), set()
@@ -1825,20 +1856,13 @@ class _G4:
         for key in dict.fromkeys(keys):
             if not self.accepts(key):
                 continue
-            failed_until = self._read_failed.get(key)
-            if failed_until is not None:
-                if now < failed_until:
-                    self._event("read_failed_skipped")
-                    continue
-                del self._read_failed[key]
-            if self._config.trust_own_writes and key in self._persisted:
-                self._persisted.move_to_end(key)
-                found.add(key)
-                self._event("check_skipped_known")
-                continue
-            known = self._available.get(key)
-            if known is not None and now < known[1]:
-                if known[0]:
+            answer = self._probe_answers.get(key)
+            if answer is None:
+                known = self._available.get(key)
+                if known is not None:
+                    answer = (known[0], known[1] - _QUERY_TTL_SECONDS)
+            if answer is not None and answer[1] >= since:
+                if answer[0]:
                     found.add(key)
             else:
                 started = self._query_started.get(key)
@@ -2275,30 +2299,40 @@ class _G4:
         Completes through ``_complete`` once every presence check has settled
         or the deadline passes. Nothing is pinned, allocated or read.
         """
-        self._probes.append((op_handle, keys, deadline, request_id))
-        self._poll_probes()
+        self._probe_waiters.update(keys)
+        probe = (op_handle, keys, deadline, request_id, time.monotonic())
+        self._probes.append(probe)
+        self._poll_probe(probe)
 
     def _poll_probes(self) -> None:
+        for probe in tuple(self._probes):
+            self._poll_probe(probe)
+
+    def _poll_probe(self, probe) -> None:
         core = self._kvcr
         assert core is not None
-        for probe in tuple(self._probes):
-            op_handle, keys, deadline, request_id = probe
-            found, unknown = self.query_state(keys, request_id)
-            if unknown and not self._stopping.is_set():
-                if core._clock() < deadline:
-                    continue
-            else:
-                unknown = set()
-            results = {
-                key: _SUCCESS_RESULT
-                if key in found
-                else _TIMEOUT_RESULT
-                if key in unknown
-                else _NOT_RESIDENT_RESULT
-                for key in keys
-            }
-            self._probes.remove(probe)
-            core._complete(op_handle, results)
+        op_handle, keys, deadline, request_id, since = probe
+        found, unknown = self.check_state(keys, request_id, since)
+        if unknown and not self._stopping.is_set():
+            if core._clock() < deadline:
+                return
+        else:
+            unknown = set()
+        results = {
+            key: _SUCCESS_RESULT
+            if key in found
+            else _TIMEOUT_RESULT
+            if key in unknown
+            else _NOT_RESIDENT_RESULT
+            for key in keys
+        }
+        self._probes.remove(probe)
+        for key in keys:
+            self._probe_waiters[key] -= 1
+            if self._probe_waiters[key] <= 0:
+                del self._probe_waiters[key]
+                self._probe_answers.pop(key, None)
+        core._complete(op_handle, results)
 
     def _finish_deliveries(self) -> None:
         core = self._kvcr
@@ -2485,9 +2519,13 @@ class _G4:
                     self._event("check_failed")
                 elif result.status is G4Availability.MISSING:
                     self._event("check_missing")
+                answered_at = time.monotonic()
+                present = result.status is G4Availability.AVAILABLE
+                if result.key in self._probe_waiters:
+                    self._probe_answers[result.key] = (present, answered_at)
                 self._available[result.key] = (
-                    result.status is G4Availability.AVAILABLE,
-                    time.monotonic() + _QUERY_TTL_SECONDS,
+                    present,
+                    answered_at + _QUERY_TTL_SECONDS,
                 )
                 self._available.move_to_end(result.key)
         if self._telemetry_enabled:
