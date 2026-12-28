@@ -768,6 +768,7 @@ class _KVCRProgress:
         return not (
             self._active_transfers
             or self._in_flight_ops
+            or self._cuda is not None
             or self._prepared
             or self._memory_registrations
         )

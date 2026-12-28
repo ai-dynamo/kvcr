@@ -507,6 +507,8 @@ def test_cuda_native_round_trip(monkeypatch):
     region = _region(gpu.data_ptr(), gpu.device.index, size, stride)
     host = mmap.mmap(-1, 4 * size)
     address = ctypes.addressof(ctypes.c_char.from_buffer(host))
+    error, before = rt.cudaPointerGetAttributes(address)
+    assert not error
     kvcr = KVCR(
         KVCRConfig(
             "target",
@@ -532,4 +534,6 @@ def test_cuda_native_round_trip(monkeypatch):
         assert devices == [gpu.device.index] * 2
     finally:
         kvcr.close()
+        error, after = rt.cudaPointerGetAttributes(address)
         host.close()
+    assert not error and after.type == before.type

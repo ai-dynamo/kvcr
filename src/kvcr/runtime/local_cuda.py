@@ -91,7 +91,11 @@ class _CudaCopier:
         started = time.monotonic()
         registered_bytes = 0
         framework, pools = regions
-        vram = [r for r in framework.values() if r.mem_type == "VRAM"]
+        vram = [
+            r
+            for r in framework.values()
+            if r.mem_type == "VRAM" and 0 <= r.device_Id < len(self._idle)
+        ]
         gpu_pools = {r.label.partition(":")[0] for r in vram}
         devices = {r.device_Id for r in vram}
         try:
