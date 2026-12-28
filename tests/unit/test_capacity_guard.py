@@ -24,7 +24,15 @@ from test_guard import _TEST_DIGEST, _TEST_SPEC, _fake_attachment, _guard
 from test_hints_fetch import _envelope, _independent
 from test_kvcr_remote_target import _CopyingWriteAgent, _Pair, _Peer, _set_digest
 
-from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetMetadata
+from kvcr.backends.remote_ops import (
+    _CONTROL_DECODER,
+    _FetchGroup,
+    _KeysToFetch,
+    _StartWrite,
+    _TargetMetadata,
+    _WriteProbe,
+    _WriteRefused,
+)
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.service import guard as guard_module
 from kvcr.service.server import _KVCRService
@@ -47,6 +55,21 @@ def _offer(layouts=_LAYOUT, digest=_TEST_DIGEST, endpoint="tcp://worker:1"):
             sender_incarnation="worker-process",
             pool_layouts=layouts,
             compatibility_digest=digest,
+        )
+    )
+
+
+def _start_write(endpoint):
+    """A pull that quotes the Guard that ran before a restart."""
+    return msgspec.msgpack.encode(
+        _StartWrite(
+            op_handle=7,
+            sender_control_endpoint=endpoint,
+            source_control_endpoint="tcp://guard:1",
+            source_incarnation="previous-guard",
+            remaining_timeout_ms=1000,
+            keys=(_KEY,),
+            dst_descriptors=((),),
         )
     )
 
@@ -98,9 +121,9 @@ def holding():
         yield pair
 
 
-def _read(reader):
-    reader.kvcr.submit_hint(_router_hint("tcp://guard:1", (1,)), "read")
-    return reader.kvcr.deliver({_KEY: [reader.ref(1)]}, request_id="read")
+def _read(reader, request_id="read"):
+    reader.kvcr.submit_hint(_router_hint("tcp://guard:1", (1,)), request_id)
+    return reader.kvcr.deliver({_KEY: [reader.ref(1)]}, request_id=request_id)
 
 
 def _remove(guard):
@@ -180,6 +203,54 @@ def test_prefetch_refused_by_a_full_guard_evicts_no_block(holding, digest, monke
     assert reader.primary.raw == b"b" * 16 + b"a" * 16
 
 
+def test_restarted_guard_refuses_a_pull_sent_to_the_old_one(holding):
+    """The reader's clock stands still, so only an answer can end its pull."""
+    reader = holding.source
+    before = _read(reader, "before")
+    holding.until(lambda: before in reader.results)
+    assert reader.results[before][_KEY].success
+
+    holding.target, holding.offsets[1] = _GuardPeer(), [0, 0]
+    sent = len(reader.control.sent)
+    after = _read(reader, "after")
+    holding.until(lambda: after in reader.results)
+    assert reader.results[after][_KEY].reason == "not_resident"
+    messages = [_CONTROL_DECODER.decode(raw) for _, raw in reader.control.sent[sent:]]
+    assert [type(message) for message in messages] == [_StartWrite]
+
+
+@pytest.mark.parametrize("offers", [[], [_offer()]])
+def test_new_guard_refuses_a_start_write_but_never_a_write_probe(monkeypatch, offers):
+    """The previous Guard may have accepted the write that a probe asks about."""
+    monkeypatch.setattr(guard_module, "_KVCRCore", Mock())
+    peer = _GuardPeer()
+    probe = msgspec.msgpack.encode(
+        _WriteProbe(
+            op_handle=7,
+            sender_control_endpoint="tcp://reader:1",
+            source_control_endpoint="tcp://guard:1",
+            source_incarnation="previous-guard",
+        )
+    )
+    peer.control.incoming.append(probe)
+    peer.poll_completed()
+    assert peer.control.sent == []
+
+    peer.control.incoming.extend([*offers, probe, _start_write("tcp://reader:1")])
+    peer.poll_completed()
+    assert peer.guard._serving == bool(offers)
+    assert [(to, _CONTROL_DECODER.decode(raw)) for to, raw in peer.control.sent] == [
+        (
+            "tcp://reader:1",
+            _WriteRefused(
+                op_handle=7,
+                sender_control_endpoint="tcp://guard:1",
+                reason="not_resident",
+            ),
+        )
+    ]
+
+
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
     core = Mock()
     monkeypatch.setattr(guard_module, "_KVCRCore", Mock(return_value=core))
@@ -231,7 +302,7 @@ def _service(directory, control_port):
 
 @contextmanager
 def _worker(guard_port):
-    """A worker's sockets: a call that offers a block, and the Guard's replies."""
+    """A worker's sockets: a call that sends an offer by default, and the replies."""
     endpoint = f"tcp://127.0.0.1:{free_port()}"
     offer = _offer(layouts=[("", os.sysconf("SC_PAGE_SIZE"))], endpoint=endpoint)
     context = zmq.Context.instance()
@@ -243,18 +314,21 @@ def _worker(guard_port):
         replies.rcvtimeo = 5000
         replies.bind(endpoint)
         offers.connect(f"tcp://127.0.0.1:{guard_port}")
-        yield lambda: offers.send(offer), replies
+        yield lambda message=offer: offers.send(message), replies
 
 
 def test_service_hands_the_guard_channel_to_its_core(tmp_path):
-    """The Guard reads the first offer and its core then uses the same socket."""
+    """The Guard reads and answers first; its core then uses the same sockets."""
     guard_port = free_port()
     with (
         _use_nixl_agent(FakeNixlAgent()),
         closing(_service(tmp_path, guard_port)) as service,
-        _worker(guard_port) as (offer, replies),
+        _worker(guard_port) as (send, replies),
     ):
-        offer()
+        send(_start_write(replies.getsockopt_string(zmq.LAST_ENDPOINT)))
+        assert msgspec.msgpack.decode(replies.recv())["type"] == "write_refused"
+
+        send()
         request = msgspec.msgpack.decode(replies.recv())
         assert request["type"] == "target_metadata"
         assert request["sender_control_endpoint"] == f"tcp://127.0.0.1:{guard_port}"
@@ -264,7 +338,7 @@ def test_service_hands_the_guard_channel_to_its_core(tmp_path):
         core = service._registry._guards[0]._core
         received = Mock(wraps=core._independent_hint_handler.receive)
         core._independent_hint_handler.receive = received
-        offer()
+        send()
         _wait_until(lambda: received.called, timeout=5)
 
 

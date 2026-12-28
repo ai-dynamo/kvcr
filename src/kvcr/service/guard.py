@@ -22,7 +22,12 @@ import msgspec
 
 from ..api import KVCRBindings
 from ..backends.local_disk import _G3Residency
-from ..backends.remote_ops import _CONTROL_DECODER, _KeysToFetch
+from ..backends.remote_ops import (
+    _CONTROL_DECODER,
+    _KeysToFetch,
+    _StartWrite,
+    _WriteRefused,
+)
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
@@ -31,7 +36,7 @@ from ..config import (
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
-from ..types import BlockKey, PoolBlockLayouts
+from ..types import BlockKey, PoolBlockLayouts, Reason
 from .memory import (
     KVCRPoolAttachment,
     KVCRPoolSpec,
@@ -997,13 +1002,25 @@ class _Guard:
         offers = []
         for message, _ in self._control.recv():
             try:
-                offer = _CONTROL_DECODER.decode(message)
+                payload = _CONTROL_DECODER.decode(message)
             except (TypeError, msgspec.DecodeError):
                 continue
-            if isinstance(offer, _KeysToFetch) and (
-                self._configured is not None or self._pin_layout(offer)
+            if isinstance(payload, _StartWrite) and payload.sender_control_endpoint:
+                # Dropped here, and a previous Guard at this address never read
+                # it, so nothing is written. A _WriteProbe gets no answer: that
+                # Guard may have accepted the write it asks about.
+                refusal = _WriteRefused(
+                    sender_control_endpoint=payload.source_control_endpoint,
+                    op_handle=payload.op_handle,
+                    reason=Reason.NOT_RESIDENT.value,
+                )
+                self._control.send(
+                    payload.sender_control_endpoint, msgspec.msgpack.encode(refusal)
+                )
+            elif isinstance(payload, _KeysToFetch) and (
+                self._configured is not None or self._pin_layout(payload)
             ):
-                offers.append(offer)
+                offers.append(payload)
         if not offers:
             return
         self._prepare_core()
