@@ -267,6 +267,12 @@ class _IndependentHintHandler(_HintHandler):
             # An alias of this node's own endpoint: a move must not drop its
             # own copies through a self-addressed invalidation.
             reason = "self_source"
+        elif request.move and (
+            request.compatibility_digest
+            != core._remote_fw_dram._options.compatibility_digest
+        ):
+            # A block already held here starts no pull for the source to refuse.
+            reason = "layout_mismatch"
         elif (
             not groups
             or any(

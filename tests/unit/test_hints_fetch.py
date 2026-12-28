@@ -21,7 +21,7 @@ from _kvcr_test_utils import (
     _router_hint,
     _wait_until,
 )
-from test_kvcr_remote_target import _Pair
+from test_kvcr_remote_target import _Pair, _set_digest
 
 from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetPullOp
 from kvcr.config import KVCRConfig, RemoteFWDramOptions
@@ -595,6 +595,28 @@ def test_independent_transfer_preserves_carrier_and_releases_claims(
     pair.until(lambda: pair.source.kvcr.query((_KEY,)) == [expected])
     _idle(pair)
     assert len(pair.source_reports) == len(pair.target_reports) == 1
+
+
+@pytest.mark.parametrize("digest", ["model-a", "other", None])
+def test_move_of_a_held_block_needs_the_same_digest(pair, digest):
+    """The hit starts no pull, so only the destination can refuse the move."""
+    _set_digest(pair.source, digest)
+    _set_digest(pair.target, "model-a")
+    pair.target.deposit(_KEY)
+    _submit(pair, "kv.move")
+    pair.until(lambda: pair.target_reports)
+    [result] = pair.target_reports
+    sent = [_decode_control_message(raw)["type"] for _, raw in pair.target.control.sent]
+    if digest == "model-a":
+        assert result.status is HintStatus.COMPLETED
+        pair.until(lambda: pair.source.kvcr.query((_KEY,)) == [_MISS])
+    else:
+        assert result.status is HintStatus.FAILED
+        assert result.reason == "layout_mismatch"
+        assert result.failures == {123: "layout_mismatch"}
+        assert "invalidate" not in sent
+        assert pair.source.kvcr.query((_KEY,)) == [_HIT]
+    _idle(pair)
 
 
 @pytest.mark.parametrize("withdrawn", [False, True])
