@@ -1008,7 +1008,9 @@ class _Guard:
             if isinstance(payload, _StartWrite) and payload.sender_control_endpoint:
                 # Dropped here, and a previous Guard at this address never read
                 # it, so nothing is written. A _WriteProbe gets no answer: that
-                # Guard may have accepted the write it asks about.
+                # Guard may have accepted the write it asks about. This is safe
+                # only because a start_write is resent solely after a refusal, never
+                # on a timer.
                 refusal = _WriteRefused(
                     sender_control_endpoint=payload.source_control_endpoint,
                     op_handle=payload.op_handle,
