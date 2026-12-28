@@ -1033,12 +1033,11 @@ class _KVCRProgress:
         owner = self.nixl_agent_name
         self.prepare_memory("", regions)
         self.prepare_memory(owner, regions)
-        if self._local_dram_backend == "UCX":
-            self._cuda = _CudaCopier.create(
-                regions, lambda ref: _resolve_region(ref, regions, owner)
-            )
-            if self._cuda is not None and self._register_dram_for_gpu:
-                self._cuda.register_pools(regions)
+        self._cuda = _CudaCopier.create(
+            regions, lambda ref: _resolve_region(ref, regions, owner)
+        )
+        if self._cuda is not None and self._register_dram_for_gpu:
+            self._cuda.register_pools(regions)
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)

@@ -159,7 +159,7 @@ The callback names above represent services implemented by the framework adapter
 
 Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds on the source to protect a key in KVCR-owned DRAM during a partial peer delivery and for that interval after each successful partial delivery. The default is `0`, which disables this protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
 
-Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to NIXL before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL.
+Same-process copies between DRAM and GPU memory use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to the configured NIXL backend before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL and skip CUDA host registration.
 
 By default, KVCR tries to register GPU-facing local DRAM pools with CUDA at startup. This can speed up copies but may pin entire pools until shutdown. Set `KVCRConfig.register_dram_for_gpu` to `False` to skip registration while keeping CUDA batching. At `INFO` level, KVCR logs a summary of CUDA pool registration and each agent's first successful CUDA batch.
 

@@ -47,7 +47,7 @@ def runtime(monkeypatch):
 
     rt = SimpleNamespace(
         CUDART_VERSION=13000,
-        cudaGetDeviceCount=Mock(return_value=(0, 2)),
+        cudaGetDeviceCount=lambda: (0, 2),
         cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
         CUpointer_attribute=SimpleNamespace(CU_POINTER_ATTRIBUTE_CONTEXT=1),
         cuPointerGetAttribute=Mock(return_value=(0, 11)),
@@ -130,7 +130,9 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
     host = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1)
-    kvcr = _new_local_kvcr(agent, host, 4, framework_regions=[region])
+    kvcr = _new_local_kvcr(
+        agent, host, 4, local_dram_backend="LIBFABRIC", framework_regions=[region]
+    )
     assert ("registration pools=1" in caplog.text) == (registration == "default")
     assert ("cudaHostRegister failed" in caplog.text) == (registration == "failed")
     _round_trip(kvcr)
@@ -157,6 +159,7 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
     overlap = {key: [_mem_descriptor(0, ":k")] for key in (A, B)}
     _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
     assert agent.transfers == agent.released_xfers == [1]
+    assert agent.xfer_backends == [["LIBFABRIC"]]
     kvcr.close()
     runtime.cudaStreamDestroy.assert_called_once()
     if registration == "default":
@@ -254,7 +257,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     assert all(0 < seconds < interval for seconds in sleeps)
 
 
-@pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed", "backend"])
+@pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed"])
 def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     if case == "disabled":
         monkeypatch.setenv("KVCR_LOCAL_CUDA_BATCH", "0")
@@ -270,16 +273,11 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
         _region(addr, 1, label=":a"),
         _region(addr, 0 if case == "mixed" else 1, label=":b"),
     ]
-    backend = "LIBFABRIC" if case == "backend" else "UCX"
-    kvcr = _new_local_kvcr(
-        agent, host, 2, local_dram_backend=backend, framework_regions=regions
-    )
+    kvcr = _new_local_kvcr(agent, host, 2, framework_regions=regions)
     blocks = {A: [_mem_descriptor(0, ":a")], B: [_mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
     assert host.raw == b"aaaabbbb"
-    assert agent.xfer_backends == [[backend]]
-    if case == "backend":
-        runtime.cudaGetDeviceCount.assert_not_called()
+    assert agent.xfer_backends == [["UCX"]]
     if case != "mixed":
         runtime.cudaSetDevice.assert_not_called()
         runtime.cudaHostRegister.assert_not_called()
