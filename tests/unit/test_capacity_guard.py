@@ -16,6 +16,7 @@ import zmq
 from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
+    _decode_control_message,
     _HintAction,
     _recovered_record,
     _router_hint,
@@ -153,6 +154,43 @@ def test_feed_omits_an_invalidated_block_that_a_pull_still_reads(holding):
     pair.until(lambda: handle in reader.results)
     assert reader.results[handle][_KEY].success  # So the Guard still held it.
     assert feed.block_hashes() == []
+
+
+@pytest.mark.parametrize("digest", [None, "other"])
+def test_serving_guard_refuses_a_pull_with_another_digest(holding, digest):
+    pair, _ = holding
+    reader, guard = pair.source, pair.target
+    _set_digest(reader, digest)
+    writes, before = len(guard.agent.xfers), reader.primary.raw
+
+    handle = _read(reader)
+    pair.until(lambda: handle in reader.results)
+    assert reader.results[handle][_KEY].reason == "layout_mismatch"
+    assert len(guard.agent.xfers) == writes
+    assert reader.primary.raw == before
+
+
+@pytest.mark.parametrize("digest", [None, "other"])
+def test_serving_guard_gets_no_block_offered_with_another_digest(holding, digest):
+    """The worker refuses when the Guard asks for the block it offered."""
+    pair, feed = holding
+    reader, core = pair.source, pair.target.guard._core
+    _set_digest(reader, digest)
+    reader.deposit(_key(2))
+    reader.agent.state = "DONE"
+    writes = len(reader.agent.xfers)
+    offer = _independent("later", "tcp://guard:1", [2], "kv.prefetch")
+    reader.kvcr.submit_hint(_envelope(offer))
+
+    def refusals():
+        sent = [_decode_control_message(raw) for _, raw in reader.control.sent]
+        return [m["reason"] for m in sent if m["type"] == "write_refused"]
+
+    pair.until(lambda: refusals() or len(reader.agent.xfers) > writes)
+    assert refusals() == ["layout_mismatch"]
+    pair.until(lambda: not core._independent_hint_handler._pending_operations)
+    assert len(reader.agent.xfers) == writes
+    assert feed.block_hashes() == [1]
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
