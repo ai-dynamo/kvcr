@@ -84,14 +84,14 @@ def test_framework_pinning_requires_callbacks(provided):
 
 
 @pytest.mark.parametrize(
-    "option,budget",
+    "option,value",
     [("startup_timeout_seconds", v) for v in (0, True, 1.5)]
-    + [("partial_delivery_grace_ms", -1)],
+    + [("partial_delivery_grace_ms", -1), ("register_dram_for_gpu", "False")],
 )
-def test_invalid_time_budget_is_rejected(option, budget):
+def test_invalid_config_option_is_rejected(option, value):
     with pytest.raises(ValueError, match=option):
         KVCR(
-            KVCRConfig("startup-test", [("", 16)], **{option: budget}),
+            KVCRConfig("startup-test", [("", 16)], **{option: value}),
             KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(),
         )

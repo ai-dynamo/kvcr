@@ -196,6 +196,8 @@ class _KVCRProgress:
         nixl_agent_name: str | None = None,
         nixl_listen_port: int | None = None,
         memory_regions: _RegionMaps | None = None,
+        local_dram_backend: str | None = None,
+        register_dram_for_gpu: bool = False,
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
@@ -224,6 +226,8 @@ class _KVCRProgress:
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
+        self._local_dram_backend = local_dram_backend
+        self._register_dram_for_gpu = register_dram_for_gpu
         self._memory_registrations: list[Any] = []
         self._prepared: dict[
             str, dict[str, tuple[Any, tuple[dict[str, int], dict[str, int]]]]
@@ -363,21 +367,21 @@ class _KVCRProgress:
             return None
         return bool(outcome), state.telemetry
 
-    def cuda_copier_for(self, backend: str) -> _CudaCopier | None:
-        return self._cuda if backend == "UCX" else None
+    @property
+    def supports_delivery_batch(self) -> bool:
+        return self._cuda is not None
 
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
         dst: Sequence[_TransferRef] | _DeliveryBatch,
-        backend: str,
         *,
         clock: Callable[[], float],
         deadline: float,
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
-        cuda = self.cuda_copier_for(backend)
+        cuda = self._cuda
         if cuda is not None:
             if isinstance(dst, _DeliveryBatch):
                 batch = cuda.prepare_delivery_batch(dst.rows, src)
@@ -396,7 +400,7 @@ class _KVCRProgress:
                 src,
                 destinations,
                 remote_side_agent=self.nixl_agent_name,
-                backend=backend,
+                backend=self._local_dram_backend,
             )
 
         assert cuda is not None
@@ -764,6 +768,7 @@ class _KVCRProgress:
         return not (
             self._active_transfers
             or self._in_flight_ops
+            or self._cuda is not None
             or self._prepared
             or self._memory_registrations
         )
@@ -875,7 +880,8 @@ class _KVCRProgress:
             lost_context = isinstance(failure, _CudaContextLost)
             if self._failure is None or lost_context:
                 self._failure = failure
-            if lost_context or self._active_transfers:
+            # A failed CUDA teardown can still own host registrations.
+            if lost_context or self._active_transfers or self._cuda is not None:
                 _NONQUIESCENT_PROGRESS.append(self)
             if (
                 self._ready.is_set()
@@ -998,8 +1004,7 @@ class _KVCRProgress:
                 for backend, options in self._dram_backend_options.items():
                     if not options:
                         continue
-                    # TODO: pass backend options via nixl_agent_config once NIXL
-                    # supports it (https://github.com/ai-dynamo/nixl/blob/733c4287/src/api/python/_api.py#L174).
+                    # TODO: pass backend options via nixl_agent_config once supported.
                     init = dict(options)
                     if backend in ("UCX", "LIBFABRIC"):
                         init.setdefault("num_threads", str(_NIXL_NUM_THREADS))
@@ -1032,6 +1037,8 @@ class _KVCRProgress:
         self._cuda = _CudaCopier.create(
             regions, lambda ref: _resolve_region(ref, regions, owner)
         )
+        if self._cuda is not None and self._register_dram_for_gpu:
+            self._cuda.register_pools(regions)
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)
