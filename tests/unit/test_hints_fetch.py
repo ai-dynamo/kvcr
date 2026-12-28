@@ -606,7 +606,7 @@ def test_independent_transfer_preserves_carrier_and_releases_claims(
         ("model-a", "other", False),
     ],
 )
-def test_move_of_a_held_block_needs_the_same_digest(pair, digest, pool, moves):
+def test_move_of_a_held_block_needs_a_compatible_source(pair, digest, pool, moves):
     """The hit starts no pull, so only the destination can refuse the move."""
     _set_digest(pair.source, digest)
     pair.source.kvcr._core._remote_fw_dram._pool_layouts = [(pool, 16)]

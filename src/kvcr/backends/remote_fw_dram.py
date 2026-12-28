@@ -1001,7 +1001,10 @@ class _RemoteFWDram:
         probe.replied = True
 
     def _compatible(self, payload: _PeerMessage) -> bool:
-        """Whether a peer that sent its metadata stores blocks as this one does."""
+        """Whether the peer has this one's digest and, if one is set, pool layouts.
+
+        Checks messages that carry both: NIXL metadata and block offers.
+        """
         if payload.target_agent_metadata is None and type(payload) is not _KeysToFetch:
             return True  # Checked when the peer sent its metadata.
         digest = self._options.compatibility_digest

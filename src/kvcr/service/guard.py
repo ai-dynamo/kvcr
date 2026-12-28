@@ -990,8 +990,9 @@ class _Guard:
     def _poll_first_writer(self) -> None:
         """Serve from the first offer whose blocks this Guard can store.
 
-        Only offers up to that one are checked here. The pull that a later offer
-        starts is checked by the worker, in the metadata exchange.
+        Only offers up to that one are checked here. The core checks later ones:
+        the digest and pool layouts of a move, and the piece sizes of any group.
+        The worker checks the pull that an offer starts, in the metadata exchange.
         """
         offers = []
         for message, _ in self._control.recv():
