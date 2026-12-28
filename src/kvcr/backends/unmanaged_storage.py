@@ -193,19 +193,6 @@ class _FileLocator:
             and (not self._was_mount or _is_mount_point(self._mount, info))
         )
 
-    def absent(self, key: BlockKey) -> tuple[G4Availability, str]:
-        # POSIX queryMem collapses ENOENT and stat errors, stat again to tell a
-        # missing block from inaccessible storage.
-        try:
-            os.stat(self.location(key))
-        except FileNotFoundError:
-            return G4Availability.MISSING, "not_found"
-        except OSError as error:
-            if error.errno in (errno.EACCES, errno.EPERM, errno.ENOTDIR):
-                return G4Availability.CHECK_FAILED, "inaccessible"
-            return G4Availability.CHECK_FAILED, "storage_error"
-        return G4Availability.CHECK_FAILED, "storage_error"
-
 
 class _ObjectLocator:
     mem_type = "OBJ"
@@ -225,13 +212,6 @@ class _ObjectLocator:
 
     def reachable(self) -> bool:
         return True
-
-    def absent(self, key: BlockKey) -> tuple[G4Availability, str]:
-        # A successful OBJ query uses None for a missing object and raises for
-        # access errors. A missing result can still be a write that is not
-        # visible yet; this does not retry.
-        del key
-        return G4Availability.MISSING, "not_found"
 
 
 class _MemosLocator(_ObjectLocator):
@@ -1175,10 +1155,26 @@ class _G4Reader:
 
     def _one_info(self, key: BlockKey, info: object) -> G4QueryResult:
         if info is None:
-            status, reason = self._locator.absent(key)
-            return G4QueryResult(key=key, status=status, reason=reason)
+            # NIXL reports a missing file or object as None. A missing result
+            # can still be a write that is not visible yet; this does not retry.
+            return G4QueryResult(
+                key=key, status=G4Availability.MISSING, reason="not_found"
+            )
         if not isinstance(info, dict):
             return _failed(key, "storage_error")
+        error = info.get("error")
+        if error is not None:
+            # A file backend could not stat the path and reports the errno.
+            try:
+                code = int(error)
+            except (TypeError, ValueError):
+                code = None
+            return _failed(
+                key,
+                "inaccessible"
+                if code in (errno.EACCES, errno.EPERM, errno.ENOTDIR)
+                else "storage_error",
+            )
         try:
             size = _parse_size(info.get("size"))
         except ValueError:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import ctypes
+import errno
 import hashlib
 import linecache
 import logging
@@ -2293,6 +2294,41 @@ def test_query_splits_storage_errors_away_from_missing_objects() -> None:
         unmanaged_storage.G4Availability.AVAILABLE
     ] * 3 + [unmanaged_storage.G4Availability.MISSING]
     assert agent.calls == [4, 2, 1, 1, 2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("info", "status", "reason"),
+    [
+        (None, "MISSING", "not_found"),
+        ({"error": str(errno.EACCES)}, "CHECK_FAILED", "inaccessible"),
+        ({"error": str(errno.ENOTDIR)}, "CHECK_FAILED", "inaccessible"),
+        ({"error": str(errno.EIO)}, "CHECK_FAILED", "storage_error"),
+        ({"error": "unknown"}, "CHECK_FAILED", "storage_error"),
+    ],
+)
+def test_query_reads_the_backend_error_without_stat(
+    tmp_path, info, status, reason
+) -> None:
+    class FileAgent:
+        name = "fake"
+
+        def query_memory(self, descs, backend, mem_type):
+            return [info] * len(descs)
+
+    reader = unmanaged_storage._G4Reader(
+        FileAgent(),
+        "POSIX",
+        unmanaged_storage._FileLocator(tmp_path, 16, "kvcr"),
+        max_query_keys=4,
+        max_read_batch=4,
+        max_inflight_reads=1,
+        operation_timeout_seconds=5,
+        use_direct_io=False,
+        poll_interval_seconds=0.001,
+    )
+    (result,) = reader.query([BlockKey(b"a")])
+    assert result.status is unmanaged_storage.G4Availability[status]
+    assert result.reason == reason
 
 
 def test_breaker_opens_probes_and_recovers() -> None:
