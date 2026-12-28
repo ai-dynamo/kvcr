@@ -282,6 +282,17 @@ def test_recv_checks_for_data_without_blocking(monkeypatch) -> None:
         assert channel.recv() == [(b"first", 1.0), (b"second", 2.0)]
 
 
+def test_send_at_the_socket_limit_fails_without_raising(monkeypatch) -> None:
+    """A Guard that has no core yet stops its service if send() raises."""
+    context = zmq.Context()
+    context.set(zmq.MAX_SOCKETS, 1)
+    monkeypatch.setattr(zmq.Context, "instance", lambda: context)
+    with _channel(free_port()) as channel:
+        channel.initialize()  # Takes the only socket.
+        assert not channel.send("tcp://127.0.0.1:1", b"message")
+    context.term()
+
+
 def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
     """An adopted endpoint outlives bind conflicts, the primary, and a bad close."""
     # The service owns the endpoint; the worker adopts it, a Guard duplicates it.

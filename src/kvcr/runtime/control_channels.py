@@ -278,7 +278,11 @@ class ZmqPeerControlChannel:
             raise RuntimeError("KVCR control channel is not initialized")
         socket = self._outgoing.get(endpoint)
         if socket is None:
-            socket = self._ctx.socket(zmq.PUSH)
+            try:
+                socket = self._ctx.socket(zmq.PUSH)
+            except zmq.ZMQError as error:
+                logger.warning("KVCR control socket failed for %s: %s", endpoint, error)
+                return False
             socket.linger = 0
             try:
                 socket.connect(endpoint)
