@@ -1155,6 +1155,7 @@ class _KVCRCore:
         with self._state_lock:
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
+            g4_keys: list[BlockKey] = []
             remote_keys = self._remote_delivery_keys.get(request_id, ())
             for key in dict.fromkeys(keys):
                 record = self._block_record_map.get(key)
@@ -1179,10 +1180,26 @@ class _KVCRCore:
                         or _layout_indices(layout, requested) is not None
                         else _LAYOUT_MISMATCH_RESULT
                     )
+                elif (
+                    self._g4 is not None
+                    and self._g4.accepts(key)
+                    and not (
+                        request_id is not None
+                        and self._remote_fw_dram.query(key, request_id)
+                    )
+                ):
+                    # G4 holds whole blocks, so a layout only matters at fetch.
+                    g4_keys.append(key)
                 elif request_id is not None:
                     probe_keys.append(key)
                 else:
                     initial_results[key] = _NOT_RESIDENT_RESULT
+            if g4_keys:
+                # The G4 presence check finishes later and joins the others.
+                self._joined_completions[op_handle] = (
+                    {*initial_results, *probe_keys, *g4_keys},
+                    {},
+                )
             if not probe_keys:
                 immediate_results = initial_results
             else:
@@ -1194,6 +1211,9 @@ class _KVCRCore:
                     request_id,
                     deadline=deadline,
                 )
+            if g4_keys:
+                assert self._g4 is not None
+                self._g4.probe(op_handle, tuple(g4_keys), deadline, request_id)
         if immediate_results is not None:
             self._complete(op_handle, immediate_results)
         return op_handle

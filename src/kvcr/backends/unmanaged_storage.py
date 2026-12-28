@@ -29,6 +29,7 @@ from ..config import G4DocaMemosOptions, G4ObjectOptions, G4Options
 from ..identity import KV_VERSION, MAX_BLOCK_KEY_BYTES, SharedBlockId
 from ..runtime.progress import (
     _FAILED_RESULT,
+    _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
     _TIMEOUT_RESULT,
     _KVCRProgress,
@@ -1639,6 +1640,11 @@ class _G4:
         self._key_sizes: OrderedDict[BlockKey, int] = OrderedDict()
         self._key_sizes_lock = threading.Lock()
         self._deliveries: list[tuple[_Fill, _Op]] = []
+        # Availability probes waiting for their presence checks: handle, keys,
+        # deadline and request id.
+        self._probes: list[
+            tuple[OpHandle, tuple[BlockKey, ...], float, str | None]
+        ] = []
         self._events: Counter[str] = Counter()
         self._telemetry_lock = threading.Lock()
         self._timings: deque[tuple[str, float, str]] = deque()
@@ -2261,6 +2267,43 @@ class _G4:
         )
         return True
 
+    def probe(
+        self,
+        op_handle: OpHandle,
+        keys: tuple[BlockKey, ...],
+        deadline: float,
+        request_id: str | None,
+    ) -> None:
+        """Check key presence without reading data or reserving memory.
+
+        Completes through ``_complete`` once every presence check has settled
+        or the deadline passes. Nothing is pinned, allocated or read.
+        """
+        self._probes.append((op_handle, keys, deadline, request_id))
+        self._poll_probes()
+
+    def _poll_probes(self) -> None:
+        core = self._kvcr
+        assert core is not None
+        for probe in tuple(self._probes):
+            op_handle, keys, deadline, request_id = probe
+            found, unknown = self.query_state(keys, request_id)
+            if unknown and not self._stopping.is_set():
+                if core._clock() < deadline:
+                    continue
+            else:
+                unknown = set()
+            results = {
+                key: _SUCCESS_RESULT
+                if key in found
+                else _TIMEOUT_RESULT
+                if key in unknown
+                else _NOT_RESIDENT_RESULT
+                for key in keys
+            }
+            self._probes.remove(probe)
+            core._complete(op_handle, results)
+
     def _finish_deliveries(self) -> None:
         core = self._kvcr
         assert core is not None
@@ -2713,6 +2756,7 @@ class _G4:
         core = self._kvcr
         assert core is not None
         self._poll_reads()
+        self._poll_probes()
         for lane in self._lanes:
             future = lane.future
             if future is None or not future.done():

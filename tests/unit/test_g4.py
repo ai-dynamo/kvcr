@@ -60,8 +60,10 @@ from kvcr.types import (
     InventoryEvent,
     KVCRStartupError,
     MemoryRef,
+    OpEntryStatus,
     PlacementAction,
     QueryStatus,
+    Reason,
     RegionDescriptor,
 )
 
@@ -879,6 +881,31 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
     assert all(
         any(reg is released for released in releases) for _, _, reg in registrations
     )
+
+
+def test_g4_probe_reports_presence_without_reading(tmp_path):
+    framework = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    with closing(
+        _new_kvcr(
+            FakeNixlAgent(),
+            FakePrimaryPinning(),
+            FakeBytesControl(),
+            framework_regions=[_buffer_region(framework, 16)],
+            g4=G4Options(root=tmp_path, write_workers=2, trust_own_writes=True),
+        )
+    ) as kvcr:
+        stored = [BlockKey(b"first"), BlockKey(b"second")]
+        handle = kvcr.deposit(
+            {key: [_mem_descriptor(i)] for i, key in enumerate(stored)}
+        )
+        assert all(entry.success for entry in _complete(kvcr, handle).values())
+        missing = BlockKey(b"missing")
+        results = _complete(kvcr, kvcr.probe([*stored, missing]))
+        assert [results[key].success for key in stored] == [True, True]
+        assert results[missing].status is OpEntryStatus.UNAVAILABLE
+        assert results[missing].reason == Reason.NOT_RESIDENT.value
+        # Probing neither read the data nor claimed anything.
+        assert kvcr._core._g4._deliveries == []
 
 
 @pytest.mark.parametrize("succeed", [False, True])

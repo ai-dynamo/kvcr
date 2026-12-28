@@ -223,7 +223,7 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 With `expected_layout`, both `query` and `probe` accept a subset of pieces directly or a full layout with exclusions marked by `!`. For local DRAM, `query` reports `HIT` when all requested pieces are ready, `FETCHING` when every missing piece is being written, and `MISS` otherwise. For remote blocks, `query` reports `FETCHABLE` based on an eligible hint without contacting the peer. `probe` checks current availability and reports `UNAVAILABLE` if the requested pieces are still being written, locally or remotely.
 
-Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
+Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`. A G4 probe reuses the presence check behind `query`: it reports `SUCCESS` for a stored block, `UNAVAILABLE / not_resident` for an absent one, and `TIMEOUT / deadline` if the check has not settled by the deadline. It does not read the object, so `expected_layout` is not checked against it.
 
 **Data movement and framework pins**
 
