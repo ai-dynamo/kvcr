@@ -71,8 +71,14 @@ def _tier(
     block_size_bytes: int,
     g3: _G3Config | None = None,
     backend: str = "UCX",
+    backend_options: dict[str, str] | None = None,
 ) -> _TierConfig:
-    return _TierConfig([("", block_size_bytes)], g3, backend)
+    return _TierConfig(
+        [("", block_size_bytes)],
+        g3,
+        backend,
+        {} if backend_options is None else backend_options,
+    )
 
 
 @contextmanager
@@ -432,17 +438,22 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
     attachment = _fake_attachment()
     attachment.close.side_effect = lambda: closed.append("attachment")
 
+    expected_backend_options = [{"num_threads": "4"}, {"num_threads": "8"}]
+
     # The seeding mechanics live on the core (adopt_recovery_records); this
     # test orders the Guard's calls around it, not what happens inside it.
     def new_core(config, bindings, backends) -> Mock:
         agent_names.append(config.nixl_agent_name)
         assert config.nixl_listen_port == 0
         assert bindings.framework_control is channels[-1]
+        expected_opts = expected_backend_options[len(cores)]
         assert backends.local_dram == LocalDramOptions(
             [("", 1234 + 8192, 2 * _PAGE_BLOCK_SIZE_BYTES)],
             "REMOTE",
+            expected_opts,
         )
         assert backends.remote_fw_dram.backend == "REMOTE"
+        assert backends.remote_fw_dram.backend_options == expected_opts
         # A Guard serves G2 and holds G3 records for the returning primary.
         assert backends.g3 is None
         core = Mock(_local_dram=Mock(), _g3=None, _block_record_map={})
@@ -479,7 +490,10 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         backend="FILE",
         backend_options={},
     )
-    tier = _tier(_PAGE_BLOCK_SIZE_BYTES, g3_config, "REMOTE")
+    tier = _tier(_PAGE_BLOCK_SIZE_BYTES, g3_config, "REMOTE", {"num_threads": "4"})
+    updated_tier = _tier(
+        _PAGE_BLOCK_SIZE_BYTES, g3_config, "REMOTE", {"num_threads": "8"}
+    )
     guard = _guard(_PAGE_SPEC, heartbeat_timeout_seconds=1.0)
     # Driven directly, then the thread starts already busy: the actor blocks
     # on an empty mailbox when idle, so mutating around a sleeping thread
@@ -498,6 +512,10 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         cores[0].start.assert_not_called()
         with pytest.raises(RecoveryMirrorError, match="another tier configuration"):
             guard._refuse_incompatible(_tier(16))
+        with pytest.raises(RecoveryMirrorError, match="another tier configuration"):
+            guard._refuse_incompatible(
+                _tier(_PAGE_BLOCK_SIZE_BYTES, g3_config, "OTHER")
+            )
 
         promoted_records = guard._recovery.mirror._records
         lease = Mock(incarnation="primary")
@@ -548,7 +566,8 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
         records[first].position = 2
         write_handback = Mock()
         guard._recovery._write_handback = write_handback
-        guard._adopt(new_channel(), tier)
+        # Transport tuning must preserve the warm pool across claims.
+        guard._adopt(new_channel(), updated_tier)
         assert write_handback.call_args.args[0] is records
         assert guard._recovery.mirror._records is records
         assert guard._recovery.mirror._records[first].g3 is retained_g3

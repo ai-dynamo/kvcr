@@ -9,9 +9,10 @@ import select
 import sys
 import threading
 import time
+import traceback
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing.connection import Connection
@@ -46,6 +47,7 @@ _CUDA_POLL_SECONDS = 0.00005
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
+_NIXL_NUM_THREADS = 4
 _JOIN_TIMEOUT_SECONDS = 10.0
 _STARTUP_TIMEOUT_SECONDS = 60.0
 _PREPARE_LOG_INTERVAL_SECONDS = 10.0
@@ -189,7 +191,7 @@ class _KVCRProgress:
         flush: _Flush,
         close: _Close,
         *,
-        dram_backends: list[str] = [],
+        dram_backends: Mapping[str, Mapping[str, str]] | None = None,
         batch_size: int = 64,
         nixl_agent_name: str | None = None,
         nixl_listen_port: int | None = None,
@@ -215,7 +217,10 @@ class _KVCRProgress:
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
         self._nixl_listen_port = nixl_listen_port
-        self._dram_backends = dram_backends
+        self._dram_backend_options: Mapping[str, Mapping[str, str]] = (
+            dram_backends or {}
+        )
+        self._dram_backends = list(self._dram_backend_options)
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
@@ -973,16 +978,38 @@ class _KVCRProgress:
         if self._nixl_agent is None and self._nixl_agent_name is not None:
             if self._nixl_listen_port is None:
                 raise RuntimeError("KVCR NIXL listen port is not configured")
-            self._nixl_agent = nixl_agent(
-                self._nixl_agent_name,
-                nixl_agent_config(
-                    num_threads=4,
-                    capture_telemetry=True,
-                    enable_listen_thread=True,
-                    listen_port=self._nixl_listen_port,
-                    backends=self._dram_backends,
-                ),
-            )
+            default_backends = [
+                backend
+                for backend, options in self._dram_backend_options.items()
+                if not options
+            ]
+            agent = None
+            try:
+                agent = nixl_agent(
+                    self._nixl_agent_name,
+                    nixl_agent_config(
+                        num_threads=_NIXL_NUM_THREADS,
+                        capture_telemetry=True,
+                        enable_listen_thread=True,
+                        listen_port=self._nixl_listen_port,
+                        backends=default_backends,
+                    ),
+                )
+                for backend, options in self._dram_backend_options.items():
+                    if not options:
+                        continue
+                    # TODO: pass backend options via nixl_agent_config once NIXL
+                    # supports it (https://github.com/ai-dynamo/nixl/blob/733c4287/src/api/python/_api.py#L174).
+                    init = dict(options)
+                    if backend in ("UCX", "LIBFABRIC"):
+                        init.setdefault("num_threads", str(_NIXL_NUM_THREADS))
+                    agent.create_backend(backend, init)
+            except BaseException as error:
+                # The stored traceback can retain the failed agent and its listener.
+                traceback.clear_frames(error.__traceback__)
+                del agent
+                raise
+            self._nixl_agent = agent
 
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):

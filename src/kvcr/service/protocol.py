@@ -11,7 +11,7 @@ import socket
 import struct
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from math import gcd
 from typing import Annotated, Literal
@@ -19,7 +19,12 @@ from typing import Annotated, Literal
 import msgspec
 
 from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
+from ..config import (
+    G3Options,
+    LocalDramOptions,
+    _normalize_backend_options,
+    _validate_pool_layouts,
+)
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -70,10 +75,15 @@ class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         _compute_pool_geometry(self.size_bytes, self.block_size_bytes)
 
 
-class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class _TierConfig(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True
+):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
+    remote_fw_dram_backend_options: dict[
+        Annotated[str, msgspec.Meta(min_length=1)], str
+    ] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
@@ -314,6 +324,7 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        remote_fw_dram_backend_options: Mapping[str, str] | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -322,6 +333,11 @@ class KVCRClient:
             "backend": g3.backend,
             "backend_options": _normalize_g3_backend_options(g3),
         }
+        dram_backend_options = (
+            {}
+            if remote_fw_dram_backend_options is None
+            else _normalize_backend_options(remote_fw_dram_backend_options)
+        )
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
         request = msgspec.convert(
@@ -332,6 +348,7 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
+                    "remote_fw_dram_backend_options": dram_backend_options,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],
@@ -378,6 +395,7 @@ class KVCRClient:
                         for pool in granted_pools
                     ],
                     request.tier_config.remote_fw_dram_backend,
+                    request.tier_config.remote_fw_dram_backend_options,
                 ),
                 _pools=granted_pools,
                 _attachment=attachment,

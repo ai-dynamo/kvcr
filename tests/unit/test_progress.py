@@ -5,6 +5,7 @@ import fcntl
 import logging
 import os
 import resource
+import socket
 import threading
 import weakref
 from types import SimpleNamespace
@@ -883,6 +884,55 @@ def test_startup_failure_is_reported_to_main(monkeypatch, prepared) -> None:
         progress.start()
     assert exc_info.value is expected
     assert wakes == []
+
+
+@pytest.mark.parametrize("fail_in", ["init", "create_backend"])
+def test_failed_nixl_init_releases_temporary_agent_resource(
+    monkeypatch, fail_in: str
+) -> None:
+    bound_ports: list[int] = []
+
+    class _SocketAgent:
+        def __init__(self, _name: str, _cfg: dict[str, object]) -> None:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen(1)
+            bound_ports.append(self._sock.getsockname()[1])
+            if fail_in == "init":
+                raise RuntimeError("agent init failed")
+
+        def create_backend(self, _backend: str, _options: dict[str, str]) -> None:
+            raise RuntimeError("backend init failed")
+
+        def __del__(self) -> None:
+            self._sock.close()
+
+    monkeypatch.setattr(
+        "kvcr.runtime.progress.nixl_agent_config", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr("kvcr.runtime.progress.nixl_agent", _SocketAgent)
+
+    progress = _KVCRProgress(
+        lambda _: None,
+        lambda _, __: ({}, False),
+        list,
+        lambda: None,
+        dram_backends={"LIBFABRIC": {"num_threads": "8"}},
+        nixl_agent_name="failed-agent",
+        nixl_listen_port=0,
+    )
+    expected_msg = "agent init failed" if fail_in == "init" else "backend init failed"
+    with pytest.raises(RuntimeError, match=expected_msg):
+        progress.start()
+    assert progress._nixl_agent is None
+    assert len(bound_ports) == 1
+
+    # Rebinding verifies that the stored exception didn't retain the listener.
+    rebound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        rebound.bind(("127.0.0.1", bound_ports[0]))
+    finally:
+        rebound.close()
 
 
 def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
