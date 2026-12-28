@@ -635,8 +635,8 @@ class _Guard:
                     # sleep on it -- but still take a command if one arrived.
                     command = self._commands.get_nowait()
                 else:
-                    # Nothing publishes into a pool no primary holds, so an
-                    # unclaimed Guard wakes at most once a second for health reporting.
+                    # Nothing publishes into a pool no primary holds, so an unclaimed
+                    # Guard wakes only once a second for health, unless capacity-only.
                     busy = (
                         self._serving
                         or self._control is not None
