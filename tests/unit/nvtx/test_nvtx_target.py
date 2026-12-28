@@ -451,8 +451,11 @@ def test_target_annotations_cannot_break_empty_or_missing_hint_delivery(
     assert not results[1][1][BlockKey(b"k")].success
     assert not list(kvcr.poll_completed())
     assert not kvcr._core._nvtx_operations
-    # Both lifecycles, plus the missing hint's remote route repeat.
-    assert len(recording.ended) == (0 if failure == "attributes" else 3)
+    # Both lifecycles, plus the missing hint's remote route repeat. Startup's
+    # setup.register_memory range is not part of delivery.
+    started = [name for kind, name, *_ in recording.events if kind == "start"]
+    ended = [i for i in recording.ended if started[i] != "setup.register_memory"]
+    assert len(ended) == (0 if failure == "attributes" else 3)
     assert not recording.ranges
     assert not recording.stack
 

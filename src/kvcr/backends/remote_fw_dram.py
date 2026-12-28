@@ -1420,6 +1420,8 @@ class _RemoteFWDram:
             ):
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
+                if self._nvtx is not None:
+                    self._nvtx.event("peer.connect.reused")
                 return target_agent, remote_agent
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
@@ -1432,6 +1434,7 @@ class _RemoteFWDram:
                 self._route_generation.get(target_agent, 0) + 1
             )
         started_at = kvcr._timer()
+        trace = None if self._nvtx is None else self._nvtx.timed("peer.connect")
         try:
             if target_metadata is None:
                 raise TypeError("missing target agent metadata")
@@ -1462,8 +1465,12 @@ class _RemoteFWDram:
             )
         except Exception:
             self._record_progress_duration("peer_setup", started_at, "failed")
+            if trace is not None:
+                self._nvtx.timed_end(trace, False)
             raise
         self._record_progress_duration("peer_setup", started_at, "connected")
+        if trace is not None:
+            self._nvtx.timed_end(trace, True)
         return target_agent, remote_agent
 
     # Progress notifications, telemetry, and resource cleanup.

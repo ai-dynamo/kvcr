@@ -141,9 +141,13 @@ All annotations use the `KVCR` domain: pin events use `framework_pin`, and lifec
 | `source.pin.wait` | Start/end range from before the callback until KVCR observes the result or stops waiting. Shared waiters use one range. |
 | `source.pin.context` | One identity mapping with the accepted framework request ID, or an unknown ID on callback failure. |
 | `source.pin.registered` | A new physical request was accepted into KVCR's pending-pin state. |
-| `source.pin.waiter` | Association between that pin and one source operation/target operation handle. |
+| `source.pin.waiter` | Association between that pin and one source operation/target operation handle. Waiters per registered pin is the number of logical requests served by one physical pin. |
+| `source.pin.reused` | A source write found all its blocks already pinned and asked the framework for no new pin; `completed_blocks` is the block count. The cold case is `source.pin.registered`. Every detail level. |
 | `source.pin.completed` | KVCR observed a usable/failed result, deadline, cancellation, or shutdown. Exactly one terminal observation per pin trace. |
 | `source.pin.detached` | One source operation stopped waiting; other waiters may remain. Medium detail only. |
+| `source.pin.release` | Start/end range around one call to the framework's `release_pin` callback. `source.pin.release.completed` marks success with the pin's blocks, or failure when the framework refused or raised; a refused release is retried and timed again. Every detail level. |
+| `setup.register_memory` | Start/end range over NIXL registration of KVCR's memory regions at startup. `setup.register_memory.completed` carries the registered bytes. Every detail level. |
+| `peer.connect`, `peer.connect.reused` | Start/end range over loading a peer's NIXL metadata and preparing its regions, with `peer.connect.completed` marking success or failure. `peer.connect.reused` counts each peer lookup that found it already connected; one transfer can look up its peer more than once. Every detail level. |
 | `source.memory.<kind>`, `target.memory.<kind>` | The source or target completion repeated under its verified memory kind (`dram`, `vram`, `file`). Medium detail only; see the [event reference](nvtx-events.md). |
 | `source.kind.managed`, `source.kind.framework` | A successful source write split by who owns the memory it read, KVCR-managed DRAM or a framework pin, with that owner's blocks and bytes. Medium detail only; see the [event reference](nvtx-events.md). |
 | `source.peer.<agent>`, `worker.identity.<agent>` | A source write repeated under the target worker's agent name, and one mark per worker naming its own agent, to map agent names to pods. Agent names change each time a worker starts. Medium detail only; see the [event reference](nvtx-events.md). |

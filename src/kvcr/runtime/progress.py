@@ -157,6 +157,7 @@ class _KVCRProgress:
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
+        nvtx: Any | None = None,
     ) -> None:
         if batch_size < 0:
             raise ValueError("batch_size must be non-negative")
@@ -191,6 +192,7 @@ class _KVCRProgress:
         self._wait_for_input = wait_for_input
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
+        self._nvtx = nvtx
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -824,19 +826,32 @@ class _KVCRProgress:
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):
             return
-        for region in chain.from_iterable(
-            regions.values() for regions in self._memory_regions
-        ):
-            # Assume the entire extent, including stride gaps, is valid to register.
-            extent = region.size + (region.count - 1) * (region.stride or region.size)
-            self._memory_registrations.append(
-                self._nixl_agent.register_memory(
-                    [(region.addr, extent, region.device_Id, "")],
-                    mem_type=region.mem_type,
+        trace = (
+            None if self._nvtx is None else self._nvtx.timed("setup.register_memory")
+        )
+        registered_bytes = 0
+        success = False
+        try:
+            for region in chain.from_iterable(
+                regions.values() for regions in self._memory_regions
+            ):
+                # Assume the entire extent, including stride gaps, is valid to register.
+                extent = region.size + (region.count - 1) * (
+                    region.stride or region.size
                 )
-            )
-        self.prepare_memory("", self._memory_regions)
-        self.prepare_memory(self.nixl_agent_name, self._memory_regions)
+                self._memory_registrations.append(
+                    self._nixl_agent.register_memory(
+                        [(region.addr, extent, region.device_Id, "")],
+                        mem_type=region.mem_type,
+                    )
+                )
+                registered_bytes += extent
+            self.prepare_memory("", self._memory_regions)
+            self.prepare_memory(self.nixl_agent_name, self._memory_regions)
+            success = True
+        finally:
+            if trace is not None:
+                self._nvtx.timed_end(trace, success, completed_bytes=registered_bytes)
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)

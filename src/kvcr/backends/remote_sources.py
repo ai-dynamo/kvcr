@@ -827,6 +827,10 @@ class _RemoteSources:
 
         if not keys_to_pin:
             kvcr._record_duration("source_acquire", started_at, "reused")
+            if self._backend._nvtx is not None:
+                self._backend._nvtx.event(
+                    "source.pin.reused", completed_blocks=len(keys)
+                )
             return False
 
         pending_pins, covered_keys = self._find_pending_pins(keys_to_pin)
@@ -873,7 +877,14 @@ class _RemoteSources:
                 ):
                     record.fw_mem = None
                     kvcr._prune_block_record(key)
-            if self._try_release_pin(pin_handle, warn=first_attempt):
+            tracer = self._backend._nvtx
+            trace = None if tracer is None else tracer.timed("source.pin.release")
+            released = self._try_release_pin(pin_handle, warn=first_attempt)
+            if trace is not None:
+                tracer.timed_end(
+                    trace, released, completed_blocks=len(pin_keys) if released else 0
+                )
+            if released:
                 kvcr._framework_pin_keys.pop(pin_handle, None)
                 self._releasing_framework_pins.discard(pin_handle)
 

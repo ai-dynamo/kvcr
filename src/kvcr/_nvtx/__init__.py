@@ -442,6 +442,55 @@ class _PinTracer(_PayloadEmitter):
                 except Exception:
                     pass
 
+    def timed(self, name):
+        """Start a range over one setup or release step; every level.
+
+        Used for ``setup.register_memory``, ``peer.connect`` and
+        ``source.pin.release``. Pass the result to ``timed_end``.
+        """
+        try:
+            trace_id = next(self._ids)
+            range_id = self._emit(name, trace_id, {}, method=self.domain.start_range)
+            return name, trace_id, range_id
+        except Exception:
+            return None
+
+    def timed_end(self, trace, success, **counts):
+        """Mark ``{name}.completed`` with status and counts, then end the range.
+
+        A metrics backend drops range fields, so counts such as
+        ``completed_bytes`` go on the mark.
+        """
+        if trace is None:
+            return
+        name, trace_id, range_id = trace
+        try:
+            self._emit(
+                f"{name}.completed",
+                trace_id,
+                {"status": Status.SUCCESS if success else Status.FAILED, **counts},
+                method=self.domain.mark,
+            )
+        except Exception:
+            pass
+        if range_id is not None:
+            try:
+                self.domain.end_range(range_id)
+            except Exception:
+                pass
+
+    def event(self, name, **counts):
+        """Count one occurrence, such as a reused peer connection or pin."""
+        try:
+            self._emit(
+                name,
+                next(self._ids),
+                {"status": Status.SUCCESS, **counts},
+                method=self.domain.mark,
+            )
+        except Exception:
+            pass
+
 
 def reason_from_name(name):
     """The Reason with this name; anything else is UNKNOWN."""
