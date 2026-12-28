@@ -322,7 +322,11 @@ class _KVCRProgress:
                 if state.outcome is not False:
                     logger.warning("NIXL transfer progress failed", exc_info=True)
                 xfer_state = "ERR"
-            if state.trace is not None and xfer_state not in ("DONE", "PROC", "PEND"):
+            if (
+                state.trace is not None
+                and xfer_state not in ("DONE", "PROC", "PEND")
+                and state.trace.failure_reason is Reason.UNKNOWN
+            ):
                 state.trace.failure_reason = Reason.PROGRESS_ERROR
             # Releasing a pending NIXL/UCX handle can leave DMA running and lose
             # its completion signal. Retain it until native access has stopped.

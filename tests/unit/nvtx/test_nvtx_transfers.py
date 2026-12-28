@@ -4,6 +4,7 @@
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -18,6 +19,7 @@ from _kvcr_test_utils import (
     _start_write_message,
 )
 from _nvtx_test_utils import make_source, payloads, reason_of, spans, wait_for_payload
+from nixl import nixlRemoteDisconnectError
 from test_progress import _mem, _transfer_progress, _TransferAgent
 
 from kvcr import _nvtx
@@ -345,6 +347,20 @@ def test_rejected_or_ambiguous_post_retains_native_handle(recording, post):
     assert transfer not in progress._active_transfers
     trace.complete_source(False, 0)
     assert reason_of(payloads(recording, "source.write.completed")[0]) == reason
+
+
+def test_disconnect_during_post_and_poll_preserves_submit_reason(recording):
+    agent, progress, trace = setup_transfer()
+    agent.transfer = agent.check_xfer_state = Mock(
+        side_effect=nixlRemoteDisconnectError("disconnected")
+    )
+    transfer, accepted = submit(progress, trace)
+    assert not accepted
+    assert progress.poll_transfer(transfer, require_completion=True) == (False, None)
+    assert transfer not in progress._active_transfers
+    trace.complete_source(False, 0)
+    [final] = payloads(recording, "source.write.completed")
+    assert reason_of(final) == _nvtx.Reason.SUBMIT_AMBIGUOUS
 
 
 @pytest.mark.parametrize("failure", ["exception", "ERR", "unexpected"])

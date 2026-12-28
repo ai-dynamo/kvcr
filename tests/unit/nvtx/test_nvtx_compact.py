@@ -36,6 +36,7 @@ def test_compact_fields_preserve_types_and_values(recording):
         ("value_utf8", ("u1", (256,))),
     ):
         assert payload.dtype[name] == tracer.numpy.dtype(dtype)
+    assert int(payload["schema_version"]) == 5
     assert int(payload["op_handle"]) == -(2**63)
     assert int(payload["transfer_id"]) == 2**64 - 1
     assert int(payload["status"]) == 4
@@ -198,7 +199,7 @@ def test_reused_context_clears_optional_values_without_rebinding(recording):
     assert (first["requested_blocks"], second["requested_blocks"]) == (16, -1)
     assert (first["requested_bytes"], second["requested_bytes"]) == (65536, -1)
     assert (first["hint_trace_id"], second["hint_trace_id"]) == (123, 0)
-    assert int(second["schema_version"]) == 4
+    assert int(second["schema_version"]) == 5
     assert int(second["instance_hi"]) == tracer.instance_hi
     assert int(second["instance_lo"]) == tracer.instance_lo
     assert first["value_utf8"].tobytes() == b"c" * 256

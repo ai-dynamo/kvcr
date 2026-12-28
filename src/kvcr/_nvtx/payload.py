@@ -98,7 +98,7 @@ class _PayloadEmitter:
             ]
         )
         self._defaults = dict(
-            schema_version=4,
+            schema_version=5,
             instance_hi=self.instance_hi,
             instance_lo=self.instance_lo,
             trace_id=0,
