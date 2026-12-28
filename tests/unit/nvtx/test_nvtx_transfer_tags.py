@@ -135,6 +135,29 @@ def test_deliver_repeats_its_return_and_range_by_size(recording, medium):
     assert len(spans(recording, "op.deliver.lifecycle.1", "end")) == 1
 
 
+@pytest.mark.parametrize("route", ["local", "remote", "g3", "mixed"])
+def test_deliver_repeats_its_range_by_route_at_low(recording, route):
+    trace = _nvtx.create_tracer().operation(_kvcr(), 42, {b"k": (object(),)}, None)
+    trace.routed(route)
+    trace.routed("remote" if route != "remote" else "local")  # the first route wins
+    entry = SimpleNamespace(success=True, status=None, reason=None)
+    trace.completed({b"k": entry})
+    trace.returned()
+    names = {name for _, name, _, _ in recording.events}
+    assert {name for name in names if name.startswith("op.deliver.lifecycle.")} == {
+        f"op.deliver.lifecycle.{route}"
+    }
+    assert len(spans(recording, f"op.deliver.lifecycle.{route}", "end")) == 1
+    assert not recording.ranges
+
+
+def test_no_route_after_the_lifecycle_ended(recording):
+    trace = _nvtx.create_tracer().operation(_kvcr(), 42, {b"k": (object(),)}, None)
+    trace.end(trace.range_name)
+    trace.routed("local")
+    assert not spans(recording, "op.deliver.lifecycle.local")
+
+
 def test_no_tagged_names_at_low(recording):
     _pull(_nvtx.create_tracer(), OTHER_NODE, 8)
     names = {name for _, name, _, _ in recording.events}

@@ -228,7 +228,8 @@ def test_target_receipt_consumption_and_caller_return(
     _wait_until(lambda: bool(control.sent))
     if retry:
         ranges = set(recording.ranges)
-        assert len(ranges) == 2
+        # Lifecycle, its remote route repeat and the target pull.
+        assert len(ranges) == 3
         refusal = test_kvcr_remote_target._metadata_refusal("tcp://source:1", handle)
         control.incoming.append(msgspec.msgpack.encode(refusal))
         _wait_until(lambda: len(control.sent) == 2)
@@ -450,7 +451,8 @@ def test_target_annotations_cannot_break_empty_or_missing_hint_delivery(
     assert not results[1][1][BlockKey(b"k")].success
     assert not list(kvcr.poll_completed())
     assert not kvcr._core._nvtx_operations
-    assert len(recording.ended) == (0 if failure == "attributes" else 2)
+    # Both lifecycles, plus the missing hint's remote route repeat.
+    assert len(recording.ended) == (0 if failure == "attributes" else 3)
     assert not recording.ranges
     assert not recording.stack
 

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
 
+from .. import _nvtx
 from ..config import LocalDramOptions
 from ..hints.parser import _LOGGED_HINT_ISSUES
 from ..runtime.progress import (
@@ -142,6 +143,8 @@ class _LocalCopyOp(_ProgressOp):
     failure_latched: bool = False
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
+    # NVTX local.copy (trace ID, range ID), set by _submit_copy().
+    nvtx: tuple | None = field(default=None, repr=False, compare=False)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -465,7 +468,7 @@ class _LocalDram:
         self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
         self._finish_residency_if_ready(op)
         if copy_keys:
-            self._kvcr._progress.submit(
+            self._submit_copy(
                 _LocalCopyOp(
                     op_id=("local_copy", self._kvcr._next_fill_handle),
                     keys=frozenset(copy_keys),
@@ -744,6 +747,37 @@ class _LocalDram:
         self._expire_pending_ops(self._kvcr._clock())
         return unhandled
 
+    def _submit_copy(self, copy: _LocalCopyOp) -> None:
+        # Start the NVTX range before progress can finish the copy.
+        tracer = self._kvcr._nvtx
+        if tracer is not None:
+            parent = copy.deliver_op_id
+            if parent is None and copy.deposit_op is not None:
+                parent = copy.deposit_op.op_id
+            fill = copy.deliver_op_id is None
+            memory = 0
+            if tracer.level == "medium":
+                # The framework side: the source of a fill, the target of a deliver.
+                framework = copy.src_descriptors if fill else copy.dst_descriptors
+                try:
+                    memory = _nvtx.memory_kind(framework, self._kvcr._memory_regions)
+                except Exception:
+                    memory = 0
+            copy.nvtx = tracer.local_copy(
+                parent[1] if parent is not None else 0,
+                local_fill=fill,
+                blocks=len(copy.ordered_keys),
+                byte_count=self._kvcr._descriptor_bytes(copy.src_descriptors),
+                memory=memory,
+            )
+        try:
+            self._kvcr._progress.submit(copy)
+        except BaseException:
+            # Progress never took the copy, so _finish_copy will not end its ranges.
+            if copy.nvtx is not None and tracer is not None:
+                tracer.local_copy_completed(copy.nvtx, False, 0, 0)
+            raise
+
     def _finish_copy(self, copy: _LocalCopyOp) -> None:
         if copy.transfer_id is not None:
             if copy.deliver_op_id is None:
@@ -761,6 +795,10 @@ class _LocalDram:
                 self._finish_deliver_if_ready(op)
             return
         byte_count = self._kvcr._descriptor_bytes(copy.src_descriptors)
+        if copy.nvtx is not None and self._kvcr._nvtx is not None:
+            self._kvcr._nvtx.local_copy_completed(
+                copy.nvtx, copy.success, len(copy.ordered_keys), byte_count
+            )
         self._kvcr._record_transfer(
             "local_deliver" if copy.deliver_op_id is not None else "local_fill",
             copy.started_at,
@@ -1070,7 +1108,7 @@ class _LocalDram:
 
         self._pools._update_capacity_pressure()
         if copy_keys:
-            self._kvcr._progress.submit(
+            self._submit_copy(
                 _LocalCopyOp(
                     op_id=("local_copy", self._kvcr._next_fill_handle),
                     keys=frozenset(copy_keys),

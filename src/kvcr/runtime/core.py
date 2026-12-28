@@ -683,6 +683,17 @@ class _KVCRCore:
                         remote_blocks=len(remote_blocks),
                         g3_blocks=len(g3_blocks),
                     )
+                    routes = [
+                        route
+                        for route, part in (
+                            ("local", local_blocks),
+                            ("remote", remote_blocks),
+                            ("g3", g3_blocks),
+                        )
+                        if part
+                    ]
+                    if routes:
+                        trace.routed(routes[0] if len(routes) == 1 else "mixed")
                 if (
                     sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
                     > 1
@@ -748,36 +759,55 @@ class _KVCRCore:
                     raise ValueError(
                         "deposit pieces must belong to the local key layout"
                     )
-        with self._state_lock:
-            if self._local_dram is None:
-                self._complete(
-                    op_handle,
-                    dict.fromkeys(blocks, _FAILED_RESULT),
-                )
-            else:
-                self._local_dram._pools._drain_source_completions()
-                self._drain_invalidation()
-                if self._g3 is not None:
-                    for key, refs in blocks.items():
-                        if self._g3.is_ready(key):
-                            record = self._block_record_map[key]
-                            if declaration is not None:
-                                layout = declaration
-                            elif record.local_dram is not None:
-                                layout = record.local_dram.key_layout
-                            else:
-                                layout = tuple(ref.label for ref in refs)
-                            if not self._g3.is_ready(key, layout):
-                                raise ValueError(
-                                    "deposit layout must match existing G3 key layout"
-                                )
-                self._local_dram.deposit(
-                    op_handle,
-                    blocks,
-                    no_evict=no_evict,
-                    hints=hints,
-                    key_layout=declaration,
-                )
+        trace = None
+        pushed = False
+        if self._nvtx is not None:
+            trace = self._nvtx.deposit_operation(self, op_handle, blocks)
+            if trace is not None:
+                self._nvtx_operations[op_handle] = trace
+                pushed = trace.push("op.deposit")
+        try:
+            with self._state_lock:
+                if self._local_dram is None:
+                    self._complete(
+                        op_handle,
+                        dict.fromkeys(blocks, _FAILED_RESULT),
+                    )
+                else:
+                    self._local_dram._pools._drain_source_completions()
+                    self._drain_invalidation()
+                    if self._g3 is not None:
+                        for key, refs in blocks.items():
+                            if self._g3.is_ready(key):
+                                record = self._block_record_map[key]
+                                if declaration is not None:
+                                    layout = declaration
+                                elif record.local_dram is not None:
+                                    layout = record.local_dram.key_layout
+                                else:
+                                    layout = tuple(ref.label for ref in refs)
+                                if not self._g3.is_ready(key, layout):
+                                    raise ValueError(
+                                        "deposit layout must match existing G3 "
+                                        "key layout"
+                                    )
+                    self._local_dram.deposit(
+                        op_handle,
+                        blocks,
+                        no_evict=no_evict,
+                        hints=hints,
+                        key_layout=declaration,
+                    )
+        except Exception:
+            # A deposit that raised never returns a result: close its trace here.
+            self._nvtx_operations.pop(op_handle, None)
+            if trace is not None:
+                trace.reject("op.deposit.rejected", Reason.UNKNOWN)
+                trace.end(trace.range_name)
+            raise
+        finally:
+            if trace is not None:
+                trace.tracer.pop(pushed)
         return op_handle
 
     def fetch(

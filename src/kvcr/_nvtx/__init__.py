@@ -46,7 +46,13 @@ _PEER_NAME_LIMIT = 48
 _SIZE_BUCKETS = ((1, "1"), (7, "2-7"), (31, "8-31"), (127, "32-127"))
 # Ranges repeated under a name carrying the transfer's locality and size.
 _TRANSFER_RANGES = frozenset(
-    ("source.write", "target.remote", "op.deliver.lifecycle", "op.fetch.lifecycle")
+    (
+        "source.write",
+        "target.remote",
+        "op.deliver.lifecycle",
+        "op.fetch.lifecycle",
+        "op.deposit.lifecycle",
+    )
 )
 
 
@@ -292,6 +298,39 @@ class _PinTracer(_PayloadEmitter):
         except Exception:
             return None
 
+    def deposit_operation(self, kvcr, handle, blocks):
+        """Time a deposit into KVCR DRAM from request to returned result.
+
+        Its marks are ``op.deposit.completion_queued`` and
+        ``op.deposit.completion_returned`` and its range
+        ``op.deposit.lifecycle``; the caller times the call itself as
+        ``op.deposit``. Bytes are counted at medium detail. Named by size;
+        a deposit stays on this host, so it has no locality.
+        """
+        try:
+            detail = {}
+            if self.level == "medium":
+                try:
+                    detail["requested_bytes"] = kvcr._descriptor_bytes(
+                        tuple(ref for block in blocks.values() for ref in block)
+                    )
+                except Exception:
+                    pass
+            trace = self.lifecycle(
+                target_agent=kvcr.nixl_agent_name,
+                op_handle=handle,
+                requested_blocks=len(blocks),
+                **detail,
+            )
+            if trace is not None:
+                trace.tags = transfer_tags(len(blocks))
+                trace.completion_prefix = "op.deposit"
+                trace.range_name = "op.deposit.lifecycle"
+                trace.start(trace.range_name)
+            return trace
+        except Exception:
+            return None
+
     def operation(
         self,
         kvcr,
@@ -336,6 +375,72 @@ class _PinTracer(_PayloadEmitter):
             return trace
         except Exception:
             return None
+
+    def local_copy(self, op_handle, *, local_fill, blocks, byte_count, memory=0):
+        """Start a range over one local DRAM copy; GB/s needs bytes at every level.
+
+        A second range, ``local.copy.fill`` or ``local.copy.deliver``, names
+        the direction: a metrics backend drops range fields such as
+        ``local_fill``, so only the name can split copies into and out of
+        KVCR DRAM. When the framework side's memory kind is known (``memory``,
+        passed at medium detail), a third range adds it to the name, such as
+        ``local.copy.fill.vram`` or ``local.copy.fill.dram``.
+        """
+        try:
+            trace_id = next(self._ids)
+            fields = dict(
+                op_handle=op_handle,
+                local_fill=local_fill,
+                requested_blocks=blocks,
+                requested_bytes=byte_count,
+            )
+            range_id = self._emit(
+                "local.copy", trace_id, fields, method=self.domain.start_range
+            )
+            direction = f"local.copy.{'fill' if local_fill else 'deliver'}"
+            direction_id = None
+            try:
+                direction_id = self._emit(
+                    direction, trace_id, fields, method=self.domain.start_range
+                )
+            except Exception:
+                pass
+            kind = None
+            kind_id = None
+            if memory in _MEMORY_NAMES:
+                kind = f"{direction}.{_MEMORY_NAMES[memory]}"
+                try:
+                    kind_id = self._emit(
+                        kind, trace_id, fields, method=self.domain.start_range
+                    )
+                except Exception:
+                    pass
+            return trace_id, range_id, direction, direction_id, kind, kind_id
+        except Exception:
+            return None
+
+    def local_copy_completed(self, trace, success, blocks, byte_count):
+        """Mark the copy result, then end its ranges exactly once."""
+        trace_id, range_id, direction, direction_id, kind, kind_id = trace
+        result = dict(
+            status=Status.SUCCESS if success else Status.FAILED,
+            completed_blocks=blocks if success else 0,
+            completed_bytes=byte_count if success else 0,
+        )
+        names = ["local.copy.completed", f"{direction}.completed"]
+        if kind is not None:
+            names.append(f"{kind}.completed")
+        for name in names:
+            try:
+                self._emit(name, trace_id, result, method=self.domain.mark)
+            except Exception:
+                pass
+        for ended in (kind_id, direction_id, range_id):
+            if ended is not None:
+                try:
+                    self.domain.end_range(ended)
+                except Exception:
+                    pass
 
 
 def reason_from_name(name):
@@ -392,6 +497,8 @@ class _LifecycleTrace:
         self.destination_memory = fields.get("destination_memory", 0)
         # A transfer's locality and size; named into its repeated marks and ranges.
         self.tags = ()
+        # Where a deliver's blocks went; names a repeat of its lifecycle range.
+        self.route = None
         self._observed = set()
         self.failure_reason = Reason.UNKNOWN
         self.completion_fields = {}
@@ -452,6 +559,19 @@ class _LifecycleTrace:
                 pass
         if name in _TRANSFER_RANGES and self.suffix:
             self.end(f"{name}.{self.suffix}")
+        if name == self.range_name and self.route:
+            self.end(f"{name}.{self.route}")
+
+    def routed(self, route):
+        """Repeat the lifecycle range under the route its blocks took.
+
+        ``op.deliver.lifecycle.local``, for example, starts at dispatch and
+        ends with the lifecycle range, so a backend separates local, remote
+        and G3 deliveries by name. Every detail level; the first route wins.
+        """
+        if self.route is None and self.range_name in self._ranges:
+            self.route = route
+            self.start(f"{self.range_name}.{route}")
 
     @property
     def suffix(self):
