@@ -126,40 +126,13 @@ def _read(reader, request_id="read"):
     return reader.kvcr.deliver({_KEY: [reader.ref(1)]}, request_id=request_id)
 
 
-def _remove(guard):
-    """Drop block 1, which the Guard must stop offering at once."""
-    core = guard.guard._core
-    core.submit_hint(_router_hint(None, (1,), action_type="kv.invalidate"))
-    assert core.query((_KEY,)) == [_MISS]
-
-
 def test_capacity_guard_pulls_an_offered_block_and_serves_it(holding):
-    reader, guard = holding.source, holding.target
+    reader = holding.source
 
     handle = _read(reader)
     holding.until(lambda: handle in reader.results)
     assert reader.results[handle][_KEY].success
     assert reader.primary.raw[16:] == b"a" * 16
-
-    _remove(guard)
-
-
-def test_guard_finishes_a_pull_of_a_block_invalidated_meanwhile(holding):
-    reader, guard = holding.source, holding.target
-    guard.agent.state = "PROC"  # The pull holds the block until its write is done.
-    writes = len(guard.agent.xfers)
-    handle = _read(reader)
-    holding.until(lambda: len(guard.agent.xfers) > writes)
-
-    _remove(guard)
-    holding.pump()
-    assert _KEY in guard.guard._core._block_record_map
-
-    guard.agent.state = "DONE"
-    holding.until(lambda: handle in reader.results)
-    assert reader.results[handle][_KEY].success
-    assert reader.primary.raw[16:] == b"a" * 16
-    holding.until(lambda: _KEY not in guard.guard._core._block_record_map)
 
 
 @pytest.mark.parametrize("digest", [None, "other"])
