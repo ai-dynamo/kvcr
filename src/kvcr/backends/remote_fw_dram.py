@@ -162,7 +162,7 @@ class _RemoteFWDram:
         self._route_generation: dict[str, int] = {}
         self._published_remote_count = 0
         self._metadata_acked_sources: set[str] = set()
-        self._logged_digest_peers: set[str | None] = set()
+        self._logged_refused_peers: set[str | None] = set()
         self._metadata_retry_after: dict[str, float] = {}
         # When each source last answered this target, pruned once stale.
         self._source_answered_at: dict[str, float] = {}
@@ -1009,17 +1009,15 @@ class _RemoteFWDram:
         if payload.target_agent_metadata is None and type(payload) is not _KeysToFetch:
             return True  # Checked when the peer sent its metadata.
         digest = self._options.compatibility_digest
-        peer = payload.sender_control_endpoint
-        # Once per peer: every later pull and offer from it is refused again.
-        if (
-            payload.compatibility_digest != digest
-            and peer not in self._logged_digest_peers
-        ):
-            self._logged_digest_peers.add(peer)
-            logger.info("KVCR refusing %s: compatibility digests differ", peer)
-        return payload.compatibility_digest == digest and (
+        compatible = payload.compatibility_digest == digest and (
             digest is None or payload.pool_layouts == self._pool_layouts
         )
+        peer = payload.sender_control_endpoint
+        # Once per peer: every later pull and offer from it is refused again.
+        if not compatible and peer not in self._logged_refused_peers:
+            self._logged_refused_peers.add(peer)
+            logger.info("KVCR refusing %s: digest or pool layouts differ", peer)
+        return compatible
 
     def _handle_target_metadata(
         self, progress: _KVCRProgress, payload: _TargetMetadata

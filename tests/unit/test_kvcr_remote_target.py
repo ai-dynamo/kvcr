@@ -2460,8 +2460,9 @@ def _pull(pair, request_id):
     ],
 )
 def test_source_checks_digest_and_layout_of_a_configured_pull(
-    pair, target_digest, source_digest, source_layout, success
+    pair, caplog, target_digest, source_digest, source_layout, success
 ):
+    caplog.set_level(logging.INFO, logger="kvcr.runtime.core")
     source, target = pair.source, pair.target
     _set_digest(source, source_digest)
     _set_digest(target, target_digest)
@@ -2473,6 +2474,8 @@ def test_source_checks_digest_and_layout_of_a_configured_pull(
     results = [_pull(pair, "first"), _pull(pair, "second")]
 
     assert [result.success for result in results] == [success] * 2
+    # A refused peer is named once, also if only its pool layouts differ.
+    assert caplog.text.count("KVCR refusing") == (not success)
     if success:
         assert len(source.agent.xfers) - writes == 2
         assert target.primary.raw[16:] == b"a" * 16
@@ -2536,8 +2539,8 @@ def test_mismatched_target_metadata_fails_the_pull_at_once(pair, caplog):
     assert [
         (r.levelno, r.getMessage())
         for r in caplog.records
-        if "digests differ" in r.getMessage()
-    ] == [(logging.INFO, f"KVCR refusing {endpoint}: compatibility digests differ")]
+        if "KVCR refusing" in r.getMessage()
+    ] == [(logging.INFO, f"KVCR refusing {endpoint}: digest or pool layouts differ")]
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):
