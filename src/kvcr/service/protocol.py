@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from math import gcd
+from pathlib import Path
 from typing import Annotated, Literal
 
 import msgspec
@@ -24,6 +25,7 @@ from ..config import (
     LocalDramOptions,
     _normalize_backend_options,
     _validate_pool_layouts,
+    _validate_ttl_ms,
 )
 from ..runtime.control_channels import (
     FramedConnection,
@@ -101,7 +103,29 @@ class _TierConfig(
                 )
 
 
-class _Claim(msgspec.Struct, frozen=True, tag="claim"):
+class _IdleConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Lease-wide clock and idle policy, acknowledged before journal writes."""
+
+    clock: Annotated[str, msgspec.Meta(min_length=1)]
+    default_ms: Annotated[int, msgspec.Meta(gt=0)] | None
+    interval_ms: Annotated[int, msgspec.Meta(gt=0)]
+    version: Literal[1] = 1
+
+    def __post_init__(self) -> None:
+        if self.default_ms is not None:
+            _validate_ttl_ms("idle_ttl_ms", self.default_ms)
+        _validate_ttl_ms("ttl_sweep_interval_ms", self.interval_ms)
+
+
+def _clock_domain() -> str | None:
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}/{os.readlink('/proc/self/ns/time')}"
+    except OSError:
+        return None
+
+
+class _Claim(msgspec.Struct, frozen=True, tag="claim", omit_defaults=True):
     guard_index: Annotated[int, msgspec.Meta(ge=0)]
     compatibility_digest: str
     tier_config: _TierConfig
@@ -109,6 +133,7 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     control_port: Annotated[int, msgspec.Meta(ge=1, le=65535)]
     version: ProtocolVersion
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
+    idle: _IdleConfig | None = None
 
     def __post_init__(self) -> None:
         rank = self.tier_config.rank
@@ -140,7 +165,7 @@ class _Heartbeat(msgspec.Struct, frozen=True, tag="heartbeat"):
     version: ProtocolVersion
 
 
-class _Granted(msgspec.Struct, frozen=True, tag="granted"):
+class _Granted(msgspec.Struct, frozen=True, tag="granted", omit_defaults=True):
     guard_index: int
     spec: KVCRPoolSpec
     tier_config: _TierConfig
@@ -148,6 +173,9 @@ class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     version: ProtocolVersion
     dead_incarnations: tuple[str, ...] = ()
     heartbeat_enabled: bool = False
+    idle: _IdleConfig | None = None
+    compact_idle: bool = False
+    prune_on_install: bool = False
 
 
 class _Released(msgspec.Struct, frozen=True, tag="released"):
@@ -263,6 +291,9 @@ class KVCRPoolHold:
     _incarnation: str | None = None
     _dead_incarnations: tuple[str, ...] = ()
     _heartbeat_enabled: bool = False
+    _idle: _IdleConfig | None = None
+    _compact_idle: bool = False
+    _prune_on_install: bool = False
     _release_attempted: bool = field(default=False, init=False, repr=False)
     _heartbeat_stop: threading.Event = field(
         default_factory=threading.Event, init=False
@@ -338,6 +369,7 @@ class KVCRClient:
         *,
         rank: int | None = None,
         group_size: int | None = None,
+        idle: _IdleConfig | None = None,
     ) -> KVCRPoolHold:
         """Claim one Guard-owned pool group using the worker's listening address."""
         g3_config = g3 and {
@@ -369,6 +401,7 @@ class KVCRClient:
                 "control_port": control_bind[1],
                 "version": _PROTOCOL_VERSION,
                 "incarnation": uuid.uuid4().hex,
+                "idle": idle,
             },
             type=_Claim,
         )
@@ -397,6 +430,10 @@ class KVCRClient:
             spec, granted_pools = _grant_layout(
                 response, guard_index, request.tier_config
             )
+            if response.idle != idle and not (
+                response.idle is None and idle is not None and idle.default_ms is None
+            ):
+                raise KVCRGuardProtocolError("Guard did not confirm idle TTL terms")
             fd, pool_fd = pool_fd, None
             attachment = KVCRPoolAttachment.attach_fd(fd, spec)
             return KVCRPoolHold(
@@ -419,6 +456,9 @@ class KVCRClient:
                 _incarnation=request.incarnation,
                 _dead_incarnations=response.dead_incarnations,
                 _heartbeat_enabled=response.heartbeat_enabled,
+                _idle=response.idle,
+                _compact_idle=response.compact_idle,
+                _prune_on_install=response.prune_on_install,
             )
         except BaseException as error:
             # Release the lease only after local access has stopped, or the

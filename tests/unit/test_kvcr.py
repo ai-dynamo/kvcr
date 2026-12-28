@@ -45,7 +45,7 @@ from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service import recovery_journal as kvcr_recovery
 from kvcr.service.memory import KVCRPoolSpec
-from kvcr.service.protocol import KVCRPoolHold
+from kvcr.service.protocol import KVCRPoolHold, _IdleConfig
 from kvcr.types import (
     BlockKey,
     KVCRStartupError,
@@ -58,6 +58,9 @@ from kvcr.types import (
 def _fake_hold(**fields: Any) -> SimpleNamespace:
     """A hold double that hands its listener over exactly like the real one."""
     fields.setdefault("_pools", ())
+    fields.setdefault("_idle", None)
+    fields.setdefault("_compact_idle", False)
+    fields.setdefault("_prune_on_install", False)
     hold = SimpleNamespace(_incarnation=None, _dead_incarnations=(), **fields)
     hold.hand_listener_to = partial(KVCRPoolHold.hand_listener_to, hold)
     return hold
@@ -427,7 +430,10 @@ def test_service_journal_is_attached_before_primary_start(
     """Journal, records, and listener are wired in before the core may start."""
     events: list[str] = []
     attachment = _UNSERVED_POOL
+    monkeypatch.setattr(kvcr_recovery, "_clock_domain", lambda: "test-clock")
+    idle = _IdleConfig("test-clock", None, 5000)
     hold = _fake_hold(
+        _idle=idle,
         local_dram=LocalDramOptions([("", 1234, 8192)]),
         _attachment=attachment,
         _control_listener_fd=7,
@@ -447,7 +453,9 @@ def test_service_journal_is_attached_before_primary_start(
         events.append("journal")
         return journal
 
-    def attach_journal(local, configured_journal, disk) -> None:
+    def attach_journal(local, configured_journal, disk, *, core, compact_idle) -> None:
+        assert not compact_idle
+        assert core is constructor.return_value
         assert (local, configured_journal, disk) == (local_dram._pools, journal, g3)
         events.append("attach")
 
@@ -460,7 +468,7 @@ def test_service_journal_is_attached_before_primary_start(
     monkeypatch.setattr(
         kvcr_recovery,
         "install_recovery_records",
-        lambda _core, _records: events.append("install"),
+        lambda _core, _records, _prune: events.append("install"),
     )
     monkeypatch.setattr(
         kvcr_recovery,
@@ -501,6 +509,7 @@ def test_service_journal_is_attached_before_primary_start(
         {"num_threads": "8"},
         rank=1,
         group_size=2,
+        idle=idle,
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config

@@ -117,8 +117,10 @@ class _CompactDepositSources(Mapping[BlockKey, list[_TransferRef]]):
 
 @dataclass
 class _PendingResidencyOp(_Op):
+    admitted_at: float
     deadline: float
     claim_on_ready: bool
+    ttl_ms: int | None = None
     evict_on_finish: bool = False
     request_id: str | None = None
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
@@ -138,6 +140,14 @@ class _PendingResidencyOp(_Op):
     def full_layout(self) -> tuple[str, ...]:
         """The unmarked fetch layout is shared by all keys and retries."""
         return tuple(label.removeprefix("!") for label in self.key_layout)
+
+    def ready_at(self, completed_at: float | None) -> float:
+        # A waiter can join an already completed fill before the owner polls it.
+        return (
+            self.admitted_at
+            if completed_at is None
+            else max(self.admitted_at, completed_at)
+        )
 
 
 @dataclass
@@ -224,6 +234,8 @@ class _LocalCopyOp(_ProgressOp):
         result = progress.poll_transfer(
             transfer_id,
             require_completion=True,
+            clock=self.clock,
+            deadline=self.deadline,
         )
         if result is None:
             if (
@@ -319,6 +331,7 @@ class _LocalDram:
         blocks: Mapping[BlockKey, list[_TransferRef]],
         *,
         no_evict: bool,
+        ttl_ms: int | None,
         hints: object | None,
         key_layout: tuple[str, ...] | None,
         local_layout: tuple[str, ...] | None,
@@ -328,12 +341,14 @@ class _LocalDram:
             self._kvcr._complete(op_handle, {})
             return
 
-        deadline = self._kvcr._operation_deadline()
+        admitted_at, deadline = self._kvcr._operation_window()
         op = _PendingResidencyOp(
             op_id=("deposit", op_handle),
             keys=keys,
+            admitted_at=admitted_at,
             deadline=deadline,
             claim_on_ready=no_evict,
+            ttl_ms=ttl_ms,
             sources=blocks,
             hints=hints,
             key_layout=key_layout,
@@ -342,6 +357,7 @@ class _LocalDram:
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
         self._start_deposits(op, blocks)
+        self._finish_residency_if_ready(op)
 
     def _admit(self, op: _PendingResidencyOp) -> None:
         """Decide admission once: keys pending removal fail now and never hold a
@@ -358,7 +374,12 @@ class _LocalDram:
         )
 
     def _start_deposits(
-        self, op: _PendingResidencyOp, keys: Iterable[BlockKey]
+        self,
+        op: _PendingResidencyOp,
+        keys: Iterable[BlockKey],
+        *,
+        filled_at: float | None = None,
+        shared_ttls: dict[BlockKey, int] | None = None,
     ) -> None:
         if op.sources is None:
             raise RuntimeError("deposit has no source descriptors")
@@ -404,8 +425,7 @@ class _LocalDram:
                     continue
             marked = False
             if (
-                no_retain
-                and adapter is not None
+                (op.ttl_ms == 0 or (no_retain and adapter is not None))
                 and not op.claim_on_ready
                 and not (
                     residency is not None
@@ -413,7 +433,9 @@ class _LocalDram:
                 )
             ):
                 try:
-                    marked = adapter.encode_to_router(key) in no_retain
+                    marked = (
+                        op.ttl_ms == 0 or adapter.encode_to_router(key) in no_retain
+                    )
                 except Exception:
                     if not lookup_failed:
                         lookup_failed = True
@@ -465,7 +487,11 @@ class _LocalDram:
             if full_deposit:
                 if compact_sources is None:
                     selected_slots = residency.slots
-                    selected_indices = tuple(range(len(selected_slots)))
+                    selected_indices = (
+                        (0,)
+                        if len(selected_slots) == 1
+                        else tuple(range(len(selected_slots)))
+                    )
                     src_descriptors.extend(sources)
             else:
                 match = residency.layout, layout
@@ -492,13 +518,21 @@ class _LocalDram:
                 if not selected_indices:
                     if pending:
                         residency.retain_partial = True
+                    idle = self._kvcr._idle_ttl
+                    if idle is not None:
+                        idle.finish_deposit(
+                            key,
+                            self._kvcr._clock() if filled_at is None else filled_at,
+                            op.ttl_ms,
+                            writers_left=residency.pending_deposits,
+                            shared=shared_ttls,
+                        )
                     op.results[key] = (
                         self._pools._new_public_claim(key, residency)
                         if op.claim_on_ready
                         else _SUCCESS_RESULT
                     )
                     continue
-                # Pending pieces imply writer counts (see _LocalDramResidency.settle).
                 writers = cast(list[int], residency.writers)
                 if all(writers[index] for index in selected_indices):
                     continue  # Attach duplicates; new pieces can still proceed.
@@ -525,7 +559,6 @@ class _LocalDram:
 
         self._pools._update_capacity_pressure()
         self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
-        self._finish_residency_if_ready(op)
         if compact_keys:
             assert compact_sources is not None
             full_indices = tuple(range(len(compact_sources.labels)))
@@ -588,6 +621,7 @@ class _LocalDram:
         request_id: str | None,
         deadline: float,
         *,
+        admitted_at: float,
         hints: object | None,
         layout: tuple[str, ...],
         evict_on_finish: bool,
@@ -602,6 +636,7 @@ class _LocalDram:
         op = _PendingResidencyOp(
             op_id=("fetch", op_handle),
             keys=frozenset(ordered_keys),
+            admitted_at=admitted_at,
             deadline=deadline,
             claim_on_ready=True,
             evict_on_finish=evict_on_finish,
@@ -625,7 +660,13 @@ class _LocalDram:
         return destinations
 
     def _prepare_fetch(
-        self, op: _PendingResidencyOp, key: BlockKey, now: float, *, retry: bool = False
+        self,
+        op: _PendingResidencyOp,
+        key: BlockKey,
+        now: float,
+        *,
+        retry: bool = False,
+        completed_at: float | None = None,
     ) -> list[_TransferRef] | None:
         """Return destinations for batching or submit a single retry directly."""
         if key in op.results:
@@ -686,6 +727,9 @@ class _LocalDram:
         ):
             ready = [residency.slots[index] for index in indices]
             record.note_access(now)
+            idle = self._kvcr._idle_ttl
+            if idle is not None:
+                idle.touch(key, op.ready_at(completed_at))
             op.results[key] = self._pools._new_public_claim(key, residency, slots=ready)
             if record.block_hash is None and source_hash is not None:
                 # Normal deposits and peer fills already record the hash.
@@ -759,6 +803,7 @@ class _LocalDram:
         *,
         success: bool,
         failures: Mapping[BlockKey, OpEntryResult] | None = None,
+        completed_at: float | None = None,
     ) -> list[BlockKey]:
         ordered_keys = tuple(keys)
         indices = []
@@ -774,6 +819,7 @@ class _LocalDram:
             success,
             CacheTier.REMOTE_G2,
             failures=failures,
+            completed_at=completed_at,
         )
 
     def deliver(
@@ -878,7 +924,8 @@ class _LocalDram:
                 self._finish_copy(item)
             else:
                 unhandled.append(item)
-        self._expire_pending_ops(self._kvcr._clock())
+        if self._pending_residency_ops or self._pending_deliver_ops:
+            self._expire_pending_ops(self._kvcr._clock())
         return unhandled
 
     def _finish_copy(self, copy: _LocalCopyOp) -> None:
@@ -926,6 +973,7 @@ class _LocalDram:
             copy.success,
             CacheTier.FW_G2,
             writer=copy.deposit_op,
+            completed_at=copy.completed_at,
             dst_descriptors=(
                 copy.dst_descriptors if self._kvcr.framework_control is not None else ()
             ),
@@ -939,6 +987,7 @@ class _LocalDram:
         source: CacheTier,
         *,
         writer: _PendingResidencyOp | None = None,
+        completed_at: float | None = None,
         dst_descriptors: tuple[_TransferRef, ...] = (),
         failures: Mapping[BlockKey, OpEntryResult] | None = None,
     ) -> list[BlockKey]:
@@ -947,6 +996,7 @@ class _LocalDram:
         failed: list[BlockKey] = []
         affected_residency_ops: dict[_OpId, _PendingResidencyOp] = {}
         queued_deposits: dict[_OpId, list[BlockKey]] = {}
+        shared_ttls: dict[BlockKey, int] | None = None
         affected_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
         deliver_keys: dict[_OpId, list[BlockKey]] = {}
         now = self._kvcr._clock()
@@ -978,6 +1028,21 @@ class _LocalDram:
             else:
                 residency.remote_indices = None
                 residency.remote_cancelled = False
+            idle = self._kvcr._idle_ttl
+            if idle is not None:
+                if writer is not None and (writer.ttl_ms or idle.joined_ttls):
+                    share = len(record.in_flight_ops or ()) > 1
+                    if share and shared_ttls is None:
+                        shared_ttls = {}
+                    idle.finish_deposit(
+                        key,
+                        completed_at if key_success else None,
+                        writer.ttl_ms,
+                        writers_left=residency.pending_deposits,
+                        shared=shared_ttls if share else None,
+                    )
+                elif key_success and completed_at is not None:
+                    idle.touch(key, completed_at)
             pending = residency.pending_labels
             if key_success and pending:
                 pending_count = len(pending)
@@ -999,6 +1064,8 @@ class _LocalDram:
                             and indices == tuple(range(len(indices)))
                         ):
                             refs = dst_descriptors[start:offset]
+                        # A peer may journal a read as soon as the source is visible.
+                        self._pools._residency_observer(key, record)
                         self._pools._publish_source(key, residency, refs)
                     record.last_access = now
                     if not was_ready:
@@ -1007,7 +1074,6 @@ class _LocalDram:
                             source,
                         )
                     if not pending:
-                        self._pools._residency_observer(key, record)
                         committed.append(key)
             if key_success and pending and writer is not None:
                 residency.retain_partial = True
@@ -1076,7 +1142,13 @@ class _LocalDram:
                     ):
                         residency_op.results[key] = failure
                     else:
-                        self._prepare_fetch(residency_op, key, now, retry=True)
+                        self._prepare_fetch(
+                            residency_op,
+                            key,
+                            now,
+                            retry=True,
+                            completed_at=completed_at,
+                        )
                     if key in residency_op.results:
                         affected_residency_ops[op_id] = residency_op
 
@@ -1096,13 +1168,24 @@ class _LocalDram:
         if self._kvcr._key_history_enabled:
             self._kvcr._log_key_history("ready", committed, CacheTier.LOCAL_G2)
             self._kvcr._log_key_history("fill_failed", failed, CacheTier.LOCAL_G2)
-        self._kvcr._publish_inventory(committed, CacheTier.LOCAL_G2, removed=False)
-        for residency_op in affected_residency_ops.values():
-            self._finish_residency_if_ready(residency_op)
+        # Merge duplicates before a stored callback can replace the TTL.
+        # Keep all fill dependencies until the notification has been sent.
+        if queued_deposits and shared_ttls is None:
+            # A waiter may supply the first explicit TTL for this fill.
+            shared_ttls = {}
         for op_id, keys in queued_deposits.items():
             pending = self._pending_residency_ops.get(op_id)
             if pending is not None:
-                self._start_deposits(pending, keys)
+                self._start_deposits(
+                    pending,
+                    keys,
+                    filled_at=pending.ready_at(completed_at),
+                    shared_ttls=shared_ttls,
+                )
+                affected_residency_ops[op_id] = pending
+        self._kvcr._publish_inventory(committed, CacheTier.LOCAL_G2, removed=False)
+        for residency_op in affected_residency_ops.values():
+            self._finish_residency_if_ready(residency_op)
         for op_id, deliver_op in affected_deliver_ops.items():
             self._start_deliveries(deliver_op, deliver_keys.get(op_id, ()))
         for key in failed:
@@ -1252,6 +1335,7 @@ class _LocalDram:
             raise RuntimeError("local delivery has no owning operation")
         op = self._pending_deliver_ops.get(copy.deliver_op_id)
         now = self._kvcr._clock() if copy.success else None
+        idle = self._kvcr._idle_ttl
         for key in copy.ordered_keys:
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
@@ -1264,6 +1348,8 @@ class _LocalDram:
                 raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
             if now is not None:
                 record.note_access(now)
+                if idle is not None and copy.completed_at is not None:
+                    idle.touch(key, copy.completed_at)
             self._pools._release_claim(key, record, residency)
             if op is not None:
                 op.claimed_keys.remove(key)
@@ -1390,6 +1476,11 @@ class _LocalDram:
         op.capacity_waiters.add(key)
 
     def _resume_capacity_waiters(self) -> None:
+        if self._kvcr._in_idle_sweep:
+            # Retrying a deposit or fetch can submit work and complete a handle.
+            if self._capacity_waiters:
+                self._kvcr._idle_capacity_pending = True
+            return
         if self._resuming_capacity_waiters:
             return
         self._resuming_capacity_waiters = True
@@ -1430,6 +1521,7 @@ class _LocalDram:
                 op.capacity_waiters.remove(waiter.key)
                 if op.sources is not None:
                     self._start_deposits(op, (waiter.key,))
+                    self._finish_residency_if_ready(op)
                 else:
                     self._prepare_fetch(op, waiter.key, now, retry=True)
                     if waiter.key in op.results:

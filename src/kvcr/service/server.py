@@ -16,12 +16,16 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
+
+from ..config import _validate_ttl_ms
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -29,6 +33,7 @@ from ..runtime.control_channels import (
     KVCRServiceError,
 )
 from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
+from ..types import InventoryEvent
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
 from .health import _serve_health
@@ -49,9 +54,11 @@ from .protocol import (
     PidfdLiveness,
     _Claim,
     _claim_fd_counts,
+    _clock_domain,
     _Error,
     _Granted,
     _Heartbeat,
+    _IdleConfig,
     _PoolDescriptor,
     _Released,
     _TierConfig,
@@ -70,11 +77,42 @@ _ORPHANED_POOL_NAME = re.compile(rf"{re.escape(_POOL_PREFIX)}-.+-[0-9a-f]{{32}}"
 _GB = 1 << 30
 
 
+_GuardInventorySink = Callable[[int, str, InventoryEvent], None]
+
+
+@contextlib.contextmanager
+def _inventory_publisher(path: str | None) -> Iterator[_GuardInventorySink | None]:
+    """The receiver owns the path. A slow or absent router must never block a Guard."""
+    if path is None:
+        yield None
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+        sender.setblocking(False)
+        next_warning = 0.0
+
+        def publish(guard_index: int, generation: str, event: InventoryEvent) -> None:
+            nonlocal next_warning
+            payload = msgspec.msgpack.encode(
+                {"guard_index": guard_index, "generation": generation, "event": event}
+            )
+            try:
+                sender.sendto(payload, path)
+            except OSError as error:
+                now = time.monotonic()
+                if now >= next_warning:
+                    next_warning = now + 30
+                    logger.warning(
+                        "Guard inventory event dropped for %s: %s", path, error
+                    )
+
+        yield publish
+
+
 class _PoolRegistry:
     """A directory of pool groups, each owned by one Guard thread.
 
     No locks: each Guard's mailbox orders its claims, releases and deaths;
-    Guards share nothing but the refusal flag.
+    Each Guard can also send events through the service's inventory sink.
     """
 
     def __init__(
@@ -86,7 +124,12 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        idle_ttl_ms: int | None = None,
+        ttl_sweep_interval_ms: int | None = None,
+        inventory_sink: _GuardInventorySink | None = None,
     ) -> None:
+        self._idle_ttl_ms = idle_ttl_ms
+        self._ttl_sweep_interval_ms = ttl_sweep_interval_ms
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
@@ -117,6 +160,11 @@ class _PoolRegistry:
                         guard_index=rank,
                         pool_sizes_bytes=pool_sizes_bytes,
                         owner=owner,
+                        inventory_sink=functools.partial(
+                            inventory_sink, rank, owner.spec.generation
+                        )
+                        if inventory_sink is not None
+                        else None,
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                         startup_timeout_seconds=startup_timeout_seconds,
@@ -206,6 +254,7 @@ class _PoolRegistry:
         tier_config: _TierConfig,
         liveness: PidfdLiveness,
         control_bind: tuple[str, int],
+        idle: _IdleConfig | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give a pool group to a primary and return its Guard endpoint.
 
@@ -214,7 +263,22 @@ class _PoolRegistry:
         """
         if self._refusing.is_set():
             raise KVCRServiceError("KVCR pool registry is closed")
-        return self._guard(guard_index).claim(liveness, tier_config, control_bind)
+        if idle is not None and idle.clock != _clock_domain():
+            if idle.default_ms is not None:
+                raise KVCRServiceError(
+                    "Guard and worker use different monotonic clocks"
+                )
+            # Decline optional per-deposit TTL. The Guard still checks handback terms.
+            idle = None
+        if (
+            self._idle_ttl_ms is not None
+            and (idle is None or idle.default_ms != self._idle_ttl_ms)
+        ) or (
+            self._ttl_sweep_interval_ms is not None
+            and (idle is None or idle.interval_ms != self._ttl_sweep_interval_ms)
+        ):
+            raise KVCRServiceError("idle TTL configuration does not match the service")
+        return self._guard(guard_index).claim(liveness, tier_config, control_bind, idle)
 
     def release(self, guard_index: int, lease: "_Lease") -> None:
         self._guard(guard_index).release(lease)
@@ -479,6 +543,7 @@ class _ThreadingUnixServer(
             request.tier_config,
             liveness,
             (request.control_host, request.control_port),
+            request.idle,
         )
         if guard is None:
             raise KVCRServiceError("KVCR claim succeeded without a Guard")
@@ -491,6 +556,9 @@ class _ThreadingUnixServer(
                 _PROTOCOL_VERSION,
                 dead_incarnations=guard.dead_incarnations,
                 heartbeat_enabled=guard.heartbeat_enabled,
+                idle=guard.idle,
+                compact_idle=guard.idle is not None,
+                prune_on_install=guard.prune_on_install,
             ),
             (request.guard_index, listener_fd, lease),
         )
@@ -539,6 +607,9 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        idle_ttl_ms: int | None = None,
+        ttl_sweep_interval_ms: int | None = None,
+        inventory_sink: _GuardInventorySink | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -563,6 +634,9 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            idle_ttl_ms,
+            ttl_sweep_interval_ms,
+            inventory_sink,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -719,6 +793,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket-path", required=True)
+    parser.add_argument(
+        "--inventory-socket-path",
+        help="Guard inventory Unix datagram destination (best effort)",
+    )
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
     parser.add_argument(
@@ -749,6 +827,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Guard core preparation and startup budget (default: %(default)s s)",
     )
     parser.add_argument(
+        "--idle-ttl-ms", type=int, help="require this default idle TTL on every primary"
+    )
+    parser.add_argument(
+        "--ttl-sweep-interval-ms",
+        type=int,
+        help="require this idle sweep interval on every primary",
+    )
+    parser.add_argument(
         "--disable-hugepages",
         action="store_true",
         help="never place pools on hugetlbfs",
@@ -760,6 +846,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    path = args.inventory_socket_path
+    if path is not None and (
+        not path
+        or len(os.fsencode(path)) >= 108
+        or Path(path).resolve() == Path(args.socket_path).resolve()
+    ):
+        parser.error(
+            "--inventory-socket-path needs a distinct socket path of 1 to 107 bytes"
+        )
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -788,6 +883,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--heartbeat-timeout-ms must be at least 1000 and finite")
     if args.startup_timeout_seconds is not None and args.startup_timeout_seconds <= 0:
         parser.error("--startup-timeout-seconds must be positive")
+    for name in ("idle_ttl_ms", "ttl_sweep_interval_ms"):
+        if (value := getattr(args, name)) is not None:
+            try:
+                _validate_ttl_ms("--" + name.replace("_", "-"), value)
+            except ValueError as error:
+                parser.error(str(error))
     return args
 
 
@@ -814,12 +915,15 @@ def main() -> None:
     try:
         # Bind before allocating pools. Health threads inherit the blocked signals;
         # the main thread handles shutdown once construction can be cleaned up.
-        with _serve_health(
-            (args.health_host, args.health_port)
-            if args.health_port is not None
-            else None,
-            health_status,
-            args.health_dependency_url,
+        with (
+            _serve_health(
+                (args.health_host, args.health_port)
+                if args.health_port is not None
+                else None,
+                health_status,
+                args.health_dependency_url,
+            ),
+            _inventory_publisher(args.inventory_socket_path) as inventory_sink,
         ):
             try:
                 server = _KVCRService(
@@ -834,6 +938,9 @@ def main() -> None:
                         else None
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
+                    idle_ttl_ms=args.idle_ttl_ms,
+                    ttl_sweep_interval_ms=args.ttl_sweep_interval_ms,
+                    inventory_sink=inventory_sink,
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 logger.info(

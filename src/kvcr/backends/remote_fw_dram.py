@@ -685,6 +685,7 @@ class _RemoteFWDram:
                     accepted_keys = kvcr._complete_local_dram_fill(
                         tuple(key for key in op.ordered_keys if key in completed_keys),
                         success=True,
+                        completed_at=op.completed_at,
                     )
                 # A fully served fill has no failures, so build no results for it.
                 if len(completed_keys) != len(op.keys):
@@ -758,6 +759,9 @@ class _RemoteFWDram:
     def poll_progress(
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
+        # A remote write requires a control channel to negotiate it.
+        if self._control is None and not submissions:
+            return {}, False
         observed_work = bool(submissions)
         for item in submissions:
             if isinstance(item, _TargetMetadataRequest):

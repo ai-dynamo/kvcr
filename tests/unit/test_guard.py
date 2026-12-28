@@ -28,8 +28,10 @@ from kvcr.backends.remote_ops import _WriteProbe
 from kvcr.config import LocalDramOptions
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.idle_ttl import _IdleStamp
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.service import guard as guard_module
+from kvcr.service import recovery_journal
 from kvcr.service.guard import (
     _Command,
     _Guard,
@@ -37,13 +39,15 @@ from kvcr.service.guard import (
     _PoolLease,
 )
 from kvcr.service.memory import KVCRPoolSpec
-from kvcr.service.protocol import _G3Config, _TierConfig
+from kvcr.service.protocol import _G3Config, _IdleConfig, _TierConfig
 from kvcr.service.recovery_journal import (
     _RECORD_BLOCK,
+    _RECORD_IDLE_ACCESS,
     _RECOVERY_ENCODER,
     RecoveryJournalError,
     RecoveryMirrorError,
     _project_recovery_record,
+    _recovery_frames,
     _RecoveryBlock,
     _RecoveryMirror,
 )
@@ -535,7 +539,10 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
             "start",
         ]
         assert cores[0].adopt_recovery_records.call_args.args[0] is promoted_records
-        assert cores[0]._retained_g3 is guard._recovery._g3_records
+        cores[0].serve_guard.assert_called_once()
+        retained, default_ms = cores[0].serve_guard.call_args.args
+        assert retained is guard._recovery._g3_records
+        assert default_ms is None
         assert set(guard._recovery._g3_records) == {first, g3_only}
         assert promoted_records[g3_only].g3 is None
         assert promoted_records[g3_only].block_hash == on_disk.block_hash
@@ -1032,6 +1039,26 @@ def test_a_handback_with_an_unexpected_storage_error_fails() -> None:
     assert raised.value is error
 
 
+def test_handback_goes_cold_if_a_renewal_outgrows_the_snapshot_frame():
+    guard = _configurable_guard()
+    guard._recovery.attachment = _fake_attachment()
+    guard._recovery.mirror = _RecoveryMirror(("",))
+    core = _give_serving_core(guard)
+    record = core._block_record_map.pop(b"warm")
+    record.idle = _IdleStamp(1.0, 60000, 1)
+    # The original full frame fits exactly. A keyed renewal fits the journal,
+    # but its larger TTL needs two extra bytes in the snapshot projection.
+    _, payload = recovery_journal._encode_block(record)
+    width = recovery_journal._MAX_FRAME_SIZE - recovery_journal._FRAME_HEADER.size
+    key = BlockKey(b"x" * (width - len(payload)))
+    core._block_record_map[key] = record
+    record.idle = _IdleStamp(2.0, 120000, 1)
+    assert len(msgspec.msgpack.encode(record.idle)) < len(payload)
+    guard._hand_back()
+    assert guard._recovery.mirror is None
+    assert not guard._serving and guard._core is None
+
+
 def test_a_handback_without_a_mirror_does_not_close_the_core() -> None:
     """Validate both halves before stopping a core that recovery cannot accept."""
     guard = _configurable_guard()
@@ -1164,3 +1191,37 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
         assert guard.dead_incarnations == ("serving",)
         assert guard._serving is False
         assert guard._core is None
+
+
+def test_standby_waits_for_journal_tail_before_expiring(monkeypatch):
+    guard = _configurable_guard()
+    state = guard._recovery
+    key = BlockKey(b"renew")
+    state.idle = _IdleConfig("local", 10000, 5000)
+    state.mirror = _RecoveryMirror(("",), require_idle=True)
+    record = _recovered_record(g2=[("", 0)])
+    record.idle = _IdleStamp(1.0, 10000, 1)
+    state._journal = _Journal(list(_recovery_frames({key: record})))
+    monkeypatch.setattr(
+        "kvcr.service.recovery_journal.time", SimpleNamespace(monotonic=lambda: 12.0)
+    )
+    assert state.poll() is False
+    assert state.mirror._records[key].idle.deadline == 11.0
+    # A renewal at t=9 is still in the tail when the primary dies at t=12.
+    access = _RECOVERY_ENCODER.encode(_IdleStamp(9.0, 10000, 1))
+    state._journal.pending.append((_RECORD_IDLE_ACCESS, bytes(key), access))
+    promoted = state.take_for_promotion()
+    assert promoted[key].idle.deadline == 19.0
+    assert promoted[key].last_access is None
+
+
+def test_missing_required_idle_stamp_disables_warm_recovery():
+    state = _configurable_guard()._recovery
+    state.idle = _IdleConfig("local", 1000, 125)
+    state.mirror = _RecoveryMirror(("",), require_idle=True)
+    state._journal = _Journal(
+        [_frame(BlockKey(b"lost"), _recovered_record(g2=[("", 0)]))]
+    )
+    assert state.poll() is False
+    assert state.mirror is None
+    assert state.take_for_promotion() == {}

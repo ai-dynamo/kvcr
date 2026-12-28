@@ -5,6 +5,7 @@
 import ctypes
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -42,14 +43,16 @@ from kvcr.config import (
     RemoteFWDramOptions,
 )
 from kvcr.runtime import progress as kvcr_progress
-from kvcr.runtime.control_channels import ZmqPeerControlChannel
+from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
+from kvcr.runtime.progress import _TransferRef
+from kvcr.service import recovery_journal
 from kvcr.service.guard import _Guard
 from kvcr.service.recovery_journal import (
     RecoveryJournal,
     _recovery_frames,
     read_handback,
 )
-from kvcr.service.server import _KVCRService
+from kvcr.service.server import _inventory_publisher, _KVCRService
 from kvcr.types import BlockKey, CacheTier, QueryStatus, RegionDescriptor
 
 _TIMEOUT_SECONDS = 5
@@ -130,6 +133,8 @@ def _make_kvcr(
     agent: FakeNixlAgent | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
+    inventory_sink=None,
+    **config_options,
 ) -> KVCR:
     """A claiming KVCR: a fake agent gets a MOCK G3, a real one POSIX plus
     NIXL-registered framework memory every descriptor it hands KVCR points into."""
@@ -152,12 +157,14 @@ def _make_kvcr(
                     {name.partition(":")[0]: size for name, size in layout}.items()
                 ),
                 nixl_listen_port=0,
+                **config_options,
             ),
             KVCRBindings(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
                 key_adapter=_KEY_ADAPTER,
+                inventory_sink=inventory_sink,
                 framework_control=ZmqPeerControlChannel(
                     "127.0.0.1", int(control_port), "127.0.0.1"
                 ),
@@ -288,6 +295,18 @@ def _zmq_context(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture
+def guard_inventory(tmp_path):
+    path = str(tmp_path / "events")
+    with (
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver,
+        _inventory_publisher(path) as publish,
+    ):
+        receiver.bind(path)
+        receiver.setblocking(False)
+        yield receiver, publish
+
+
+@pytest.fixture
 def live_service(
     tmp_path: Path,
     request: pytest.FixtureRequest,
@@ -309,6 +328,9 @@ def live_service(
         pool_sizes_bytes=pool_sizes,
         journal_bytes=2 * page_size,
         compatibility_digest=_DIGEST,
+        inventory_sink=request.getfixturevalue("guard_inventory")[1]
+        if getattr(request, "param", None) == "inventory"
+        else None,
     )
     server_thread = threading.Thread(target=service.serve_forever)
     server_thread.start()
@@ -933,3 +955,329 @@ def _real_nixl_primary_child(
         _deposit_two_blocks(kvcr, ctypes.addressof(framework), page_size)
     print("ready", flush=True)
     time.sleep(60)
+
+
+def _idle_clock(monkeypatch, now):
+    # Only the core and snapshot reader use simulated time. The service,
+    # progress thread and subprocess timeouts keep their real clocks.
+    clock = SimpleNamespace(now=now, monotonic_ns=time.monotonic_ns)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("kvcr.runtime.core.time", clock)
+    monkeypatch.setattr("kvcr.service.recovery_journal.time", clock)
+    return clock
+
+
+def _ttl_primary_child(socket_path, g3_path, port, origin, mode="seed"):
+    origin = float(origin)
+    clock = _idle_clock(pytest.MonkeyPatch(), origin + (23 if mode == "resume" else 0))
+    agent = _FileBackedNixlAgent()
+    agent.state = "DONE"
+    source = ctypes.create_string_buffer(os.sysconf("SC_PAGE_SIZE"))
+    kvcr = _make_kvcr(
+        socket_path,
+        g3_path,
+        port,
+        "idle-ttl",
+        agent=agent,
+        framework=source,
+        idle_ttl_ms=None if mode == "override" else 120000,
+        ttl_sweep_interval_ms=125,
+    )
+    a, b = BlockKey(b"a"), BlockKey(b"b")
+    if mode == "resume":
+        # No new residency frame. The next Guard needs the adopted baseline
+        # plus the replacement primary's compact access frame.
+        assert kvcr._core._idle_ttl.deadline(a) == origin + 68
+        assert kvcr._core._idle_ttl.deadline(b) == origin + 138
+        operation = kvcr.fetch([b])
+        result = dict(_poll_until(kvcr, bool))[operation][b]
+        assert result.success
+        kvcr.release([result.release_handle])
+        print("ready", flush=True)
+        time.sleep(60)
+        return
+    refs = [_mem_descriptor(end_point_name="idle-ttl")]
+    for key, ttl, elapsed in ((a, 60000, 0), (a, None, 8), (b, None, 9), (b, None, 10)):
+        clock.now = origin + elapsed
+        handle = kvcr.deposit({key: refs}, ttl_ms=ttl)
+        assert dict(_poll_until(kvcr, bool))[handle][key].success
+    assert kvcr.query([a]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    # A completed peer read must survive even if the owner dies before polling.
+    pools = kvcr._core._local_dram._pools
+    claims = pools.acquire_readers((b,), ((_TransferRef("peer", 0),),), ())
+    assert claims
+    clock.now += 0.0625
+    pools.release_readers((b,), (claims[0][1],), success=True)
+    print("ready", flush=True)
+    time.sleep(60)
+
+
+@pytest.mark.parametrize("live_service", ["inventory"], indirect=True)
+@pytest.mark.parametrize(
+    "expiry",
+    [
+        "live",
+        "promote",
+        "install",
+        "guard",
+        "all",
+        "handback",
+        "twice",
+        "reuse",
+        "override",
+    ],
+)
+def test_idle_ttl_survives_promotion_and_handback(
+    tmp_path, monkeypatch, live_service, expiry, guard_inventory
+):
+    service, spawn = live_service
+    agent = _FileBackedNixlAgent()
+    agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kw: kw)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", agent.create)
+    port = free_port()
+    path = tmp_path / "ttl.data"
+    origin = 100.0
+    clock = _idle_clock(monkeypatch, origin + (68 if expiry == "promote" else 12))
+    # Only A has a per-deposit TTL in this mode. B must stay untimed even
+    # after a peer read on the promoted Guard.
+    override_only = expiry == "override"
+    child = spawn(
+        "_ttl_primary_child",
+        service.socket_path,
+        path,
+        port,
+        origin,
+        "override" if override_only else "seed",
+    )
+    _await_marker(child, "ready")
+    guard = service._registry._guards[0]
+    receiver, _ = guard_inventory
+    assert not guard._serving
+    with pytest.raises(BlockingIOError):
+        receiver.recv(4096)
+    if expiry == "install":
+        prepare = guard._recovery.prepare_to_serve
+
+        def expire_after_drain(records):
+            clock.now = origin + 68
+            return prepare(records)
+
+        monkeypatch.setattr(guard._recovery, "prepare_to_serve", expire_after_drain)
+    child.kill()
+    child.wait(timeout=_TIMEOUT_SECONDS)
+    _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+    core = guard._core
+    a, b = BlockKey(b"a"), BlockKey(b"b")
+    assert core._idle_worker is None
+    expired_at_start = expiry in ("promote", "install")
+    assert core._idle_ttl.deadline(a) == (None if expired_at_start else origin + 68)
+    assert core._idle_ttl.deadline(b) == (None if override_only else origin + 130.0625)
+    assert (a in guard._recovery._g3_records) == (not expired_at_start)
+    # A peer read completed on the promoted Guard renews the original period.
+    pools = core._local_dram._pools
+    clock.now += 6
+    expected_b = None if override_only else clock.now + 120
+    claims = pools.acquire_readers((b,), ((_TransferRef("peer", 0),),), ())
+    assert claims
+    pools.release_readers((b,), (claims[0][1],), success=True)
+    _wait_until(lambda: core._idle_ttl.deadline(b) == expected_b)
+    if expiry == "twice":
+        child = spawn(
+            "_ttl_primary_child", service.socket_path, path, port, origin, "resume"
+        )
+        _await_marker(child, "ready")
+        assert not guard._serving
+        clock.now = origin + 28
+        child.kill()
+        child.wait(timeout=_TIMEOUT_SECONDS)
+        _wait_until(lambda: guard._serving, timeout=_TIMEOUT_SECONDS)
+        expected_b = origin + 143
+        assert guard._core._idle_ttl.deadline(a) == origin + 68
+        assert guard._core._idle_ttl.deadline(b) == expected_b
+    if expiry in ("guard", "all"):
+        # The Guard has no disk backend. Its retained mapping must still expire.
+        clock.now = origin + 68
+        _wait_until(lambda: a not in core._block_record_map)
+        assert a not in guard._recovery._g3_records
+        assert ord("a") not in core._block_hash_map
+        assert core.query([b]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    if expiry == "all":
+        clock.now = expected_b
+        _wait_until(lambda: b not in core._block_record_map)
+    if expiry == "handback":
+        write = guard._recovery._write_handback
+
+        def expire_on_close(records):
+            clock.now = origin + 68
+            write(records)
+
+        monkeypatch.setattr(guard._recovery, "_write_handback", expire_on_close)
+    source = None
+    if expiry == "reuse":
+        source = ctypes.create_string_buffer(os.sysconf("SC_PAGE_SIZE"))
+
+        def expire_on_read(*args, **kwargs):
+            clock.now = origin + 68
+            return read_handback(*args, **kwargs)
+
+        monkeypatch.setattr(recovery_journal, "read_handback", expire_on_read)
+    replacement = _make_kvcr(
+        str(service.socket_path),
+        str(path),
+        port,
+        "next",
+        agent=agent,
+        framework=source,
+        idle_ttl_ms=None if override_only else 120000,
+        ttl_sweep_interval_ms=125,
+    )
+    try:
+        index = replacement._core._idle_ttl
+        expire_on_guard = expiry not in ("live", "twice", "override")
+        assert index.deadline(b) == (None if expiry == "all" else expected_b)
+        assert index.deadline(a) == (None if expire_on_guard else origin + 68)
+        assert replacement.query([a, b]) == [
+            (QueryStatus.MISS, None)
+            if expire_on_guard
+            else (QueryStatus.FETCHABLE, CacheTier.G3),
+            (QueryStatus.MISS, None)
+            if expiry == "all"
+            else (QueryStatus.HIT, CacheTier.LOCAL_G2),
+        ]
+        assert replacement._core._g3.telemetry_state()["g3_free_slots"] == int(
+            expire_on_guard
+        )
+        if expiry == "reuse":
+            # No worker sink. A new G2 publication must not overwrite the old
+            # G3 mapping before the Guard reports its expiry.
+            handle = replacement.deposit({a: [_mem_descriptor(end_point_name="next")]})
+            assert dict(_poll_until(replacement, bool))[handle][a].success
+            assert replacement.query([a]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+            receiver.settimeout(2)
+        expected = [(a, "G3")] if expire_on_guard else []
+        if expiry == "all":
+            expected.append((b, "DRAM"))
+        for key, tier in expected:
+            assert msgspec.msgpack.decode(receiver.recv(4096)) == {
+                "guard_index": 0,
+                "generation": guard._spec.generation,
+                "event": {"keys": [key], "tier": tier, "removed": True},
+            }
+        receiver.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            receiver.recv(4096)
+    finally:
+        replacement.close()
+
+
+@pytest.mark.parametrize(
+    ("live_service", "expiry"),
+    [
+        ("inventory", "inactive"),
+        ("inventory", "claimed"),
+        ("inventory", "abort"),
+        (1, "worker"),
+    ],
+    indirect=["live_service"],
+)
+def test_release_reclaim_per_deposit_ttl_and_legacy_peer(
+    monkeypatch, live_service, guard_inventory, expiry
+):
+    service, _ = live_service
+    agent = _FileBackedNixlAgent()
+    agent.state = "DONE"
+    monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kw: kw)
+    monkeypatch.setattr(kvcr_progress, "nixl_agent", agent.create)
+    port = free_port()
+    source = ctypes.create_string_buffer(os.sysconf("SC_PAGE_SIZE"))
+    key = BlockKey(b"idle")
+    origin = 100.0
+    clock = _idle_clock(monkeypatch, origin)
+    events = []
+
+    def claim():
+        return _make_kvcr(
+            str(service.socket_path),
+            None,
+            port,
+            "owner",
+            agent=agent,
+            framework=source,
+            inventory_sink=events.append,
+        )
+
+    first = claim()
+    try:
+        refs = [_mem_descriptor(end_point_name="owner")]
+        # Upgrade an already mirrored key without a second physical write.
+        for ttl in (None, 60000):
+            handle = first.deposit({key: refs}, ttl_ms=ttl)
+            assert dict(_poll_until(first, bool))[handle][key].success
+    finally:
+        first.close()
+    with pytest.raises(KVCRServiceError, match="idle TTL"):
+        KVCRClient(service.socket_path).claim(
+            0, [("", len(source))], _DIGEST, ("127.0.0.1", port)
+        )
+    second = claim()
+    try:
+        assert second._core._idle_ttl.deadline(key) == origin + 60
+        assert second.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        clock.now = origin + 8
+        fetched = second.fetch([key])
+        result = dict(_poll_until(second, bool))[fetched][key]
+        assert result.success
+        second.release([result.release_handle])
+    finally:
+        second.close()
+    events.clear()
+    receiver, _ = guard_inventory
+    if expiry in ("inactive", "worker"):
+        clock.now = origin + 68
+    else:
+        # The Guard already chose its baseline. Expire before the replacement
+        # reads it or after decoding, before the core installs those slots.
+        stage = "read_handback" if expiry == "claimed" else "install_recovery_records"
+        original = getattr(recovery_journal, stage)
+
+        def expire(*args, **kwargs):
+            clock.now = origin + 68
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(recovery_journal, stage, expire)
+    if expiry == "abort":
+
+        def fail_after_install(*args):
+            raise RuntimeError("listener failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                recovery_journal.KVCRPoolHold, "hand_listener_to", fail_after_install
+            )
+            with pytest.raises(RuntimeError, match="listener failed"):
+                claim()
+    third = claim()
+    try:
+        assert third.query([key]) == [(QueryStatus.MISS, None)]
+        assert (
+            third._core._local_dram._pools.telemetry_state()["local_g2_free_slots"] == 1
+        )
+        if expiry != "worker":
+            receiver.settimeout(2)
+            event = msgspec.msgpack.decode(receiver.recv(4096))["event"]
+            assert event == {"keys": [key], "tier": "DRAM", "removed": True}
+            receiver.setblocking(False)
+            assert not events
+        else:
+            assert [(e.keys, e.tier, e.removed) for e in events] == [
+                ((key,), CacheTier.LOCAL_G2, True)
+            ]
+        if expiry == "claimed":
+            handle = third.deposit({key: refs})
+            assert dict(_poll_until(third, bool))[handle][key].success
+            assert third._core._idle_ttl.deadline(key) is None
+    finally:
+        third.close()
+    with pytest.raises(BlockingIOError):
+        receiver.recv(4096)

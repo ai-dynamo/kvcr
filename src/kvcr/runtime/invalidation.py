@@ -23,6 +23,8 @@ class _InvalidationHandler:
         self._pending: dict[
             BlockKey, tuple["_BlockRecord", tuple[str, ...] | None]
         ] = {}
+        # A live view also covers keys whose G2 copy has not been filled yet.
+        self.pending_keys = self._pending.keys()
         # Recheck only on submission or release, not every idle poll.
         self._dirty: dict[BlockKey, None] = {}
 
@@ -39,8 +41,6 @@ class _InvalidationHandler:
 
     def close(self) -> None:
         """Abandon pending removals after progress stops."""
-        for record, _ in self._pending.values():
-            record.pending_invalidation = False
         self._core._outstanding_operations -= len(self._pending)
         self._pending.clear()
         self._dirty.clear()
@@ -92,7 +92,6 @@ class _InvalidationHandler:
                         continue
                     self._pending[key] = record, key_layout
                     self._dirty[key] = None
-                    record.pending_invalidation = True
                     state.withdraw(key)
                     marked.append(key)
             # A batch can keep an unclaimed copy pending across allocations.
@@ -118,7 +117,6 @@ class _InvalidationHandler:
         # Clear intent before callbacks can redeposit this key or poll again.
         del self._pending[key]
         self._dirty.pop(key, None)
-        record.pending_invalidation = False
         core._outstanding_operations -= 1
         local = record.local_dram
         if local is None:

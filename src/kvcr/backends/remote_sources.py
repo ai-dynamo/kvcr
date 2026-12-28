@@ -110,7 +110,8 @@ class _RemoteSources:
                 self._kvcr._remove_block_dependencies(item)
                 if item.success:
                     self._kvcr._record_access(
-                        self._kvcr._local_dram_sources_by_op.get(item.op_id, ())
+                        self._kvcr._local_dram_sources_by_op.get(item.op_id, ()),
+                        completed_at=item.completed_at,
                     )
                 self._kvcr._release_local_dram_sources(item.op_id)
             if pins is not None:
@@ -240,9 +241,7 @@ class _RemoteSources:
                 mismatched += 1
                 unserved.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(index)
                 source_pin.keys -= {key}
-                record = kvcr._block_record_map[key]
-                record.discard_in_flight_op(op_id)
-                kvcr._prune_block_record(key)
+                kvcr._prune_block_record(key, op_id)
                 continue
             if (
                 source_pin.evict_on_finish
@@ -457,7 +456,7 @@ class _RemoteSources:
     def start_source_pin(self, op: _SourcePinOp) -> None:
         kvcr = self._kvcr
         # Decide admission once; retries retain the original request positions.
-        pending = kvcr._invalidation_handler._pending
+        pending = kvcr._invalidation_handler.pending_keys
         if pending:
             op.excluded.update(op.keys.intersection(pending))
             op.keys = op.keys.difference(pending)
@@ -551,7 +550,7 @@ class _RemoteSources:
                 continue
             if (
                 residency.retire_on_release
-                or kvcr._block_record_map[key].pending_invalidation
+                or key in kvcr._invalidation_handler.pending_keys
             ):
                 unavailable.append(key)
             elif residency.can_wait_for_pieces(labels):

@@ -126,6 +126,10 @@ Claims are attached to concrete residencies. They prevent KVCR-owned memory from
 
 The event loop owns most KVCR metadata mutations and never performs blocking external calls. A dedicated progress thread owns the NIXL agent, submits and polls transfers, and posts completions back to the event loop. It may also claim ready local DRAM sources under a shared lock. Framework-agent and storage work follow the same asynchronous completion pattern.
 
+With idle TTL enabled, a maintenance worker waits for the next sweep independently of progress and framework polling. Recovery installs the pool before the worker starts. An earlier deadline interrupts the wait. The worker serializes residency changes with the owner, accounts for completed peer reads and delivers ordered inventory notifications outside the state lock. Operation completions remain with the framework's event loop.
+
+A guarded pool preserves the original idle deadline across promotion and handback. The standby mirrors residency and access updates while the primary owns the bytes. On takeover the Guard drains the journal before deciding which copies have expired. Only the serving owner reclaims storage. The Guard retains disk mappings for handback and removes them when their keys expire.
+
 The active in-process KVCR owns the NIXL agent used for KVCR-owned memory and framework memory exposed through the KVCR bindings. A future integration may instead coordinate with a framework-owned agent. When resilience is enabled, the backup KVCR has its own agent but uses it only after a fenced takeover.
 
 Each operation is bounded by a deadline. When an operation times out or is cancelled, KVCR begins failure handling and cleanup. Logical failure and memory reuse are separate: backing allocations and NIXL registrations remain valid until native access has quiesced. Framework pins may be handed back under the uncertainty contract below; KVCR-owned memory stays claimed while unresolved. Expired pins are not reused; any still-needed keys are acquired again. Cleanup beyond the deadline does not schedule further work for the failed operation.
@@ -276,6 +280,8 @@ The router maintains an eventually-consistent global prefix inventory for cache-
 Framework-owned memory is reported through the framework's existing router event path. If needed, `tier_enter`/`tier_exit` reporting or `inventory_snapshot()` can be added to the KVCR API later.
 
 KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
+
+The Guard has its own inventory sink for the period when it owns a failed worker's pool. The service can forward events to a local Unix datagram receiver. Expiring a retained G3 mapping also removes that tier from inventory, even though the Guard serves only G2. The Guard drains pending renewals before reporting expiry. During handback, an optional first journal frame tells the Guard which deadlines had passed when the new owner installed the snapshot. Ordinary standby replay stays silent.
 
 ### KV transfer hints
 

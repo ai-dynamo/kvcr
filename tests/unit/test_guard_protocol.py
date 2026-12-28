@@ -394,6 +394,10 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
     grant_wire = msgspec.to_builtins(grant)
     assert grant_wire["dead_incarnations"] == ("dead-primary",)
     assert grant_wire["type"] == "granted"
+    assert "compact_idle" not in grant_wire
+    assert not msgspec.msgpack.decode(
+        msgspec.msgpack.encode(grant), type=_Granted
+    ).compact_idle
     assert grant_wire["version"] == 1
     assert grant_wire["guard_index"] == _GUARD_INDEX
     assert grant_wire["tier_config"] == expected_tier_wire
@@ -602,3 +606,18 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+def test_explicit_idle_claim_requires_acknowledgement(monkeypatch):
+    connection = _RecordingConnection([_grant(), _Released(1)], [])
+    _connect_with(monkeypatch, connection)
+    with pytest.raises(KVCRGuardProtocolError, match="idle TTL"):
+        KVCRClient("/unused").claim(
+            _GUARD_INDEX,
+            _POOL_LAYOUTS,
+            _DIGEST,
+            ("127.0.0.1", 5555),
+            idle=protocol_module._IdleConfig("clock", 1000, 5000),
+        )
+    assert connection.sent[-1] == _Release(1, activated=False)
+    _assert_closed(*connection.handed_fds)

@@ -901,6 +901,22 @@ class _SourceWriteOp(_RemoteOp):
         self.success = success and not cancelling
         failure_reason: str | None = None
         if self.success:
+            # Owner-prepared writes can mix framework and claimed local keys.
+            # Publish while the claims are still held, before a move ACK or poll.
+            if self.local_sources is None and (
+                progress.idle_clock is not None or self.moving or self.evictions
+            ):
+                # A first TTL may be set while waiting for the MOVE acknowledgement.
+                self.completed_at = backend._kvcr._clock()
+                publish = backend._kvcr._local_dram._pools._journal_read
+                if publish is not None:
+                    local_keys = tuple(
+                        key
+                        for key, refs in zip(self.source_keys, self.src_descriptors)
+                        if not refs[0].framework
+                    )
+                    if local_keys:
+                        publish(local_keys, self.completed_at)
             backend._record_transfer_telemetry(telemetry)
             backend._record_progress_counter(
                 TRANSFER_BLOCKS_METRIC,

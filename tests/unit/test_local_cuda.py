@@ -138,6 +138,7 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
     runtime.cuCtxGetCurrent = Mock(side_effect=[(0, None), (0, 11)] * 2)
     host = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
+    agent.get_new_notifs = Mock(return_value={})
     region = _region(ctypes.addressof(gpu), 1)
     kvcr = _new_local_kvcr(
         agent, host, 4, local_dram_backend="LIBFABRIC", framework_regions=[region]
@@ -148,6 +149,8 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
     runtime.cudaHostRegister.assert_called_once_with(
         ctypes.addressof(host), len(host), runtime.cudaHostRegisterPortable
     )
+    # No control channel can negotiate a remote write for this agent.
+    agent.get_new_notifs.assert_not_called()
     message = "KVCR local CUDA batch completed agent=target device=1"
     assert caplog.messages.count(message) == 1
     assert host.raw == b"ccccaaaaddddbbbb"
@@ -222,20 +225,83 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime)
     ]
 
 
-def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
+@pytest.mark.parametrize("recheck", ["ready", "pending", "error", "expired"])
+def test_cuda_delivery_rechecks_once_before_sleep(runtime, gpu, recheck):
     host = ctypes.create_string_buffer(4)
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
+    _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
+    pending = runtime.cudaError_t.cudaErrorNotReady
+    calls = []
+    now = [0.0]
+    kvcr._core._clock = lambda: now[0]
+    statuses = iter(
+        [
+            pending,
+            pending,
+            {"ready": 0, "pending": pending, "error": 1, "expired": 0}[recheck],
+            pending,
+            0,
+        ]
+    )
+
+    def query(stream):
+        calls.append(runtime.cuCtxPushCurrent.call_count)
+        if recheck == "expired" and len(calls) == 2:
+            now[0] = kvcr.config.operation_timeout_ms / 1000
+        return (next(statuses, 0),)
+
+    runtime.cuCtxPushCurrent = Mock(return_value=(0,))
+    runtime.cudaStreamQuery.side_effect = query
+    _expect(
+        kvcr,
+        kvcr.deliver({A: [_mem_descriptor(1)]}),
+        {A: recheck in ("ready", "pending")},
+    )
+    assert all(c == call(11) for c in runtime.cuCtxPushCurrent.call_args_list)
+    if recheck == "expired":
+        assert calls[0] < calls[1] < calls[2]
+    else:
+        assert calls[0] < calls[1] == calls[2]
+    if recheck in ("ready", "expired"):
+        assert len(calls) == 3
+    else:
+        # A failed recheck must also drain to success before reusing the stream.
+        assert len(calls) == 5 and calls[2] < calls[3] < calls[4]
+
+    calls.clear()
+    recheck = "reuse"
+    statuses = iter([pending, pending, 0])
+    _expect(kvcr, kvcr.deposit({B: [_mem_descriptor()]}), {B: True})
+    assert len(calls) == 3 and calls[0] < calls[1] < calls[2]
+    runtime.cudaStreamCreateWithFlags.assert_called_once()
+
+
+@pytest.mark.parametrize("with_control", [False, True])
+def test_cuda_polling_returns_to_interruptible_waits(
+    runtime, gpu, monkeypatch, with_control
+):
+    host = ctypes.create_string_buffer(4)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_kvcr(
+        FakeNixlAgent(),
+        FakePrimaryPinning(),
+        FakeBytesControl() if with_control else None,
+        KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 4)]),
+        local_dram=LocalDramOptions([("", ctypes.addressof(host), 4)]),
+        framework_regions=[region],
+    )
     progress = kvcr._core._progress
     normal_wait = progress._wait_for_work
 
     # Advance 0.5 ms per sleep, independent of OS timer precision.
-    sleeps = []
+    sleeps, waits = [], []
     clock = SimpleNamespace(monotonic=lambda: len(sleeps) * 0.0005, sleep=sleeps.append)
     monkeypatch.setattr(progress_module, "time", clock)
 
     def wait(seconds):
-        if runtime.cudaStreamQuery.called:
+        if runtime.cudaStreamQuery.called and runtime.first_stream_status:
+            waits.append(seconds)
             runtime.first_stream_status = 0
         normal_wait(seconds)
 
@@ -243,6 +309,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
     assert sleeps == [50e-6] * 8
+    assert waits == [progress_module._IDLE_WAIT_SECONDS]
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed"])
