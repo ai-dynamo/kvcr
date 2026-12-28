@@ -31,7 +31,7 @@ from kvcr.service.server import _KVCRService
 from kvcr.types import BlockKey, CacheTier, QueryStatus
 
 _LAYOUT = [("", 16)]
-_KEY, _LATER_KEY = (BlockKey(n.to_bytes(8, "big")) for n in (1, 2))
+_KEY, _KEY_2, _LATER_KEY = (BlockKey(n.to_bytes(8, "big")) for n in (1, 2, 3))
 _HIT, _MISS = (QueryStatus.HIT, CacheTier.LOCAL_G2), (QueryStatus.MISS, None)
 
 
@@ -74,21 +74,25 @@ class _GuardPeer:
 
 @pytest.fixture
 def holding():
-    """A Guard that copied block 1, paired with a reader."""
+    """A Guard whose two slots hold copied blocks 1 and 2, paired with a reader."""
     pair = _Pair()
     guard = pair.target = _GuardPeer()
     writer, reader = pair.source, _Peer("reader")
     for peer in (writer, reader):
         _set_digest(peer, _TEST_DIGEST)
     writer.deposit(_KEY)
+    writer.deposit(_KEY_2, 1)
     writer.agent.state = guard.agent.state = "DONE"
     with closing(guard.guard):
         writer.kvcr.submit_hint(
-            _envelope(_independent("copy", "tcp://guard:1", [1], "kv.prefetch"))
+            _envelope(_independent("copy", "tcp://guard:1", [1, 2], "kv.prefetch"))
         )
-        pair.until(
-            lambda: guard.guard._serving and guard.guard._core.query((_KEY,)) == [_HIT]
-        )
+
+        def full():
+            core = guard.guard._core
+            return guard.guard._serving and core.query((_KEY, _KEY_2)) == [_HIT, _HIT]
+
+        pair.until(full)
         pair.source = reader
         pair.offsets[0] = [0, 0]
         yield pair
@@ -149,25 +153,31 @@ def test_serving_guard_refuses_a_pull_with_another_digest(holding, digest):
 
 
 @pytest.mark.parametrize("digest", [None, "other"])
-def test_serving_guard_gets_no_block_offered_with_another_digest(
-    holding, digest, monkeypatch
-):
-    """The Guard starts no pull, so it evicts nothing to make room."""
+def test_prefetch_refused_by_a_full_guard_evicts_no_block(holding, digest, monkeypatch):
+    """A pull would evict a block to make room before the worker refuses it."""
     reader, guard = holding.source, holding.target
     core = guard.guard._core
-    _set_digest(reader, digest)
-    later = (_LATER_KEY, BlockKey((3).to_bytes(8, "big")))
-    for index, key in enumerate(later):
-        reader.deposit(key, index)
+    assert not any(core._local_dram._pools._free_slots.values())
+    worker = holding.source = _Peer("worker")
+    _set_digest(worker, digest)
+    worker.deposit(_LATER_KEY)
     reports = _record_hint_results(monkeypatch, guard.guard)
-    # Two blocks for the Guard's one free slot: a pull would evict block 1.
-    offer = _independent("later", "tcp://guard:1", [2, 3], "kv.prefetch")
-    reader.kvcr.submit_hint(_envelope(offer))
+    offer = _independent("later", "tcp://guard:1", [3], "kv.prefetch")
+    worker.kvcr.submit_hint(_envelope(offer))
 
     holding.until(lambda: reports)
+    assert core.query((_KEY, _KEY_2, _LATER_KEY)) == [_HIT, _HIT, _MISS]
     assert [report.reason for report in reports] == ["layout_mismatch"]
-    assert reader.control.endpoint not in [to for to, _ in guard.control.sent]
-    assert core.query((_KEY, *later)) == [_HIT, _MISS, _MISS]
+    assert worker.control.endpoint not in [to for to, _ in guard.control.sent]
+
+    # The reader gets both blocks from the Guard, each into the other's place.
+    holding.source, holding.offsets[0] = reader, [0, 0]
+    reader.kvcr.submit_hint(_router_hint("tcp://guard:1", (1, 2)), "read")
+    refs = {_KEY: [reader.ref(1)], _KEY_2: [reader.ref(0)]}
+    handle = reader.kvcr.deliver(refs, request_id="read")
+    holding.until(lambda: handle in reader.results)
+    assert all(reader.results[handle][key].success for key in refs)
+    assert reader.primary.raw == b"b" * 16 + b"a" * 16
 
 
 def test_first_acceptable_offer_pins_the_layout(monkeypatch):
