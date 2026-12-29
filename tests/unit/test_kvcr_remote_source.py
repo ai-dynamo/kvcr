@@ -2082,13 +2082,10 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         assert tier._route_generation == {"worker-a": 1}
 
         # Geometry can change without changing the allocation metadata.
-        payload.target_regions = (
-            {"": RegionDescriptor(addr=128, size=16, count=2)},
-            {},
-        )
+        payload.target_regions = (interleaved(160), {})
         replaced = tier._remote_agent(progress, payload)
         assert tier._route_generation == {"worker-a": 2}
-        assert progress._catalogs[replaced[1]][1][0][""].count == 2
+        assert progress._catalogs[replaced[1]][1] == payload.target_regions
         # A payload carrying no metadata still reuses whatever route is cached.
         assert (
             tier._remote_agent(progress, _TargetMetadata(target_agent="worker-a"))

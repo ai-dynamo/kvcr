@@ -162,8 +162,8 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
         runtime.cudaHostUnregister.assert_not_called()
 
 
-def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime, gpu):
-    other_gpu = ctypes.create_string_buffer(b"eeee....ffff....gggg....hhhh....", 32)
+def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime):
+    gpu = ctypes.create_string_buffer(b"aaaaeeeebbbbffffccccggggddddhhhh", 32)
     host = ctypes.create_string_buffer(16)
     agent = FakeNixlAgent()
     kvcr = _new_local_kvcr(
@@ -173,7 +173,7 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
         register_dram_for_gpu=False,
         framework_regions=[
             _region(ctypes.addressof(gpu), 1),
-            _region(ctypes.addressof(other_gpu), 1, label=":b"),
+            _region(ctypes.addressof(gpu) + 4, 1, label=":b"),
         ],
     )
     layout = [":a", ":b"]
@@ -203,8 +203,7 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
         delivery: expected,
         deposit: expected,
     }
-    assert gpu.raw == b"aaaa....bbbb....bbbb....aaaa...."
-    assert other_gpu.raw == b"eeee....ffff....ffff....eeee...."
+    assert gpu.raw == b"aaaaeeeebbbbffffbbbbffffaaaaeeee"
     assert not agent.transfers
     runtime.cudaHostRegister.assert_not_called()
     assert [call.args[3] for call in runtime.cudaMemcpyBatchAsync.call_args_list] == [
