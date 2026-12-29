@@ -340,6 +340,8 @@ class _LocalDram:
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
+        previous = None
+        indices = None
         for key in keys:
             if key in op.results or key in op.capacity_waiters or key in op.active_keys:
                 continue
@@ -394,13 +396,9 @@ class _LocalDram:
                 continue
             if residency is None:
                 supplied = tuple(layout)
-                local_layout = op.requested_layout or supplied
-                size_bytes = sum(
-                    self._pools._regions[label.partition(":")[0]][2]
-                    for label in local_layout
-                )
+                local_layout = self._pools.slot_layout(op.requested_layout or supplied)
                 decision = self._kvcr._policy.decide_ingest(
-                    self._kvcr._block_meta(key, record, size_bytes),
+                    self._kvcr._block_meta(key, record, local_layout.size_bytes),
                     CacheTier.FW_G2,
                     required_local=op.claim_on_ready,
                     framework_hints=op.hints,
@@ -418,12 +416,9 @@ class _LocalDram:
                     else:
                         op.results[key] = _FAILED_RESULT
                     continue
-                full_deposit = supplied == local_layout
-                residency = _LocalDramResidency(
-                    locations,
-                    _LocalDramState.FILLING,
-                    key_layout=op.key_layout or supplied,
-                    writers=[1 if full_deposit else 0] * len(locations),
+                full_deposit = supplied == local_layout.labels
+                residency = _LocalDramResidency.reserve(
+                    locations, local_layout, op.key_layout, full_deposit=full_deposit
                 )
                 self._pools._mark_source_pending(key)
                 record.local_dram = residency
@@ -432,12 +427,14 @@ class _LocalDram:
                 selected_indices = tuple(range(len(selected_slots)))
                 src_descriptors.extend(sources)
             else:
-                residency.prepare_label_index()
-                indices = _layout_indices(
-                    residency.layout,
-                    layout,
-                    indices_by_label=residency.indices_by_label,
-                )
+                match = residency.layout, layout
+                if match != previous:
+                    previous = match
+                    indices = _layout_indices(
+                        residency.layout,
+                        layout,
+                        indices_by_label=residency.indices_by_label,
+                    )
                 if indices is None:
                     op.results[key] = _FAILED_RESULT
                     continue
@@ -590,7 +587,6 @@ class _LocalDram:
                 op.results[key] = _FAILED_RESULT
                 return None
             op.matched_layout = residency.key_layout
-        residency.prepare_label_index()
         indices = _layout_indices(
             residency.layout, layout, indices_by_label=residency.indices_by_label
         )
@@ -812,14 +808,14 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                 self._finish_deliver_if_ready(op)
             return
-        byte_count = self._kvcr._descriptor_bytes(copy.src_descriptors)
-        self._kvcr._record_transfer(
-            "local_deliver" if copy.deliver_op_id is not None else "local_fill",
-            copy.started_at,
-            copy.success,
-            len(copy.ordered_keys),
-            byte_count,
-        )
+        if copy.started_at is not None:
+            self._kvcr._record_transfer(
+                "local_deliver" if copy.deliver_op_id is not None else "local_fill",
+                copy.started_at,
+                copy.success,
+                len(copy.ordered_keys),
+                self._kvcr._descriptor_bytes(copy.src_descriptors),
+            )
         if copy.deliver_op_id is not None:
             self._finish_delivery_copy(copy)
             return
@@ -909,9 +905,7 @@ class _LocalDram:
                     record.last_access = now
                     if not was_ready:
                         self._kvcr._on_ingest(
-                            self._kvcr._block_meta(
-                                key, record, self._pools._size_bytes(residency)
-                            ),
+                            self._kvcr._block_meta(key, record, residency.size_bytes),
                             source,
                         )
                     if not pending:
@@ -1051,17 +1045,14 @@ class _LocalDram:
         op: _PendingResidencyOp,
         source: CacheTier,
     ) -> tuple[bool, bool]:
-        layout = op.requested_layout
         record = self._kvcr._block_record(key)
         # G2 and G3 share one recovery layout, even when a peer supplies the fill.
         disk = record.g3 or self._kvcr._retained_g3.get(key)
         if disk is not None and (disk.key_layout or disk.layout) != op.key_layout:
             return False, False
-        size_bytes = sum(
-            self._pools._regions[label.partition(":")[0]][2] for label in layout
-        )
+        layout = self._pools.slot_layout(op.requested_layout)
         decision = self._kvcr._policy.decide_ingest(
-            self._kvcr._block_meta(key, record, size_bytes),
+            self._kvcr._block_meta(key, record, layout.size_bytes),
             source,
             required_local=True,
             framework_hints=op.hints,
@@ -1072,9 +1063,7 @@ class _LocalDram:
             layout, op.keys, op.deadline
         )
         if locations is not None:
-            residency = _LocalDramResidency(
-                locations, _LocalDramState.FILLING, key_layout=op.key_layout
-            )
+            residency = _LocalDramResidency.reserve(locations, layout, op.key_layout)
             self._pools._mark_source_pending(key)
             record.local_dram = residency
         self._pools._update_capacity_pressure()
@@ -1089,6 +1078,8 @@ class _LocalDram:
         dst_descriptors: list[_TransferRef] = []
         delivery_rows: list[_DeliveryRow] = []
         now = self._kvcr._clock()
+        previous = None
+        indices = None
         for key in keys:
             if key in op.results or key in op.active_keys:
                 continue
@@ -1105,15 +1096,20 @@ class _LocalDram:
                     if isinstance(destination, _DeliveryRow)
                     else [descriptor.label for descriptor in destination]
                 )
-                residency.prepare_label_index()
-                indices = residency.ready_indices(labels)
-                if indices is None and not residency.can_wait_for_pieces(labels):
+                # Only the layout match is shared. Readiness is per key.
+                match = residency.layout, labels
+                if match != previous:
+                    previous = match
+                    indices = residency.delivery_indices(labels)
+                if indices is None:
                     op.results[key] = _FAILED_RESULT
                     continue
                 if key not in op.claimed_keys:
                     self._pools._acquire_claim(key, residency)
                     op.claimed_keys.add(key)
-                if indices is None:
+                if residency.pending_labels and not residency.pending_labels.isdisjoint(
+                    labels
+                ):
                     # A producer may submit the next piece after this delivery.
                     continue
                 op.active_keys.add(key)

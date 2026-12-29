@@ -20,6 +20,7 @@ import numpy as np
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
+    _label_index,
     _layout_indices,
     _LocalDramResidency,
     _LocalDramState,
@@ -248,6 +249,8 @@ class _KVCRCore:
         self.pool_layouts = list(config.pool_layouts)
         _validate_pool_layouts(self.pool_layouts)
         self._block_sizes = dict(self.pool_layouts)
+        sizes = set(self._block_sizes.values())
+        self._uniform_block_size = sizes.pop() if len(sizes) == 1 else None
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         grace_ms = self.config.partial_delivery_grace_ms
@@ -527,7 +530,7 @@ class _KVCRCore:
                 self._update_block_hash_index(key, record)
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
-                slot_size = local_dram._pools._size_bytes(record.local_dram)
+                slot_size = record.local_dram.size_bytes
             else:
                 source, slot_size = CacheTier.G3, g3._size_bytes(record.g3)
             self._policy.on_ingest(self._block_meta(key, record, slot_size), source)
@@ -707,7 +710,7 @@ class _KVCRCore:
                         tier = local_dram._pools if residency is not None else g3
                         tier._residency_observer(key, record)
                 size_bytes = (
-                    local_dram._pools._size_bytes(record.local_dram)
+                    record.local_dram.size_bytes
                     if record.local_dram is not None
                     else g3._size_bytes(record.g3)
                 )
@@ -866,9 +869,7 @@ class _KVCRCore:
 
         normalized = self._normalize_blocks(blocks)
         if local_layout is not None:
-            indices = {}
-            for index, label in enumerate(local_layout):
-                indices[label] = None if label in indices else index
+            indices = _label_index(local_layout)
             rows: Iterable[list[_TransferRef]] = normalized.values()
             if isinstance(blocks, MemoryRefBatch):
                 # Every batch row has the same ordered labels.
@@ -1563,6 +1564,8 @@ class _KVCRCore:
         )
 
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
+        if self._uniform_block_size is not None and isinstance(refs, (tuple, list)):
+            return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
     @staticmethod

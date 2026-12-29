@@ -98,6 +98,23 @@ def _layout_indices(
     return [layout.index(label) for label in requested]
 
 
+def _label_index(layout: tuple[str, ...]) -> dict[str, int | None]:
+    indices: dict[str, int | None] = {}
+    for index, label in enumerate(layout):
+        indices[label] = None if label in indices else index
+    return indices
+
+
+class _SlotLayout(msgspec.Struct, frozen=True):
+    """Shared reservation metadata for keys with the same local pieces."""
+
+    labels: tuple[str, ...]
+    pool_names: tuple[str, ...]
+    pool_counts: tuple[tuple[str, int], ...]
+    size_bytes: int
+    indices_by_label: dict[str, int | None]
+
+
 class _LocalDramState(Enum):
     FILLING = auto()
     READY = auto()
@@ -109,8 +126,8 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
 
     Reserved pieces become readable only after successful copies. Once all
     pieces are readable, pending_labels is None; writers is also None when
-    no copies are in flight. refs is sparse until a completed residency is
-    published for remote reads, then holds its immutable descriptor tuple.
+    no copies are in flight. refs caches individual pieces or an immutable
+    descriptor tuple for the full layout.
     """
 
     slots: tuple[tuple[str, int], ...]  # Full descriptor label and parent-pool slot.
@@ -130,20 +147,41 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     # no_evict deposit claims, included in claim_count. Invalidation honours
     # these guarantees but waits for the other, temporary claims to drain.
     retention_claims: int = 0
+    # Reservation or recovery adoption supplies the receiving pool's metadata.
     indices_by_label: dict[str, int | None] | None = None
     _layout: tuple[str, ...] | None = None
-    _pool_counts: tuple[tuple[str, int], ...] | None = None
-    _cached_size: int | None = None
+    pool_counts: tuple[tuple[str, int], ...] = ()
+    size_bytes: int = 0
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
 
     def __post_init__(self) -> None:
         self.slots = tuple(self.slots)
         if self.key_layout is None:
-            self.key_layout = tuple(label for label, _ in self.slots)
+            self.key_layout = self.layout
         if self.state is _LocalDramState.FILLING:
-            self.pending_labels = {label for label, _ in self.slots}
+            self.pending_labels = set(self.layout)
         if self.pending_labels and not self.writers:
             self.writers = [0] * len(self.slots)
+
+    @classmethod
+    def reserve(
+        cls,
+        slots: list[tuple[str, int]],
+        layout: _SlotLayout,
+        key_layout: tuple[str, ...] | None,
+        *,
+        full_deposit: bool = False,
+    ) -> "_LocalDramResidency":
+        return cls(
+            tuple(slots),
+            _LocalDramState.FILLING,
+            key_layout=key_layout or layout.labels,
+            writers=[1 if full_deposit else 0] * len(slots),
+            indices_by_label=layout.indices_by_label,
+            _layout=layout.labels,
+            pool_counts=layout.pool_counts,
+            size_bytes=layout.size_bytes,
+        )
 
     def __eq__(self, other: object) -> bool:
         # The cached fields (refs onward) do not take part in equality.
@@ -194,33 +232,23 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             self._layout = tuple(name for name, _ in self.slots)
         return self._layout
 
-    @property
-    def pool_counts(self) -> tuple[tuple[str, int], ...]:
-        """(pool, slot count) pairs; a tuple so it stays out of the GC."""
-        if self._pool_counts is None:
-            slots = self.slots
-            if len(slots) == 1:
-                self._pool_counts = ((slots[0][0].partition(":")[0], 1),)
-            else:
-                self._pool_counts = tuple(
-                    Counter(label.partition(":")[0] for label, _ in slots).items()
-                )
-        return self._pool_counts
-
-    def prepare_label_index(self) -> None:
-        # The reservation and its indices stay fixed for this residency.
-        if self.indices_by_label is None:
-            indices: dict[str, int | None] = {}
-            for index, label in enumerate(self.layout):
-                indices[label] = None if label in indices else index
-            self.indices_by_label = indices
-
     def ready_indices(self, requested: Sequence[str]) -> list[int] | None:
         if self.pending_labels and not self.pending_labels.isdisjoint(requested):
             return None
         return _layout_indices(
             self.layout, requested, indices_by_label=self.indices_by_label
         )
+
+    def delivery_indices(self, requested: Sequence[str]) -> slice | list[int] | None:
+        """Select a run of cached descriptors directly when pieces are consecutive."""
+        if self.layout == tuple(requested):
+            return slice(None)
+        indices = _layout_indices(
+            self.layout, requested, indices_by_label=self.indices_by_label
+        )
+        if indices and indices == list(range(indices[0], indices[0] + len(indices))):
+            return slice(indices[0], indices[0] + len(indices))
+        return indices
 
     def is_partial_delivery(self, key_layout: tuple[str, ...], pieces: int) -> bool:
         # A fetch supplies the whole key layout even when filling only missing pieces.
@@ -292,6 +320,7 @@ class _LocalDramPools:
         self._draining_source_completions = False
         self._regions: dict[str, tuple[int, int, int]] = {}
         self._free_slots: dict[str, deque[int]] = {}
+        self._last_layout: _SlotLayout | None = None
         for (pool_name, address, length), (_, slot_size) in zip(
             region.pools, kvcr.pool_layouts
         ):
@@ -360,13 +389,7 @@ class _LocalDramPools:
         ):
             return
         if refs is None and self._kvcr.framework_control is not None:
-            refs = (
-                self.source_refs(residency, range(len(residency.slots)))
-                if residency.refs
-                else tuple(self._descriptors(residency.slots))
-            )
-        # Probes read the layout and label index without taking state.lock.
-        residency.prepare_label_index()
+            refs = self.source_refs(residency, slice(None))
         state = self._source_state
         with state.lock:
             if refs is not None:
@@ -665,8 +688,11 @@ class _LocalDramPools:
                 and _validate_key_layout(residency.key_layout, self._regions) != layout
             ):
                 raise ValueError("invalid local DRAM recovery layout")
-            # Byte counts depend on the receiving core's pool geometry.
-            residency._cached_size = None
+            local = self.slot_layout(layout)
+            residency._layout = local.labels
+            residency.indices_by_label = local.indices_by_label
+            residency.pool_counts = local.pool_counts
+            residency.size_bytes = local.size_bytes
             residency.refs = {}
             self._publish_source(key, residency)
         self._free_slots = {
@@ -744,18 +770,30 @@ class _LocalDramPools:
         return sources
 
     def source_refs(
-        self, residency: _LocalDramResidency, indices: Collection[int]
+        self, residency: _LocalDramResidency, indices: Collection[int] | slice
     ) -> tuple[_TransferRef, ...]:
         cached = residency.refs
         if isinstance(cached, tuple):
+            if isinstance(indices, slice):
+                return cached[indices]
             return tuple(cached[index] for index in indices)
+        full_layout = False
+        if isinstance(indices, slice):
+            full_layout = indices == slice(None)
+            if full_layout and not cached:
+                residency.refs = tuple(self._descriptors(residency.slots))
+                return residency.refs
+            indices = range(len(residency.slots))[indices]
         refs = []
         for index in indices:
             ref = cached.get(index)
             if ref is None:
                 ref = cached[index] = self._descriptor(*residency.slots[index])
             refs.append(ref)
-        return tuple(refs)
+        result = tuple(refs)
+        if full_layout:
+            residency.refs = result
+        return result
 
     def release_sources(self, keys: Collection[BlockKey]) -> None:
         for key in keys:
@@ -918,7 +956,7 @@ class _LocalDramPools:
         self._free(residency.slots)
         self.abandon_capacity_eviction(key)
         core._prune_block_record(key)
-        core._on_remove(core._block_meta(key, record, self._size_bytes(residency)))
+        core._on_remove(core._block_meta(key, record, residency.size_bytes))
         # A callback's redeposit must not be followed by a stale removal event.
         current = core._block_record_map.get(key)
         replacement = current.local_dram if current is not None else None
@@ -929,23 +967,31 @@ class _LocalDramPools:
         ):
             core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
 
+    def slot_layout(self, labels: tuple[str, ...]) -> _SlotLayout:
+        layout = self._last_layout
+        if layout is None or layout.labels != labels:
+            pools = tuple(label.partition(":")[0] for label in labels)
+            counts = tuple(Counter(pools).items())
+            size = sum(self._regions[pool][2] * count for pool, count in counts)
+            layout = _SlotLayout(labels, pools, counts, size, _label_index(labels))
+            self._last_layout = layout
+        return layout
+
+    def _take_slots(self, layout: _SlotLayout) -> list[tuple[str, int]]:
+        return [
+            (label, self._free_slots[pool].popleft())
+            for label, pool in zip(layout.labels, layout.pool_names)
+        ]
+
     def _allocate_slots(
-        self, layout: tuple[str, ...], protected: frozenset[BlockKey], deadline: float
+        self, layout: _SlotLayout, protected: frozenset[BlockKey], deadline: float
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()
-        required = Counter(label.partition(":")[0] for label in layout)
         if all(
-            len(self._free_slots[name]) >= count for name, count in required.items()
+            len(self._free_slots[name]) >= count for name, count in layout.pool_counts
         ):
-            return (
-                [
-                    (label, self._free_slots[label.partition(":")[0]].popleft())
-                    for label in layout
-                ],
-                [],
-                False,
-            )
+            return self._take_slots(layout), [], False
         if self._capacity_eviction_key is not None:
             return None, [], True
         self._retry_unscored()
@@ -963,7 +1009,7 @@ class _LocalDramPools:
             deficient.clear()
             deficient.update(
                 name
-                for name, count in required.items()
+                for name, count in layout.pool_counts
                 if len(self._free_slots[name]) + freed[name] < count
             )
 
@@ -1017,7 +1063,7 @@ class _LocalDramPools:
                         continue
                     if residency.source_readers:
                         continue
-                size_bytes = self._size_bytes(residency)
+                size_bytes = residency.size_bytes
                 decision, eviction_pending = self._kvcr._decide_eviction(
                     self._kvcr._block_meta(key, record, size_bytes),
                     CacheTier.LOCAL_G2,
@@ -1063,14 +1109,7 @@ class _LocalDramPools:
             self._kvcr._on_remove(self._kvcr._block_meta(key, record, size_bytes))
             self._kvcr._prune_block_record(key)
             self._free(residency.slots)
-        return (
-            [
-                (label, self._free_slots[label.partition(":")[0]].popleft())
-                for label in layout
-            ],
-            [victim[0] for victim in victims],
-            False,
-        )
+        return self._take_slots(layout), [victim[0] for victim in victims], False
 
     def _queueable(self, key: BlockKey, record: "_BlockRecord") -> bool:
         """Whether this copy is eligible for capacity eviction."""
@@ -1094,7 +1133,7 @@ class _LocalDramPools:
             return
         residency = record.local_dram
         score = self._kvcr._policy.eviction_score(
-            self._kvcr._block_meta(key, record, self._size_bytes(residency)),
+            self._kvcr._block_meta(key, record, residency.size_bytes),
             CacheTier.LOCAL_G2,
             previous_score=self._evictable.score(key),
         )
@@ -1143,13 +1182,6 @@ class _LocalDramPools:
     def _free(self, locations: Collection[tuple[str, int]]) -> None:
         for label, slot in locations:
             self._free_slots[label.partition(":")[0]].append(slot)
-
-    def _size_bytes(self, residency: _LocalDramResidency) -> int:
-        if residency._cached_size is None:
-            residency._cached_size = sum(
-                self._regions[pool][2] * count for pool, count in residency.pool_counts
-            )
-        return residency._cached_size
 
     def _update_capacity_pressure(self) -> None:
         if self._kvcr._capacity_needed_callback is None:

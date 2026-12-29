@@ -186,7 +186,8 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         assert {r["event"] for r in records} >= {"ready", "inventory_accepted"}
 
 
-def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
+@pytest.mark.parametrize("declared", [True, False])
+def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared):
     payload = b"a" * 8 + b"b" * 8 + b"c" * 8 + b"d" * 8 + b"e" * 8 + b"f" * 8
     primary = ctypes.create_string_buffer(payload, len(payload))
     local = ctypes.create_string_buffer(len(payload))
@@ -217,7 +218,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
 
     submit = Mock(wraps=kvcr._core._progress.submit)
     monkeypatch.setattr(kvcr._core._progress, "submit", submit)
-    deposit = kvcr.deposit(blocks, expected_layout=layout)
+    deposit = kvcr.deposit(blocks, expected_layout=layout if declared else None)
     copy = submit.call_args.args[0]
     assert dict(_poll_until(kvcr, bool))[deposit] == expected
     residency = kvcr._core._block_record_map[keys[1]].local_dram
@@ -225,10 +226,22 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
         ref is dst
         for ref, dst in zip(residency.refs, copy.dst_descriptors[3:], strict=True)
     )
+    repeated = kvcr.deposit(invalid)
+    assert dict(kvcr.poll_completed())[repeated] == _op_entries(
+        {keys[0]: True, keys[1]: False}
+    )
     primary.raw = b"\0" * len(payload)
+    if not declared:
+        # Same request order, different stored orders.
+        blocks[keys[0]].reverse()
     delivery = kvcr.deliver(blocks)
     assert dict(_poll_until(kvcr, bool))[delivery] == expected
     assert primary.raw == payload
+
+    primary.raw = b"\0" * len(payload)
+    partial = kvcr.deliver({keys[1]: blocks[keys[1]][1:]})
+    assert dict(_poll_until(kvcr, bool))[partial][keys[1]].success
+    assert primary.raw == b"\0" * 32 + b"e" * 8 + b"f" * 8
 
 
 def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> None:
@@ -552,7 +565,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     _wait_until(lambda: bool(agent.transfers))
     local_dram = kvcr._core._local_dram
     residency = kvcr._core._block_record_map[first].local_dram
-    assert local_dram._pools._size_bytes(residency) == 32
+    assert residency.size_bytes == 32
     pool_counts = residency.pool_counts
     assert dict(pool_counts) == {"full": 1, "swa": 2}
     duplicate = kvcr.deposit({first: descriptors})
@@ -624,13 +637,14 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         assert source.raw == payload  # Repeated pools retain their original order.
         kvcr.release([result.release_handle])
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 3
+    assert not gc.is_tracked(residency.refs)
 
     source.raw = b"\x00" * len(source)
     matching = kvcr.deliver({first: descriptors})
     assert dict(_poll_until(kvcr, bool))[matching][first].success
     assert source.raw == payload
     assert make_ref.call_count == 3  # The full copy reuses those earlier parts.
-    assert not gc.is_tracked(residency.refs)
+    assert residency.refs is dram_pools.source_refs(residency, slice(None))
     operation = kvcr.deposit({second: descriptors})
     _poll_until(kvcr, lambda done: operation in dict(done))
     assert kvcr.query((first, second)) == [
@@ -1744,10 +1758,10 @@ def test_a_recovered_pool_deposits_into_free_rows_then_evicts_to_admit_more() ->
         [(":first", 2)], _LocalDramState.READY, key_layout=(":first", "!peer:other")
     )
     residency = records[BlockKey(b"first")].local_dram
-    residency._cached_size = 8  # Cached with a different pool size.
+    residency.size_bytes = 8  # Recovered from a core with a different pool size.
     install_recovery_records(kvcr._core, records)
     assert residency.indices_by_label == {":first": 0}
-    assert local_dram._pools._size_bytes(residency) == 16
+    assert residency.size_bytes == 16
 
     fresh = (BlockKey(b"fresh0"), BlockKey(b"fresh1"))
     operation = kvcr.deposit(
