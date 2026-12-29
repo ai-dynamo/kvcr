@@ -21,7 +21,6 @@ from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram import _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _layout_indices,
-    _local_layout,
     _LocalDramResidency,
     _LocalDramState,
     _validate_key_layout,
@@ -567,7 +566,8 @@ class _KVCRCore:
         for layout, keys in ready.items():
             sizes = tuple(
                 self._block_sizes[label.partition(":")[0]]
-                for label in _local_layout(layout)
+                for label in layout
+                if not label.startswith("!")
             )
             groups[layout, sizes] = keys
         return groups, failures
@@ -831,7 +831,7 @@ class _KVCRCore:
         *,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        declaration = self._validate_expected_layout(expected_layout)
+        declaration, local_layout = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -846,9 +846,7 @@ class _KVCRCore:
             return op_handle
 
         normalized = self._normalize_blocks(blocks)
-        local_layout = None
-        if declaration is not None:
-            local_layout = _local_layout(declaration)
+        if local_layout is not None:
             indices = {}
             for index, label in enumerate(local_layout):
                 indices[label] = None if label in indices else index
@@ -901,9 +899,7 @@ class _KVCRCore:
     ) -> OpHandle:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
-        declaration = self._validate_expected_layout(expected_layout)
-        if declaration is not None:
-            declaration = _local_layout(declaration)
+        _, requested = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
@@ -919,19 +915,19 @@ class _KVCRCore:
                 elif tier is CacheTier.LOCAL_G2:
                     assert record is not None and record.local_dram is not None
                     initial_results[key] = self._classify_local_probe_key(
-                        record.local_dram, declaration
+                        record.local_dram, requested
                     )
                 elif tier is CacheTier.G3:
                     assert record is not None and record.g3 is not None
                     layout = record.g3.layout
-                    if declaration is None and record.g3.key_layout is not None:
+                    if requested is None and record.g3.key_layout is not None:
                         initial_results[key] = _NOT_RESIDENT_RESULT
                         continue
                     initial_results[key] = (
                         _SUCCESS_RESULT
-                        if declaration is None
-                        or declaration == layout
-                        or _layout_indices(layout, declaration) is not None
+                        if requested is None
+                        or requested == layout
+                        or _layout_indices(layout, requested) is not None
                         else _LAYOUT_MISMATCH_RESULT
                     )
                 elif request_id is not None:
@@ -944,7 +940,7 @@ class _KVCRCore:
                 immediate_results = self._remote_fw_dram.probe(
                     op_handle,
                     tuple(probe_keys),
-                    declaration or (),
+                    requested or (),
                     initial_results,
                     request_id,
                     deadline=deadline,
@@ -990,10 +986,9 @@ class _KVCRCore:
                 raise ValueError("move source endpoint must be a non-empty string")
             if source_endpoint == getattr(self.framework_control, "endpoint", None):
                 raise ValueError("move source must not be this node")
-        declaration = self._validate_expected_layout(
-            [""] if expected_layout is None else expected_layout
+        declaration, requested = self._validate_expected_layout(
+            ("",) if expected_layout is None else expected_layout
         )
-        requested = _local_layout(declaration)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -1637,11 +1632,12 @@ class _KVCRCore:
 
     def _validate_expected_layout(
         self, layout: Sequence[str] | None
-    ) -> tuple[str, ...] | None:
+    ) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+        """Return the complete declaration and the pieces requested locally."""
         if layout is None:
-            return None
-        _validate_key_layout(layout, self._block_sizes)
-        return tuple(layout)
+            return None, None
+        declaration = tuple(layout)
+        return declaration, _validate_key_layout(declaration, self._block_sizes)
 
     def _release_local_dram_sources(
         self,

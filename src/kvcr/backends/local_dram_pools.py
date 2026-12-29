@@ -35,22 +35,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _validate_key_layout(layout: Sequence[str], pools: Collection[str]) -> None:
-    """Only included pieces need a configured pool on this peer."""
-    has_local = False
+def _validate_key_layout(
+    layout: tuple[str, ...], pools: Collection[str]
+) -> tuple[str, ...]:
+    """Validate the declaration and return its local pieces in order."""
+    local = []
     seen: dict[str, bool] = {}
     invalid_message = "expected layout must include configured local pools"
     for entry in layout:
         if not isinstance(entry, str):
             raise ValueError("expected layout labels must be strings")
-        excluded = entry.startswith("!")
-        label = entry[1:] if excluded else entry
-        pool, separator, part = label.partition(":")
-        if (
-            label.startswith("!")
-            or (excluded and not label)
-            or (separator and part in ("", "*"))
-        ):
+        pool, separator, part = entry.partition(":")
+        if pool in pools:
+            excluded = False
+            label = entry
+            local.append(label)
+        elif entry.startswith("!"):
+            excluded = True
+            label = entry[1:]
+            if not label or label[0] == "!":
+                raise ValueError("invalid expected layout label")
+        else:
+            raise ValueError(invalid_message)
+        if separator and part in ("", "*"):
             raise ValueError("invalid expected layout label")
         if label in seen:
             if separator:
@@ -58,17 +65,9 @@ def _validate_key_layout(layout: Sequence[str], pools: Collection[str]) -> None:
             if excluded or seen[label]:
                 raise ValueError("excluded repeated pools require named pieces")
         seen[label] = excluded
-        if not excluded:
-            if pool not in pools:
-                raise ValueError(invalid_message)
-            has_local = True
-    if not has_local:
+    if not local:
         raise ValueError(invalid_message)
-
-
-def _local_layout(key_layout: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the pieces stored locally, in declaration order."""
-    return tuple(label for label in key_layout if not label.startswith("!"))
+    return layout if len(local) == len(layout) else tuple(local)
 
 
 def _layout_indices(
@@ -650,8 +649,11 @@ class _LocalDramPools:
                     raise ValueError("invalid local DRAM recovery slots")
                 labels.add(label)
                 occupied[pool_name].add(slot)
-            declaration = self._kvcr._validate_expected_layout(residency.key_layout)
-            if _local_layout(declaration) != residency.layout:
+            layout = residency.layout
+            if (
+                residency.key_layout != layout
+                and _validate_key_layout(residency.key_layout, self._regions) != layout
+            ):
                 raise ValueError("invalid local DRAM recovery layout")
             # Byte counts depend on the receiving core's pool geometry.
             residency._cached_size = None

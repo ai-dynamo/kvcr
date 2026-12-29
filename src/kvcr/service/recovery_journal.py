@@ -19,7 +19,6 @@ import msgspec
 
 from ..backends.local_disk import _G3, _G3Residency
 from ..backends.local_dram_pools import (
-    _local_layout,
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
@@ -160,26 +159,27 @@ def _decode_recovery_record(
         if recovered.g3 is not None
         else None
     )
-    if disk is not None:
-        labels = set()
-        for label in disk.layout:
+    if key_layout is None:
+        if disk is not None:
+            labels = set()
+            for label in disk.layout:
+                pool, separator, part = label.partition(":")
+                if pool not in pool_names or (
+                    separator and (part in ("", "*") or label in labels)
+                ):
+                    raise ValueError("G3 recovery layout does not match the pool group")
+                labels.add(label)
+        labels: set[str] = set()
+        for label, _ in recovered.g2 or ():
             pool, separator, part = label.partition(":")
             if pool not in pool_names or (
                 separator and (part in ("", "*") or label in labels)
             ):
-                raise ValueError("G3 recovery layout does not match the pool group")
+                raise ValueError("G2 recovery location does not match the pool group")
             labels.add(label)
-    labels: set[str] = set()
-    for label, _ in recovered.g2 or ():
-        pool, separator, part = label.partition(":")
-        if pool not in pool_names or (
-            separator and (part in ("", "*") or label in labels)
-        ):
-            raise ValueError("G2 recovery location does not match the pool group")
-        labels.add(label)
-    if key_layout is not None:
-        _validate_key_layout(key_layout, pool_names)
-        local = _local_layout(key_layout)
+    else:
+        # Matching the validated local pieces also validates both tiers' labels.
+        local = _validate_key_layout(key_layout, pool_names)
         if (
             (recovered.g2 is None and disk is None)
             or (disk is not None and local != disk.layout)

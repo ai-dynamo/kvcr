@@ -34,7 +34,7 @@ from ..types import (
     PlacementFailure,
     TransferError,
 )
-from .local_dram_pools import _layout_indices, _local_layout
+from .local_dram_pools import _layout_indices, _validate_key_layout
 
 if TYPE_CHECKING:
     from ..runtime.core import _BlockRecord, _KVCRCore
@@ -253,11 +253,7 @@ class _G3:
                 continue
             layout = residency.layout
             declaration = residency.key_layout or layout
-            self._kvcr._validate_expected_layout(declaration)
-            if (
-                residency.key_layout is not None
-                and _local_layout(declaration) != layout
-            ):
+            if _validate_key_layout(declaration, self._kvcr._block_sizes) != layout:
                 raise ValueError("invalid G3 recovery layout")
             if self._size_bytes(residency) != sum(
                 self._kvcr._block_sizes[label.partition(":")[0]] for label in layout
