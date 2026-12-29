@@ -367,21 +367,11 @@ class _LifecycleTrace:
         except Exception:
             self.end("op.deliver.lifecycle")
 
-    def target_result(self, op, reason):
+    def target_result(self, op, reason, completed_bytes):
         try:
             complete = len(op.completed_keys)
-            byte_count = (
-                op._backend._kvcr._descriptor_bytes(
-                    ref
-                    for key, refs in zip(op.ordered_keys, op.dst_descriptors)
-                    if key in op.completed_keys
-                    for ref in refs
-                )
-                if self.tracer.level == "medium"
-                else -1
-                if complete
-                else 0
-            )
+            if complete and self.tracer.level != "medium":
+                completed_bytes = -1
             self.mark(
                 "target.write_done.received",
                 once=True,
@@ -394,7 +384,7 @@ class _LifecycleTrace:
                 else Status.FAILED,
                 reason=reason,
                 completed_blocks=complete,
-                completed_bytes=byte_count,
+                completed_bytes=completed_bytes,
             )
         except Exception:
             pass

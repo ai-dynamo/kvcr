@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from itertools import islice
+from itertools import chain, islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
@@ -1623,6 +1623,13 @@ class _KVCRCore:
         if self._uniform_block_size is not None and isinstance(refs, (tuple, list)):
             return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
+
+    def _grouped_descriptor_bytes(
+        self, groups: Iterable[Collection[_TransferRef]]
+    ) -> int:
+        if self._uniform_block_size is not None:
+            return self._uniform_block_size * sum(map(len, groups))
+        return self._descriptor_bytes(chain.from_iterable(groups))
 
     @staticmethod
     def _batch_rows(batch: MemoryRefBatch) -> dict[BlockKey, int]:

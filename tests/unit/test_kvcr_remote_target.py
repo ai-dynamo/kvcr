@@ -301,6 +301,14 @@ def test_remote_fetch_uses_local_then_framework_sources(action_type) -> None:
     )
 
 
+def _received_bytes(records, scope):
+    return [
+        value
+        for _, name, value, labels in records
+        if name == TRANSFER_BYTES_METRIC and labels == (scope,)
+    ]
+
+
 @pytest.mark.parametrize(
     ("layout", "expected_layout", "success", "partial"),
     [
@@ -341,7 +349,9 @@ def test_remote_fetch_preserves_block_layout_and_bytes(
     source_control = FakeBytesControl("tcp://source:1")
     target_control = FakeBytesControl("tcp://target:1")
     config = KVCRConfig(
-        nixl_agent_name="unused", pool_layouts=list(dict(layout).items())
+        nixl_agent_name="unused",
+        pool_layouts=list(dict(layout).items()),
+        enable_telemetry=True,
     )
 
     def dram(memories: dict[str, ctypes.Array]) -> LocalDramOptions:
@@ -426,6 +436,10 @@ def test_remote_fetch_preserves_block_layout_and_bytes(
     target_agent.notifs["source"] = [notification]
     result = dict(_poll_until(target, bool))[fetch][key]
     assert result.success is success
+    transferred = payloads[1:] if partial else payloads
+    assert _received_bytes(target.get_stats().records, "remote_fetch") == (
+        [sum(map(len, transferred))] if success else []
+    )
     if evict:
         _wait_until(
             lambda: (
@@ -804,6 +818,7 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
         KVCRConfig(
             nixl_agent_name="target",
             pool_layouts=[("", 16)],
+            enable_telemetry=True,
             operation_timeout_ms=1000,
             abandon_timeout_ms=2000,
         ),
@@ -911,6 +926,9 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
     assert not _has_outstanding_operations(target)
     assert (key in target._core._block_record_map) is (resolution == "queued")
     assert operation.close(progress)
+    assert _received_bytes(target.get_stats().records, "remote_fetch") == (
+        [block_size] if resolution == "queued" else []
+    )
 
     # The terminal completion makes the single slot reusable.
     agent.state = "DONE"
@@ -2327,8 +2345,12 @@ def test_remote_framework_dram_transfers_available_keys(
     assert _poll_until(source, lambda _: not _has_outstanding_operations(source)) == []
     assert source_pinning.unpins == ["pin"]
 
+    # Telemetry and the DEBUG completion event share one byte calculation.
+    byte_count = Mock(wraps=target._core._grouped_descriptor_bytes)
+    monkeypatch.setattr(target._core, "_grouped_descriptor_bytes", byte_count)
     target_agent.notifs["source"] = [notification]
     completed = _poll_until(target, bool)
+    byte_count.assert_called_once()
     assert completed == [
         (
             op_handle,
@@ -2372,6 +2394,9 @@ def test_remote_framework_dram_transfers_available_keys(
         len(completed_indices),
         ("remote_deliver",),
     ) in target_stats.records
+    assert _received_bytes(target_stats.records, "remote_deliver") == [
+        16 * len(completed_indices)
+    ]
     events = [
         record.getMessage()
         for record in caplog.records
