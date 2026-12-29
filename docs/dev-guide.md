@@ -264,7 +264,7 @@ Pool backing is chosen automatically and best-effort, with no configuration, and
 
 A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest, control_bind)` with its Guard's control address and each ordered pool's name and block size. The returned `KVCRPoolHold` owns the exclusive lease and exposes the mapped pools through `local_dram.pools` as `(name, address, size_bytes)`. Pool block sizes may differ. The pre-release wire protocol remains version 1.
 
-`KVCRConfig.pool_layouts` supplies the same ordered layouts to direct and `KVCRGuardConfig`-driven construction. Remote peers must match pool names, block sizes, and order. G3 supports multiple pools and pieces per key; each pool block size must be page aligned. All pools share the configured G3 files.
+`KVCRConfig.pool_layouts` supplies the same ordered layouts to direct and `KVCRGuardConfig`-driven construction. Pool names cannot contain `:` or begin with `!`. Remote peers must match pool names, block sizes, and order. G3 supports multiple pools and pieces per key. Each pool block size must be page aligned. G3 capacity is shared across all pools within a KVCR instance.
 
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.
 
@@ -531,7 +531,8 @@ The status describes the operation, not the reporting worker, and it only answer
 | `deadline` | `TIMEOUT` | `timeout` | Drop the route for this request |
 | `cancelled`, `stopping`, `shutdown`, `route_changed` | `ABORTED` | `aborted` | Drop the route |
 | `refused`, `source_restarted`, `metadata_required` | `ABORTED` | `aborted` | Re-exchange metadata |
-| `pin_failed`, `layout_mismatch` | `FAILED` | `failed` | Remember the miss; keep the route |
+| `pin_failed` | `FAILED` | `failed` | Remember the miss and keep the route |
+| `layout_mismatch` | `FAILED` | `failed` | Keep the route. For this request, remember the last rejected layout and pieces per key for `fetch`, or the whole key for `deliver`. |
 | `create_error`, `transfer_failed`, `setup_failed`, `invalid_result`, `malformed`, `remote_failure` | `FAILED` | `failed` | Drop the route |
 | `control_error`, `invalid_notification` | `FAILED` | `failed` | Drop the route; WARNING log |
 

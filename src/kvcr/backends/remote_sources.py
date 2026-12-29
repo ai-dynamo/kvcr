@@ -204,12 +204,12 @@ class _RemoteSources:
                     unserved.setdefault(reason.value, []).append(index)
                     continue
                 source = record.fw_mem.descriptors
+                layout = tuple(descriptor.label for descriptor in source)
+            elif source_pin.key_layout and not source_pin.move:
+                layout = residency.full_layout
+            else:
+                layout = residency.key_layout
             labels = [descriptor.label for descriptor in destination]
-            layout = (
-                residency.key_layout
-                if residency is not None
-                else tuple(descriptor.label for descriptor in source)
-            )
             if source_pin.key_layout and source_pin.key_layout != layout:
                 indices = None
             elif residency is not None:
@@ -242,7 +242,7 @@ class _RemoteSources:
                     source_pin.key_layout, len(indices)
                 )
             ):
-                evictions.setdefault(layout, []).append(key)
+                evictions.setdefault(residency.key_layout, []).append(key)
             completed_indices.append(index)
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)

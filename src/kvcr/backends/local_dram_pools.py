@@ -35,6 +35,41 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _validate_key_layout(
+    layout: tuple[str, ...], pools: Collection[str]
+) -> tuple[str, ...]:
+    """Validate the declaration and return its local pieces in order."""
+    local = []
+    seen: dict[str, bool] = {}
+    invalid_message = "expected layout must include configured local pools"
+    for entry in layout:
+        if not isinstance(entry, str):
+            raise ValueError("expected layout labels must be strings")
+        pool, separator, part = entry.partition(":")
+        if pool in pools:
+            excluded = False
+            label = entry
+            local.append(label)
+        elif entry.startswith("!"):
+            excluded = True
+            label = entry[1:]
+            if not label or label[0] == "!":
+                raise ValueError("invalid expected layout label")
+        else:
+            raise ValueError(invalid_message)
+        if separator and part in ("", "*"):
+            raise ValueError("invalid expected layout label")
+        if label in seen:
+            if separator:
+                raise ValueError("expected layout part labels must be unique")
+            if excluded or seen[label]:
+                raise ValueError("excluded repeated pools require named pieces")
+        seen[label] = excluded
+    if not local:
+        raise ValueError(invalid_message)
+    return layout if len(local) == len(layout) else tuple(local)
+
+
 def _layout_indices(
     layout: tuple[str, ...],
     requested: Sequence[str],
@@ -84,6 +119,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     retire_on_release: bool = False
     key_layout: tuple[str, ...] | None = None
     pending_labels: set[str] | None = None
+    retain_partial: bool = False  # A successful deposit can be continued later.
     pending_deposits: int = 0
     writers: list[int] | None = None
     remote_indices: tuple[int, ...] | None = None
@@ -120,6 +156,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             and self.retire_on_release == other.retire_on_release
             and self.key_layout == other.key_layout
             and self.pending_labels == other.pending_labels
+            and self.retain_partial == other.retain_partial
             and self.pending_deposits == other.pending_deposits
             and self.writers == other.writers
             and self.remote_indices == other.remote_indices
@@ -133,9 +170,23 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         """Drop the fill bookkeeping once nothing is pending or in flight."""
         if not self.pending_labels:
             self.pending_labels = None
+            self.retain_partial = False
             # Writer counts are held only by pending deposits and a remote fill.
             if not self.pending_deposits and self.remote_indices is None:
                 self.writers = None
+
+    def pending_pieces(self, indices: tuple[int, ...]) -> set[str]:
+        """A concurrent deposit may already have committed some of this fill."""
+        labels = {self.slots[index][0] for index in indices}
+        labels.intersection_update(self.pending_labels or ())
+        return labels
+
+    @property
+    def full_layout(self) -> tuple[str, ...]:
+        """The logical layout shared by peers with different local pieces."""
+        if len(self.key_layout) == len(self.slots):
+            return self.key_layout
+        return tuple(label.removeprefix("!") for label in self.key_layout)
 
     @property
     def layout(self) -> tuple[str, ...]:
@@ -335,14 +386,15 @@ class _LocalDramPools:
         # even after withdrawal. Read only the immutable layout metadata;
         # transfers still acquire a reader claim under the lock.
         index = self._source_state.index
-        if not expected_layout:
-            return tuple(key for key in keys if index.get(key) is not None), ()
         present, mismatched = [], []
         for key in keys:
             residency = index.get(key)
             if residency is None:
                 continue
-            if residency.layout == expected_layout or residency.can_wait_for_pieces(
+            if not expected_layout:
+                if len(residency.slots) == len(residency.key_layout):
+                    present.append(key)
+            elif residency.layout == expected_layout or residency.can_wait_for_pieces(
                 expected_layout
             ):
                 present.append(key)
@@ -375,6 +427,7 @@ class _LocalDramPools:
             return None
         try:
             claims = []
+            matched_layout = None
             for index, (key, destination) in enumerate(zip(keys, destinations)):
                 residency = state.index.get(key)
                 if residency is None:
@@ -383,14 +436,16 @@ class _LocalDramPools:
                         continue
                     return False
                 available = cast(tuple[_TransferRef, ...], residency.refs)
-                if key_layout and key_layout != residency.key_layout:
-                    if allow_missing:
+                if key_layout and residency.key_layout != matched_layout:
+                    if key_layout != residency.full_layout:
+                        if not allow_missing:
+                            return False
                         logger.debug("KVCR start_write layout mismatch key=%r", key)
                         skipped.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(
                             index
                         )
                         continue
-                    return False
+                    matched_layout = residency.key_layout
                 requested = [ref.label for ref in destination]
                 if residency.layout == tuple(requested):
                     refs = available
@@ -482,14 +537,14 @@ class _LocalDramPools:
         deadline = state.read_grace.get(key)
         return deadline is not None and self._kvcr._clock() < deadline
 
-    def _expire_read_grace(self) -> None:
-        # Only the owner removes deadlines and restores eviction queue entries.
+    def _expire_read_grace(self) -> bool:
+        """Settle unclaimed copies after grace expires and report freed slots."""
         state = self._source_state
         if not state.read_grace:
-            return
+            return False
         now = self._kvcr._clock()
         if now < self._next_grace_check:
-            return
+            return False
         expired = []
         with state.lock:
             while state.read_grace:
@@ -500,8 +555,13 @@ class _LocalDramPools:
                     break
                 key, _ = state.read_grace.popitem(last=False)
                 expired.append(key)
+        freed = False
         for key in expired:
-            self._make_evictable(key)
+            record = self._kvcr._block_record_map.get(key)
+            residency = record.local_dram if record is not None else None
+            if residency is not None and not residency.claim_count:
+                freed |= self._after_last_claim(key, residency)
+        return freed
 
     def _drain_source_completions(self) -> None:
         if self._draining_source_completions:
@@ -509,9 +569,8 @@ class _LocalDramPools:
         self._draining_source_completions = True
         state = self._source_state
         completions = state.completions
-        freed = False
         try:
-            self._expire_read_grace()
+            freed = self._expire_read_grace()
             while True:
                 try:
                     keys, sources, success = completions.get_nowait()
@@ -600,10 +659,11 @@ class _LocalDramPools:
                     raise ValueError("invalid local DRAM recovery slots")
                 labels.add(label)
                 occupied[pool_name].add(slot)
-            declaration = self._kvcr._validate_expected_layout(
-                list(residency.key_layout)
-            )
-            if tuple(declaration) != residency.layout:
+            layout = residency.layout
+            if (
+                residency.key_layout != layout
+                and _validate_key_layout(residency.key_layout, self._regions) != layout
+            ):
                 raise ValueError("invalid local DRAM recovery layout")
             # Byte counts depend on the receiving core's pool geometry.
             residency._cached_size = None
@@ -794,16 +854,23 @@ class _LocalDramPools:
         residency.claim_count -= 1
         if record.pending_invalidation:
             self._kvcr._invalidation_handler.notify(key)
-        if residency.claim_count == 0:
-            self._after_last_claim(key, residency)
+        if not residency.claim_count and self._after_last_claim(key, residency):
+            if not self._kvcr._closed and not self._draining_source_completions:
+                self._resume_capacity_waiters()
 
     def _after_last_claim(self, key: BlockKey, residency: _LocalDramResidency) -> bool:
         state = self._source_state
         record = self._kvcr._block_record_map[key]
         if residency.state is _LocalDramState.READY and not residency.retire_on_release:
-            if not record.pending_invalidation and key not in state.read_grace:
+            if key in state.read_grace:
+                return False
+            if not residency.pending_labels:
                 self._make_evictable(key)
-            return False
+                return False
+            # A narrower fetch may succeed after the original fill failed.
+            # Only a deposit promises to supply the remaining pieces.
+            if residency.retain_partial:
+                return False
         with state.lock:
             if residency.source_readers:
                 return False
@@ -815,8 +882,6 @@ class _LocalDramPools:
         else:
             self._free(residency.slots)
             self._kvcr._prune_block_record(key)
-        if not self._kvcr._closed and not self._draining_source_completions:
-            self._resume_capacity_waiters()
         return True
 
     def _drop(self, key: BlockKey) -> None:
@@ -865,7 +930,7 @@ class _LocalDramPools:
             core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
 
     def _allocate_slots(
-        self, layout: list[str], protected: frozenset[BlockKey], deadline: float
+        self, layout: tuple[str, ...], protected: frozenset[BlockKey], deadline: float
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()
