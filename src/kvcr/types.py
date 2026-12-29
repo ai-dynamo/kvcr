@@ -22,9 +22,10 @@ PoolBlockLayouts = list[tuple[str, int]]  # name, block size in bytes
 class RegionDescriptor(msgspec.Struct, frozen=True, kw_only=True):
     """Registered memory containing ``count`` fixed-size transfer elements.
 
-    ``stride=0`` means contiguous elements. Registration includes any gaps
-    between elements. DRAM ranges must not overlap regardless of device ID.
-    For other memory types, ranges must be disjoint per type and device.
+    ``stride=0`` means contiguous elements. Registration includes stride gaps.
+    Registered ranges must be disjoint per memory type and device unless
+    their elements interleave without overlap at the same stride. DRAM shares
+    one address space across device IDs.
     Framework registration names must be unique. Use ``pool`` or ``pool:part``
     for exact matches and ``pool:*`` to share a buffer across unmatched parts.
     """

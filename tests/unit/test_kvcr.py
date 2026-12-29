@@ -853,7 +853,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
                     count=2,
                 ),
                 RegionDescriptor(
-                    addr=1216,
+                    addr=1088,
                     size=64,
                     mem_type="VRAM",
                     device_Id=1,
@@ -895,7 +895,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     assert agent.registrations == [
         ([(128, 256, 0, "")], "DRAM"),
         ([(1024, 192, 1, "")], "VRAM"),
-        ([(1216, 192, 1, "")], "VRAM"),
+        ([(1088, 192, 1, "")], "VRAM"),
         ([(1024, 192, 2, "")], "VRAM"),
         ([(384, 128, 0, "")], "DRAM"),
         ([(512, 64, 0, "")], "DRAM"),

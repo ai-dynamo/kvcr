@@ -281,11 +281,7 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     agent.state = "DONE"
     host = ctypes.create_string_buffer(12)
     addr = ctypes.addressof(gpu)
-    other = ctypes.create_string_buffer(b"." * 32, 32)
-    regions = [
-        _region(addr, 1, label=":a"),
-        _region(ctypes.addressof(other), 1, label=":b"),
-    ]
+    regions = [_region(addr, 1, label=":a"), _region(addr + 4, 1, label=":b")]
     kvcr = _new_local_kvcr(
         agent, host, 3, local_dram_backend="LIBFABRIC", framework_regions=regions
     )
@@ -311,12 +307,11 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     compact = MemoryRefBatch(
         end_point_name="target", keys=[B], labels=[":a", ":b"], element_indices=[2]
     )
-    gpu[16:20] = other[16:20] = b"_" * 4
+    gpu[16:24] = b"_" * 8
     _expect(kvcr, kvcr.deliver(compact), {B: True})
     assert agent.transfers == agent.released_xfers == [1, 2]
     assert agent.xfer_backends == [["LIBFABRIC"], ["LIBFABRIC"]]
-    assert gpu.raw[16:20] == b"bbbb"
-    assert other.raw[16:20] == b"...."
+    assert gpu.raw[16:24] == b"bbbb...."
     assert runtime.cudaMemcpyBatchAsync.call_count == 2
     runtime.cudaStreamCreateWithFlags.assert_called_once()
 
@@ -368,8 +363,8 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
         None,
         KVCRConfig("target", [("full", 4), ("swa", 4), ("cpu", 4)]),
         framework_regions=[
-            _region(ctypes.addressof(gpu), 1, stride=4, label="full"),
-            _region(ctypes.addressof(gpu) + 16, 1, stride=4, label="swa"),
+            _region(ctypes.addressof(gpu), 1, label="full"),
+            _region(ctypes.addressof(gpu) + 4, 1, label="swa"),
         ],
         local_dram=LocalDramOptions(
             [("full", addr, 4), ("swa", addr + 4, 4), ("cpu", addr + 8, 4)]

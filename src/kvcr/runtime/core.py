@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from itertools import islice, pairwise
+from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING, cast
 
@@ -89,6 +89,7 @@ _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
 _Destinations = defaultdict[str, set[int]]
+_NIXL_MEMORY_ALIASES = {"cpu": "DRAM", "cuda": "VRAM"}
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -159,16 +160,26 @@ def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
         counts[region.mem_type] = counts.get(region.mem_type, 0) + region.count
         if counts[region.mem_type] > 2**31:
             raise ValueError("registration indices exceed int32 range")
-        # NIXL registers the full extent, including gaps between elements.
-        device = 0 if region.mem_type == "DRAM" else region.device_Id
-        ranges[region.mem_type, device].append(
-            (region.addr, region.addr + extent, region.label)
-        )
+        mem_type = _NIXL_MEMORY_ALIASES.get(region.mem_type, region.mem_type)
+        device = 0 if mem_type == "DRAM" else region.device_Id
+        ranges[mem_type, device].append((region, region.addr + extent))
+
     for spans in ranges.values():
-        for (_, end, left), (start, _, right) in pairwise(sorted(spans)):
-            if end > start:
+        spans.sort(key=lambda span: span[0].addr)
+        for i, (left, end) in enumerate(spans):
+            for j in range(i + 1, len(spans)):
+                right, _ = spans[j]
+                if right.addr >= end:
+                    break
+                # With a common stride every right element has the same
+                # offset in a left row. It must fit entirely in the gap.
+                if left.stride and left.stride == right.stride:
+                    offset = (right.addr - left.addr) % left.stride
+                    if left.size <= offset and offset + right.size <= left.stride:
+                        continue
                 raise ValueError(
-                    f"memory registrations must not overlap: {left!r} and {right!r}"
+                    "memory registrations must not overlap: "
+                    f"{left.label!r} and {right.label!r}"
                 )
 
 

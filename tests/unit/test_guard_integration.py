@@ -449,9 +449,7 @@ def test_promoted_guard_serves_real_nixl_transfers(
     # Inline, not a child: adoption only claims and reads, and this process
     # already runs real agents beside the Guard's own.
     # G3 reads use O_DIRECT: align the destination as well as its length/offset.
-    # A second row would interleave the multi-pool registrations.
-    row = 0 if multi_pool else 1
-    framework_size = len(second_payload) * (row + 1)
+    framework_size = len(second_payload) * 2
     allocation = ctypes.create_string_buffer(framework_size + page_size - 1)
     offset = -ctypes.addressof(allocation) % page_size
     framework = (ctypes.c_char * framework_size).from_buffer(allocation, offset)
@@ -464,14 +462,14 @@ def test_promoted_guard_serves_real_nixl_transfers(
         pool_layouts=layout,
     )
     try:
-        destination = ctypes.addressof(framework) + row * len(second_payload)
+        destination = ctypes.addressof(framework) + len(second_payload)
         recovered = [(BlockKey(b"resident-b"), second_payload)]
         if not multi_pool:
             recovered.insert(0, (BlockKey(b"resident-a"), b"A" * page_size))
         for key, payload in recovered:
             ctypes.memset(destination, 0, len(payload))
             operation = replacement.deliver(
-                {key: _real_nixl_refs("real-replacement", layout, element_index=row)}
+                {key: _real_nixl_refs("real-replacement", layout, element_index=1)}
             )
             result = dict(
                 _poll_until(replacement, bool, timeout=_REAL_NIXL_TIMEOUT_SECONDS)
@@ -897,8 +895,7 @@ def _real_nixl_primary_child(
     kvcr_progress._STARTUP_TIMEOUT_SECONDS = _REAL_NIXL_TIMEOUT_SECONDS
     page_size = os.sysconf("SC_PAGE_SIZE")
     layout = _real_nixl_layout(multi_pool == "True")
-    rows = 1 if multi_pool == "True" else 2
-    framework = ctypes.create_string_buffer(sum(size for _, size in layout) * rows)
+    framework = ctypes.create_string_buffer(sum(size for _, size in layout) * 2)
     kvcr = _make_kvcr(
         socket_path,
         None if multi_pool == "True" else g3_path,

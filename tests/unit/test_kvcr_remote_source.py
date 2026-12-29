@@ -1992,10 +1992,21 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         for catalog in (
             {"": RegionDescriptor(addr=128, size=0)},
             {"wrong-name": RegionDescriptor(addr=128, size=16)},
-            # The first registration includes the gap occupied by :v.
+            # :v overlaps the first byte of the next row, but misses :k.
             {
-                "": RegionDescriptor(addr=128, size=16, stride=32, count=2),
-                ":v": RegionDescriptor(addr=144, size=16, label=":v"),
+                label: RegionDescriptor(
+                    addr=addr, size=16, stride=48, count=2, label=label
+                )
+                for label, addr in (("", 128), (":k", 144), (":v", 161))
+            },
+            # Different strides put both second elements at address 160.
+            {
+                "": RegionDescriptor(
+                    addr=128, size=16, stride=32, count=2, mem_type="VRAM"
+                ),
+                ":v": RegionDescriptor(
+                    addr=144, size=16, stride=16, count=2, mem_type="cuda", label=":v"
+                ),
             },
         ):
             with pytest.raises(ValueError):
