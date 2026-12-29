@@ -325,7 +325,7 @@ class _IndependentHintHandler(_HintHandler):
         """Return piece sizes for a layout this destination can store."""
         core = self._core
         try:
-            core._validate_expected_layout(list(layout))
+            core._validate_expected_layout(layout)
         except ValueError:
             return None
         return tuple(

@@ -534,6 +534,7 @@ def test_guard_lives_out_adopt_promote_and_readopt_in_ownership_order(
             "start",
         ]
         assert cores[0].adopt_recovery_records.call_args.args[0] is promoted_records
+        assert cores[0]._retained_g3 is guard._recovery._g3_records
         assert set(guard._recovery._g3_records) == {first, g3_only}
         assert promoted_records[g3_only].g3 is None
         assert promoted_records[g3_only].block_hash == on_disk.block_hash

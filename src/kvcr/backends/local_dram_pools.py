@@ -35,6 +35,37 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _validate_key_layout(layout: Sequence[str], pools: Collection[str]) -> None:
+    """Only included pieces need a configured pool on this peer."""
+    has_local = False
+    seen: dict[str, bool] = {}
+    invalid_message = "expected layout must include configured local pools"
+    for entry in layout:
+        if not isinstance(entry, str):
+            raise ValueError("expected layout labels must be strings")
+        excluded = entry.startswith("!")
+        label = entry[1:] if excluded else entry
+        pool, separator, part = label.partition(":")
+        if (
+            label.startswith("!")
+            or (excluded and not label)
+            or (separator and part in ("", "*"))
+        ):
+            raise ValueError("invalid expected layout label")
+        if label in seen:
+            if separator:
+                raise ValueError("expected layout part labels must be unique")
+            if excluded or seen[label]:
+                raise ValueError("excluded repeated pools require named pieces")
+        seen[label] = excluded
+        if not excluded:
+            if pool not in pools:
+                raise ValueError(invalid_message)
+            has_local = True
+    if not has_local:
+        raise ValueError(invalid_message)
+
+
 def _local_layout(key_layout: tuple[str, ...]) -> tuple[str, ...]:
     """Return the pieces stored locally, in declaration order."""
     return tuple(label for label in key_layout if not label.startswith("!"))
@@ -141,6 +172,12 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             # Writer counts are held only by pending deposits and a remote fill.
             if not self.pending_deposits and self.remote_indices is None:
                 self.writers = None
+
+    def pending_pieces(self, indices: tuple[int, ...]) -> set[str]:
+        """A concurrent deposit may already have committed some of this fill."""
+        labels = {self.slots[index][0] for index in indices}
+        labels.intersection_update(self.pending_labels or ())
+        return labels
 
     @property
     def full_layout(self) -> tuple[str, ...]:
@@ -613,9 +650,7 @@ class _LocalDramPools:
                     raise ValueError("invalid local DRAM recovery slots")
                 labels.add(label)
                 occupied[pool_name].add(slot)
-            declaration = self._kvcr._validate_expected_layout(
-                list(residency.key_layout)
-            )
+            declaration = self._kvcr._validate_expected_layout(residency.key_layout)
             if _local_layout(declaration) != residency.layout:
                 raise ValueError("invalid local DRAM recovery layout")
             # Byte counts depend on the receiving core's pool geometry.
@@ -878,7 +913,7 @@ class _LocalDramPools:
             core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
 
     def _allocate_slots(
-        self, layout: list[str], protected: frozenset[BlockKey], deadline: float
+        self, layout: tuple[str, ...], protected: frozenset[BlockKey], deadline: float
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()

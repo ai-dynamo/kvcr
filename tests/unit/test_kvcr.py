@@ -595,6 +595,7 @@ def test_kvcr_rejects_ambiguous_pool_names() -> None:
         ([("", 8), ("swa", 8)], "empty"),
         ([("swa", 8), ("swa", 8)], "unique"),
         ([("swa:part", 8)], "colon"),
+        ([("!swa", 8)], "cannot start with '!'"),
     ):
         config = KVCRConfig(nixl_agent_name="target", pool_layouts=pool_layouts)
         with pytest.raises(ValueError, match=message):

@@ -28,6 +28,8 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
             raise ValueError("pool_layouts pool name must be a string")
         if ":" in pool_name:
             raise ValueError("pool_layouts pool names cannot contain a colon")
+        if pool_name.startswith("!"):
+            raise ValueError("pool_layouts pool names cannot start with '!'")
         if type(block_size_bytes) is not int or block_size_bytes <= 0:
             raise ValueError("pool_layouts block size must be a positive integer")
         names.append(pool_name)

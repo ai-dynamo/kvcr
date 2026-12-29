@@ -23,6 +23,7 @@ from _kvcr_test_utils import (
 )
 from test_kvcr_remote_target import _Pair
 
+from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetPullOp
 from kvcr.config import KVCRConfig, RemoteFWDramOptions
 from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
@@ -766,12 +767,14 @@ def test_overlapping_actions_share_one_transfer(pair, actions):
     _idle(pair)
 
 
-@pytest.mark.parametrize("failure", [None, "fetch", "hash"])
+@pytest.mark.parametrize("failure", [None, "fetch", "hash", "guard"])
 def test_layout_groups_share_one_message_and_final_result(pair, failure):
     """A failed group cannot finish the hint while another group is transferring."""
     source, target = pair.source, pair.target.kvcr._core
     source.agent.state = "DONE"
-    handle = source.kvcr.deposit({_TAIL_KEY: [source.ref(1, ":tail")]})
+    handle = source.kvcr.deposit(
+        {_TAIL_KEY: [source.ref(1, ":tail")]}, expected_layout=["!:head", ":tail"]
+    )
     assert dict(_poll_until(source.kvcr, bool))[handle][_TAIL_KEY].success
     before = len(source.agent.xfers)
     source.agent.state = "PROC"
@@ -779,13 +782,20 @@ def test_layout_groups_share_one_message_and_final_result(pair, failure):
     _wait_until(lambda: source.control.sent)
     [(_, raw)] = source.control.sent
     groups = msgspec.msgpack.decode(raw, type=_KeysToFetch).groups
-    assert sorted(g.key_layout for g in groups) == [("",), (":tail",)]
+    assert sorted(g.key_layout for g in groups) == [("",), ("!:head", ":tail")]
     failures = {}
     if failure == "fetch":
         failures[groups[0].block_hashes[0]] = "operation_failed"
         target.fetch = Mock(wraps=target.fetch, side_effect=[ValueError(), DEFAULT])
     elif failure == "hash":
         target._key_adapter = _ConstantHashAdapter()  # Disagrees on the tail.
+        failures[124] = "operation_failed"
+    elif failure == "guard":
+        # A promoted Guard must preserve both disk layouts for handback.
+        target._retained_g3 = {
+            _KEY: _G3Residency(("",), (0,)),
+            _TAIL_KEY: _G3Residency((":head", ":tail"), (1, 2)),
+        }
         failures[124] = "operation_failed"
     pair.until(lambda: len(source.agent.xfers) > before)
     assert not pair.target_reports

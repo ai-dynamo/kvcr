@@ -6,6 +6,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -105,11 +106,16 @@ class _PendingResidencyOp(_Op):
     sources: Mapping[BlockKey, list[_TransferRef]] | None = None
     hints: object | None = None
     active_keys: set[BlockKey] = field(default_factory=set)
-    requested_layout: list[str] | None = None
+    requested_layout: tuple[str, ...] | None = None
     key_layout: tuple[str, ...] | None = None
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+
+    @cached_property
+    def full_layout(self) -> tuple[str, ...]:
+        """The unmarked fetch layout is shared by all keys and retries."""
+        return tuple(label.removeprefix("!") for label in self.key_layout)
 
 
 @dataclass
@@ -283,6 +289,7 @@ class _LocalDram:
         no_evict: bool,
         hints: object | None,
         key_layout: tuple[str, ...] | None,
+        local_layout: tuple[str, ...] | None,
     ) -> None:
         keys = frozenset(blocks)
         if not keys:
@@ -298,6 +305,7 @@ class _LocalDram:
             sources=blocks,
             hints=hints,
             key_layout=key_layout,
+            requested_layout=local_layout,
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -327,11 +335,6 @@ class _LocalDram:
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         evicted: list[BlockKey] = []
-        declared_local = (
-            [label for label in op.key_layout if not label.startswith("!")]
-            if op.key_layout is not None
-            else None
-        )
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
@@ -388,8 +391,8 @@ class _LocalDram:
                 op.results[key] = _DROPPED_RESULT
                 continue
             if residency is None:
-                declaration = op.key_layout or tuple(layout)
-                local_layout = declared_local if declared_local is not None else layout
+                supplied = tuple(layout)
+                local_layout = op.requested_layout or supplied
                 size_bytes = sum(
                     self._pools._regions[label.partition(":")[0]][2]
                     for label in local_layout
@@ -413,11 +416,11 @@ class _LocalDram:
                     else:
                         op.results[key] = _FAILED_RESULT
                     continue
-                full_deposit = layout == local_layout
+                full_deposit = supplied == local_layout
                 residency = _LocalDramResidency(
                     locations,
                     _LocalDramState.FILLING,
-                    key_layout=declaration,
+                    key_layout=op.key_layout or supplied,
                     writers=[1 if full_deposit else 0] * len(locations),
                 )
                 self._pools._mark_source_pending(key)
@@ -497,9 +500,9 @@ class _LocalDram:
         deadline: float,
         *,
         hints: object | None,
-        layout: list[str],
+        layout: tuple[str, ...],
         evict_on_finish: bool,
-        key_layout: tuple[str, ...] | None = None,
+        key_layout: tuple[str, ...],
         named_source: "_NamedSource | None" = None,
         results: dict[BlockKey, OpEntryResult] | None = None,
     ) -> dict[BlockKey, list[_TransferRef]]:
@@ -567,10 +570,8 @@ class _LocalDram:
                 return None
             residency = record.local_dram
         elif (
-            op.key_layout is not None
-            and op.key_layout != residency.key_layout
-            and tuple(label.removeprefix("!") for label in op.key_layout)
-            != residency.full_layout
+            op.key_layout != residency.key_layout
+            and op.full_layout != residency.full_layout
         ):
             op.results[key] = _FAILED_RESULT
             return None
@@ -702,8 +703,12 @@ class _LocalDram:
                     if self._kvcr.framework_control is not None:
                         state.index[key] = None
                     residency.state = _LocalDramState.DISCARDING
+            # Discarding the reservation affects every waiter, even for other pieces.
+            abandoned = None
             if residency.remote_indices is not None:
                 residency.remote_cancelled = True
+                if residency.state is not _LocalDramState.DISCARDING:
+                    abandoned = residency.pending_pieces(residency.remote_indices)
             for op_id in record.active_op_ids:
                 residency_op = self._pending_residency_ops.get(op_id)
                 if (
@@ -717,11 +722,13 @@ class _LocalDram:
                     # holds is exactly what they are queued for.
                     and key not in residency_op.capacity_waiters
                     and (
-                        residency_op.sources is None
-                        or residency.state is _LocalDramState.DISCARDING
+                        abandoned is None
+                        or (
+                            residency_op.sources is None
+                            and not abandoned.isdisjoint(residency_op.requested_layout)
+                        )
                     )
                 ):
-                    # Every waiter here was waiting on the abandoned fill.
                     residency_op.results[key] = failures.get(key, _FAILED_RESULT)
                     residency_op.active_keys.discard(key)
                     residency_ops[op_id] = residency_op
@@ -898,6 +905,15 @@ class _LocalDram:
             if record.local_dram is None:
                 failed.append(key)
 
+            failed_pieces = None
+            if (
+                not key_success
+                and failures
+                and key in failures
+                and fill_request_id is not None
+            ):
+                failed_pieces = residency.pending_pieces(indices)
+
             # Releasing the final claim may retire this residency and wake a waiter.
             for op_id in record.active_op_ids:
                 if writer is not None and op_id == writer.op_id:
@@ -922,11 +938,9 @@ class _LocalDram:
                         queued_deposits.setdefault(op_id, []).append(key)
                         continue
                     if (
-                        not key_success
-                        and failures
-                        and key in failures
-                        and residency_op.request_id is not None
+                        failed_pieces
                         and residency_op.request_id == fill_request_id
+                        and not failed_pieces.isdisjoint(residency_op.requested_layout)
                     ):
                         # Same request, same hint: a retry would only see the
                         # hint this failure invalidated, so share the failure.
@@ -1021,7 +1035,8 @@ class _LocalDram:
         layout = op.requested_layout
         record = self._kvcr._block_record(key)
         # G2 and G3 share one recovery layout, even when a peer supplies the fill.
-        if record.g3 is not None and not self._kvcr._g3.is_ready(key, op.key_layout):
+        disk = record.g3 or self._kvcr._retained_g3.get(key)
+        if disk is not None and (disk.key_layout or disk.layout) != op.key_layout:
             return False, False
         size_bytes = sum(
             self._pools._regions[label.partition(":")[0]][2] for label in layout
@@ -1179,12 +1194,37 @@ class _LocalDram:
         self._kvcr._remove_block_dependencies(op)
         self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
+    def _active_fill_labels(self, key: BlockKey) -> set[str]:
+        """Only live writers can still satisfy a fetch past its deadline."""
+        record = self._kvcr._block_record_map[key]
+        local = record.local_dram
+        if (
+            local is None
+            or local.state is _LocalDramState.DISCARDING
+            or not local.pending_labels
+        ):
+            return set()
+        labels = (
+            local.pending_pieces(local.remote_indices)
+            if local.remote_indices is not None and not local.remote_cancelled
+            else set()
+        )
+        if local.pending_deposits:
+            for op_id in record.in_flight_ops or ():
+                op = self._pending_residency_ops.get(op_id)
+                if op is not None and key in op.active_keys and key not in op.results:
+                    labels.update(
+                        ref.label
+                        for ref in op.sources[key]
+                        if ref.label in local.pending_labels
+                    )
+        return labels
+
     def _expire_pending_ops(self, now: float) -> None:
-        pending = list(self._pending_residency_ops.values())
-        deposit_keys = None
+        active_fills: dict[BlockKey, set[str]] = {}
         expired = []
         # Main expires work waiting to start; progress handles active transfer timeouts.
-        for residency_op in pending:
+        for residency_op in self._pending_residency_ops.values():
             if now < residency_op.deadline:
                 continue
             expired.append(residency_op)
@@ -1196,29 +1236,13 @@ class _LocalDram:
                 continue
             if residency_op.op_id[0] != "fetch":
                 continue
-            if deposit_keys is None:
-                deposit_keys = {
-                    key
-                    for op in pending
-                    for key in op.active_keys
-                    if key not in op.results
-                }
             waiting_keys = residency_op.keys - residency_op.results.keys()
             for key in waiting_keys:
-                record = self._kvcr._block_record_map.get(key)
-                local = record.local_dram if record is not None else None
-                # Progress decides the outcome of work already in flight.
-                if (
-                    key not in residency_op.capacity_waiters
-                    and local is not None
-                    and local.state is not _LocalDramState.DISCARDING
-                    and (
-                        local.remote_indices is not None
-                        and not local.remote_cancelled
-                        or key in deposit_keys
-                    )
-                ):
-                    continue
+                if key not in residency_op.capacity_waiters:
+                    if key not in active_fills:
+                        active_fills[key] = self._active_fill_labels(key)
+                    if not active_fills[key].isdisjoint(residency_op.requested_layout):
+                        continue
                 residency_op.results[key] = _TIMEOUT_RESULT
 
         for residency_op in expired:

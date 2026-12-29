@@ -23,6 +23,7 @@ from ..backends.local_dram_pools import (
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
+    _validate_key_layout,
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..runtime.core import _BlockRecord, _KVCRCore
@@ -177,23 +178,10 @@ def _decode_recovery_record(
             raise ValueError("G2 recovery location does not match the pool group")
         labels.add(label)
     if key_layout is not None:
-        declared = set()
-        excluded = {marked[1:] for marked in key_layout if marked.startswith("!")}
-        for marked in key_layout:
-            label = marked.removeprefix("!")
-            _, separator, part = label.partition(":")
-            if (
-                label.startswith("!")
-                or (marked.startswith("!") and not label)
-                or (separator and part in ("", "*"))
-                or (label in declared and (separator or label in excluded))
-            ):
-                raise ValueError("invalid recovery key layout")
-            declared.add(label)
+        _validate_key_layout(key_layout, pool_names)
         local = _local_layout(key_layout)
         if (
-            not local
-            or (recovered.g2 is None and disk is None)
+            (recovered.g2 is None and disk is None)
             or (disk is not None and local != disk.layout)
             or (
                 recovered.g2 is not None

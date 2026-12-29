@@ -1023,7 +1023,7 @@ class _Guard:
         agent_name = core.nixl_agent_name
         # Shared, not copied: a later confirmed death must reach a serving core.
         core._remote_fw_dram._dangling_ops.dead_incarnations = self._dead_incarnations
-        core._retained_g3_keys = self._recovery._g3_records.keys()
+        core._retained_g3 = self._recovery._g3_records
         core.adopt_recovery_records(records)
         # A previous handover describes slots this Guard is about to move, and it is
         # already in the mirror. Leaving it would map keys to overwritten bytes.

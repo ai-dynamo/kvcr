@@ -24,6 +24,7 @@ from ..backends.local_dram_pools import (
     _local_layout,
     _LocalDramResidency,
     _LocalDramState,
+    _validate_key_layout,
 )
 from ..config import (
     KVCRBackendConfigs,
@@ -305,8 +306,8 @@ class _KVCRCore:
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
-        self._retained_g3_keys: Collection[BlockKey] = ()
-        # Preserve remote selections until a successful fetch or discard_hint().
+        self._retained_g3: Mapping[BlockKey, _G3Residency] = {}
+        # Preserve remote selections across fetches that leave a partial copy.
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
@@ -494,7 +495,7 @@ class _KVCRCore:
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
-            if record.local_dram is None and key in self._retained_g3_keys:
+            if record.local_dram is None and key in self._retained_g3:
                 self._update_block_hash_index(key, record)
                 continue
             if (
@@ -558,7 +559,7 @@ class _KVCRCore:
                 continue
             else:
                 matches, reason = (key,), "source_not_transferable"
-            if self._retained_g3_keys and all(
+            if self._retained_g3 and all(
                 self._block_record_map[k].local_dram is None for k in matches
             ):
                 reason = "not_found"
@@ -591,7 +592,8 @@ class _KVCRCore:
 
         Remote availability follows the hint's membership rules; ``kv.fetch``
         may also use opportunistic querying when enabled.
-        Usable remote selections persist until successful fetch or discard_hint.
+        A remote selection persists until a fetch leaves the full key locally
+        ready or the caller discards the hint.
         """
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
@@ -844,6 +846,7 @@ class _KVCRCore:
             return op_handle
 
         normalized = self._normalize_blocks(blocks)
+        local_layout = None
         if declaration is not None:
             local_layout = _local_layout(declaration)
             indices = {}
@@ -886,6 +889,7 @@ class _KVCRCore:
                 no_evict=no_evict,
                 hints=hints,
                 key_layout=declaration,
+                local_layout=local_layout,
             )
         return op_handle
 
@@ -989,7 +993,7 @@ class _KVCRCore:
         declaration = self._validate_expected_layout(
             [""] if expected_layout is None else expected_layout
         )
-        requested = [label for label in declaration if not label.startswith("!")]
+        requested = _local_layout(declaration)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -1339,7 +1343,7 @@ class _KVCRCore:
             local and local.state is _LocalDramState.READY and not local.pending_labels
         )
         entry = self._block_hash_map.get(block_hash)
-        if resident or key in self._retained_g3_keys:
+        if resident or key in self._retained_g3:
             if entry is None:
                 self._block_hash_map[block_hash] = key
             elif isinstance(entry, set):
@@ -1622,11 +1626,7 @@ class _KVCRCore:
             region = self._region(ref, regions=regions, agent_name=agent_name)
             pool, separator, part = ref.label.partition(":")
             block_size = self._block_sizes.get(pool)
-            if (
-                ref.label.startswith("!")
-                or block_size is None
-                or (separator and part in ("", "*"))
-            ):
+            if block_size is None or (separator and part in ("", "*")):
                 raise ValueError("block descriptors must use configured pools")
             if region.size != block_size:
                 raise ValueError("block descriptor has the wrong byte count")
@@ -1636,40 +1636,11 @@ class _KVCRCore:
                 labels.add(ref.label)
 
     def _validate_expected_layout(
-        self, layout: list[str] | None
+        self, layout: Sequence[str] | None
     ) -> tuple[str, ...] | None:
         if layout is None:
             return None
-        has_local = False
-        named = set()
-        bare_exclusions = {}
-        invalid_message = "expected layout must include configured local pools"
-        for entry in layout:
-            if not isinstance(entry, str):
-                raise ValueError("expected layout labels must be strings")
-            excluded = entry.startswith("!")
-            label = entry[1:] if excluded else entry
-            pool, separator, part = label.partition(":")
-            if (
-                label.startswith("!")
-                or (excluded and not label)
-                or (separator and part in ("", "*"))
-            ):
-                raise ValueError("invalid expected layout label")
-            if separator:
-                if label in named:
-                    raise ValueError("expected layout part labels must be unique")
-                named.add(label)
-            else:
-                if label in bare_exclusions and (excluded or bare_exclusions[label]):
-                    raise ValueError("excluded repeated pools require named pieces")
-                bare_exclusions[label] = excluded
-            if not excluded:
-                if pool not in self._block_sizes:
-                    raise ValueError(invalid_message)
-                has_local = True
-        if not has_local:
-            raise ValueError(invalid_message)
+        _validate_key_layout(layout, self._block_sizes)
         return tuple(layout)
 
     def _release_local_dram_sources(
@@ -1780,7 +1751,7 @@ class _KVCRCore:
             and record.g3 is None
             and not record.in_flight_ops
             and not record.pending_invalidation
-            and key not in self._retained_g3_keys
+            and key not in self._retained_g3
         ):
             self._block_record_map.pop(key)
 

@@ -253,7 +253,7 @@ class _G3:
                 continue
             layout = residency.layout
             declaration = residency.key_layout or layout
-            self._kvcr._validate_expected_layout(list(declaration))
+            self._kvcr._validate_expected_layout(declaration)
             if (
                 residency.key_layout is not None
                 and _local_layout(declaration) != layout

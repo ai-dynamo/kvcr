@@ -207,7 +207,7 @@ The tradeoff is backpressure: when policy cannot free enough capacity - for exam
 **Block availability query**
 
 When the framework asks the KVCR whether a block is available, the KVCR responds with one of:
-- `HIT(tier)` - locally available at the reported tier at the time of the query (with partial deposits, some pieces may still be pending)
+- `HIT(tier)` - locally available at the reported tier at the time of the query (some pieces may be pending or excluded)
 - `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - not found in any tier the KVCR currently knows about

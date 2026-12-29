@@ -464,19 +464,23 @@ def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
     now = 0.0
     kvcr._core._clock = lambda: now
     key = BlockKey(b"partial")
-    layout = ["swa:a", "swa:b"]
+    layout = ["swa:a", "swa:b", "full"]
     first = kvcr.deposit({key: [_mem_descriptor(0, "swa:a")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[first][key].success
-    fetches = [kvcr.fetch([key], expected_layout=layout) for _ in range(8)]
+    subset = ["swa:a", "swa:b", "!full"]
+    fetches = [kvcr.fetch([key], expected_layout=subset) for _ in range(8)]
+    unrelated = kvcr.fetch([key], expected_layout=["!swa:a", "!swa:b", "full"])
 
     now = 0.75
     agent.state = "PROC"
     deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
     _wait_until(lambda: len(agent.transfers) == 2)
-    # The producer completes inside its deadline, after the waiter's deadline.
+    # Only waiters for swa:b follow the in-flight deposit past their deadline.
     now = 1.25
-    assert kvcr.poll_completed() == []
+    expired = dict(kvcr.poll_completed())
     agent.state = "DONE"
+    assert set(expired) == {unrelated}
+    assert expired[unrelated][key].status is OpEntryStatus.TIMEOUT
     _wait_until(lambda: not kvcr._core._progress._completed.empty())
     now = 2.0
     completed = dict(_poll_until(kvcr, lambda done: len(done) == len(fetches) + 1))
