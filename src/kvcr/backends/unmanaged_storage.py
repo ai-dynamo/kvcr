@@ -1762,6 +1762,19 @@ class _G4:
             and _key_problem(key) is None
         )
 
+    def holds_deposit(self, key: BlockKey) -> bool:
+        """Whether a deposit of ``key`` is already stored, because G4 holds it.
+
+        Only keys this process wrote or read count, as for ``query``. Copying
+        such a deposit into G2 would hold the caller's source until the copy
+        landed and then spill a block that storage already has.
+        """
+        if key not in self._persisted or not self.accepts(key):
+            return False
+        self._persisted.move_to_end(key)
+        self._event("deposit_skipped_persisted")
+        return True
+
     def query(self, keys: tuple[BlockKey, ...]) -> set[BlockKey]:
         """Return the keys the cache knows to be in G4, without touching storage.
 

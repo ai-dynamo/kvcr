@@ -447,6 +447,12 @@ class _LocalDram:
                 op.results[key] = _DROPPED_RESULT
                 continue
             if residency is None:
+                g4 = self._kvcr._g4
+                if not op.claim_on_ready and g4 is not None and g4.holds_deposit(key):
+                    # Like a deposit of a block already complete in G2: it is
+                    # stored, so the caller's source is free at once.
+                    op.results[key] = _SUCCESS_RESULT
+                    continue
                 supplied = tuple(layout)
                 local_layout = self._pools.slot_layout(op.requested_layout or supplied)
                 decision = self._kvcr._policy.decide_ingest(

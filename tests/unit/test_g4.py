@@ -2662,6 +2662,33 @@ def test_g4_keeps_the_local_copy_when_no_spill_can_start(tmp_path) -> None:
         assert kvcr.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
 
 
+def test_deposit_of_a_block_g4_holds_completes_without_a_copy(
+    tmp_path, monkeypatch
+) -> None:
+    framework = ctypes.create_string_buffer(b"A" * 16, 16)
+    slot = ctypes.create_string_buffer(16)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        key = BlockKey(b"a")
+        core = kvcr._core
+        events = _record_g4_events(monkeypatch, core._g4)
+        core._g4._remember_persisted(key, 16)
+        # A recomputed block that storage already holds is stored: the caller
+        # gets its source back at once, and G2 neither copies nor spills it.
+        assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
+        assert events["deposit_skipped_persisted"] == 1
+        record = core._block_record_map.get(key)
+        assert record is None or record.local_dram is None
+        assert slot.raw == bytes(16)
+        # A no_evict deposit needs a local claim, so it still copies.
+        result = _complete(
+            kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}, no_evict=True)
+        )[key]
+        assert result.success
+        assert core._block_record_map[key].local_dram is not None
+        assert slot.raw == b"A" * 16
+        assert events["deposit_skipped_persisted"] == 1
+
+
 def test_make_block_dir_costs_one_call_when_the_tree_exists(tmp_path) -> None:
     root = tmp_path / "root"
     root.mkdir()
