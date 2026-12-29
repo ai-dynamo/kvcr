@@ -777,8 +777,10 @@ class _LocalDramPools:
             if isinstance(indices, slice):
                 return cached[indices]
             return tuple(cached[index] for index in indices)
+        full_layout = False
         if isinstance(indices, slice):
-            if not cached and indices == slice(None):
+            full_layout = indices == slice(None)
+            if full_layout and not cached:
                 residency.refs = tuple(self._descriptors(residency.slots))
                 return residency.refs
             indices = range(len(residency.slots))[indices]
@@ -788,7 +790,10 @@ class _LocalDramPools:
             if ref is None:
                 ref = cached[index] = self._descriptor(*residency.slots[index])
             refs.append(ref)
-        return tuple(refs)
+        result = tuple(refs)
+        if full_layout:
+            residency.refs = result
+        return result
 
     def release_sources(self, keys: Collection[BlockKey]) -> None:
         for key in keys:

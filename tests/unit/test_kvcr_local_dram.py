@@ -632,13 +632,14 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         assert source.raw == payload  # Repeated pools retain their original order.
         kvcr.release([result.release_handle])
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 3
+    assert not gc.is_tracked(residency.refs)
 
     source.raw = b"\x00" * len(source)
     matching = kvcr.deliver({first: descriptors})
     assert dict(_poll_until(kvcr, bool))[matching][first].success
     assert source.raw == payload
     assert make_ref.call_count == 3  # The full copy reuses those earlier parts.
-    assert not gc.is_tracked(residency.refs)
+    assert residency.refs is dram_pools.source_refs(residency, slice(None))
     operation = kvcr.deposit({second: descriptors})
     _poll_until(kvcr, lambda done: operation in dict(done))
     assert kvcr.query((first, second)) == [
