@@ -424,6 +424,7 @@ class _LocalDramPools:
             return None
         try:
             claims = []
+            matched_layout = None
             for index, (key, destination) in enumerate(zip(keys, destinations)):
                 residency = state.index.get(key)
                 if residency is None:
@@ -432,14 +433,16 @@ class _LocalDramPools:
                         continue
                     return False
                 available = cast(tuple[_TransferRef, ...], residency.refs)
-                if key_layout and key_layout != residency.full_layout:
-                    if allow_missing:
+                if key_layout and residency.key_layout != matched_layout:
+                    if key_layout != residency.full_layout:
+                        if not allow_missing:
+                            return False
                         logger.debug("KVCR start_write layout mismatch key=%r", key)
                         skipped.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(
                             index
                         )
                         continue
-                    return False
+                    matched_layout = residency.key_layout
                 requested = [ref.label for ref in destination]
                 if residency.layout == tuple(requested):
                     refs = available

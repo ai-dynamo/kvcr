@@ -409,6 +409,8 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     # G3 fills the missing pieces of an incrementally deposited key.
     handle = kvcr.deposit({first: [_mem_descriptor(0, "full")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[handle][first].success
+    with pytest.raises(ValueError, match="existing G3 key layout"):
+        kvcr.fetch((first,), expected_layout=["swa:b"])
     for probe_layout, expected in (
         (["full"], True),
         (layout, (OpEntryStatus.UNAVAILABLE, "not_resident")),

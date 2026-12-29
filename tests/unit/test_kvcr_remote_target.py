@@ -479,9 +479,9 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         assert (
             dict(target.kvcr.poll_completed())[again][key].reason == "remembered_miss"
         )
-    for request in (None, "req"):
+    for request, pieces in ((None, subset), ("req", [":a", "!:b", "!:c"])):
         whole = target.kvcr.probe([key], request)
-        part = target.kvcr.probe([key], request, expected_layout=subset)
+        part = target.kvcr.probe([key], request, expected_layout=pieces)
         pair.until(lambda: whole in target.results and part in target.results)
         assert not target.results[whole][key].success
         assert target.results[part][key].success

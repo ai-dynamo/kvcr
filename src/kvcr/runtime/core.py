@@ -989,6 +989,7 @@ class _KVCRCore:
         declaration, requested = self._validate_expected_layout(
             ("",) if expected_layout is None else expected_layout
         )
+        whole_key = len(requested) == len(declaration)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -1028,7 +1029,9 @@ class _KVCRCore:
                 elif self._g3 is not None and self._g3.is_ready(key):
                     # A fetch can request fewer pieces than the DRAM reservation.
                     layout = (
-                        residency.key_layout if residency is not None else declaration
+                        declaration
+                        if whole_key or residency is None
+                        else residency.key_layout
                     )
                     if not self._g3.is_ready(key, layout):
                         raise ValueError(
@@ -1041,7 +1044,7 @@ class _KVCRCore:
                     sources[key] = CacheTier.REMOTE_G2
             # A subset fetch must not evict pieces left behind at the source.
             evict = (
-                named_source is not None or len(requested) == len(declaration)
+                named_source is not None or whole_key
             ) and self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
             if hint_fetch is not None:

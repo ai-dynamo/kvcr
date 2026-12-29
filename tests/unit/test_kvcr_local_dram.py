@@ -436,19 +436,12 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         agent.state = "DONE"
     completed = dict(_poll_until(kvcr, lambda done: len(done) == 4))
     assert completed[deposit][key].success and completed[delivery][key].success
-    fetched = completed[fetch][key]
-    assert fetched.success
-    assert fetched.descriptors == [
-        _mem_descriptor(0, "swa:a"),
-        _mem_descriptor(1, "swa:b"),
-    ]
     assert source.raw[8:16] == b"b" * 8
-    assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
-    assert kvcr.release([fetched.release_handle]) == [(fetched.release_handle, True)]
-    fetched = completed[subset][key]
-    assert fetched.success and fetched.descriptors == [_mem_descriptor(1, "swa:b")]
-    assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
-    assert kvcr.release([fetched.release_handle]) == [(fetched.release_handle, True)]
+    for handle, expected in ((fetch, pieces), (subset, pieces[1:])):
+        result = completed[handle][key]
+        assert result.success and result.descriptors == expected
+        assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
+        assert kvcr.release([result.release_handle]) == [(result.release_handle, True)]
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 2
     replacement = kvcr.deposit({other: pieces})
     assert dict(_poll_until(kvcr, bool))[replacement][other].success
