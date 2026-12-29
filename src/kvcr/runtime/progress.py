@@ -106,13 +106,31 @@ class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
         return (self.ref(label) for label in self.labels)
 
 
-class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
-    """Ordered delivery destinations sharing one endpoint and layout."""
+class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
+    """Uniform local DRAM <-> VRAM batch sharing one endpoint and label order."""
 
-    rows: tuple[_DeliveryRow, ...]
+    endpoint: str
+    labels: tuple[str, ...]
+    fw_indices: tuple[int, ...]
+    dram_slots: tuple[int, ...]
+    deliver: bool
 
-    def __iter__(self):
-        return chain.from_iterable(self.rows)
+    def pair_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
+        endpoint = self.endpoint
+        labels = self.labels
+        width = len(labels)
+        slots = self.dram_slots
+        fw = tuple(
+            _TransferRef(endpoint, index, label)
+            for index in self.fw_indices
+            for label in labels
+        )
+        dram = tuple(
+            _TransferRef(endpoint, slots[row * width + col], label, framework=False)
+            for row in range(len(self.fw_indices))
+            for col, label in enumerate(labels)
+        )
+        return (dram, fw) if self.deliver else (fw, dram)
 
 
 def _resolve_region(
@@ -364,31 +382,32 @@ class _KVCRProgress:
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef] | _DeliveryBatch,
+        dst: Sequence[_TransferRef],
         *,
         clock: Callable[[], float],
         deadline: float,
+        compact: _CompactCopy | None = None,
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
         cuda = self._cuda
         if cuda is not None:
-            if isinstance(dst, _DeliveryBatch):
-                batch = cuda.prepare_delivery_batch(dst.rows, src)
+            if compact is not None:
+                batch = cuda.prepare_compact_batch(compact)
             else:
                 batch = cuda.prepare_batch(src, dst)
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
-            compact = isinstance(dst, _DeliveryBatch)
-            destinations = tuple(dst) if compact else dst
+            if compact is not None:
+                src, dst = compact.pair_refs()
             # Both CUDA preparation and rebuilding the references take time.
-            if (cuda is not None or compact) and clock() >= deadline:
+            if (cuda is not None or compact is not None) and clock() >= deadline:
                 return None
             return self.submit_transfer(
                 "WRITE",
                 src,
-                destinations,
+                dst,
                 remote_side_agent=self.nixl_agent_name,
                 backend=self._local_dram_backend,
             )

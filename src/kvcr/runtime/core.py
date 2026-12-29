@@ -18,7 +18,7 @@ import msgspec
 import numpy as np
 
 from ..backends.local_disk import _G3, _G3Residency
-from ..backends.local_dram import _LocalDram, _NamedSource
+from ..backends.local_dram import _CompactDepositSources, _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _label_index,
     _layout_indices,
@@ -867,36 +867,52 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        normalized = self._normalize_blocks(blocks)
-        if local_layout is not None:
-            indices = _label_index(local_layout)
+        compact_sources: _CompactDepositSources | None = None
+        normalized: Mapping[BlockKey, list[_TransferRef]] | _CompactDepositSources
+        label_rows: Iterable[Collection[str]]
+        if (
+            isinstance(blocks, MemoryRefBatch)
+            and self._progress.supports_delivery_batch
+        ):
+            batch_rows, batch_labels = self._validated_batch_rows(blocks)
+            compact_sources = _CompactDepositSources(
+                blocks.end_point_name, batch_labels, batch_rows
+            )
+            normalized = compact_sources
+            label_rows = (batch_labels,) if batch_labels else ()
+        else:
+            normalized = self._normalize_blocks(blocks)
             rows: Iterable[list[_TransferRef]] = normalized.values()
             if isinstance(blocks, MemoryRefBatch):
                 # Every batch row has the same ordered labels.
                 rows = islice(rows, 1)
+            label_rows = ([ref.label for ref in refs] for refs in rows)
+        if local_layout is not None:
+            indices = _label_index(local_layout)
             if any(
-                _layout_indices(
-                    local_layout,
-                    [ref.label for ref in refs],
-                    indices_by_label=indices,
-                )
+                _layout_indices(local_layout, row_labels, indices_by_label=indices)
                 is None
-                for refs in rows
+                for row_labels in label_rows
             ):
                 raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
             local_dram._pools._drain_source_completions()
             self._drain_invalidation()
             if self._g3 is not None:
-                for key, refs in normalized.items():
+                deposit_keys = (
+                    compact_sources.rows if compact_sources is not None else normalized
+                )
+                for key in deposit_keys:
                     if self._g3.is_ready(key):
                         record = self._block_record_map[key]
                         if declaration is not None:
                             layout = declaration
                         elif record.local_dram is not None:
                             layout = record.local_dram.key_layout
+                        elif compact_sources is not None:
+                            layout = compact_sources.labels
                         else:
-                            layout = tuple(ref.label for ref in refs)
+                            layout = tuple(ref.label for ref in normalized[key])
                         if not self._g3.is_ready(key, layout):
                             raise ValueError(
                                 "deposit layout must match existing G3 key layout"

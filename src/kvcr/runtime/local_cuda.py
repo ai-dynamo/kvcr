@@ -5,19 +5,39 @@
 import logging
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
-    from .progress import _DeliveryRow, _RegionMaps, _TransferRef
+    from .progress import _CompactCopy, _RegionMaps, _TransferRef
+
+_ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
+_MAX_GEOMETRY_CACHE = 256
 
 logger = logging.getLogger(__name__)
 
-_ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
+
+@dataclass(slots=True, frozen=True)
+class _CompactGeometry:
+    """Cached registration geometry for one (endpoint, labels) layout."""
+
+    device: int
+    vram_addrs: tuple[int, ...]
+    gpu_bases: Any
+    gpu_strides: Any
+    dram_bases: Any
+    dram_sizes: Any
+    dram_counts: Any
+    gpu_min_count: int
+    dram_min_count: int
+    sizes_list: list[int]
 
 
 class _CudaContextUnavailable(RuntimeError):
@@ -51,6 +71,9 @@ class _CudaCopier:
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
+        self._geometry_cache: OrderedDict[
+            tuple[str, tuple[str, ...]], _CompactGeometry | None
+        ] = OrderedDict()
         self._registered_pools: list[int] = []
         self._pool_context: Any = None
         self._attrs = runtime.cudaMemcpyAttributes()
@@ -169,57 +192,98 @@ class _CudaCopier:
             host_addrs.append(dram.addr + host_index * dram.size)
             sizes.append(vram.size)
         return self._finish_batch(
-            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+            device,
+            gpu_addrs,
+            host_addrs,
+            sizes,
+            deliver,
+            tuple(vram.addr for vram, _ in resolved.values()),
         )
 
-    def prepare_delivery_batch(
-        self,
-        rows: tuple["_DeliveryRow", ...],
-        host: Sequence["_TransferRef"],
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        """Build native arrays from the shared, ingress-validated delivery layout."""
-        if not rows or len(host) != len(rows) * len(rows[0].labels):
-            return None
-        first = rows[0]
+    def _build_compact_geometry(
+        self, endpoint: str, labels: tuple[str, ...]
+    ) -> _CompactGeometry | None:
+        from .progress import _TransferRef
+
         device = None
-        geometry = []
-        resolved = []
-        for label, ref in zip(first.labels, host):
-            if label != ref.label or ref.framework:
-                return None
-            pair = self._region_pair(first.ref(label), ref, device)
+        gpu_bases: list[int] = []
+        gpu_strides: list[int] = []
+        dram_bases: list[int] = []
+        dram_sizes: list[int] = []
+        gpu_counts: list[int] = []
+        dram_counts: list[int] = []
+        for label in labels:
+            pair = self._region_pair(
+                _TransferRef(endpoint, 0, label, True),
+                _TransferRef(endpoint, 0, label, False),
+                device,
+            )
             if pair is None:
                 return None
             vram, dram = pair
-            resolved.append(pair)
             device = vram.device_Id
-            geometry.append(
-                (
-                    label,
-                    vram.addr,
-                    vram.stride or vram.size,
-                    dram.addr,
-                    dram.size,
-                    dram.count,
-                )
-            )
-        gpu_addrs, host_addrs = [], []
-        host_refs = iter(host)
-        for row in rows:
-            index = row.index
-            for label, gpu_base, stride, host_base, size, count in geometry:
-                ref = next(host_refs)
-                if label != ref.label or ref.framework:
-                    return None
-                host_index = ref.element_index
-                if type(host_index) is not int or not 0 <= host_index < count:
-                    raise ValueError(
-                        "memory reference element_index is outside its region"
-                    )
-                gpu_addrs.append(gpu_base + index * stride)
-                host_addrs.append(host_base + host_index * size)
-        sizes = [vram.size for vram, _ in resolved] * len(rows)
-        return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
+            gpu_bases.append(vram.addr)
+            gpu_strides.append(vram.stride or vram.size)
+            dram_bases.append(dram.addr)
+            dram_sizes.append(dram.size)
+            gpu_counts.append(vram.count)
+            dram_counts.append(dram.count)
+        assert device is not None
+        return _CompactGeometry(
+            device=device,
+            vram_addrs=tuple(dict.fromkeys(gpu_bases)),
+            gpu_bases=np.asarray(gpu_bases, dtype=np.uint64),
+            gpu_strides=np.asarray(gpu_strides, dtype=np.uint64),
+            dram_bases=np.asarray(dram_bases, dtype=np.uint64),
+            dram_sizes=np.asarray(dram_sizes, dtype=np.uint64),
+            dram_counts=np.asarray(dram_counts, dtype=np.int64),
+            gpu_min_count=min(gpu_counts),
+            dram_min_count=min(dram_counts),
+            sizes_list=dram_sizes,
+        )
+
+    def prepare_compact_batch(
+        self, compact: "_CompactCopy"
+    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        """Build native arrays for both H2D and D2H from cached geometry."""
+        k = len(compact.fw_indices)
+        p = len(compact.labels)
+        total = k * p
+        if not total or len(compact.dram_slots) != total:
+            return None
+        cache_key = (compact.endpoint, compact.labels)
+        if cache_key in self._geometry_cache:
+            geom = self._geometry_cache[cache_key]
+            self._geometry_cache.move_to_end(cache_key)
+        else:
+            geom = self._build_compact_geometry(compact.endpoint, compact.labels)
+            if len(self._geometry_cache) >= _MAX_GEOMETRY_CACHE:
+                self._geometry_cache.popitem(last=False)
+            self._geometry_cache[cache_key] = geom
+        if geom is None:
+            return None
+        # NumPy wins from ~N >= 64 (3.8x-5.5x faster at N=4096); if smaller
+        # deposits/deliveries (N < 64) need lower overhead, add a scalar Python
+        # loop branch here.
+        fw_idx = np.fromiter(compact.fw_indices, dtype=np.int64, count=k)
+        dram_2d = np.fromiter(compact.dram_slots, dtype=np.int64, count=total).reshape(
+            k, p
+        )
+        if int(fw_idx.min()) < 0 or int(fw_idx.max()) >= geom.gpu_min_count:
+            raise ValueError("memory reference element_index is outside its region")
+        if int(dram_2d.min()) < 0 or (
+            int(dram_2d.max()) >= geom.dram_min_count
+            and bool(np.any(dram_2d >= geom.dram_counts))
+        ):
+            raise ValueError("memory reference element_index is outside its region")
+        fw_u = fw_idx.view(np.uint64)[:, None]
+        dram_u = dram_2d.view(np.uint64)
+        gpu_addrs = (geom.gpu_bases + fw_u * geom.gpu_strides).ravel().tolist()
+        host_addrs = (geom.dram_bases + dram_u * geom.dram_sizes).ravel().tolist()
+        sizes = geom.sizes_list * k
+        return self._finish_batch(
+            geom.device, gpu_addrs, host_addrs, sizes, compact.deliver, geom.vram_addrs
+        )
 
     def _region_pair(
         self, gpu: "_TransferRef", host: "_TransferRef", device: int | None
@@ -239,15 +303,15 @@ class _CudaCopier:
         host_addrs: list[int],
         sizes: list[int],
         deliver: bool,
-        resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
+        vram_addrs: Collection[int],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
         if device is None or not 0 <= device < len(self._idle):
             return None
         idle = self._idle[device]
         if not idle and not self._create_stream(device):
             return None
-        for vram, _ in resolved:
-            if not self._compatible(vram.addr, idle[-1]):
+        for addr in vram_addrs:
+            if not self._compatible(addr, idle[-1]):
                 return None
         stream = idle.pop()
         if deliver:
