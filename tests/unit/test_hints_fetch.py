@@ -809,3 +809,9 @@ def test_layout_groups_share_one_message_and_final_result(pair, failure):
     assert source.kvcr.query((_KEY, _TAIL_KEY)) == [
         _HIT if h in failures else _MISS for h in (123, 124)
     ]
+    if failure is None:
+        peer = pair.target
+        peer.agent.state = "DONE"
+        handle = peer.kvcr.deliver({_TAIL_KEY: [peer.ref(0, ":tail")]})
+        assert dict(_poll_until(peer.kvcr, bool))[handle][_TAIL_KEY].success
+        assert peer.primary.raw[:16] == b"b" * 16

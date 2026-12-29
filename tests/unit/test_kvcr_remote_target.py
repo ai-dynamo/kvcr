@@ -467,7 +467,6 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     result = target.results[fetch][key]
     assert result.success and result.descriptors == [target.ref(0, ":b")]
     assert target.local.raw[:16] == b"b" * 16
-    assert source.kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert target.kvcr.query([key], "req") == remote
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
@@ -485,9 +484,22 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         assert not target.results[whole][key].success
         assert target.results[part][key].success
 
-    # A failed b+c fetch must not strand either slot after the b reader leaves.
+    delivery = target.kvcr.deliver({key: [target.ref(1, ":a")]}, "req")
+    pair.until(lambda: delivery in target.results and pair.idle())
+    assert target.results[delivery][key].success
+    assert target.primary.raw[16:] == b"a" * 16
+    local = [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert source.kvcr.query([key]) == local
+
     target.kvcr.release([result.release_handle])
     target.kvcr.discard_hint("req")
+    # The b-only copy stays local. The failed b+c reservation is reclaimed.
+    target.kvcr.submit_hint(hint, "fresh")
+    expected = remote if request_both_first else local
+    assert target.kvcr.query([key], "fresh") == expected
+    target.kvcr.discard_hint("fresh")
+
+    # A failed b+c fetch must not strand either slot after the b reader leaves.
     other = BlockKey(b"other")
     target.agent.state = "DONE"
     replacement = target.kvcr.deposit({other: [target.ref(0), target.ref(1)]})
