@@ -2484,12 +2484,23 @@ def _unserved_counts(records) -> dict[tuple[str, ...], int]:
 
 
 class _Peer:
-    def __init__(self, name, slots=2, key_adapter=None, config=None):
+    def __init__(
+        self,
+        name,
+        slots=2,
+        key_adapter=None,
+        config=None,
+        *,
+        agent=None,
+        g3=None,
+        policy=None,
+    ):
         self.name = name
-        self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
-        self.pieces = ctypes.create_string_buffer(b"x" * 16 + b"y" * 16, 32)
-        self.local = ctypes.create_string_buffer(16 * slots)
-        self.agent = _CopyingWriteAgent(metadata=name.encode())
+        size = config.pool_layouts[0][1] if config is not None else 16
+        self.primary = ctypes.create_string_buffer(b"a" * size + b"b" * size, 2 * size)
+        self.pieces = ctypes.create_string_buffer(b"x" * size + b"y" * size, 2 * size)
+        self.local = ctypes.create_string_buffer(size * slots)
+        self.agent = agent or _CopyingWriteAgent(metadata=name.encode())
         self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
         self.events, self.results = [], {}
         self.kvcr = _new_kvcr(
@@ -2500,13 +2511,15 @@ class _Peer:
             name=name,
             key_adapter=key_adapter,
             framework_regions=[
-                _buffer_region(self.primary, 16),
-                _buffer_region(self.pieces, 16, ":*"),
+                _buffer_region(self.primary, size),
+                _buffer_region(self.pieces, size, ":*"),
             ],
             local_dram=LocalDramOptions(
                 [("", ctypes.addressof(self.local), len(self.local))]
             ),
             inventory_sink=self.events.append,
+            g3=g3,
+            policy=policy,
         )
         self.now = 0.0
         self.kvcr._core._clock = lambda: self.now
@@ -2526,9 +2539,9 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self, source_config=None, *, source_slots=2):
+    def __init__(self, source_config=None, *, source_slots=2, target=None):
         self.source = _Peer("source", slots=source_slots, config=source_config)
-        self.target = _Peer("target")
+        self.target = target or _Peer("target")
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
 

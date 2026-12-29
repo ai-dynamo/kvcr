@@ -175,10 +175,15 @@ class _IndependentHintHandler(_HintHandler):
                 )
             )
             return
-        groups, failures = core.resolve_hashes(hint.block_hashes)
-        status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
+        groups = None
         if isinstance(hint, _KVInvalidateHint):
-            by_hash = {h: k for group in groups.values() for k, h in group.items()}
+            failures: dict[int, str] = {}
+            by_hash = {
+                h: key
+                for h, key, _ in core.resolve_hint_keys(
+                    hint.block_hashes, failures, include_g3=hint.include_g3
+                )
+            }
             for fetch in self._pending_operations.values():
                 handed_off = fetch.hint.handed_off
                 if handed_off is None:
@@ -193,13 +198,20 @@ class _IndependentHintHandler(_HintHandler):
                         failures[h] = "protected"
                         by_hash.pop(h, None)
             with core._state_lock:
-                queued = set(core._invalidation_handler.submit(by_hash.values()))
+                queued = set(
+                    core._invalidation_handler.submit(
+                        by_hash.values(), include_g3=hint.include_g3
+                    )
+                )
                 core._drain_invalidation()
             for h, key in by_hash.items():
                 if key not in queued:
                     failures[h] = "protected"
             status = HintStatus.COMPLETED if queued else HintStatus.FAILED
-        elif groups:
+        else:
+            groups, failures = core.resolve_hashes(hint.block_hashes)
+            status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
+        if groups:
             core._progress.submit(
                 _KeysToFetch(
                     action_id=hint.action_id,
@@ -330,14 +342,29 @@ class _IndependentHintHandler(_HintHandler):
             return None
         return tuple(core._block_sizes[label.partition(":")[0]] for label in local)
 
-    def finish(self, completed):
+    def finish(self, completed, *, nested: bool):
         """Consume independent completions and return framework operations."""
         framework = []
         for handle, entries in completed:
-            operation = self._pending_operations.pop(handle, None)
+            operation = self._pending_operations.get(handle)
             if operation is None:
                 framework.append((handle, entries))
                 continue
+            # A nested poll can finish a sibling pull while the outer pull
+            # is publishing its fill, before it has acknowledged the MOVE.
+            # Keep the claims until the outer poll can judge the handoff.
+            handed_off = operation.hint.handed_off
+            if (
+                nested
+                and handed_off is not None
+                and any(
+                    result.success and key not in handed_off
+                    for key, result in entries.items()
+                )
+            ):
+                self._core._completion_queue.append((handle, entries))
+                continue
+            del self._pending_operations[handle]
             self._complete(operation, entries)
         return framework
 

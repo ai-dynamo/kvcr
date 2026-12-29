@@ -17,8 +17,13 @@ from typing import TYPE_CHECKING
 import msgspec
 import numpy as np
 
-from ..backends.local_disk import _G3, _G3Residency
-from ..backends.local_dram import _CompactDepositSources, _LocalDram, _NamedSource
+from ..backends.local_disk import _G3, _G3Residency, _G3TransferOp
+from ..backends.local_dram import (
+    _CompactDepositSources,
+    _LocalCopyOp,
+    _LocalDram,
+    _NamedSource,
+)
 from ..backends.local_dram_pools import (
     _label_index,
     _layout_indices,
@@ -55,7 +60,7 @@ from ..types import (
     ReleaseHandle,
     ReleaseResult,
 )
-from .invalidation import _InvalidationHandler
+from .invalidation import _InvalidationHandler, _InvalidationScope
 from .policy_runtime import _PolicyInvoker
 from .progress import (
     _FAILED_RESULT,
@@ -225,13 +230,29 @@ class _BlockRecord(msgspec.Struct, gc=False):
     last_access: float | None = None
     position: int = -1
     # Close G2 to new reads; retain the record until existing users drain.
-    pending_invalidation: bool = False
+    pending_invalidation: _InvalidationScope | None = None
     block_hash: int | bytes | None = None
 
     def note_access(self, now: float) -> None:
         self.access_count += 1
         if self.last_access is None or now > self.last_access:
             self.last_access = now
+
+    @property
+    def has_complete_local_share(self) -> bool:
+        """Inventory covers the local pieces even if the key excludes peer pieces."""
+        local = self.local_dram
+        return (
+            local is not None
+            and local.state is _LocalDramState.READY
+            and not local.pending_labels
+        )
+
+    @property
+    def readable_g3(self) -> _G3Residency | None:
+        """A withdrawn copy owns its slots until the last native reader finishes."""
+        disk = self.g3
+        return disk if disk is not None and not disk.invalidated else None
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
@@ -310,6 +331,7 @@ class _KVCRCore:
         self.framework_control = bindings.framework_control
         self._key_adapter = bindings.key_adapter
         self._inventory_sink_callback = bindings.inventory_sink
+        self._inventory_events: deque[InventoryEvent] = deque()
         self._capacity_needed_callback = bindings.capacity_needed_callback
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
@@ -343,6 +365,7 @@ class _KVCRCore:
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
+        self._close_started = False
         self._closed = False
         self._outstanding_operations = 0
         self._framework_pin_keys: dict[PinHandle, set[BlockKey]] = {}
@@ -353,6 +376,9 @@ class _KVCRCore:
         self._completion_queue: list[OpResult] = []
         self._resilience_errors: deque[Exception] = deque()
         self._pending_progress_items: list[object] = []
+        self._disk_reports: deque[_G3TransferOp] = deque()
+        self._local_reports: deque[_LocalCopyOp] = deque()
+        self._remote_reports: deque[object] = deque()
         self._joined_completions: dict[
             OpHandle, tuple[set[BlockKey], dict[BlockKey, OpEntryResult]]
         ] = {}
@@ -530,8 +556,7 @@ class _KVCRCore:
         if g3 is not None:
             g3.adopt_recovery_slots(records)
 
-        # One admission per block: _on_ingest fires only for a single-tier block,
-        # so routing through it would skip everything recovered into both.
+        # Admit each recovered block once, even if it occupies both tiers.
         for key, record in records.items():
             if record.local_dram is None and key in self._retained_g3:
                 self._update_block_hash_index(key, record)
@@ -561,6 +586,16 @@ class _KVCRCore:
             ready = (k for k, r in records.items() if r.local_dram is not None)
             self._log_key_history("recovered_ready", ready, CacheTier.LOCAL_G2)
 
+    def _check_open(self) -> None:
+        if self._close_started:
+            raise RuntimeError("KVCR is closing or closed")
+
+    def _allocate_op_handle(self) -> OpHandle:
+        self._check_open()
+        handle = self._next_op_handle
+        self._next_op_handle += 1
+        return handle
+
     # Public API.
 
     def submit_hint(
@@ -568,23 +603,22 @@ class _KVCRCore:
         hints: msgspec.Struct,
         request_id: str | None = None,
     ) -> None:
+        self._check_open()
         self._hints_dispatcher.submit(hints, request_id)
 
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
         self._remote_fw_dram.discard_hint(request_id)
 
-    def resolve_hashes(
-        self, hashes: Collection[int]
-    ) -> tuple[
-        dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
-        dict[int, str],
-    ]:
-        """Find readable DRAM on the owner thread. The transfer claims it later."""
+    def resolve_hint_keys(
+        self,
+        hashes: Collection[int],
+        failures: dict[int, str],
+        *,
+        include_g3: bool = False,
+    ) -> Iterable[tuple[int, BlockKey, tuple[str, ...]]]:
+        """Resolve published DRAM sources, plus disk copies for invalidation only."""
         source_index = self._local_dram._pools._source_state.index
-        groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
-        failures: dict[int, str] = {}
-        ready = defaultdict(dict)
         for block_hash in hashes:
             key = self._block_hash_map.get(block_hash)
             if key is None:
@@ -593,15 +627,34 @@ class _KVCRCore:
             if isinstance(key, set):
                 matches, reason = key, "ambiguous_hash"
             elif (local := source_index.get(key)) is not None:
-                ready[local.key_layout][key] = block_hash
+                yield block_hash, key, local.key_layout
                 continue
             else:
+                if include_g3 and self._g3 is not None:
+                    record = self._block_record_map[key]
+                    disk = self._g3.invalidation_target(key, record)
+                    if disk is not None:
+                        yield block_hash, key, disk.layout
+                        continue
                 matches, reason = (key,), "source_not_transferable"
             if self._retained_g3 and all(
                 self._block_record_map[k].local_dram is None for k in matches
             ):
                 reason = "not_found"
             failures[block_hash] = reason
+
+    def resolve_hashes(
+        self, hashes: Collection[int]
+    ) -> tuple[
+        dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
+        dict[int, str],
+    ]:
+        """Group transfer sources by layout and piece size."""
+        failures: dict[int, str] = {}
+        ready = defaultdict(dict)
+        for block_hash, key, layout in self.resolve_hint_keys(hashes, failures):
+            ready[layout][key] = block_hash
+        groups = {}
         for layout, keys in ready.items():
             sizes = tuple(
                 self._block_sizes[label.partition(":")[0]]
@@ -703,7 +756,7 @@ class _KVCRCore:
                 else:
                     statuses.append(_QUERY_MISS)
                 continue
-            if record is not None and record.g3 is not None:
+            if record is not None and record.readable_g3 is not None:
                 statuses.append(_QUERY_G3)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
@@ -732,7 +785,7 @@ class _KVCRCore:
                 if record is None or key in records:
                     continue
                 residency = record.local_dram
-                if record.g3 is None and (
+                if record.readable_g3 is None and (
                     residency is None or residency.state is not _LocalDramState.READY
                 ):
                     continue
@@ -752,7 +805,7 @@ class _KVCRCore:
                     continue
                 record.position = position
                 residency = record.local_dram
-                if record.g3 is not None or (
+                if record.readable_g3 is not None or (
                     residency is not None and not residency.pending_labels
                 ):
                     tier = pools if residency is not None else g3
@@ -796,7 +849,7 @@ class _KVCRCore:
             # TODO: Try an eligible peer when local G2 cannot serve the requested
             # pieces, without requiring a prior probe.
             return CacheTier.LOCAL_G2
-        if self._g3 is not None and record.g3 is not None:
+        if record.readable_g3 is not None:
             return CacheTier.G3
         return CacheTier.REMOTE_G2
 
@@ -805,8 +858,7 @@ class _KVCRCore:
         blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = self._allocate_op_handle()
         deadline = self._operation_deadline()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
@@ -899,8 +951,7 @@ class _KVCRCore:
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         declaration, local_layout = self._validate_expected_layout(expected_layout)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = self._allocate_op_handle()
         local_dram = self._local_dram
         if local_dram is None:
             keys = (
@@ -975,8 +1026,7 @@ class _KVCRCore:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
         _, requested = self._validate_expected_layout(expected_layout)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = self._allocate_op_handle()
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
             initial_results: dict[BlockKey, OpEntryResult] = {}
@@ -1065,8 +1115,7 @@ class _KVCRCore:
             ("",) if expected_layout is None else expected_layout
         )
         whole_key = len(requested) == len(declaration)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = self._allocate_op_handle()
         local_dram = self._local_dram
         ordered_keys = tuple(dict.fromkeys(keys))
         with self._state_lock:
@@ -1169,37 +1218,41 @@ class _KVCRCore:
 
     # TODO: Expose individual entry completions as they become available.
     def poll_completed(self) -> Iterable[OpResult]:
+        if self._close_started:
+            return []
         self._progress.raise_if_failed()
-        if self._schedule_poll_callback is None:
-            return self._poll_once()
-        with self._poll_schedule_lock:
-            self._poll_scheduled = False
+        # Only the outermost poll consumes and rearms the owner's wakeup.
+        if self._in_poll:
+            return self._poll_once(nested=True)
+        scheduled = self._schedule_poll_callback is not None
+        if scheduled:
+            with self._poll_schedule_lock:
+                self._poll_scheduled = False
+                self._in_poll = True
+        else:
             self._in_poll = True
         try:
-            return self._poll_once()
+            return self._poll_once(nested=False)
         finally:
-            with self._poll_schedule_lock:
+            if scheduled:
+                with self._poll_schedule_lock:
+                    self._in_poll = False
+                if self._has_queued_poll_work():
+                    self._request_poll()
+            else:
                 self._in_poll = False
-            if self._has_queued_poll_work():
-                self._request_poll()
 
-    def _poll_once(self) -> list[OpResult]:
+    def _poll_once(self, *, nested: bool) -> list[OpResult]:
         self._notify_transfer_errors(self._progress.take_completed())
-        progress_items = self._pending_progress_items
-        self._pending_progress_items = []
         with self._state_lock:
-            if not self._closed:
-                if self._g3 is not None:
-                    progress_items = self._g3.poll_main(progress_items)
-                if self._local_dram is not None:
-                    progress_items = self._local_dram.poll_main(progress_items)
-                self._remote_fw_dram.poll_main(progress_items)
-                self._drain_invalidation()
-        self._independent_hint_handler.poll()
+            if not self._close_started:
+                self._poll_backends(nested)
+        if not self._close_started:
+            self._independent_hint_handler.poll()
         completed = self._completion_queue
         self._completion_queue = []
         if self._independent_hint_handler._pending_operations:
-            completed = self._independent_hint_handler.finish(completed)
+            completed = self._independent_hint_handler.finish(completed, nested=nested)
         if self._nvtx_operations:
             for handle, _ in completed:
                 trace = self._nvtx_operations.pop(handle, None)
@@ -1207,11 +1260,36 @@ class _KVCRCore:
                     trace.returned()
         return completed
 
+    def _poll_backends(self, nested: bool) -> None:
+        # Route the whole notified batch before any backend calls the framework.
+        # A nested poll must see older reports before a new terminal, but an
+        # empty poll must not recurse into sibling callbacks in the same batch.
+        disk = local = remote = not nested
+        for item in self._pending_progress_items:
+            if isinstance(item, _G3TransferOp):
+                self._disk_reports.append(item)
+                disk = True
+            elif isinstance(item, _LocalCopyOp):
+                self._local_reports.append(item)
+                local = True
+            else:
+                self._remote_reports.append(item)
+                remote = True
+        self._pending_progress_items.clear()
+
+        if disk and self._g3 is not None and self._disk_reports:
+            self._g3.poll_main(self._disk_reports)
+        if not self._close_started and self._local_dram is not None:
+            self._local_dram.poll_main(self._local_reports if local else None)
+        if not self._close_started:
+            self._remote_fw_dram.poll_main(self._remote_reports if remote else None)
+            self._drain_invalidation()
+
     def enable_poll_scheduling(self) -> None:
         if self._schedule_poll_callback is None:
             return
         with self._poll_schedule_lock:
-            if self._closed:
+            if self._close_started:
                 return
             self._poll_schedule_enabled = True
         if self._has_queued_poll_work():
@@ -1221,6 +1299,7 @@ class _KVCRCore:
         return (
             self._progress.has_poll_work()
             or bool(self._pending_progress_items)
+            or bool(self._disk_reports or self._local_reports or self._remote_reports)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)
         )
@@ -1294,10 +1373,18 @@ class _KVCRCore:
         self._stats = self._stats_factory() if self._stats_factory else None
         return stats
 
+    def check_close_allowed(self) -> None:
+        if self._inventory_events:
+            raise RuntimeError("cannot close KVCR from an inventory callback")
+        self._remote_fw_dram._sources.check_close_allowed()
+
     def close(self) -> None:
         if self._closed:
             return
+        # Shutdown callbacks can release claims or poll. Stop admitting work
+        # before joining progress, even if close must be retried for quiescence.
         with self._poll_schedule_lock:
+            self._close_started = True
             self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
@@ -1308,9 +1395,16 @@ class _KVCRCore:
 
         # Shutdown can observe native completion after the last public poll.
         # Deliver those lifecycle notifications before returning any memory.
-        self._notify_transfer_errors([])
-        while progress_items := self._progress.take_completed():
-            self._notify_transfer_errors(progress_items)
+        while (items := self._progress.take_completed()) or self._resilience_errors:
+            try:
+                self._notify_transfer_errors(items)
+            except BaseException as error:
+                # The failed event was consumed and the rest are queued.
+                # Finish cleanup before the caller can release the pool.
+                if progress_error is None:
+                    progress_error = error
+                else:
+                    logger.warning("KVCR shutdown notification failed", exc_info=True)
 
         # Cleanup mutates backend state native operations still reference, and
         # a stopped thread does not prove they are done with it. The caller
@@ -1327,13 +1421,17 @@ class _KVCRCore:
             )
 
         self._closed = True
+        self._pending_progress_items.clear()
+        self._disk_reports.clear()
+        self._local_reports.clear()
+        self._remote_reports.clear()
         for trace in self._nvtx_operations.values():
             trace.shutdown_unresolved("op.shutdown_unreturned")
         self._nvtx_operations.clear()
         try:
             self._close_main_resources()
         except BaseException as error:
-            # The progress failure came first and explains this one.
+            # Preserve the earlier progress or notification failure.
             raise error from progress_error
         if progress_error is not None:
             raise progress_error
@@ -1418,10 +1516,7 @@ class _KVCRCore:
         if record is None or record.block_hash is None:
             return
         block_hash = record.block_hash
-        local = record.local_dram
-        resident = record.g3 is not None or bool(
-            local and local.state is _LocalDramState.READY and not local.pending_labels
-        )
+        resident = record.g3 is not None or record.has_complete_local_share
         entry = self._block_hash_map.get(block_hash)
         if resident or key in self._retained_g3:
             if entry is None:
@@ -1441,32 +1536,82 @@ class _KVCRCore:
         elif entry == key:
             del self._block_hash_map[block_hash]
 
+    def _publish_dram_removals(self, keys: Collection[BlockKey]) -> None:
+        if not keys or (
+            self._inventory_sink_callback is None and not self._key_history_enabled
+        ):
+            return
+        # A callback can replace a copy before we report its removal.
+        removed = tuple(
+            key
+            for key in keys
+            if (record := self._block_record_map.get(key)) is None
+            or not record.has_complete_local_share
+        )
+        self._publish_inventory(removed, CacheTier.LOCAL_G2, removed=True)
+
     def _publish_inventory(
         self,
         keys: Collection[BlockKey],
         tier: CacheTier,
         *,
         removed: bool,
-    ) -> bool:
+    ) -> None:
         if not keys:
-            return True
+            return
         callback = self._inventory_sink_callback
-        kind = "removed" if removed else "stored"
         if callback is None:
             if self._key_history_enabled:
-                self._log_key_history("inventory_no_callback", keys, tier, kind)
-            return False
-        event = InventoryEvent(tuple(keys), tier, removed)
+                self._log_key_history(
+                    "inventory_no_callback",
+                    keys,
+                    tier,
+                    "removed" if removed else "stored",
+                )
+            return
+        if (
+            not removed
+            and tier is CacheTier.LOCAL_G2
+            and self._g3
+            and self._invalidation_handler.has_pending()
+        ):
+            # An admitted fill may complete for its reader after withdrawal.
+            # Its reader still gets the result, but the router must not route to it.
+            keys = tuple(
+                key
+                for key in keys
+                if (record := self._block_record_map.get(key)) is not None
+                and record.pending_invalidation is not _InvalidationScope.DRAM_AND_G3
+            )
+            if not keys:
+                return
+
+        # Keep the active event at the head. A sink can poll for more results
+        # without recursively dispatching their inventory notifications.
+        events = self._inventory_events
+        events.append(InventoryEvent(tuple(keys), tier, removed))
+        if len(events) > 1:
+            return
         try:
-            callback(event)
-        except Exception:
-            if self._key_history_enabled:
-                self._log_key_history("inventory_failed", event.keys, tier, kind)
-            logger.warning("KVCR inventory sink failed", exc_info=True)
-            return False
-        if self._key_history_enabled:
-            self._log_key_history("inventory_accepted", event.keys, tier, kind)
-        return True
+            while events:
+                event = events[0]
+                try:
+                    callback(event)
+                except Exception:
+                    logger.warning("KVCR inventory sink failed", exc_info=True)
+                    status = "inventory_failed"
+                else:
+                    status = "inventory_accepted"
+                if self._key_history_enabled:
+                    self._log_key_history(
+                        status,
+                        event.keys,
+                        event.tier,
+                        "removed" if event.removed else "stored",
+                    )
+                events.popleft()
+        finally:
+            events.clear()
 
     def _log_key_history(
         self,
@@ -1796,15 +1941,14 @@ class _KVCRCore:
             return self._g3.resolve_eviction(meta, source, decision, deadline)
         return decision, False
 
-    def _on_ingest(self, meta: BlockMeta, source: CacheTier) -> None:
-        managed = meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}
-        if len(managed) == 1:
-            self._policy.on_ingest(meta, source)
-
     def _on_remove(self, meta: BlockMeta) -> None:
-        key = meta.block_key
-        self._update_block_hash_index(key, self._block_record_map.get(key))
-        if not meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}:
+        record = self._block_record_map.get(meta.block_key)
+        self._update_block_hash_index(meta.block_key, record)
+        # A withdrawn disk copy still has readers. A DRAM reservation alone
+        # has never been admitted and may fail without an on_ingest call.
+        if CacheTier.LOCAL_G2 not in meta.resident_tiers and (
+            record is None or record.g3 is None
+        ):
             self._policy.on_remove(meta)
 
     def _block_meta(
@@ -1813,10 +1957,15 @@ class _KVCRCore:
         record: _BlockRecord,
         size_bytes: int,
     ) -> BlockMeta:
-        tiers = _LOCAL_TIERS if record.local_dram is not None else _NO_TIERS
+        local = record.local_dram
+        tiers = (
+            _LOCAL_TIERS
+            if local is not None and local.state is _LocalDramState.READY
+            else _NO_TIERS
+        )
         if record.fw_mem is not None:
             tiers = tiers | _FW_TIERS if tiers else _FW_TIERS
-        if record.g3 is not None:
+        if record.readable_g3 is not None:
             tiers = tiers | _G3_TIERS if tiers else _G3_TIERS
         return BlockMeta(
             block_key=key,

@@ -14,6 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -576,9 +577,10 @@ class _RemoteFWDram:
         )
         return None if reason is None else _failed_result(reason)
 
-    def poll_main(self, items: Collection[object]) -> None:
+    def poll_main(self, items: deque[object] | None) -> None:
         self._sources.retry_releases()
-        for item in items:
+        while items and not self._kvcr._close_started:
+            item = items.popleft()
             if isinstance(item, _SourcePinOp):
                 self._sources.start_source_pin(item)
             elif isinstance(item, _SourceWriteOp):
@@ -619,7 +621,7 @@ class _RemoteFWDram:
                 self._finish_layout_probe(item)
             else:
                 raise TypeError(f"unsupported KVCR main item: {type(item)!r}")
-        if not self._closed:
+        if not self._kvcr._close_started:
             self._sources.poll()
 
     def discard_hint(self, request_id: str) -> None:

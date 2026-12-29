@@ -17,7 +17,12 @@ import msgspec
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.backends.local_disk import _G3Residency
-from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
+from kvcr.backends.local_dram_pools import (
+    _CapacityEviction,
+    _LocalDramPools,
+    _LocalDramResidency,
+    _LocalDramState,
+)
 from kvcr.config import (
     G3Options,
     KVCRBackendConfigs,
@@ -169,6 +174,26 @@ def _poll_until(
             return completed
         time.sleep(0.001)
     raise AssertionError("KVCR progress condition was not reached")
+
+
+def _allow_transfers(agent, ready):
+    return patch.object(
+        agent, "check_xfer_state", lambda h: "DONE" if h in ready else "PROC"
+    )
+
+
+def _hold_transfers(agent, held):
+    return patch.object(
+        agent, "check_xfer_state", lambda h: "PROC" if h in held else "DONE"
+    )
+
+
+def _hold_capacity_spill(pools: _LocalDramPools, key: BlockKey) -> None:
+    """Keep a spill pending until the test releases its source."""
+    pools.acquire_sources((key,))
+    pools._capacity_evictions[key] = _CapacityEviction(
+        float("inf"), (("deposit", 0), key)
+    )
 
 
 def _has_outstanding_operations(kvcr: KVCR) -> bool:

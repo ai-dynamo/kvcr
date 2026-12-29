@@ -26,6 +26,7 @@ from ..backends.local_dram_pools import (
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.invalidation import _InvalidationScope
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
 from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
@@ -113,29 +114,22 @@ _RECOVERY_DECODER = msgspec.msgpack.Decoder(_RecoveryBlock)
 # so LRU uses position until first access and their relative recency is lost.
 # Journaling recency faithfully would cost a write per cache hit, since
 # last_access changes on every access.
-def _is_recoverable(record: _BlockRecord) -> bool:
-    """Whether this record still names bytes a later holder of the pool can use.
-
-    Both carriers of recovered state ask this -- the frames written to a
-    handback region and the records a standing-down Guard keeps -- so that the
-    two cannot come to describe different pools.
-    """
-    local_dram = record.local_dram
-    return record.g3 is not None or (
-        local_dram is not None
-        and local_dram.state is _LocalDramState.READY
-        and not local_dram.pending_labels
+def _recoverable_dram(record: _BlockRecord) -> bool:
+    # An admitted fetch can finish while its client still holds a claim. A
+    # failover must not republish its invalidated bytes. Moves can still reopen.
+    local = record.local_dram
+    return (
+        local is not None
+        and local.state is _LocalDramState.READY
+        and not local.pending_labels
+        and record.pending_invalidation is not _InvalidationScope.DRAM_AND_G3
     )
 
 
 def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
-    disk = record.g3
+    disk = record.readable_g3
     local_dram = record.local_dram
-    complete = (
-        local_dram is not None
-        and local_dram.state is _LocalDramState.READY
-        and not local_dram.pending_labels
-    )
+    complete = _recoverable_dram(record)
     # Slots already encode the whole declaration unless some pieces were excluded.
     key_layout = disk.key_layout if disk is not None else None
     if complete and len(local_dram.key_layout) != len(local_dram.slots):
@@ -411,10 +405,7 @@ class _RecoveryMirror:
         for key, record in records.items():
             local_dram = record.local_dram
             if local_dram is not None:
-                if (
-                    local_dram.state is not _LocalDramState.READY
-                    or local_dram.pending_labels
-                ):
+                if not _recoverable_dram(record):
                     record.local_dram = None
                 else:
                     local_dram.pending_deposits = 0
@@ -427,14 +418,15 @@ class _RecoveryMirror:
                     local_dram.retention_claims = 0
                     # References name the previous agent, unlike the slot layout.
                     local_dram.refs = {}
+            record.g3 = record.readable_g3
             if record.g3 is not None:
                 record.g3.claim_count = 0
-            record.pending_invalidation = False
+            record.pending_invalidation = None
             record.fw_mem = None
             record.in_flight_ops = None
             record.access_count = 0
             record.last_access = None
-            if not _is_recoverable(record):
+            if record.local_dram is None and record.g3 is None:
                 stale.append(key)
         for key in stale:
             del records[key]
@@ -633,10 +625,9 @@ def _recovery_frames(
 ) -> Iterator[tuple[int, bytes, bytes]]:
     """Every frame a returning primary needs to rebuild this state."""
     for key, record in records.items():
-        if not _is_recoverable(record):
-            continue
-        payload = _RECOVERY_ENCODER.encode(_project_recovery_record(record))
-        yield _RECORD_BLOCK, bytes(key), payload
+        block = _project_recovery_record(record)
+        if block.g2 is not None or block.g3 is not None:
+            yield _RECORD_BLOCK, bytes(key), _RECOVERY_ENCODER.encode(block)
 
 
 # Bound to the pool and to the geometry: a slot index only means the same

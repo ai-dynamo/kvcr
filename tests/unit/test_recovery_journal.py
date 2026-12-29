@@ -172,17 +172,17 @@ def test_g3_rejects_spill_that_would_exceed_recovery_frame(
     g3._slot_size = mmap.PAGESIZE
     g3._free_slots = deque(slots)
     g3._evictable_slots = 0
-    g3._pending_keys = set()
+    g3._pending_stores = {}
     _attach_journal(_Source(), journal, g3)
     assert g3._recovery_preflight(
         key, core._block_record_map[key], _G3Residency(("full", "tiny"), (0, 1))
     )
 
     refs = [_TransferRef("local", 0, "full"), _TransferRef("local", 0, "tiny")]
-    assert not g3._start_store(("g3_store", key), {key: refs}, float("inf"))
+    assert not g3._start_store(("g3_store", key), key, refs, float("inf"))
     assert not journal.is_invalid()
     assert journal._published.load_acquire() == 0
-    assert len(g3._free_slots) == len(slots) and not g3._pending_keys
+    assert len(g3._free_slots) == len(slots) and not g3._pending_stores
 
 
 def test_publisher_streams_mutations_until_the_journal_refuses_or_fails(

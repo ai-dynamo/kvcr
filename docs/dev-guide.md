@@ -171,6 +171,8 @@ See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api)
 
 For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed. When using `schedule_poll`, integrations still need periodic fallback polling, even without framework pinning, until owner-side deadline, pin-readiness, and source-release wakeups are implemented.
 
+To invalidate matching local disk copies along with eligible DRAM copies, send a `kv.invalidate` action with a payload such as `{"block_hashes": [123], "include_g3": true}`. Omitting the boolean or setting it to `false` keeps G3 copies. A `COMPLETED` result confirms admission for at least one key. If `no_evict` protects the DRAM copy, that hash still reports `protected` even when its disk copy is removed. Retry after releasing the claim to remove the DRAM copy. Incomplete deposits remain available for the producer to finish or retry a failed piece. The G3 removal event reports reclamation after outstanding disk I/O finishes. Later deposits of the same key are allowed.
+
 ### Development loop
 
 Run a focused test while iterating, then the complete standalone validation before finishing. If an adapter or router contract changed, run the optional integration validation separately.

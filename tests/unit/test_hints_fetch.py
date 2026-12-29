@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Request advice and independent prefetch/move hint execution."""
 
-from unittest.mock import DEFAULT, MagicMock, Mock
+import os
+from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import msgspec
 import pytest
@@ -14,6 +15,7 @@ from _kvcr_test_utils import (
     _decode_control_message,
     _HintAction,
     _HintEnvelope,
+    _hold_capacity_spill,
     _invalidate,
     _new_kvcr,
     _poll_until,
@@ -21,11 +23,17 @@ from _kvcr_test_utils import (
     _router_hint,
     _wait_until,
 )
-from test_kvcr_remote_target import _Pair
+from test_g3 import _FakeG3Agent, _invalidate_g3, _LifecyclePolicy
+from test_kvcr_remote_target import _Pair, _Peer
 
 from kvcr.backends.local_disk import _G3Residency
-from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetPullOp
-from kvcr.config import KVCRConfig, RemoteFWDramOptions
+from kvcr.backends.remote_ops import (
+    _FetchGroup,
+    _Invalidate,
+    _KeysToFetch,
+    _TargetPullOp,
+)
+from kvcr.config import G3Options, KVCRConfig, RemoteFWDramOptions
 from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
 from kvcr.hints.results import HintStatus
@@ -641,6 +649,120 @@ def test_move_target_rejects_invalidation_until_each_key_is_handed_off(pair, wit
     assert target.query((_KEY, _TAIL_KEY)) == [_MISS, _MISS]
 
 
+def _disk_pair(tmp_path, slots, policy=None):
+    page = os.sysconf("SC_PAGE_SIZE")
+    layout = [("", page)]
+    peer = _Peer(
+        "target",
+        slots=slots,
+        config=KVCRConfig("target", layout),
+        agent=_FakeG3Agent(),
+        g3=G3Options(
+            paths=(tmp_path / "g3.data",),
+            capacity_bytes_per_file=page * slots,
+            backend="MOCK",
+        ),
+        policy=policy,
+    )
+    return _Pair(KVCRConfig("source", layout), target=peer)
+
+
+def test_move_protects_target_disk_copy_until_handoff(tmp_path, monkeypatch):
+    policy = _LifecyclePolicy()
+    pair = _disk_pair(tmp_path, slots=1, policy=policy)
+    peer = pair.target
+    page = len(peer.local)
+    target = peer.kvcr
+    pair.source.deposit(_KEY)
+    peer.deposit(_KEY)
+    peer.deposit(_TAIL_KEY, 1)  # Spill the move target to disk.
+    _invalidate_g3(target, _TAIL_KEY, include_g3=False)
+    assert target.query([_KEY]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+
+    reports = _record_hint_results(monkeypatch, target)
+    writes = len(pair.source.agent.transfers)
+    _submit(pair, "kv.move")
+    pair.until(lambda: len(pair.source.agent.transfers) > writes)
+    _invalidate_g3(target, _KEY)
+    [rejected] = reports
+    assert rejected.status is HintStatus.FAILED
+    assert rejected.failures == {123: "protected"}
+    pair.source.agent.state = "DONE"
+    _idle(pair)
+    assert reports[-1].status is HintStatus.COMPLETED
+    assert pair.source.kvcr.query([_KEY]) == [_MISS]
+    assert target.query([_KEY]) == [_HIT]
+    assert peer.local.raw == b"a" * page
+
+    # Overwrite the DRAM slot so only the protected disk copy can supply the bytes.
+    _invalidate_g3(target, _KEY, include_g3=False)
+    peer.deposit(_TAIL_KEY, 1)
+    assert peer.local.raw == b"b" * page
+    assert target.query([_KEY]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    peer.agent.state = "DONE"
+    handle = target.deliver({_KEY: [peer.ref(1)]})
+    assert dict(_poll_until(target, bool))[handle][_KEY].success
+    assert peer.primary.raw[page:] == b"a" * page
+    assert policy.events_for(_KEY) == ["ingest"]
+    _invalidate_g3(target, _KEY)
+    assert reports[-1].status is HintStatus.COMPLETED
+    assert target.query([_KEY]) == [_MISS]
+    assert policy.events_for(_KEY) == ["ingest", "remove"]
+
+
+def test_move_inventory_poll_during_split_handoff(tmp_path, monkeypatch):
+    pair = _disk_pair(tmp_path, slots=2)
+    target = pair.target.kvcr
+    keys = (_KEY, _TAIL_KEY)
+    for index, key in enumerate(keys):
+        pair.source.deposit(key, index)
+
+    # Leave one free slot. Spilling the other occupant splits MOVE into two writes.
+    spare = _key(126)
+    for key in (_KEY, _key(125), spare):
+        pair.target.deposit(key)
+    _invalidate_g3(target, spare)
+    assert target.query([_KEY]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    pair.target.agent.state = "DONE"
+    reports = _record_hint_results(monkeypatch, target)
+    agent = pair.source.agent
+    writes = len(agent.xfers)
+    _submit(pair, "kv.move", hashes=(123, 124))
+    pair.until(lambda: len(agent.xfers) == writes + 2)
+
+    # Queue both completions in one owner batch and leave unrelated work for
+    # the nested poll in the first inventory callback.
+    progress = target._core._progress
+    queued = progress._completed.qsize
+    agent.state = "DONE"
+    with patch.object(target, "poll_completed", return_value=[]):
+        pair.until(lambda: queued() == 2)
+    pair.target.control.incoming.append(
+        msgspec.msgpack.encode(_Invalidate(keys=(spare,), key_layout=("",)))
+    )
+    _wait_until(lambda: queued() == 3)
+    nested = []
+
+    def on_store(event):
+        if not nested and not event.removed and event.tier is CacheTier.LOCAL_G2:
+            key = event.keys[0]
+            nested.append((key, target.poll_completed(), list(reports)))
+            _invalidate_g3(target, key)
+
+    target._core._inventory_sink_callback = on_store
+    with patch.object(progress, "_batch_size", 2):
+        pair.pump()
+    _idle(pair)
+    [(key, completed, early_reports)] = nested
+    assert not completed and not early_reports
+    protected, move = reports
+    assert protected.status is HintStatus.FAILED
+    assert protected.failures == {int.from_bytes(key[:8], "big"): "protected"}
+    assert move.status is HintStatus.COMPLETED and not move.failures
+    assert pair.source.kvcr.query(keys) == [_MISS] * 2
+    assert target.query(keys) == [_HIT] * 2
+
+
 @pytest.mark.parametrize("at_submit", [False, True])
 def test_nonfatal_error_reports_once_and_allows_later_work(
     pair, at_submit, monkeypatch
@@ -706,8 +828,7 @@ def test_named_g2_source_after_capacity_wait(pair, action, vanished, monkeypatch
     for index, key in enumerate(occupied):
         pair.target.deposit(key, index)
     pools = target._core._local_dram._pools
-    pools.acquire_sources(occupied[:1])
-    pools._capacity_eviction_key = occupied[0]
+    _hold_capacity_spill(pools, occupied[0])
     pools.retire_sources(occupied[:1])
     pins = Mock(wraps=pair.source.kvcr._core._request_pin_callback)
     monkeypatch.setattr(pair.source.kvcr._core, "_request_pin_callback", pins)

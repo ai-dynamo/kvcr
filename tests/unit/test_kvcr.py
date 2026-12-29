@@ -1258,10 +1258,12 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     mid_poll_error = RuntimeError("mid-poll")
 
     def enqueue_during_poll(_error: Exception) -> None:
+        on_event.side_effect = None
+        # An empty nested poll must leave scheduling to the outermost caller.
+        assert not kvcr.poll_completed()
         progress._completed.put(mid_poll_error)
         kvcr._core._request_poll()
         schedule_poll.assert_not_called()
-        on_event.side_effect = None
 
     on_event.side_effect = enqueue_during_poll
     progress._completed.put(RuntimeError("trigger"))

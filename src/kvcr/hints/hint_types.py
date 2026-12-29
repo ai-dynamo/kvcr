@@ -80,6 +80,7 @@ class _KVInvalidateHint(_Hint):
     ACTION_TYPE: ClassVar[str] = "kv.invalidate"
 
     block_hashes: frozenset[int]
+    include_g3: bool = False
 
 
 _HintParser = Callable[[str | None, Mapping[str, object]], _Hint]

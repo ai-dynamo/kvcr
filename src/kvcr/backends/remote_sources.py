@@ -3,6 +3,7 @@
 """Caller-owned source acquisition and framework pin lifetime for remote writes."""
 
 import logging
+from collections import deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -62,6 +63,12 @@ class _SourcePinOp(_Op):
             return self.dst_descriptors.labels
         return [ref.label for ref in self.dst_descriptors[index]]
 
+    def replace_pins(self, pins: set[PinHandle]) -> set[PinHandle]:
+        """Publish this operation's current pins before returning any to release."""
+        unused = self.framework_pins - pins
+        self.framework_pins = pins
+        return unused
+
 
 @dataclass
 class _PendingPinWait:
@@ -81,6 +88,7 @@ class _RemoteSources:
         self._backend = backend
         self._kvcr = kvcr
         self._source_pin_ops: dict[_OpId, _SourcePinOp] = {}
+        self._resuming_pins: deque[_SourcePinOp] = deque()
         self._pending_pin_ops: dict[PinRequestId, _PendingPinWait] = {}
         self._pending_pin_keys: dict[BlockKey, set[PinRequestId]] = {}
         # Pins retained while their source operations execute.
@@ -122,9 +130,14 @@ class _RemoteSources:
             )
 
     def poll(self) -> None:
+        # request_pin may poll before its request ID and waiters are registered.
+        if self._resuming_pins:
+            return
         self._process_pending_pin_results()
         now = self._kvcr._clock()
         for op_id, op in list(self._source_pin_ops.items()):
+            if self._kvcr._close_started:
+                break
             if now >= op.deadline:
                 logger.warning(
                     "KVCR source pin wait timed out op=%d source_op=%d target=%s "
@@ -134,13 +147,18 @@ class _RemoteSources:
                     op.route[0],
                     len(op.pending_pin_ids),
                 )
-                self._expire_source_pin(op_id, op)
+                self._expire_source_pin(op)
             elif not op.pending_pin_ids:
-                self._resume_source_pin(op_id, op)
+                self._queue_source_pin(op)
+
+    def check_close_allowed(self) -> None:
+        # request_pin can poll, but close must see the request ID and waiters.
+        if self._resuming_pins:
+            raise RuntimeError("cannot close KVCR while preparing a source pin request")
 
     def close(self) -> None:
-        for op_id, op in list(self._source_pin_ops.items()):
-            self._remove_source_pin(op_id, op)
+        for op in list(self._source_pin_ops.values()):
+            self._remove_source_pin(op)
 
         for request_id in list(self._pending_pin_ops):
             wait = self._remove_pending_pin_state(request_id)
@@ -164,13 +182,13 @@ class _RemoteSources:
 
     def _submit_prepared_source_write(
         self,
-        op_id: _OpId,
         source_pin: _SourcePinOp,
         *,
         force_failure: bool = False,
         failure_reason: Reason = Reason.UNKNOWN,
     ) -> None:
         kvcr = self._kvcr
+        op_id = source_pin.op_id
         route_name, route_generation = source_pin.route
         if route_name and (
             self._backend._route_generation.get(route_name, 0) != route_generation
@@ -184,6 +202,7 @@ class _RemoteSources:
         local_sources = kvcr._local_dram_sources_by_op.get(op_id, {})
         completed_indices = []
         selected_sources = []
+        framework_pins: set[PinHandle] = set()
         evictions: dict[tuple[str, ...], list[BlockKey]] = {}
         unserved: dict[str, list[int]] = {}
         mismatched = 0
@@ -212,8 +231,8 @@ class _RemoteSources:
                     )
                     unserved.setdefault(reason.value, []).append(index)
                     continue
-                source = record.fw_mem.descriptors
-                layout = tuple(descriptor.label for descriptor in source)
+                source = record.fw_mem
+                layout = tuple(descriptor.label for descriptor in source.descriptors)
             elif source_pin.key_layout and not source_pin.move:
                 layout = residency.full_layout
             else:
@@ -253,11 +272,15 @@ class _RemoteSources:
             ):
                 evictions.setdefault(residency.key_layout, []).append(key)
             completed_indices.append(index)
-            selected_sources.append(
-                kvcr._local_dram._pools.source_refs(residency, indices)
-                if residency is not None
-                else tuple(source[span] for span in indices)
-            )
+            if residency is not None:
+                selected_sources.append(
+                    kvcr._local_dram._pools.source_refs(residency, indices)
+                )
+            else:
+                framework_pins.add(source.pin_handle)
+                selected_sources.append(
+                    tuple(source.descriptors[span] for span in indices)
+                )
         destinations = source_pin.dst_descriptors
         if not waiting:
             destinations = _select_destinations(destinations, completed_indices)
@@ -284,6 +307,9 @@ class _RemoteSources:
             source_pin.ordered_keys[index] for index in completed_indices
         )
 
+        # Reopening a move or dropping a G2 claim can poll another pin owner.
+        # Hand off exactly the handles paired with the selected descriptors.
+        unused_pins = source_pin.replace_pins(framework_pins)
         retained_keys = source_pin.keys if waiting else set(completed_keys)
         if source_pin.moving:
             omitted = [key for key in source_pin.moving if key not in retained_keys]
@@ -294,20 +320,9 @@ class _RemoteSources:
             )
             kvcr._invalidation_handler.reopen(omitted)
         kvcr._release_local_dram_sources(op_id, local_sources.keys() - retained_keys)
-        # Hold every framework pin the write reads through, including borrowed pins.
-        framework_pins = {
-            record.fw_mem.pin_handle
-            for key in retained_keys
-            if key not in local_sources
-            and (record := kvcr._block_record_map.get(key)) is not None
-            and record.fw_mem is not None
-        }
-        unused_pins = source_pin.framework_pins - framework_pins
         if waiting:
-            source_pin.framework_pins = framework_pins
             self._release_framework_pins(unused_pins)
             return
-        source_pin.framework_pins.clear()
         self._source_pin_ops.pop(op_id, None)
         kvcr._remove_block_dependencies(source_pin)
 
@@ -320,7 +335,7 @@ class _RemoteSources:
             keys=frozenset(completed_keys or source_pin.keys),
             started_at=source_pin.started_at,
             deadline=source_pin.deadline,
-            op_id=source_pin.op_id,
+            op_id=op_id,
             remote_agent=source_pin.remote_agent,
             op_handle=source_pin.op_handle,
             dst_descriptors=destinations,
@@ -355,7 +370,7 @@ class _RemoteSources:
             wait = self._remove_pending_pin_state(request)
             op_ids = wait.op_ids if wait is not None else set()
             ops = [
-                (op_id, op)
+                op
                 for op_id in op_ids
                 if (op := self._source_pin_ops.get(op_id)) is not None
                 and request in op.pending_pin_ids
@@ -367,14 +382,14 @@ class _RemoteSources:
                 continue
 
             now = kvcr._clock()
-            expired_ops = [(op_id, op) for op_id, op in ops if now >= op.deadline]
-            active_ops = [(op_id, op) for op_id, op in ops if now < op.deadline]
+            expired_ops = [op for op in ops if now >= op.deadline]
+            active_ops = [op for op in ops if now < op.deadline]
             if not active_ops:
                 self._record_pending_pin_wait(wait, "timeout")
                 self._discard_pin_result(result, wait.keys)
-                for op_id, op in expired_ops:
+                for op in expired_ops:
                     op.pending_pin_ids.discard(request)
-                    self._expire_source_pin(op_id, op)
+                    self._expire_source_pin(op)
                 continue
 
             pin_handle: PinHandle | None = None
@@ -402,56 +417,35 @@ class _RemoteSources:
                     else -1
                 ),
             )
-            for _, op in active_ops:
+            for op in active_ops:
                 if pin_handle is not None:
                     op.framework_pins.add(pin_handle)
                 elif pin_failed:
                     op.pin_failed_keys.update(wait.keys)
-            for op_id, op in expired_ops:
+            for op in expired_ops:
                 op.pending_pin_ids.discard(request)
-                self._expire_source_pin(op_id, op)
-            for op_id, op in active_ops:
-                self._resolve_pending_source_pin(
-                    op_id,
-                    op,
-                    request,
-                )
+                self._expire_source_pin(op)
+            for op in active_ops:
+                if request not in op.pending_pin_ids:
+                    continue
+                op.pending_pin_ids.remove(request)
+                if not op.pending_pin_ids:
+                    self._queue_source_pin(op)
 
             if pin_handle is not None:
                 self._release_framework_pins({pin_handle})
 
-    def _resolve_pending_source_pin(
-        self,
-        op_id: _OpId,
-        op: _SourcePinOp,
-        request_id: PinRequestId,
-    ) -> None:
-        kvcr = self._kvcr
-        if request_id not in op.pending_pin_ids:
-            return
-        op.pending_pin_ids.discard(request_id)
-        if op.pending_pin_ids:
-            return
-
-        relevant_pins: set[PinHandle] = set()
-        for key in op.keys:
-            record = kvcr._block_record_map.get(key)
-            if record is not None and record.fw_mem is not None:
-                relevant_pins.add(record.fw_mem.pin_handle)
-        unused_pins = op.framework_pins - relevant_pins
-        op.framework_pins = relevant_pins
-        self._release_framework_pins(unused_pins)
-        self._resume_source_pin(op_id, op)
-
-    def _expire_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
-        logger.debug(
-            "KVCR_EVENT framework_pin_timeout op=%s pending_pins=%d",
-            op_id,
-            len(op.pending_pin_ids),
-        )
-        self._cancel_pending_pin_for_op(op_id, op, result="timeout")
+    def _expire_source_pin(self, op: _SourcePinOp) -> None:
+        op_id = op.op_id
+        if op.framework_acquire_attempted:
+            logger.debug(
+                "KVCR_EVENT framework_pin_timeout op=%s pending_pins=%d",
+                op_id,
+                len(op.pending_pin_ids),
+            )
+            self._cancel_pending_pin_for_op(op_id, op, result="timeout")
         self._submit_prepared_source_write(
-            op_id, op, force_failure=True, failure_reason=Reason.DEADLINE
+            op, force_failure=True, failure_reason=Reason.DEADLINE
         )
 
     def start_source_pin(self, op: _SourcePinOp) -> None:
@@ -485,63 +479,107 @@ class _RemoteSources:
                 op.excluded.update(busy)
                 op.keys = op.keys.difference(busy)
         kvcr._add_block_dependencies(op, new_operation=True)
+        # A nested poll can admit more requests before this one resumes.
+        # Expired reads and moves must never exclude those later requests.
+        if kvcr._clock() >= op.deadline:
+            self._expire_source_pin(op)
+            return
         if op.move:
             # Reject new reads and deposits of these keys while they move.
             op.moving = kvcr._invalidation_handler.submit(
                 op.keys, key_layout=op.key_layout
             )
         self._source_pin_ops[op.op_id] = op
-        self._resume_source_pin(op.op_id, op)
+        self._queue_source_pin(op)
 
-    def _resume_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
-        if self._source_pin_ops.get(op_id) is not op:
+    def _queue_source_pin(self, op: _SourcePinOp) -> None:
+        # Keep admission and claims in report order. Only the outer caller
+        # requests missing pins, after the previous request is visible.
+        queue = self._resuming_pins
+        queue.append(op)
+        if len(queue) > 1:
+            self._claim_sources(op, notify_pressure=False)
+            return
+        try:
+            while queue and not self._kvcr._close_started:
+                self._resume_source_pin(queue[0])
+                queue.popleft()
+        finally:
+            queue.clear()
+
+    def _resume_source_pin(self, op: _SourcePinOp) -> None:
+        if self._source_pin_ops.get(op.op_id) is not op:
             return
         kvcr = self._kvcr
         if kvcr._clock() >= op.deadline:
-            self._submit_prepared_source_write(
-                op_id, op, force_failure=True, failure_reason=Reason.DEADLINE
-            )
+            self._expire_source_pin(op)
             return
 
-        local_sources = self._claim_local_sources(op, allow_filling=not op.g2_only)
-        if (
-            self._backend._framework_pinning
-            and not op.g2_only
-            and not op.framework_acquire_attempted
-        ):
-            unresolved = tuple(
-                key
-                for key in op.ordered_keys
-                if key in op.keys and key not in local_sources
-            )
-            if unresolved and self._wait_for_framework_pins(op, unresolved):
-                return
-        self._submit_prepared_source_write(op_id, op)
+        started_at = kvcr._timer()
+        missing = self._claim_sources(op)
+        if not op.framework_acquire_attempted:
+            if missing:
+                # Handing back an obsolete pin can consume the remaining budget.
+                if kvcr._clock() >= op.deadline:
+                    self._expire_source_pin(op)
+                    return
+                if self._wait_for_framework_pins(op, missing):
+                    return
+                # A failed request may still have supplied ready sources.
+                self._claim_sources(op, allow_filling=False)
+            elif op.framework_pins:
+                op.framework_acquire_attempted = True
+                kvcr._record_duration("source_acquire", started_at, "reused")
+        if kvcr._clock() >= op.deadline:
+            self._expire_source_pin(op)
+        else:
+            self._submit_prepared_source_write(op)
 
-    def _claim_local_sources(
-        self, op: _SourcePinOp, *, allow_filling: bool = False
-    ) -> Mapping[BlockKey, _LocalDramResidency]:
+    def _claim_sources(
+        self,
+        op: _SourcePinOp,
+        *,
+        allow_filling: bool = True,
+        notify_pressure: bool = True,
+    ) -> list[BlockKey]:
+        """Own both kinds of source before any callback can finish another write."""
         kvcr = self._kvcr
         sources = kvcr._claim_local_dram_sources(
-            op.op_id, op.keys, allow_filling=allow_filling
+            op.op_id, op.keys, allow_filling=allow_filling and not op.g2_only
         )
-        if sources:
-            if not op.key_layout and kvcr.config.partial_delivery_grace_ms:
-                self._protect_partial_reads(op, sources)
-            # The capacity callback can request invalidation of a claimed key.
+        unavailable: Collection[BlockKey] = ()
+        if sources and not op.key_layout and kvcr.config.partial_delivery_grace_ms:
+            unavailable = self._protect_partial_reads(op, sources)
+
+        missing = []
+        if self._backend._framework_pinning and not op.g2_only:
+            # While waiting, G2 may replace a pin or another request may pin a miss.
+            pins = set()
+            for key in op.ordered_keys:
+                if key not in op.keys or (key in sources and key not in unavailable):
+                    continue
+                record = kvcr._block_record_map.get(key)
+                if record is None or record.fw_mem is None:
+                    missing.append(key)
+                else:
+                    pins.add(record.fw_mem.pin_handle)
+            self._release_framework_pins(op.replace_pins(pins))
+        if unavailable:
+            kvcr._release_local_dram_sources(op.op_id, unavailable)
+        if sources and notify_pressure:
             kvcr._local_dram._pools._update_capacity_pressure()
-        return sources
+        return missing
 
     def _protect_partial_reads(
         self, op: _SourcePinOp, sources: Mapping[BlockKey, _LocalDramResidency]
-    ) -> None:
+    ) -> set[BlockKey]:
         kvcr = self._kvcr
         # Only the owner can change this operation's claims until it submits the
         # write. Validate new partials before waiting for other keys in the batch.
         state = kvcr._local_dram._pools._source_state
         claimed = state.partials_by_op.get(op.op_id, ())
         partials = {}
-        unavailable = []
+        unavailable = set()
         for index, key in enumerate(op.ordered_keys):
             residency = sources.get(key)
             if key in claimed or residency is None:
@@ -553,25 +591,21 @@ class _RemoteSources:
                 residency.retire_on_release
                 or kvcr._block_record_map[key].pending_invalidation
             ):
-                unavailable.append(key)
+                unavailable.add(key)
             elif residency.can_wait_for_pieces(labels):
                 partials[key] = None
         if partials:
             with state.lock:
                 state.add_partial_readers(op.op_id, partials)
-        if unavailable:
-            # Remove these claims from sources so the framework can supply the layer.
-            kvcr._release_local_dram_sources(op.op_id, unavailable)
+        return unavailable
 
-    def _remove_source_pin(self, op_id: _OpId, op: _SourcePinOp) -> None:
-        self._cancel_pending_pin_for_op(op_id, op)
-        self._source_pin_ops.pop(op_id, None)
+    def _remove_source_pin(self, op: _SourcePinOp) -> None:
+        self._cancel_pending_pin_for_op(op.op_id, op)
+        self._source_pin_ops.pop(op.op_id, None)
         self._kvcr._invalidation_handler.reopen(op.moving)
         self._kvcr._remove_block_dependencies(op)
         self._kvcr._release_local_dram_sources(op.op_id)
-        framework_pins = set(op.framework_pins)
-        op.framework_pins.clear()
-        self._release_framework_pins(framework_pins)
+        self._release_framework_pins(op.replace_pins(set()))
 
     def _register_pending_pin(self, request: PinRequestId, op_id: _OpId) -> None:
         wait = self._pending_pin_ops.get(request)
@@ -808,30 +842,14 @@ class _RemoteSources:
         return None, False
 
     def _wait_for_framework_pins(
-        self, op: _SourcePinOp, keys: tuple[BlockKey, ...]
+        self, op: _SourcePinOp, keys_to_pin: list[BlockKey]
     ) -> bool:
-        """Retain available pins and return whether this operation must wait."""
-        kvcr = self._kvcr
         if any(
-            not kvcr._framework_pin_keys[pin].isdisjoint(keys)
+            not self._kvcr._framework_pin_keys[pin].isdisjoint(keys_to_pin)
             for pin in self._releasing_framework_pins
         ):
             return True
         op.framework_acquire_attempted = True
-        started_at = kvcr._timer()
-        keys_to_pin: list[BlockKey] = []
-        for key in keys:
-            record = kvcr._block_record_map.get(key)
-            residency = record.fw_mem if record is not None else None
-            if residency is None:
-                keys_to_pin.append(key)
-            else:
-                op.framework_pins.add(residency.pin_handle)
-
-        if not keys_to_pin:
-            kvcr._record_duration("source_acquire", started_at, "reused")
-            return False
-
         pending_pins, covered_keys = self._find_pending_pins(keys_to_pin)
         uncovered_keys = [key for key in keys_to_pin if key not in covered_keys]
         pin_request = self._pin_framework_keys(uncovered_keys, op=op)
@@ -839,19 +857,9 @@ class _RemoteSources:
             pending_pins.append(pin_request)
         else:
             op.pin_failed_keys.update(uncovered_keys)
-        if pending_pins:
-            for request in pending_pins:
-                self._register_pending_pin(request, op.op_id)
-            return True
-        # A failed request_pin callback can still have made other sources available.
-        op.framework_pins.update(
-            record.fw_mem.pin_handle
-            for key in keys
-            if (record := kvcr._block_record_map.get(key)) is not None
-            and record.fw_mem is not None
-        )
-        self._claim_local_sources(op)
-        return False
+        for request in pending_pins:
+            self._register_pending_pin(request, op.op_id)
+        return bool(pending_pins)
 
     def _release_framework_pins(self, framework_pins: Collection[PinHandle]) -> None:
         kvcr = self._kvcr

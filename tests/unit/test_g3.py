@@ -14,15 +14,18 @@ from _kvcr_test_utils import (
     FakeNixlAgent,
     FakePrimaryPinning,
     FakeTelemetryStats,
+    _allow_transfers,
     _buffer_region,
     _ConstantHashAdapter,
     _decode_control_message,
     _has_outstanding_operations,
+    _hold_transfers,
     _invalidate,
     _mem_descriptor,
     _new_kvcr,
     _op_entries,
     _poll_until,
+    _record_hint_results,
     _recovered_record,
     _router_hint,
     _start_write_message,
@@ -38,6 +41,7 @@ from kvcr import (
 )
 from kvcr.backends.local_disk import _G3, _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramState
+from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch
 from kvcr.config import (
     G3Options,
     KVCRConfig,
@@ -46,7 +50,9 @@ from kvcr.config import (
 )
 from kvcr.policy import FIFOPolicy, G3FIFOPolicy, G3LRUPolicy
 from kvcr.runtime.core import _BlockRecord
-from kvcr.service.recovery_journal import install_recovery_records
+from kvcr.service.recovery_journal import (
+    install_recovery_records,
+)
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -144,6 +150,21 @@ class _MoveLocalToG3Policy(FIFOPolicy):
         return super().decide_recovery(meta, failure)
 
 
+class _LifecyclePolicy(_MoveLocalToG3Policy):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def on_ingest(self, meta, source):
+        self.events.append(("ingest", meta))
+
+    def on_remove(self, meta):
+        self.events.append(("remove", meta))
+
+    def events_for(self, key):
+        return [action for action, meta in self.events if meta.block_key == key]
+
+
 class _RecordingG3LRUPolicy(G3LRUPolicy):
     def __init__(self):
         self.scored = []
@@ -205,6 +226,20 @@ def _new_g3_kvcr(
     )
 
 
+def _transfer_batches(kvcr):
+    now = 10.0
+    kvcr._core._clock = lambda: now
+    queued = kvcr._core._progress._completed.qsize
+
+    def wait_for(count, *, abandon=False):
+        nonlocal now
+        if abandon:
+            now += kvcr.config.abandon_timeout_ms / 1000 + 1
+        _wait_until(lambda: queued() == count)
+
+    return wait_for
+
+
 def _deposit(kvcr, key, index):
     handle = kvcr.deposit({key: [_mem_descriptor(index)]})
     return dict(_poll_until(kvcr, bool))[handle][key]
@@ -219,6 +254,7 @@ def _multi_pool_g3(
     policy=None,
     file_count=1,
     deposits=2,
+    expected_layout=None,
     **config_options,
 ):
     page = os.sysconf("SC_PAGE_SIZE")
@@ -256,7 +292,9 @@ def _multi_pool_g3(
     )
     keys = [BlockKey(f"key-{index}".encode()) for index in range(3)]
     for index, key in enumerate(keys[:deposits]):
-        handle = kvcr.deposit({key: _hybrid_refs(index, layout)})
+        handle = kvcr.deposit(
+            {key: _hybrid_refs(index, layout)}, expected_layout=expected_layout
+        )
         assert dict(_poll_until(kvcr, bool))[handle][key].success
     return kvcr, primary, local, keys
 
@@ -334,6 +372,463 @@ def test_delivery_combines_local_and_g3_pieces(tmp_path, make_blocks):
     assert primary["swa"].raw[4 * page :] == b"b" * page + b"B" * page
 
 
+def _poll_result(kvcr, handle, key):
+    [(done, entries)] = _poll_until(kvcr, bool)
+    assert done == handle
+    return entries[key]
+
+
+def _release_claims(kvcr, *claims):
+    assert kvcr.release(claims) == [(claim, True) for claim in claims]
+
+
+def _filled_g3(tmp_path, slots, policy=None, *, agent=None, g3_slot_count=2):
+    page = os.sysconf("SC_PAGE_SIZE")
+    local = ctypes.create_string_buffer(slots * page)
+    primary = ctypes.create_string_buffer(
+        b"".join(bytes([ch]) * page for ch in b"ABCDEFGAF"), 9 * page
+    )
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        g3_slot_count=g3_slot_count,
+        slot_count=slots,
+        agent=agent,
+        policy=G3FIFOPolicy() if policy is None else policy,
+        framework_regions=[_buffer_region(primary, page)],
+    )
+    keys = [BlockKey(bytes([ch])) for ch in b"ABCDEFG"]
+    for index, key in enumerate(keys[: slots + 2]):
+        assert _deposit(kvcr, key, index).success
+    assert kvcr.query(keys[:2]) == [(QueryStatus.FETCHABLE, CacheTier.G3)] * 2
+    return kvcr, primary, local, keys
+
+
+class _DropCPolicy(_MoveLocalToG3Policy):
+    def decide_eviction(self, meta, source):
+        if source is CacheTier.LOCAL_G2 and meta.block_key == b"C":
+            return PlacementAction.DROP, None
+        return super().decide_eviction(meta, source)
+
+
+@pytest.mark.parametrize("layout", [None, ["", "!peer:x"]], ids=["full", "share"])
+def test_g3_batch_keeps_replacement_inventory(tmp_path, layout):
+    kvcr, primary, local, (a, _, c, _, e, f, g) = _filled_g3(
+        tmp_path, 3, _DropCPolicy()
+    )
+    updates, nested = [], []
+
+    def restore(event):
+        if event.tier is CacheTier.LOCAL_G2 and c in event.keys:
+            updates.append(event)
+        if event == InventoryEvent((a,), CacheTier.G3, True):
+            # F displaced C. Restore C before the batch announces its removals.
+            _invalidate_g3(kvcr, e, include_g3=None)
+            handle = kvcr.deposit({c: [_mem_descriptor(2)]}, expected_layout=layout)
+            nested.append(_poll_result(kvcr, handle, c))
+
+    kvcr._core._inventory_sink_callback = restore
+    batch = kvcr.deposit({f: [_mem_descriptor(5)], g: [_mem_descriptor(6)]})
+    [restored] = nested
+    assert restored.success
+    [(done, results)] = _poll_until(kvcr, bool)
+    assert done == batch and results[f].success and results[g].success
+    assert kvcr.query([c]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert updates[-1] == InventoryEvent((c,), CacheTier.LOCAL_G2, False)
+
+
+@pytest.mark.parametrize(
+    "withdraw", [False, True], ids=["failed-store", "withdrawn-store"]
+)
+def test_g3_spill_claims_replacement_slots(tmp_path, withdraw):
+    page = os.sysconf("SC_PAGE_SIZE")
+    local = ctypes.create_string_buffer(2 * page)
+    primary = ctypes.create_string_buffer(
+        b"".join(bytes([ch]) * page for ch in b"ABBC?"), 5 * page
+    )
+    a, b, c = [BlockKey(bytes([ch])) for ch in b"ABC"]
+    agent = _FakeG3Agent()
+    nested, early = [], []
+
+    def replace(event):
+        if event == InventoryEvent((a,), CacheTier.LOCAL_G2, True) and not nested:
+            # C's slot was freed first. A moves there and C takes A's old slot.
+            agent._fail_file_writes = False
+            nested.append(
+                kvcr.deposit({a: [_mem_descriptor(0)], c: [_mem_descriptor(3)]})
+            )
+            early.extend(_poll_until(kvcr, bool))
+
+    kvcr = _new_g3_kvcr(
+        tmp_path,
+        local,
+        agent=agent,
+        policy=G3FIFOPolicy(),
+        slot_count=2,
+        framework_regions=[_buffer_region(primary, page)],
+        inventory_sink=replace,
+    )
+    assert _deposit(kvcr, a, 0).success and _deposit(kvcr, c, 3).success
+    agent._fail_file_writes = not withdraw
+    if withdraw:
+        agent.state = "PROC"
+    outer = kvcr.deposit({b: [_mem_descriptor(1), _mem_descriptor(2)]})
+    if withdraw:
+        hold = kvcr.deposit({a: [_mem_descriptor(0)]}, no_evict=True)
+        retained = _poll_result(kvcr, hold, a)
+        assert retained.success
+        _invalidate_g3(kvcr, a)
+        _release_claims(kvcr, retained.release_handle)
+    _invalidate_g3(kvcr, c, include_g3=None)
+    agent.state = "DONE"
+    replies = _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
+    [inner] = nested
+    assert len(early + replies) == 2
+    results = dict(early + replies)
+    assert results[inner][a].success and results[inner][c].success
+    assert results[outer][b].success and local.raw == b * (2 * page)
+    assert kvcr.query([a]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    read = kvcr.deliver({a: [_mem_descriptor(4)]})
+    assert _poll_result(kvcr, read, a).success
+    assert primary.raw[4 * page :] == a * page
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("slots,held", [(2, None), (3, None), (3, b"C"), (3, b"D")])
+def test_g3_reentrant_spills_release_both_waiters(tmp_path, first, slots, held):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, _, c, d, e, f, g) = _filled_g3(
+        tmp_path, slots, agent=agent
+    )
+    kvcr._core._clock = lambda: 0.0
+    nested, stored = [], []
+
+    def submit(event):
+        if event == InventoryEvent((a,), CacheTier.G3, True):
+            nested.append(kvcr.deposit({g: [_mem_descriptor(6)]}, no_evict=True))
+        if event.tier is CacheTier.G3 and not event.removed:
+            stored.extend(event.keys)
+
+    kvcr._core._inventory_sink_callback = submit
+    # F spills C. The callback spills D for G, which queues first.
+    # Spill E only when a reader keeps one of the first two slots.
+    with patch.object(agent, "state", "PROC"):
+        count = len(agent.transfers)
+        outer = kvcr.deposit({f: [_mem_descriptor(5)]}, no_evict=True)
+        [inner] = nested
+        expected = {outer: f, inner: g}
+        if held:
+            expected[kvcr.fetch([held])] = held
+        _wait_until(lambda: len(agent.transfers) == count + 2)
+        ready = agent.transfers[count + first]
+        with _allow_transfers(agent, {ready}):
+            replies = _poll_until(kvcr, lambda _: bool(stored))
+            assert len(stored) == 1
+
+    replies += _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
+    assert len(replies) == len(expected)
+    assert sorted(stored) == ([c, d, e] if held else [c, d])
+    results = dict(replies)
+    entries = [results[op][key] for op, key in expected.items()]
+    assert all(entry.success for entry in entries)
+    page = os.sysconf("SC_PAGE_SIZE")
+    pages = [local.raw[i : i + page] for i in range(0, len(local), page)]
+    assert sorted(pages) == sorted(
+        key * page for key in ((held or e, f, g) if slots == 3 else (f, g))
+    )
+    claims = [entry.release_handle for entry in entries]
+    _release_claims(kvcr, *claims)
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_g3_spill_can_free_capacity_for_a_later_request(tmp_path, delayed):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, _, c, d, e, f, g) = _filled_g3(
+        tmp_path, 3 if delayed else 2, agent=agent
+    )
+    now = 10.0
+    kvcr._core._clock = lambda: now
+
+    def release_slot(event):
+        if event == InventoryEvent((a,), CacheTier.G3, True):
+            _invalidate_g3(kvcr, d, include_g3=None)
+
+    # F takes D's slot. G waits for C's store, but only until its deadline.
+    kvcr._core._inventory_sink_callback = release_slot
+    count = len(agent.transfers)
+    with patch.object(agent, "state", "PROC"):
+        outer = kvcr.deposit({f: [_mem_descriptor(5)]}, no_evict=True)
+        _wait_until(lambda: len(agent.transfers) == count + 2)
+        first = agent.transfers[count]
+        with _hold_transfers(agent, {first}):
+            results = dict(_poll_until(kvcr, bool))
+            assert results[outer][f].success
+            now += kvcr.config.operation_timeout_ms / 2000
+            later = kvcr.deposit({g: [_mem_descriptor(6)]}, no_evict=True)
+            assert not kvcr.poll_completed()
+            if delayed:
+                now += kvcr.config.operation_timeout_ms / 2000
+                results.update(_poll_until(kvcr, bool))
+                assert results[later][g].success
+                assert kvcr._core._g3.is_ready(e)
+                assert kvcr._core._block_record_map[c].local_dram.claim_count
+    results.update(_poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr)))
+    assert results[later][g].success
+    claims = [results[h][k].release_handle for h, k in ((outer, f), (later, g))]
+    _release_claims(kvcr, *claims)
+
+
+@pytest.mark.parametrize("release_late", [False, True])
+@pytest.mark.parametrize("protect_e", [False, True])
+def test_g3_spill_with_held_reader_allows_another_eviction(
+    tmp_path, release_late, protect_e
+):
+    kvcr, primary, local, (a, _, c, d, e, f, g) = _filled_g3(tmp_path, 3)
+    kvcr._core._clock = lambda: 0.0
+
+    def release_slot(event):
+        if event == InventoryEvent((a,), CacheTier.G3, True):
+            _invalidate_g3(kvcr, d, include_g3=None)
+
+    # F takes D's slot, either during eviction or after C has spilled.
+    if not release_late:
+        kvcr._core._inventory_sink_callback = release_slot
+    outer = kvcr.deposit({f: [_mem_descriptor(5)]}, no_evict=True)
+    read = kvcr.fetch([c])
+    results = {}
+    if release_late:
+        results.update(_poll_until(kvcr, lambda _: kvcr._core._g3.is_ready(c)))
+        assert outer not in results
+        _invalidate_g3(kvcr, d, include_g3=None)
+    results.update(_poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr)))
+    assert results[outer][f].success and results[read][c].success
+    assert kvcr._core._g3.is_ready(c)
+
+    # G must be able to spill E even if E only becomes evictable after G queues.
+    claim = None
+    if protect_e:
+        keep = kvcr.deposit({e: [_mem_descriptor(4)]}, no_evict=True)
+        claim = _poll_result(kvcr, keep, e).release_handle
+        assert claim is not None
+    waiting = kvcr.deposit({g: [_mem_descriptor(6)]})
+    if claim is not None:
+        assert not kvcr.poll_completed()
+        _release_claims(kvcr, claim)
+    assert _poll_result(kvcr, waiting, g).success
+    assert kvcr.query([e, g]) == [
+        (QueryStatus.FETCHABLE, CacheTier.G3),
+        (QueryStatus.HIT, CacheTier.LOCAL_G2),
+    ]
+    _release_claims(
+        kvcr, results[outer][f].release_handle, results[read][c].release_handle
+    )
+
+
+@pytest.mark.parametrize("poll_inside", [False, True])
+def test_g3_fetch_joining_capacity_callback_writer_allows_next_spill(
+    tmp_path, poll_inside
+):
+    kvcr, primary, local, (a, b, c, d, e, f, _) = _filled_g3(tmp_path, 3)
+    core = kvcr._core
+    core._clock = lambda: 0.0
+    nested, early = [], []
+
+    def hold(event):
+        if event == InventoryEvent((b,), CacheTier.G3, True):
+            # C is spilling for A. Pinning D too triggers pressure after allocation.
+            nested.append(kvcr.fetch([c, d]))
+
+    def supply_a(_):
+        _invalidate_g3(kvcr, e, include_g3=None)
+        nested.append(kvcr.deposit({a: [_mem_descriptor(7)]}))
+        if poll_inside:
+            early.extend(_poll_until(kvcr, lambda rows: len(rows) == 3))
+
+    with (
+        patch.object(core, "_inventory_sink_callback", hold),
+        patch.dict(core._capacity_low_watermarks, {"": 2}),
+        patch.object(core, "_capacity_needed_callback", supply_a),
+    ):
+        fetch = kvcr.fetch([a])
+    read, put = nested
+    assert bool(early) is poll_inside
+    rows = early + _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
+    assert len(rows) == 3
+    done = dict(rows)
+    assert done[fetch][a].success and done[put][a].success and core._g3.is_ready(c)
+
+    # A used E's slot. F can now spill D even while C's reader holds its slot.
+    _release_claims(kvcr, done[read][d].release_handle)
+    assert _deposit(kvcr, f, 5).success
+    assert kvcr.query([d]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    page = os.sysconf("SC_PAGE_SIZE")
+    start = done[read][c].descriptors[0].element_index * page
+    assert local.raw[start : start + page] == c * page
+    _release_claims(kvcr, done[read][c].release_handle, done[fetch][a].release_handle)
+
+
+def _retain_pages(kvcr, *keys):
+    blocks = {key: [_mem_descriptor(key[0] - ord("A"))] for key in keys}
+    handle = kvcr.deposit(blocks, no_evict=True)
+    [(done, results)] = _poll_until(
+        kvcr, lambda rows: rows and not _has_outstanding_operations(kvcr)
+    )
+    assert done == handle and all(results[k].success for k in keys)
+    claims = [results[k].release_handle for k in keys]
+    _release_claims(kvcr, *claims)
+
+
+def test_g3_spill_callback_retries_deposit_during_allocation(tmp_path):
+    class FailNextCopy(_FakeG3Agent):
+        fail_next = False
+
+        def transfer(self, handle):
+            if self.fail_next:
+                self.fail_next = False
+                return "ERR"
+            return super().transfer(handle)
+
+    agent = FailNextCopy()
+    kvcr, primary, local, (a, _, c, _, e, _, g) = _filled_g3(
+        tmp_path, 4, _DropCPolicy(), agent=agent
+    )
+    page = os.sysconf("SC_PAGE_SIZE")
+    primary[8 * page : 9 * page] = g * page
+    nested = []
+
+    def retry(event):
+        if event != InventoryEvent((a,), CacheTier.G3, True):
+            return
+        # The scan has selected C and is spilling D. Failing a one-slot
+        # deposit restarts the two-slot request, now waiting for F to spill.
+        _invalidate_g3(kvcr, e, include_g3=None)
+        agent.fail_next = True
+        inner = kvcr.deposit({g: [_mem_descriptor(8)]}, no_evict=True)
+        nested.append((inner, _poll_until(kvcr, bool)))
+
+    kvcr._core._inventory_sink_callback = retry
+    handle = kvcr.deposit({g: [_mem_descriptor(6), _mem_descriptor(7)]}, no_evict=True)
+    kvcr._core._inventory_sink_callback = None
+    [(inner, replies)] = nested
+    [(completed, entries)] = replies
+    assert completed == inner and not entries[g].success
+    # The original scan must leave C alone and not take the retry's slots.
+    assert kvcr.query([c]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    [(done, results)] = _poll_until(
+        kvcr, lambda rows: rows and not _has_outstanding_operations(kvcr)
+    )
+    assert done == handle and results[g].success
+    _retain_pages(kvcr, e)
+    _release_claims(kvcr, results[g].release_handle)
+    assert kvcr.query([c]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+
+
+@pytest.mark.parametrize(
+    "outer,inner", [("fetch", "fetch"), ("fetch", "deposit"), ("deposit", "deposit")]
+)
+def test_g3_spill_callback_reserves_same_key(tmp_path, outer, inner):
+    kvcr, primary, local, (a, b, _, d, e, f, _) = _filled_g3(
+        tmp_path, 3, _MoveLocalToG3Policy()
+    )
+    target, victim = (a, b) if outer == "fetch" else (f, a)
+    nested = []
+
+    def reserve(event):
+        if event != InventoryEvent((victim,), CacheTier.G3, True):
+            return
+        # One free slot for the inner request and a spare the outer must not take.
+        _invalidate_g3(kvcr, d, e, include_g3=None)
+        if inner == "fetch":
+            nested.append(kvcr.fetch([target]))
+        else:
+            index = 7 if target == a else 8
+            nested.append(
+                kvcr.deposit({target: [_mem_descriptor(index)]}, no_evict=True)
+            )
+
+    kvcr._core._inventory_sink_callback = reserve
+    handle = (
+        kvcr.fetch([a])
+        if outer == "fetch"
+        else kvcr.deposit({f: [_mem_descriptor(5)]}, no_evict=True)
+    )
+    kvcr._core._inventory_sink_callback = None
+    [other] = nested
+    replies = _poll_until(
+        kvcr, lambda rows: len(rows) >= 2 and not _has_outstanding_operations(kvcr)
+    )
+    assert len(replies) == 2 and {h for h, _ in replies} == {handle, other}
+    claims = []
+    for _, results in replies:
+        assert results[target].success
+        claims.append(results[target].release_handle)
+    assert claims[0] != claims[1]
+    # Both claims shared one slot. Two more retained blocks must fit beside it.
+    _retain_pages(kvcr, d, e)
+    _release_claims(kvcr, *claims)
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert sorted(
+        local.raw[i : i + page] for i in range(0, len(local), page)
+    ) == sorted(k * page for k in (d, e, target))
+
+
+@pytest.mark.parametrize(
+    "operation,free_slot",
+    [
+        ("fetch", True),
+        ("deposit", True),
+        ("reserved_fetch", True),
+        ("fetch", False),
+        ("deposit", False),
+    ],
+)
+def test_g3_reservation_timeout_in_inventory_callback(tmp_path, operation, free_slot):
+    slots = 2 if free_slot else 1
+    policy = _MoveLocalToG3Policy()
+    kvcr, primary, local, (a, b, c, d, e, f, _) = _filled_g3(tmp_path, slots, policy)
+    policy.move = operation != "reserved_fetch"
+    target, victim = (e, a) if operation == "deposit" else (a, b)
+    trigger = (
+        InventoryEvent((victim,), CacheTier.G3, True)
+        if policy.move
+        else InventoryEvent((c,), CacheTier.LOCAL_G2, True)
+    )
+    now = 10.0
+    kvcr._core._clock = lambda: now
+    nested = []
+
+    def expire(event):
+        nonlocal now
+        if event == trigger:
+            if free_slot:
+                _invalidate_g3(kvcr, d, include_g3=None)
+            now += kvcr.config.operation_timeout_ms / 1000 + 1
+            nested.extend(kvcr.poll_completed())
+
+    kvcr._core._inventory_sink_callback = expire
+    handle = (
+        kvcr.deposit({e: [_mem_descriptor(4)]})
+        if operation == "deposit"
+        else kvcr.fetch([a])
+    )
+    kvcr._core._inventory_sink_callback = None
+    [(done, result)] = nested
+    assert done == handle and not result[target].success
+    expected = (
+        (QueryStatus.MISS, None)
+        if target == e
+        else (QueryStatus.FETCHABLE, CacheTier.G3)
+    )
+    assert kvcr.query([target]) == [expected]
+    if free_slot:
+        assert not _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
+        _retain_pages(kvcr, e, f)
+    else:
+        # Submit before the next poll. The spill can still free the last slot.
+        _retain_pages(kvcr, f)
+        assert local.raw == b"F" * len(local)
+
+
 def test_g3_multi_pool_partial_reservation_rolls_back(tmp_path):
     policy = _MoveLocalToG3Policy()
     policy.keep_g3 = True
@@ -350,7 +845,7 @@ def test_g3_multi_pool_partial_reservation_rolls_back(tmp_path):
     ]
     g3 = kvcr._core._g3
     assert sorted(g3._free_slots) == [4, 5]
-    assert not g3._pending_keys
+    assert not g3._pending_stores
     assert g3.telemetry_state()["g3_evictable_slots"] == 4
 
 
@@ -452,7 +947,7 @@ def test_g3_multi_pool_impossible_spill_preserves_disk_entries(tmp_path):
         handle = kvcr.deposit({key: _hybrid_refs(index)})
         assert dict(_poll_until(kvcr, bool))[handle][key].success
     assert kvcr.query((small, pinned)) == [(QueryStatus.FETCHABLE, CacheTier.G3)] * 2
-    assert not g3._free_slots and not g3._pending_keys
+    assert not g3._free_slots and not g3._pending_stores
     g3._release_claims(claims)
 
 
@@ -478,7 +973,7 @@ def test_g3_multi_pool_failed_spill_does_not_publish_partial_key(tmp_path, failu
     assert dict(_poll_until(kvcr, bool))[handle][keys[1]].success
     assert kvcr.query(keys[:1]) == [(QueryStatus.MISS, None)]
     g3 = kvcr._core._g3
-    assert not g3._pending_keys and not g3._active
+    assert not g3._pending_stores and not g3._active
     assert sorted(g3._free_slots) == list(range(g3._total_slots))
 
 
@@ -499,6 +994,14 @@ def test_g3_multi_pool_recovery_adopts_all_units_and_validates_layout(tmp_path):
         with pytest.raises(ValueError):
             g3.adopt_recovery_slots({keys[0]: _BlockRecord(g3=bad)})
         assert tuple(g3._free_slots) == (0, 2, 4, 6)
+
+
+def _invalidate_g3(kvcr, *keys, include_g3=True):
+    hashes = [int.from_bytes(key[:8], "big") for key in keys]
+    hint = _router_hint(None, hashes, action_type="kv.invalidate")
+    if include_g3 is not None:
+        hint.actions[0].payload["include_g3"] = include_g3
+    kvcr.submit_hint(hint)
 
 
 def _metric_totals(stats):
@@ -772,6 +1275,7 @@ def test_g3_rejects_capacity_smaller_than_one_slot(tmp_path) -> None:
 def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
     tmp_path,
     policy,
+    monkeypatch,
 ) -> None:
     """Recovery rebuilds free slots and spills observably evict recovered blocks."""
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -806,6 +1310,11 @@ def test_g3_recovery_rebuilds_free_slots_and_a_tier_recovered_full_frees_one(
         },
     )
     assert kvcr._core.resolve_hashes((7,)) == ({}, {7: "ambiguous_hash"})
+    reports = _record_hint_results(monkeypatch, kvcr)
+    hint = _router_hint(None, [7], action_type="kv.invalidate")
+    hint.actions[0].payload["include_g3"] = True
+    kvcr.submit_hint(hint)
+    assert reports[-1].failures == {7: "ambiguous_hash"}
     # _free_slots is the allocator's free list: recovery must rebuild it as the
     # complement of the adopted slots, excluding the unused tails in each file.
     assert tuple(g3._free_slots) == (1,)
@@ -1206,6 +1715,30 @@ def test_failed_g3_spill_recovers_by_dropping_source(tmp_path, caplog) -> None:
     assert metrics[("counter", TRANSFER_BLOCKS_METRIC, "g3_store")] == 1
 
 
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_g3_retention_acquired_during_spill(tmp_path, monkeypatch, invalidate):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, b, _) = _multi_pool_g3(tmp_path, agent=agent, deposits=1)
+    with patch.object(agent, "state", "PROC"):
+        waiting = kvcr.deposit({b: _hybrid_refs(1)})
+        _wait_until(lambda: len(agent.transfers) == 2)
+        keep = kvcr.deposit({a: _hybrid_refs(0)}, no_evict=True)
+        claim = _poll_result(kvcr, keep, a).release_handle
+        assert claim is not None
+        if invalidate:
+            reports = _record_hint_results(monkeypatch, kvcr)
+            _invalidate_g3(kvcr, a)
+            assert reports[-1].failures == {int.from_bytes(a, "big"): "protected"}
+    assert not _poll_result(kvcr, waiting, b).success
+    assert kvcr._core._g3.is_ready(a) is not invalidate
+    # Peers can still resolve the protected source until release.
+    groups, failures = kvcr._core.resolve_hashes([int.from_bytes(a, "big")])
+    assert groups and not failures
+    _release_claims(kvcr, claim)
+    retry = kvcr.deposit({b: _hybrid_refs(1)})
+    assert _poll_result(kvcr, retry, b).success
+
+
 def test_full_g3_does_not_hide_a_synchronously_freed_local_slot(tmp_path) -> None:
     page_size = os.sysconf("SC_PAGE_SIZE")
     primary = ctypes.create_string_buffer(3 * page_size)
@@ -1229,6 +1762,365 @@ def test_full_g3_does_not_hide_a_synchronously_freed_local_slot(tmp_path) -> Non
         (QueryStatus.MISS, None),
         (QueryStatus.HIT, CacheTier.LOCAL_G2),
     ]
+
+
+def test_discarded_fetch_returns_slot_before_sibling(tmp_path):
+    agent, policy = _FakeG3Agent(), _MoveLocalToG3Policy()
+    kvcr, primary, local, (a, b, _, _, e, *_) = _filled_g3(
+        tmp_path, 2, policy, agent=agent
+    )
+    policy.move = False
+    kvcr._core._clock = lambda: 0.0
+    with patch.object(agent, "state", "PROC"):
+        count = len(agent.transfers)
+        first = kvcr.fetch([b])
+        _wait_until(lambda: len(agent.transfers) == count + 1)
+        held = agent.transfers[-1]
+        # B stays in flight. A's submission reports failure but its native
+        # handle then quiesces, so its slot is available to E.
+        with _hold_transfers(agent, {held}):
+            with patch.object(agent, "transfer", side_effect=RuntimeError("ambiguous")):
+                batch = kvcr.fetch([a, b])
+                assert not _poll_until(kvcr, lambda _: len(kvcr._core._g3._active) == 1)
+            entry = _deposit(kvcr, e, 4)
+    done = dict(_poll_until(kvcr, lambda rows: len(rows) == 2))
+    assert not done[batch][a].success
+    claims = [done[op][b].release_handle for op in (first, batch)]
+    _release_claims(kvcr, *claims)
+    assert entry.success
+
+
+def _hold_spill_source(kvcr, key, *, expected_layout=None):
+    """Retain the DRAM slot even after its copy reaches disk."""
+    reader = kvcr.fetch([key], expected_layout=expected_layout)
+    [(done, entries)] = _poll_until(
+        kvcr, lambda rows: rows and kvcr._core._g3.is_ready(key)
+    )
+    assert done == reader and entries[key].success
+    return entries[key]
+
+
+@pytest.mark.parametrize("policy", [G3FIFOPolicy, G3LRUPolicy])
+@pytest.mark.parametrize(
+    ("retain_joined", "retain_later"),
+    [(True, False), (False, True), (False, False)],
+    ids=["retain-joined", "retain-later", "plain"],
+)
+def test_g3_joined_deposit_precedes_capacity_waiter(
+    tmp_path, policy, retain_joined, retain_later
+):
+    agent = _FakeG3Agent()
+    kvcr, _primary, _local, (a, _, c, d, e, _, _) = _filled_g3(
+        tmp_path, 2, policy(), agent=agent, g3_slot_count=3
+    )
+    kvcr._core._clock = lambda: 0.0
+    # C has spilled but its reader still owns the slot. A takes D's instead.
+    put = kvcr.deposit({a: [_mem_descriptor(0)]})
+    reader = _hold_spill_source(kvcr, c).release_handle
+    count = len(agent.transfers)
+    _invalidate_g3(kvcr, d, include_g3=None)
+    assert kvcr.query([a]) == [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    joined = kvcr.deposit({a: [_mem_descriptor(7)]}, no_evict=retain_joined)
+    later = kvcr.deposit({e: [_mem_descriptor(4)]}, no_evict=retain_later)
+
+    rows = _poll_until(kvcr, lambda rows: len(rows) >= 2)
+    assert len(rows) == 2
+    done = dict(rows)
+    assert done.keys() == {put, joined}
+    assert done[put][a].success and done[joined][a].success
+    claim = done[joined][a].release_handle
+    if retain_joined:
+        assert claim is not None
+        assert kvcr.query([a]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        _release_claims(kvcr, claim)
+    else:
+        assert claim is None
+
+    result = _poll_result(kvcr, later, e)
+    assert result.success
+    # A is already on disk. One copy each for A and E suffices.
+    assert len(agent.transfers) == count + 2
+    claims = [reader]
+    if retain_later:
+        claims.append(result.release_handle)
+    _release_claims(kvcr, *claims)
+    assert not kvcr.poll_completed()
+    assert not _has_outstanding_operations(kvcr)
+
+
+def test_expired_spill_waiter_allows_another_eviction(tmp_path):
+    kvcr, primary, local, keys = _filled_g3(tmp_path, 2)
+    c, _, e = keys[2:5]
+    now = 0.0
+    kvcr._core._clock = lambda: now
+    waiting = kvcr.deposit({e: [_mem_descriptor(4)]})
+    reader = _hold_spill_source(kvcr, c)
+    now += kvcr.config.operation_timeout_ms / 1000
+    assert not dict(kvcr.poll_completed())[waiting][e].success
+    assert not kvcr._core._local_dram._capacity_waiters
+
+    # The retry can spill D while the reader still owns C's original slot.
+    assert _deposit(kvcr, e, 4).success
+    page = os.sysconf("SC_PAGE_SIZE")
+    start = reader.descriptors[0].element_index * page
+    assert local.raw[start : start + page] == b"C" * page
+    _release_claims(kvcr, reader.release_handle)
+
+
+def _request_prefetch(core, key):
+    request = _KeysToFetch(
+        action_id="prefetch",
+        message_id="m1",
+        move=False,
+        groups=(_FetchGroup((key,), (key[0],), ("",), (os.sysconf("SC_PAGE_SIZE"),)),),
+        sender_control_endpoint="tcp://source:1",
+        sender_incarnation="peer",
+    )
+    core.framework_control.incoming.append(msgspec.msgpack.encode(request))
+
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_close_does_not_retry_prefetch_during_spill_rollback(tmp_path, backed):
+    kvcr, primary, local, (a, _, c, d, e, f, g) = _filled_g3(
+        tmp_path, 3, g3_slot_count=4
+    )
+    core = kvcr._core
+    core._clock = lambda: 0.0
+    # The deposit takes D's slot while the reader still holds C after its spill.
+    key, index = (a, 0) if backed else (f, 5)
+    put = kvcr.deposit({key: [_mem_descriptor(index)]})
+    _hold_spill_source(kvcr, c)
+    _invalidate_g3(kvcr, d, include_g3=None)
+    assert _poll_result(kvcr, put, key).success
+
+    # Only the peer prefetch is pending. Close before the owner commits E's spill.
+    _request_prefetch(core, g)
+    assert not _poll_until(kvcr, lambda _: e in core._g3._pending_stores)
+    _wait_until(core._progress.has_poll_work)
+    events = []
+    core._inventory_sink_callback = events.append
+    kvcr.close()
+    # Retrying would evict the backed copy of A or start a new spill of F.
+    assert not events
+    assert not core._g3._pending_stores
+
+
+@pytest.mark.parametrize("reenter", ["release", "poll"])
+def test_close_does_not_retry_prefetch_on_quiescence(tmp_path, reenter):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, _, c, d, e, f, _) = _filled_g3(
+        tmp_path, 2, agent=agent, g3_slot_count=3
+    )
+    core = kvcr._core
+    wait_for = _transfer_batches(kvcr)
+    # E takes D's slot while the reader holds C after its spill fills G3.
+    retain = reenter == "release"
+    put = kvcr.deposit({e: [_mem_descriptor(4)]}, no_evict=retain)
+    _hold_spill_source(kvcr, c)
+    _invalidate_g3(kvcr, d, include_g3=None)
+    result = _poll_result(kvcr, put, e)
+    assert result.success
+    notices = []
+
+    def on_resilience(event):
+        notices.append(event.state)
+        if event.state == "quiesced":
+            if retain:
+                _release_claims(kvcr, result.release_handle)
+            else:
+                assert not kvcr.poll_completed()
+
+    core._on_resilience_event_callback = on_resilience
+    # A retained claim or the unfinished delivery keeps E protected.
+    with patch.object(agent, "state", "PROC"):
+        count = len(agent.transfers)
+        key = c if retain else e
+        read = kvcr.deliver({key: [_mem_descriptor(6)]})
+        _wait_until(lambda: len(agent.transfers) == count + 1)
+        wait_for(2, abandon=True)
+        assert not dict(kvcr.poll_completed())[read][key].success
+        assert notices == ["uncertain"]
+        _request_prefetch(core, f)
+        assert not _poll_until(kvcr, lambda _: bool(core._local_dram._capacity_waiters))
+
+    wait_for(2)
+    assert core._g3.is_ready(a)
+    inventory = []
+    core._inventory_sink_callback = inventory.append
+    with patch.object(core._progress, "submit", wraps=core._progress.submit) as submit:
+        kvcr.close()
+    # Retrying F after progress stops would evict A's only copy to spill E.
+    assert notices == ["uncertain", "quiesced"]
+    assert core._g3.is_ready(a)
+    assert not inventory
+    submit.assert_not_called()
+
+
+def _leave_last_g3_reader_for_close(kvcr, agent, key):
+    wait_for = _transfer_batches(kvcr)
+    with patch.object(agent, "state", "PROC"):
+        count = len(agent.transfers)
+        read = kvcr.deliver({key: [_mem_descriptor(6)]})
+        _wait_until(lambda: len(agent.transfers) == count + 1)
+        _invalidate_g3(kvcr, key)
+        wait_for(2, abandon=True)
+        assert not dict(kvcr.poll_completed())[read][key].success
+    # Leave the native completion queued for close, without another poll.
+    wait_for(2)
+
+
+def test_close_finishes_g3_removal_before_reraising_callback_error(tmp_path):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, *_) = _filled_g3(tmp_path, 2, agent=agent)
+    order = []
+
+    def on_resilience(event):
+        order.append(event.state)
+        if event.state == "quiesced":
+            raise ValueError("late callback failure")
+
+    kvcr._core._on_resilience_event_callback = on_resilience
+    kvcr._core._inventory_sink_callback = order.append
+    _leave_last_g3_reader_for_close(kvcr, agent, a)
+    assert order == ["uncertain"]
+    hold = kvcr._pool_hold = Mock()
+    hold.release.side_effect = lambda: order.append("release")
+    with pytest.raises(ValueError, match="late callback failure"):
+        kvcr.close()
+    expected = [
+        "uncertain",
+        "quiesced",
+        InventoryEvent((a,), CacheTier.G3, True),
+        "release",
+    ]
+    assert order == expected
+    assert kvcr._core.is_quiescent() and not kvcr._core._g3._active
+    kvcr.close()
+    assert order == expected
+
+
+def test_close_inventory_callback_rejects_new_work(tmp_path):
+    agent = _FakeG3Agent()
+    kvcr, primary, local, (a, b, c, _, e, *_) = _filled_g3(tmp_path, 2, agent=agent)
+    fetch = kvcr.fetch([c])
+    claim = _poll_result(kvcr, fetch, c).release_handle
+    _leave_last_g3_reader_for_close(kvcr, agent, a)
+    seen = []
+
+    def on_inventory(event):
+        assert not kvcr.poll_completed()
+        _release_claims(kvcr, claim)
+        with pytest.raises(RuntimeError, match="clos"):
+            kvcr.deposit({e: [_mem_descriptor(4)]})
+        with pytest.raises(RuntimeError, match="clos"):
+            kvcr.fetch([b])
+        with pytest.raises(RuntimeError, match="clos"):
+            kvcr.deliver({b: [_mem_descriptor(5)]})
+        with pytest.raises(RuntimeError, match="clos"):
+            kvcr.probe([b])
+        with pytest.raises(RuntimeError, match="clos"):
+            _invalidate_g3(kvcr, b)
+        seen.append(event)
+
+    kvcr._core._inventory_sink_callback = on_inventory
+    kvcr.close()
+    assert seen == [InventoryEvent((a,), CacheTier.G3, True)]
+    assert not _has_outstanding_operations(kvcr)
+
+
+def _filled_pools_with_protected_full(tmp_path, watermark):
+    kvcr, primary, local, keys = _multi_pool_g3(
+        tmp_path,
+        deposits=0,
+        policy=G3FIFOPolicy(),
+        capacity_low_watermark_percent=watermark,
+    )
+    kvcr._core._clock = lambda: 0.0
+    victim, other, protected = keys
+    full, first, second = _hybrid_refs(0)
+    for key, ref in ((victim, first), (other, second), (protected, full)):
+        handle = kvcr.deposit({key: [ref]}, no_evict=key == protected)
+        result = _poll_result(kvcr, handle, key)
+        assert result.success
+    return kvcr, primary, local, keys, result.release_handle
+
+
+def test_capacity_callback_release_resumes_queued_deposit(tmp_path):
+    kvcr, primary, local, (victim, other, _), keep = _filled_pools_with_protected_full(
+        tmp_path, 50
+    )
+    core = kvcr._core
+    held, waiting = BlockKey(b"held"), BlockKey(b"waiting")
+    _, first, second = _hybrid_refs(1)
+    put = kvcr.deposit({held: [first]})
+    retire = _hold_spill_source(kvcr, victim, expected_layout=["swa:a"]).release_handle
+    _invalidate(kvcr, (other,))
+    assert _poll_result(kvcr, put, held).success
+
+    # The batch protects held. Only the retiring reader can free an SWA slot.
+    batch = kvcr.deposit({held: [first], waiting: [second]})
+    assert not kvcr.poll_completed() and len(core._local_dram._capacity_waiters) == 1
+    reader = kvcr.fetch([held], expected_layout=["swa:a"])
+    calls = []
+
+    def release_swa(request):
+        calls.append((request, kvcr.release([retire])))
+
+    # Releasing the full-pool claim retries the batch. The pressure callback
+    # returns the requested slot while that retry is still on the stack.
+    with patch.object(core, "_capacity_needed_callback", release_swa):
+        _release_claims(kvcr, keep)
+    assert calls == [([("swa", 1)], [(retire, True)])]
+    done = dict(_poll_until(kvcr, lambda rows: len(rows) == 2))
+    assert done[batch][held].success and done[batch][waiting].success
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert b"A" * page in local["swa"].raw and b"B" * page in local["swa"].raw
+    _release_claims(kvcr, done[reader][held].release_handle)
+    assert not _has_outstanding_operations(kvcr)
+
+
+@pytest.mark.parametrize("withdraw", [False, True], ids=["committed", "withdrawn"])
+def test_releasing_eviction_candidate_wakes_waiter_in_another_pool(tmp_path, withdraw):
+    kvcr, primary, local, keys, keep = _filled_pools_with_protected_full(tmp_path, 100)
+    victim, other, protected = keys
+    core = kvcr._core
+
+    # A different SWA slot satisfies the deposit while a reader holds the victim.
+    # Free it either before spill submission or after the spill has completed.
+    read = None
+
+    def withdraw_spill(_):
+        nonlocal read
+        core._capacity_needed_callback = None
+        read = kvcr.fetch([victim], expected_layout=["swa:a"])
+        _invalidate_g3(kvcr, victim, other)
+
+    if withdraw:
+        core._capacity_needed_callback = withdraw_spill
+    held, head, tail = BlockKey(b"held"), BlockKey(b"head"), BlockKey(b"tail")
+    full, first, second = _hybrid_refs(1)
+    deposit = kvcr.deposit({held: [first]}, no_evict=True)
+    if withdraw:
+        assert read is not None
+        rows = _poll_until(kvcr, lambda rows: len(rows) == 2)
+        assert not core._g3.is_ready(victim)
+        reader = dict(rows)[read][victim]
+    else:
+        reader = _hold_spill_source(kvcr, victim, expected_layout=["swa:a"])
+        _invalidate(kvcr, (other,))
+        rows = _poll_until(kvcr, bool)
+    pinned = dict(rows)[deposit][held]
+    assert reader.success and pinned.success
+
+    # Releasing no_evict makes a full-pool victim eligible without freeing a slot.
+    swa = kvcr.deposit({head: [second]})
+    behind = kvcr.deposit({tail: [full]})
+    assert not kvcr.poll_completed()
+    _release_claims(kvcr, keep)
+    assert _poll_result(kvcr, behind, tail).success
+    assert kvcr.query([protected]) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
+    _release_claims(kvcr, reader.release_handle, pinned.release_handle)
+    assert _poll_result(kvcr, swa, head).success
 
 
 @pytest.mark.parametrize("fetch_head", [False, True], ids=["deposit", "fetch"])
@@ -1265,6 +2157,7 @@ def test_blocked_spill_waiter_allows_progress_in_another_pool(tmp_path, fetch_he
     assert done.keys() == {behind, duplicate} and all(
         res[other].success for res in done.values()
     )
+    assert len(core._local_dram._capacity_waiters) == 2  # Only head and same_pool.
     assert kvcr.release((claim,)) == [(claim, True)]
     done = dict(_poll_until(kvcr, lambda done: len(done) == 2))
     result = done[head][head_key]
@@ -1458,14 +2351,15 @@ def test_closing_a_pending_spill_retains_its_memory_and_file_registration(
     agent.state = "PEND"
     kvcr.deposit({second: [_mem_descriptor(1)]})
     local_dram = kvcr._core._local_dram
-    _poll_until(kvcr, lambda _: local_dram._pools._capacity_eviction_key == first)
+    _poll_until(kvcr, lambda _: local_dram._pools._capacity_evictions.keys() == {first})
     g3 = kvcr._core._g3
     op = next(iter(g3._active.values()))
     _poll_until(kvcr, lambda _: op.transfer_id is not None)
     assert not op.close(kvcr._core._progress)
-    assert local_dram._pools._capacity_eviction_key == first
+    assert local_dram._pools._capacity_evictions.keys() == {first}
     assert first in kvcr._core._local_dram_sources_by_op[op.op_id]
-    assert op.reservations
+    [slot] = g3._pending_stores[first].slots
+    assert slot not in g3._free_slots
     registration = g3._file_registration
     with pytest.raises(RuntimeError, match="active transfers"):
         g3.close_progress()
@@ -1475,7 +2369,7 @@ def test_closing_a_pending_spill_retains_its_memory_and_file_registration(
 
     _OPEN_KVCRS.remove(kvcr)
     kvcr.close()
-    assert local_dram._pools._capacity_eviction_key is None
+    assert local_dram._pools._capacity_evictions == {}
     assert registration in agent.deregistered
 
 
@@ -1566,7 +2460,8 @@ def test_waiting_g3_fetch_obeys_original_deadline(tmp_path) -> None:
     kvcr._core._clock = lambda: now[0]
     agent.state = "PROC"
     fetch = kvcr.fetch((first,))
-    spill = kvcr._core._g3._active[("g3_store", second)]
+    (spill,) = kvcr._core._g3._active.values()
+    assert spill.kind == "store" and spill.ordered_keys == (second,)
     _wait_until(lambda: spill.transfer_id is not None)
     now[0] = 2.0
 
