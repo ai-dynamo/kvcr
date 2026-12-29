@@ -14,6 +14,7 @@ import socket
 import struct
 import time
 from array import array
+from collections import OrderedDict
 from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from typing import TypeVar
@@ -206,6 +207,7 @@ class ZmqPeerControlChannel:
         self._ctx = None
         self._socket = None
         self._outgoing = {}
+        self._probes: OrderedDict[str, zmq.Socket] = OrderedDict()
         self._input_poller = None
         self._input_wake_fd = None
 
@@ -272,30 +274,50 @@ class ZmqPeerControlChannel:
         self._input_poller.register(self._socket, zmq.POLLIN)
 
     def send(self, endpoint: str, message: bytes) -> bool:
-        if self._ctx is None:
+        return self._send_peer_frame(endpoint, message, self._outgoing)
+
+    def _send_observation(self, endpoint: str, message: bytes) -> bool:
+        """Bound probe traffic separately so it cannot displace a write or ack."""
+        return self._send_peer_frame(endpoint, message, self._probes)
+
+    def _send_peer_frame(
+        self, endpoint: str, message: bytes, sockets: dict[str, zmq.Socket]
+    ) -> bool:
+        if self._ctx is None or (
+            sockets is not self._outgoing and self._socket is None
+        ):
             raise RuntimeError("KVCR control channel is not initialized")
-        socket = self._outgoing.get(endpoint)
+        observation = sockets is self._probes
+        socket = sockets.get(endpoint)
         if socket is None:
             socket = self._ctx.socket(zmq.PUSH)
             socket.linger = 0
             try:
+                if observation:
+                    socket.sndhwm = 32
                 socket.connect(endpoint)
             except zmq.ZMQError:
                 logger.warning("KVCR control connect failed to %s", endpoint)
                 socket.close()
                 return False
-            self._outgoing[endpoint] = socket
+            if observation and len(sockets) >= 64:
+                self._probes.popitem(last=False)[1].close()
+            sockets[endpoint] = socket
+        elif observation:
+            self._probes.move_to_end(endpoint)
         try:
             socket.send(message, flags=zmq.NOBLOCK)
         except zmq.Again:
+            if sockets is not self._outgoing:
+                return False  # Preserve queued probes and reconnect backoff.
             logger.warning("KVCR control send queue is full for %s", endpoint)
             socket.close()
-            self._outgoing.pop(endpoint, None)
+            sockets.pop(endpoint, None)
             return False
         except zmq.ZMQError:
             logger.warning("KVCR control send failed to %s", endpoint)
             socket.close()
-            self._outgoing.pop(endpoint, None)
+            sockets.pop(endpoint, None)
             return False
         return True
 
@@ -323,7 +345,7 @@ class ZmqPeerControlChannel:
         try:
             if not socket.poll(0):
                 return messages
-            while len(messages) < _MAX_RECV_BATCH:
+            for _ in range(_MAX_RECV_BATCH):
                 message = socket.recv(flags=zmq.NOBLOCK)
                 messages.append((message, time.monotonic()))
         except zmq.Again:
@@ -341,6 +363,9 @@ class ZmqPeerControlChannel:
         """
         self._input_poller = self._input_wake_fd = None
         with ExitStack() as sockets:
+            for sock in self._probes.values():
+                sockets.callback(sock.close)
+            self._probes.clear()
             for target in (*self._outgoing.values(), self._socket, self._listener):
                 if target is not None:
                     sockets.callback(target.close)

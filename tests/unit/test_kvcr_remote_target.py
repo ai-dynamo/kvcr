@@ -2900,6 +2900,8 @@ def test_probe_repeated_labels_require_all_positions(pair):
 
 def test_fresh_probe_succeeds_after_peer_replacement(pair):
     source, target = pair.source, pair.target
+    for peer in (source, target):
+        peer.control._send_observation = Mock(side_effect=AssertionError)
     kvcr = target.kvcr
     kvcr._core._key_adapter = _ConstantHashAdapter()
     key = BlockKey(b"k-probe")
@@ -2918,6 +2920,9 @@ def test_fresh_probe_succeeds_after_peer_replacement(pair):
     pair.until(lambda: delivery in target.results and pair.idle())
     assert target.results[delivery][key].success
     assert target.primary.raw[:16] == b"b" * 16
+    # Framework channels own their framing, including probes and replies.
+    for peer in (source, target):
+        peer.control._send_observation.assert_not_called()
 
 
 def _probe_target(*, config=None):
