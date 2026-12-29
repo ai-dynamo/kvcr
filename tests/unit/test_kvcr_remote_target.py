@@ -466,7 +466,7 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         assert target.results[both][key].reason == "layout_mismatch"
     result = target.results[fetch][key]
     assert result.success and result.descriptors == [target.ref(0, ":b")]
-    assert target.local.raw[:16] == b"b" * 16
+    assert target.local.raw[:16] == source.pieces.raw[16:]
     assert target.kvcr.query([key], "req") == remote
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
@@ -487,7 +487,7 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     delivery = target.kvcr.deliver({key: [target.ref(1, ":a")]}, "req")
     pair.until(lambda: delivery in target.results and pair.idle())
     assert target.results[delivery][key].success
-    assert target.primary.raw[16:] == b"a" * 16
+    assert target.pieces.raw[16:] == source.pieces.raw[:16]
     local = [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert source.kvcr.query([key]) == local
 
@@ -524,14 +524,14 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
 
     peer.now = 0.75
     agent.state = "PROC"
-    peer.primary[:16] = b"c" * 16
+    peer.pieces[:16] = b"c" * 16
     deposit = target.deposit({key: [peer.ref(0, ":c")]})
     _wait_until(lambda: len(agent.transfers) == 2)
     local = target.fetch([key], "req", expected_layout=["!:a", "!:b", ":c"])
     success = outcome is OpEntryStatus.SUCCESS
     reply = _write_done_notification(handle, success=success)
     if success:
-        peer.local[16:32] = peer.primary[16:]
+        peer.local[16:32] = peer.pieces[16:]
     if outcome is not OpEntryStatus.TIMEOUT:
         agent.notifs["source"] = [reply]
         _wait_until(lambda: not target._core._progress._completed.empty())
@@ -558,7 +558,7 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
         assert not peer.events
         retry = target.deposit({key: [peer.ref(1, ":b")]})
         assert dict(_poll_until(target, bool))[retry][key].success
-    assert peer.local.raw[:48] == b"a" * 16 + b"b" * 16 + b"c" * 16
+    assert peer.local.raw[:48] == b"x" * 16 + b"y" * 16 + b"c" * 16
     assert peer.events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
 
 

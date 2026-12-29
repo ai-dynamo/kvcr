@@ -679,9 +679,9 @@ def test_caller_preparation_leaves_state_lock_available(monkeypatch, method) -> 
     }[method]
     original = getattr(owner, boundary)
 
-    def prepare(*args, **kwargs):
+    def prepare(*args):
         _assert_state_lock_available(core)
-        return original(*args, **kwargs)
+        return original(*args)
 
     monkeypatch.setattr(owner, boundary, prepare)
     if method == "poll_completed":

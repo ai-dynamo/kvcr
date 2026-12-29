@@ -814,4 +814,4 @@ def test_layout_groups_share_one_message_and_final_result(pair, failure):
         peer.agent.state = "DONE"
         handle = peer.kvcr.deliver({_TAIL_KEY: [peer.ref(0, ":tail")]})
         assert dict(_poll_until(peer.kvcr, bool))[handle][_TAIL_KEY].success
-        assert peer.primary.raw[:16] == b"b" * 16
+        assert peer.pieces.raw[:16] == source.pieces.raw[16:]

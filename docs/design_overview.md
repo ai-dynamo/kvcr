@@ -186,7 +186,7 @@ Frameworks register named buffers through `framework_regions` using `RegionDescr
 
 `deposit` and `deliver` accept a mapping from keys to `MemoryRef` lists or a `MemoryRefBatch`. Use the mapping when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
 
-Both forms allow repeated source elements in `deposit()` and require distinct destination elements across all keys and pieces in each `deliver()` request, even when labels share a `pool:*` registration.
+Callers must ensure that `deliver()` destinations do not overlap within a request or across concurrent operations, including when labels share a `pool:*` registration. `deposit()` permits repeated sources.
 
 For valid inputs describing the same ordered references, both forms use the same routing, admission, claims, and per-key completion rules.
 

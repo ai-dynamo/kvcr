@@ -1988,17 +1988,20 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
             assert validate.call_count == 1
         assert agent.remote_agents == [b"gen-1"]
 
+        def interleaved(v_addr):
+            return {
+                label: RegionDescriptor(
+                    addr=addr, size=16, stride=48, count=2, label=label
+                )
+                for label, addr in (("", 128), (":k", 144), (":v", v_addr))
+            }
+
         # Reject malformed replacement geometry or names before changing the route.
         for catalog in (
             {"": RegionDescriptor(addr=128, size=0)},
             {"wrong-name": RegionDescriptor(addr=128, size=16)},
-            # :v overlaps the first byte of the next row, but misses :k.
-            {
-                label: RegionDescriptor(
-                    addr=addr, size=16, stride=48, count=2, label=label
-                )
-                for label, addr in (("", 128), (":k", 144), (":v", 161))
-            },
+            interleaved(161),  # :v overlaps the next row by one byte.
+            interleaved(176),  # :v starts at the next row's first element.
             # Different strides put both second elements at address 160.
             {
                 "": RegionDescriptor(

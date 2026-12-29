@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import islice
 from math import ceil, gcd
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import msgspec
 import numpy as np
@@ -88,7 +88,6 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
-_Destinations = defaultdict[str, set[int]]
 _NIXL_MEMORY_ALIASES = {"cpu": "DRAM", "cuda": "VRAM"}
 
 
@@ -756,7 +755,18 @@ class _KVCRCore:
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized = self._normalize_blocks(blocks, delivery=True)
+        normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
+        if (
+            isinstance(blocks, MemoryRefBatch)
+            and self._progress.supports_delivery_batch
+        ):
+            rows, labels = self._validated_batch_rows(blocks)
+            normalized = {
+                key: _DeliveryRow(blocks.end_point_name, index, labels)
+                for key, index in rows.items()
+            }
+        else:
+            normalized = self._normalize_blocks(blocks)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -854,9 +864,7 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        normalized = cast(
-            dict[BlockKey, list[_TransferRef]], self._normalize_blocks(blocks)
-        )
+        normalized = self._normalize_blocks(blocks)
         if local_layout is not None:
             indices = {}
             for index, label in enumerate(local_layout):
@@ -1573,41 +1581,38 @@ class _KVCRCore:
         return rows
 
     def _normalize_blocks(
-        self,
-        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
-        *,
-        delivery: bool = False,
-    ) -> dict[BlockKey, list[_TransferRef]] | dict[BlockKey, _DeliveryRow]:
-        destinations = defaultdict(set) if delivery else None
+        self, blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch
+    ) -> dict[BlockKey, list[_TransferRef]]:
         if not isinstance(blocks, MemoryRefBatch):
             return {
-                key: self._normalize_descriptors(descriptors, destinations=destinations)
+                key: self._normalize_descriptors(descriptors)
                 for key, descriptors in blocks.items()
             }
 
-        rows = self._batch_rows(blocks)
-        if not rows:
-            return {}
-        # All rows share a layout, so validate the indices once and check
-        # bounds and wildcard aliases on the row with the largest index.
-        if delivery and len(set(rows.values())) != len(rows):
-            raise ValueError("duplicate delivery destination")
+        rows, labels = self._validated_batch_rows(blocks)
         endpoint = blocks.end_point_name
-        labels = tuple(blocks.labels)
-        last_index = max(rows.values())
-        self._validate_descriptors(
-            [_TransferRef(endpoint, last_index, label) for label in labels],
-            destinations=destinations,
-        )
-        if delivery and self._progress.supports_delivery_batch:
-            return {key: _DeliveryRow(endpoint, i, labels) for key, i in rows.items()}
         return {
-            key: [_TransferRef(endpoint, i, label) for label in labels]
-            for key, i in rows.items()
+            key: [_TransferRef(endpoint, index, label) for label in labels]
+            for key, index in rows.items()
         }
 
+    def _validated_batch_rows(
+        self, blocks: MemoryRefBatch
+    ) -> tuple[dict[BlockKey, int], tuple[str, ...]]:
+        rows = self._batch_rows(blocks)
+        if not rows:
+            return rows, ()
+        labels = tuple(blocks.labels)
+        # All rows share the registrations, so checking the largest index once
+        # validates the upper bound for every row in every selected region.
+        last_index = max(rows.values())
+        self._validate_descriptors(
+            [_TransferRef(blocks.end_point_name, last_index, label) for label in labels]
+        )
+        return rows, labels
+
     def _normalize_descriptors(
-        self, descriptors: list[MemoryRef], *, destinations: _Destinations | None = None
+        self, descriptors: list[MemoryRef]
     ) -> list[_TransferRef]:
         if not isinstance(descriptors, list):
             raise TypeError("block descriptors must be a list")
@@ -1622,7 +1627,7 @@ class _KVCRCore:
             normalized.append(
                 _TransferRef(ref.end_point_name, ref.element_index, ref.label)
             )
-        self._validate_descriptors(normalized, destinations=destinations)
+        self._validate_descriptors(normalized)
         return normalized
 
     def _validate_descriptors(
@@ -1631,7 +1636,6 @@ class _KVCRCore:
         *,
         regions=None,
         agent_name: str | None = None,
-        destinations: _Destinations | None = None,
     ) -> None:
         if not descriptors:
             raise ValueError("each block requires at least one _TransferRef")
@@ -1648,12 +1652,6 @@ class _KVCRCore:
                 if ref.label in labels:
                     raise ValueError("block part labels must be unique")
                 labels.add(ref.label)
-            if destinations is not None:
-                # Distinct part labels may resolve to the same wildcard region.
-                indices = destinations[region.label]
-                if ref.element_index in indices:
-                    raise ValueError("duplicate delivery destination")
-                indices.add(ref.element_index)
 
     def _validate_expected_layout(
         self, layout: Sequence[str] | None
