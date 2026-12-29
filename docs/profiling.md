@@ -84,7 +84,7 @@ nsys start --session="$REPORT_NAME"
 # nsys start --session=sglang-target
 ```
 
-Run the quick start's forced-destination request pair with a fresh shared prefix on every attempt. Save both workers' logs and responses. A cache hit alone can come from a warm destination.
+Run the quick start's forced-destination request pair with a fresh shared prefix on every attempt. Retry HiCache in a fresh container so the cumulative telemetry excludes earlier transfers. Save both workers' logs and responses. A cache hit alone can come from a warm destination.
 
 - For vLLM, match the source-write and destination-read block and byte totals. Require only successful remote deliveries.
 - For [SGLang HiCache](quick-start-sglang.md#hicache), check identical output token IDs, 1,984 prefetched tokens on worker 1 and 31 blocks written and received with no failures. These checks establish peer reuse without proving byte-for-byte equality.
@@ -100,7 +100,7 @@ nsys export --type=sqlite --include-json=true \
 
 Inspect the following lanes using the [event identities](nvtx-events.md#payloads-and-identities), rather than proximity on the timeline:
 
-- Source: `source.write` and `source.write.completed`. See [source transfers](nvtx-events.md#source-transfers) for transfer-level events.
+- Source: `source.write` and `source.write.completed`. Both pinned quick-start images use NIXL 1.5.x, so the native transfer correlation marker `nixl.write.correlated` is absent. See [source transfers](nvtx-events.md#source-transfers) for transfer-level events.
 - Target: `hint.submitted`/`hint.used`, `target.queued`, `target.start_write.enqueued`, `target.write_done.received`, and `target.main.consume`.
 - Caller: `op.deliver.lifecycle`, `op.completion_queued`, and `op.completion_returned`.
 - Framework pins, when the source uses framework-owned memory: `source.pin.framework`, `source.pin.wait`, and `source.pin.completed`. HiCache's KVCR-owned source pool need not emit framework-pin events.
@@ -113,7 +113,7 @@ Join local events by `(instance_hi, instance_lo, trace_id)`, and cross-worker op
 
 Start a fresh container for each case, using the same image, model, memory settings, request sizes and verification checks. This also resets SGLang's multiprocess metrics and discovery state. Set `KVCR_PROFILE=()` in both cases and alternate `KVCR_NVTX_LEVEL=off` and `low`. Warm up each worker with a different unrelated prefix, then use a fresh shared prefix for the measured source/target pair. Record elapsed times and matching transfer results; keep startup/JIT time separate. This short annotation-cost comparison is a functional check, not a production-overhead result. Nsight collection adds separate overhead.
 
-Keep a receipt beside the reports: KVCR commit and dirty diff, immutable image ID, adapter/Dynamo revisions, installed package versions, driver/GPU and `nsys` versions, exact launch commands, tracing level, model revision, responses, and both worker logs. Record topology changes such as sharing one GPU explicitly; they do not validate the quick starts' two-GPU configuration or cross-host performance.
+Save the KVCR revision, image ID, GPU layout and launch commands alongside the reports.
 
 ## Capture a real pin and transfer
 
