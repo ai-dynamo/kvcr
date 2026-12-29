@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from ..types import RegionDescriptor
@@ -242,16 +241,6 @@ class _CudaCopier:
         deliver: bool,
         resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        # CUDA can reorder copies within a batch. Pool slots are disjoint,
-        # but two framework labels can alias the same destination.
-        if deliver and len(resolved) == 1:
-            # Registered strides are at least the element size.
-            if len(set(gpu_addrs)) != len(gpu_addrs):
-                return None
-        elif deliver:
-            spans = sorted(zip(gpu_addrs, sizes))
-            if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
-                return None
         if device is None or not 0 <= device < len(self._idle):
             return None
         idle = self._idle[device]

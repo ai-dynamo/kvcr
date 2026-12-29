@@ -154,12 +154,6 @@ def test_cuda_round_trip_strides_and_wildcard(runtime, gpu, caplog, registration
     assert runtime.cuCtxSetCurrent.call_args_list == [call(None)] * 2
     runtime.cudaHostUnregister.assert_not_called()
 
-    # CUDA can reorder writes to the same destination.
-    agent.state = "DONE"
-    overlap = {key: [_mem_descriptor(0, ":k")] for key in (A, B)}
-    _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
-    assert agent.transfers == agent.released_xfers == [1]
-    assert agent.xfer_backends == [["LIBFABRIC"]]
     kvcr.close()
     runtime.cudaStreamDestroy.assert_called_once()
     if registration == "default":
@@ -219,16 +213,6 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
         4,
     ]
 
-    # The compact path must still materialize the original refs for NIXL
-    # when CUDA cannot guarantee the ordering of overlapping writes.
-    agent.state = "DONE"
-    overlap = MemoryRefBatch(
-        end_point_name="target", keys=[A, B], labels=layout, element_indices=[0, 0]
-    )
-    _expect(kvcr, kvcr.deliver(overlap), {A: True, B: True})
-    assert agent.transfers == agent.released_xfers == [1]
-    assert runtime.cudaMemcpyBatchAsync.call_count == 3
-
 
 def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     host = ctypes.create_string_buffer(4)
@@ -269,10 +253,9 @@ def test_cuda_falls_back_before_launch(runtime, monkeypatch, gpu, case):
     agent = FakeNixlAgent()
     agent.state = "DONE"
     addr = ctypes.addressof(gpu)
-    regions = [
-        _region(addr, 1, label=":a"),
-        _region(addr, 0 if case == "mixed" else 1, label=":b"),
-    ]
+    regions = [_region(addr, 1)]
+    if case == "mixed":
+        regions.append(_region(addr, 0, label=":b"))
     kvcr = _new_local_kvcr(agent, host, 2, framework_regions=regions)
     blocks = {A: [_mem_descriptor(0, ":a")], B: [_mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(blocks), {A: True, B: True})
@@ -298,8 +281,14 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     agent.state = "DONE"
     host = ctypes.create_string_buffer(12)
     addr = ctypes.addressof(gpu)
-    regions = [_region(addr, 1, label=":a"), _region(addr + 4, 1, label=":b")]
-    kvcr = _new_local_kvcr(agent, host, 3, framework_regions=regions)
+    other = ctypes.create_string_buffer(b"." * 32, 32)
+    regions = [
+        _region(addr, 1, label=":a"),
+        _region(ctypes.addressof(other), 1, label=":b"),
+    ]
+    kvcr = _new_local_kvcr(
+        agent, host, 3, local_dram_backend="LIBFABRIC", framework_regions=regions
+    )
     # The CUDA bindings' null context for VMM allocations is truthy.
     null_context = Mock(__int__=lambda _: 0)
     runtime.cuPointerGetAttribute.side_effect = lambda _, ptr: (
@@ -322,10 +311,12 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
     compact = MemoryRefBatch(
         end_point_name="target", keys=[B], labels=[":a", ":b"], element_indices=[2]
     )
-    gpu[16:24] = b"_" * 8
+    gpu[16:20] = other[16:20] = b"_" * 4
     _expect(kvcr, kvcr.deliver(compact), {B: True})
     assert agent.transfers == agent.released_xfers == [1, 2]
-    assert gpu.raw[16:24] == b"bbbb...."
+    assert agent.xfer_backends == [["LIBFABRIC"], ["LIBFABRIC"]]
+    assert gpu.raw[16:20] == b"bbbb"
+    assert other.raw[16:20] == b"...."
     assert runtime.cudaMemcpyBatchAsync.call_count == 2
     runtime.cudaStreamCreateWithFlags.assert_called_once()
 
@@ -377,8 +368,8 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
         None,
         KVCRConfig("target", [("full", 4), ("swa", 4), ("cpu", 4)]),
         framework_regions=[
-            _region(ctypes.addressof(gpu), 1, label="full"),
-            _region(ctypes.addressof(gpu) + 4, 1, label="swa"),
+            _region(ctypes.addressof(gpu), 1, stride=4, label="full"),
+            _region(ctypes.addressof(gpu) + 16, 1, stride=4, label="swa"),
         ],
         local_dram=LocalDramOptions(
             [("full", addr, 4), ("swa", addr + 4, 4), ("cpu", addr + 8, 4)]
@@ -432,11 +423,11 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     assert retained() is not None
 
 
-def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
+def test_cuda_concurrent_deliveries(runtime, gpu):
     agent = FakeNixlAgent()
     host = ctypes.create_string_buffer(8)
     addr = ctypes.addressof(gpu)
-    regions = [_region(addr, 1, label=":a"), _region(addr + 2, 1, stride=6, label=":b")]
+    regions = [_region(addr, 1)]
     kvcr = _new_local_kvcr(agent, host, 2, framework_regions=regions)
     layers = {A: [_mem_descriptor(0, ":a"), _mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(layers), {A: True})
@@ -445,16 +436,10 @@ def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
     first = kvcr.deliver({A: [_mem_descriptor(2, ":a")]})
     second = kvcr.deliver({A: [_mem_descriptor(3, ":b")]})
     _expect(kvcr, second, {A: True})
-    assert gpu.raw[20:24] == b"bbbb"
+    assert gpu.raw[24:28] == b"bbbb"
     runtime.first_stream_status = 0
     _expect(kvcr, first, {A: True})
-    assert gpu.raw[16:24] == b"aaaabbbb"
-
-    # Different starts still overlap when both labels target row zero.
-    agent.state = "DONE"
-    overlap = {A: [_mem_descriptor(0, ":a"), _mem_descriptor(0, ":b")]}
-    _expect(kvcr, kvcr.deliver(overlap), {A: True})
-    assert agent.transfers == agent.released_xfers == [1]
+    assert gpu.raw[16:28] == b"aaaa....bbbb"
     runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (0,)]
     kvcr.close()
     assert runtime.cudaStreamDestroy.call_count == 2

@@ -296,7 +296,7 @@ def test_evict_on_fetch_delivery_removes_only_complete_keys(
     source.agent.state = "DONE"
     pair.until(lambda: reports and pair.idle())
     assert reports[-1].status is HintStatus.COMPLETED
-    assert target.local.raw == source.primary.raw
+    assert target.local.raw == source.primary.raw[:16] + source.pieces.raw[16:]
     assert source.kvcr.query([_KEY]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
 
     # The same request must still be able to read the next layer from the source.
@@ -305,7 +305,7 @@ def test_evict_on_fetch_delivery_removes_only_complete_keys(
     pair.until(lambda: tail in target.results)
     assert target.results.pop(tail)[_KEY].success
     assert len(source.agent.transfers) == before + 1
-    assert target.primary.raw[:16] == b"b" * 16
+    assert target.pieces.raw[:16] == source.pieces.raw[16:]
     _idle(pair)
 
 

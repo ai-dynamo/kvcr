@@ -679,9 +679,9 @@ def test_caller_preparation_leaves_state_lock_available(monkeypatch, method) -> 
     }[method]
     original = getattr(owner, boundary)
 
-    def prepare(*args):
+    def prepare(*args, **kwargs):
         _assert_state_lock_available(core)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(owner, boundary, prepare)
     if method == "poll_completed":
@@ -853,7 +853,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
                     count=2,
                 ),
                 RegionDescriptor(
-                    addr=1088,
+                    addr=1216,
                     size=64,
                     mem_type="VRAM",
                     device_Id=1,
@@ -895,7 +895,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     assert agent.registrations == [
         ([(128, 256, 0, "")], "DRAM"),
         ([(1024, 192, 1, "")], "VRAM"),
-        ([(1088, 192, 1, "")], "VRAM"),
+        ([(1216, 192, 1, "")], "VRAM"),
         ([(1024, 192, 2, "")], "VRAM"),
         ([(384, 128, 0, "")], "DRAM"),
         ([(512, 64, 0, "")], "DRAM"),
@@ -1190,7 +1190,10 @@ def test_named_reference_validation_and_address_reporting():
             FakePrimaryPinning(),
             FakeBytesControl(),
             config,
-            framework_regions=[regions[0], regions[0]],
+            framework_regions=[
+                regions[0],
+                RegionDescriptor(addr=3000, size=16, label="pool:*"),
+            ],
         )
 
 

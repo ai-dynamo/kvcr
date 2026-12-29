@@ -10,9 +10,9 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from itertools import islice
+from itertools import islice, pairwise
 from math import ceil, gcd
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import msgspec
 import numpy as np
@@ -88,6 +88,7 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_Destinations = defaultdict[RegionDescriptor, set[int]]
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -129,6 +130,7 @@ def _batch_indices(
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
     maximum = (1 << 64) - 1
     counts: dict[str, int] = {}
+    ranges = defaultdict(list)
     for region in regions:
         if not isinstance(region, RegionDescriptor):
             raise ValueError("registration requires RegionDescriptor entries")
@@ -157,6 +159,16 @@ def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
         counts[region.mem_type] = counts.get(region.mem_type, 0) + region.count
         if counts[region.mem_type] > 2**31:
             raise ValueError("registration indices exceed int32 range")
+        # NIXL registers the full extent, including gaps between elements.
+        ranges[region.mem_type, region.device_Id].append(
+            (region.addr, region.addr + extent, region.label)
+        )
+    for spans in ranges.values():
+        for (_, end, left), (start, _, right) in pairwise(sorted(spans)):
+            if end > start:
+                raise ValueError(
+                    f"memory registrations must not overlap: {left!r} and {right!r}"
+                )
 
 
 def _noop_timer() -> None:
@@ -225,16 +237,6 @@ class _KVCRCore:
         self.pool_layouts = list(config.pool_layouts)
         _validate_pool_layouts(self.pool_layouts)
         self._block_sizes = dict(self.pool_layouts)
-        memory_regions = list(backend_configs.framework_regions)
-        _validate_memory_regions(memory_regions)
-        framework_regions = {region.label: region for region in memory_regions}
-        if len(framework_regions) != len(memory_regions):
-            raise ValueError("framework registration names must be unique")
-        if any(
-            region.size != self._block_sizes.get(region.label.partition(":")[0])
-            for region in memory_regions
-        ):
-            raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         grace_ms = self.config.partial_delivery_grace_ms
@@ -366,6 +368,19 @@ class _KVCRCore:
             if local_dram_config is not None
             else None
         )
+        # Validate both owners together before opening files or registering memory.
+        framework = list(backend_configs.framework_regions)
+        pools = self._local_dram._pools.memory_regions if self._local_dram else ()
+        _validate_memory_regions([*framework, *pools])
+        framework_regions = {region.label: region for region in framework}
+        if len(framework_regions) != len(framework):
+            raise ValueError("framework registration names must be unique")
+        if any(
+            region.size != self._block_sizes.get(region.label.partition(":")[0])
+            for region in framework
+        ):
+            raise ValueError("registration elements must match configured pool sizes")
+        self._memory_regions = (framework_regions, {r.label: r for r in pools})
         self._capacity_low_watermarks = {
             name: ceil(
                 length // block_size * self.config.capacity_low_watermark_percent / 100
@@ -416,13 +431,6 @@ class _KVCRCore:
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
-        kvcr_regions = (
-            {region.label: region for region in self._local_dram._pools.memory_regions}
-            if self._local_dram is not None
-            else {}
-        )
-        self._memory_regions = (framework_regions, kvcr_regions)
-        _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)
@@ -736,18 +744,7 @@ class _KVCRCore:
         self._next_op_handle += 1
         deadline = self._operation_deadline()
         local_dram = self._local_dram
-        normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
-        if (
-            isinstance(blocks, MemoryRefBatch)
-            and self._progress.supports_delivery_batch
-        ):
-            rows, labels = self._validated_batch_rows(blocks)
-            normalized = {
-                key: _DeliveryRow(blocks.end_point_name, index, labels)
-                for key, index in rows.items()
-            }
-        else:
-            normalized = self._normalize_blocks(blocks)
+        normalized = self._normalize_blocks(blocks, delivery=True)
         trace = None
         pushed = False
         if self._nvtx is not None:
@@ -845,7 +842,9 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        normalized = self._normalize_blocks(blocks)
+        normalized = cast(
+            dict[BlockKey, list[_TransferRef]], self._normalize_blocks(blocks)
+        )
         if local_layout is not None:
             indices = {}
             for index, label in enumerate(local_layout):
@@ -1562,38 +1561,41 @@ class _KVCRCore:
         return rows
 
     def _normalize_blocks(
-        self, blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch
-    ) -> dict[BlockKey, list[_TransferRef]]:
+        self,
+        blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
+        *,
+        delivery: bool = False,
+    ) -> dict[BlockKey, list[_TransferRef]] | dict[BlockKey, _DeliveryRow]:
+        destinations = defaultdict(set) if delivery else None
         if not isinstance(blocks, MemoryRefBatch):
             return {
-                key: self._normalize_descriptors(descriptors)
+                key: self._normalize_descriptors(descriptors, destinations=destinations)
                 for key, descriptors in blocks.items()
             }
 
-        rows, labels = self._validated_batch_rows(blocks)
-        endpoint = blocks.end_point_name
-        return {
-            key: [_TransferRef(endpoint, index, label) for label in labels]
-            for key, index in rows.items()
-        }
-
-    def _validated_batch_rows(
-        self, blocks: MemoryRefBatch
-    ) -> tuple[dict[BlockKey, int], tuple[str, ...]]:
         rows = self._batch_rows(blocks)
         if not rows:
-            return rows, ()
+            return {}
+        # All rows share a layout, so validate the indices once and check
+        # bounds and wildcard aliases on the row with the largest index.
+        if delivery and len(set(rows.values())) != len(rows):
+            raise ValueError("duplicate delivery destination")
+        endpoint = blocks.end_point_name
         labels = tuple(blocks.labels)
-        # All rows share the registrations, so checking the largest index once
-        # validates the upper bound for every row in every selected region.
         last_index = max(rows.values())
         self._validate_descriptors(
-            [_TransferRef(blocks.end_point_name, last_index, label) for label in labels]
+            [_TransferRef(endpoint, last_index, label) for label in labels],
+            destinations=destinations,
         )
-        return rows, labels
+        if delivery and self._progress.supports_delivery_batch:
+            return {key: _DeliveryRow(endpoint, i, labels) for key, i in rows.items()}
+        return {
+            key: [_TransferRef(endpoint, i, label) for label in labels]
+            for key, i in rows.items()
+        }
 
     def _normalize_descriptors(
-        self, descriptors: list[MemoryRef]
+        self, descriptors: list[MemoryRef], *, destinations: _Destinations | None = None
     ) -> list[_TransferRef]:
         if not isinstance(descriptors, list):
             raise TypeError("block descriptors must be a list")
@@ -1608,7 +1610,7 @@ class _KVCRCore:
             normalized.append(
                 _TransferRef(ref.end_point_name, ref.element_index, ref.label)
             )
-        self._validate_descriptors(normalized)
+        self._validate_descriptors(normalized, destinations=destinations)
         return normalized
 
     def _validate_descriptors(
@@ -1617,6 +1619,7 @@ class _KVCRCore:
         *,
         regions=None,
         agent_name: str | None = None,
+        destinations: _Destinations | None = None,
     ) -> None:
         if not descriptors:
             raise ValueError("each block requires at least one _TransferRef")
@@ -1633,6 +1636,12 @@ class _KVCRCore:
                 if ref.label in labels:
                     raise ValueError("block part labels must be unique")
                 labels.add(ref.label)
+            if destinations is not None:
+                # Distinct part labels may resolve to the same wildcard region.
+                indices = destinations[region]
+                if ref.element_index in indices:
+                    raise ValueError("duplicate delivery destination")
+                indices.add(ref.element_index)
 
     def _validate_expected_layout(
         self, layout: Sequence[str] | None

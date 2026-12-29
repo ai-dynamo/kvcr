@@ -890,6 +890,15 @@ def test_g3_recovery_accepts_multi_block_local_residency(tmp_path, slots) -> Non
     assert kvcr._core._block_record_map[key].local_dram.slots == tuple(slots)
 
 
+def test_overlapping_framework_and_pool_memory_rejected_before_g3_open(tmp_path):
+    local = ctypes.create_string_buffer(os.sysconf("SC_PAGE_SIZE"))
+    with pytest.raises(ValueError, match="registrations must not overlap"):
+        _new_g3_kvcr(
+            tmp_path, local, framework_regions=[_buffer_region(local, len(local))]
+        )
+    assert not (tmp_path / "g3.data").exists()
+
+
 def test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path) -> None:
     page_size = os.sysconf("SC_PAGE_SIZE")
     primary = ctypes.create_string_buffer(page_size * 5)

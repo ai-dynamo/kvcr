@@ -22,8 +22,9 @@ PoolBlockLayouts = list[tuple[str, int]]  # name, block size in bytes
 class RegionDescriptor(msgspec.Struct, frozen=True, kw_only=True):
     """Registered memory containing ``count`` fixed-size transfer elements.
 
-    ``stride=0`` means contiguous elements. The registered extent includes
-    gaps between elements. Framework registration names must be unique: ``pool``,
+    ``stride=0`` means contiguous elements. Registration includes any gaps
+    between elements. Ranges of the same memory type on the same device
+    must not overlap. Framework registration names must be unique: ``pool``,
     ``pool:part``, or ``pool:*`` to share a buffer across parts.
     """
 

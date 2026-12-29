@@ -160,6 +160,21 @@ def test_invalid_batch_is_rejected_before_submission(local_cache, overrides, mes
     assert not kvcr.poll_completed()
 
 
+@pytest.mark.parametrize("labels, indices", [([":a"], [0, 0]), ([":a", ":c"], [0])])
+def test_duplicate_destinations(local_cache, make_blocks, labels, indices):
+    kvcr, _, _ = local_cache
+    # Both labels resolve to the same wildcard registration.
+    keys = _KEYS[: len(indices)]
+    blocks = make_blocks(keys, labels, indices)
+    with pytest.raises(ValueError, match="duplicate delivery destination"):
+        kvcr.deliver(blocks)
+    assert not _has_outstanding_operations(kvcr)
+    deposit = kvcr.deposit(blocks)
+    assert dict(_poll_until(kvcr, bool))[deposit] == _op_entries(
+        dict.fromkeys(keys, True)
+    )
+
+
 def test_empty_completion_and_deposit_without_local_dram(make_blocks):
     kvcr = _new_kvcr(FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl())
     empty = make_blocks((), (), [])
