@@ -26,7 +26,7 @@ from kvcr.backends.dangling_ops import _DanglingOps
 from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramState
 from kvcr.backends.remote_ops import _WriteProbe
-from kvcr.config import G4Options, KVCRBackendConfigs, LocalDramOptions
+from kvcr.config import G4FileOptions, G4Options, KVCRBackendConfigs, LocalDramOptions
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.runtime.core import _BlockRecord
 from kvcr.runtime.progress import _KVCRProgress
@@ -40,7 +40,6 @@ from kvcr.service.guard import (
 from kvcr.service.memory import KVCRPoolSpec
 from kvcr.service.protocol import (
     _G3Config,
-    _G4Config,
     _PoolDescriptor,
     _TierConfig,
 )
@@ -1174,7 +1173,14 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
 
 def test_a_promoted_guard_opens_the_g4_its_worker_configured(tmp_path, monkeypatch):
     """G4 is shared storage, so a Guard keeps serving what its worker wrote."""
-    options = G4Options(root=tmp_path, prefix="tenant-a", write_workers=2)
+    options = G4Options(
+        file=G4FileOptions(root=tmp_path),
+        prefix="tenant-a",
+        write_workers=2,
+        query_batch_keys=17,
+        parallel_size_queries=False,
+        slow_query_log_seconds=0.25,
+    )
     configs: list[KVCRBackendConfigs] = []
 
     def core(config, bindings, backend_configs):
@@ -1185,9 +1191,7 @@ def test_a_promoted_guard_opens_the_g4_its_worker_configured(tmp_path, monkeypat
 
     monkeypatch.setattr(guard_module, "_KVCRCore", core)
     guard = object.__new__(_Guard)
-    guard._configured = _TierConfig(
-        [("", mmap.PAGESIZE)], None, g4=_G4Config.from_options(options)
-    )
+    guard._configured = _TierConfig([("", mmap.PAGESIZE)], None, g4=options)
     guard._recovery = Mock(
         attachment=Mock(address=0),
         pools=[_PoolDescriptor("", mmap.PAGESIZE, mmap.PAGESIZE)],

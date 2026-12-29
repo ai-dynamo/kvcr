@@ -247,6 +247,7 @@ class _KVCRProgress:
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
         schedule_poll: Callable[[], None] | None = None,
+        owner_poll_delay: Callable[[], float | None] | None = None,
         has_g4: bool = False,
         g3_backend: str | None = None,
     ) -> None:
@@ -296,6 +297,8 @@ class _KVCRProgress:
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
         self._schedule_poll = schedule_poll
+        # Owner-side deadlines use the progress thread's existing wake pipe.
+        self._owner_poll_delay = owner_poll_delay
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -880,6 +883,15 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
+                owner_wait = _IDLE_WAIT_MAX_SECONDS
+                if self._owner_poll_delay is not None:
+                    delay = self._owner_poll_delay()
+                    if delay is not None:
+                        if delay <= 0:
+                            assert self._schedule_poll is not None
+                            self._schedule_poll()
+                        else:
+                            owner_wait = max(_IDLE_WAIT_SECONDS, delay)
                 self._healthy_cuda_pending = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
@@ -902,9 +914,9 @@ class _KVCRProgress:
                     # Bound polling when work cannot signal its completion while
                     # still waking immediately on submissions or control traffic.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    self._wait_for_work(idle_wait)
+                    self._wait_for_work(min(idle_wait, owner_wait))
                     continue
-                self._wait_for_work(idle_wait)
+                self._wait_for_work(min(idle_wait, owner_wait))
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)
         except BaseException as error:
             self._failure = error

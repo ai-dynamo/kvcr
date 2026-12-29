@@ -208,6 +208,13 @@ class SharedBlockId(
         """
         return "/".join(self._name_parts(dir_widths))
 
+    def _piece_object_key(self, piece_index: int, pool_name: str) -> str:
+        """Name a later piece using its own size and position in the block layout."""
+        # Ordinary names end in hex. The suffix keeps piece names separate
+        # and puts both kinds of objects in the same fan-out directories.
+        pool_digest = hashlib.sha256(pool_name.encode()).hexdigest()
+        return f"{self.object_key()}.piece-{piece_index}-{pool_digest}"
+
     def file_path(
         self,
         root: str | Path,

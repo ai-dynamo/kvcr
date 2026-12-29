@@ -116,6 +116,9 @@ class _CompactDepositSources(Mapping[BlockKey, list[_TransferRef]]):
         return len(self.rows)
 
 
+_CompleteEntries = Callable[[Mapping[BlockKey, OpEntryResult]], None]
+
+
 @dataclass
 class _PendingResidencyOp(_Op):
     deadline: float
@@ -135,6 +138,7 @@ class _PendingResidencyOp(_Op):
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
     requested_at: float | None = field(default=None, repr=False, compare=False)
+    on_complete: _CompleteEntries | None = None
 
     @cached_property
     def full_layout(self) -> tuple[str, ...]:
@@ -149,6 +153,7 @@ class _PendingDeliverOp(_Op):
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
+    on_complete: _CompleteEntries | None = None
 
 
 @dataclass(frozen=True)
@@ -602,10 +607,14 @@ class _LocalDram:
         key_layout: tuple[str, ...],
         named_source: "_NamedSource | None" = None,
         results: dict[BlockKey, OpEntryResult] | None = None,
+        on_complete: _CompleteEntries | None = None,
     ) -> dict[BlockKey, list[_TransferRef]]:
         ordered_keys = tuple(dict.fromkeys(keys))
         if not ordered_keys:
-            self._kvcr._complete(op_handle, {})
+            if on_complete is not None:
+                on_complete({})
+            else:
+                self._kvcr._complete(op_handle, {})
             return {}
         op = _PendingResidencyOp(
             op_id=("fetch", op_handle),
@@ -620,6 +629,7 @@ class _LocalDram:
             hints=hints,
             named_source=named_source,
             results=results if results is not None else {},
+            on_complete=on_complete,
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -790,12 +800,14 @@ class _LocalDram:
         blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         *,
         deadline: float,
+        on_complete: _CompleteEntries | None = None,
     ) -> None:
         op = _PendingDeliverOp(
             op_id=("local_deliver", op_handle),
             keys=frozenset(blocks),
             deadline=deadline,
             destinations=blocks,
+            on_complete=on_complete,
         )
         self._pending_deliver_ops[op.op_id] = op
         self._kvcr._add_block_dependencies(op, new_operation=True)
@@ -1315,7 +1327,10 @@ class _LocalDram:
         if claimed:
             self._pools.release_sources(claimed)
         self._kvcr._remove_block_dependencies(op)
-        self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
+        if op.on_complete is not None:
+            op.on_complete(op.results)
+        else:
+            self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
     def _finish_deliver_if_ready(self, op: _PendingDeliverOp) -> None:
         # Releasing claims can synchronously wake more waiters.
@@ -1328,7 +1343,10 @@ class _LocalDram:
         self._pools.release_sources(op.claimed_keys - op.active_keys)
         op.claimed_keys.clear()
         self._kvcr._remove_block_dependencies(op)
-        self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
+        if op.on_complete is not None:
+            op.on_complete(op.results)
+        else:
+            self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
     def _active_fill_labels(self, key: BlockKey) -> set[str]:
         """Only live writers can still satisfy a fetch past its deadline."""

@@ -173,40 +173,44 @@ For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to compl
 
 ### Configure G4 file storage
 
-G4 file storage is a shared directory. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread opens and probes the file backend on the KVCR NIXL agent. It registers a temporary file under `root` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `use_direct_io` is true. The probe closes the registration and deletes the file. A missing or unwritable root fails startup. The caller's wait for startup is bounded by `startup_timeout_seconds`.
+G4 file storage is a shared directory. Pass it as `KVCRBackendConfigs.g4`. During startup the progress thread opens and probes the file backend on the KVCR NIXL agent. It registers a temporary file under `root` with NIXL path mode `rw,create:`, or `rw,create,direct:` when `file.use_direct_io` is true. The probe closes the registration and deletes the file. A missing or unwritable root fails startup. The caller's wait for startup is bounded by `startup_timeout_seconds`.
 
 ```python
 from pathlib import Path
 
-from kvcr.config import G4Options, KVCRBackendConfigs
+from kvcr.config import G4FileOptions, G4Options, KVCRBackendConfigs
 
 backend_configs = KVCRBackendConfigs(
-    g4=G4Options(root=Path("/mnt/kvcr-g4"), prefix="model_v1", write_workers=4),
+    g4=G4Options(
+        file=G4FileOptions(root=Path("/mnt/kvcr-g4")),
+        prefix="model_v1",
+        write_workers=4,
+    ),
 )
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `root` | Mounted directory. KVCR publishes blocks as `<root>/<prefix>/<version>/<size>/2b/<digest fan-out>/<digest tail>`. |
+| `file.root` | Mounted directory. KVCR publishes blocks as `<root>/<prefix>/<version>/<size>/2b/<digest fan-out>/<digest tail>`. |
 | `prefix` | File storage namespace. It defaults to `kvcr`. Reuse it only across workers with compatible model revisions, partitions, dtypes, and pool layouts. |
-| `backend` | NIXL file backend. `POSIX` is the default. A missing plugin fails startup with `RuntimeError`. |
-| `backend_options` | String options passed to that backend. For `POSIX`, KVCR sets `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
-| `use_direct_io` | POSIX only. Default false. When true, the startup probe and writes use `O_DIRECT`. |
+| `file.backend` | NIXL file backend. `POSIX` is the default. A missing plugin fails startup with `RuntimeError`. |
+| `file.backend_options` | String options passed to that backend. For `POSIX`, KVCR sets `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
+| `file.use_direct_io` | POSIX only. Default false. When true, the startup probe and writes use `O_DIRECT`. |
 
 `root` must be a `Path`, `backend` must be a non-empty string, and `backend_options` must map strings to strings. The filesystem must support hard links within the storage tree. Once NIXL completes a write, KVCR links the staged file to its final name and removes the staging name. If a compatible file already exists, the first published file stays in place.
 
 ### Configure G4 eviction writes
 
-With local DRAM and G4 configured, the default LRU policy spills evicted G2 entries to G4. If G3 is also configured, the default LRU policy spills to G3. A custom policy can select `MOVE_TO` with `CacheTier.G4` for G2 evictions. Keep polling `poll_completed()` to dispatch write batches and reclaim G2 space after publication. A failed write follows the eviction policy's DROP recovery after native I/O has stopped. Each entry stores one contiguous G2 block. The storage namespace identifies the compatible layout and the stored name includes the total byte size.
+With local DRAM and G4 configured, the default LRU policy spills evicted G2 entries to G4. If G3 is also configured, the default LRU policy spills to G3. A custom policy can select `MOVE_TO` with `CacheTier.G4` for G2 evictions. Call `poll_completed()` to dispatch write batches and reclaim G2 space after publication. Integrations using `schedule_poll` receive a wakeup when a G4 write is ready to dispatch or complete. A failed write follows the eviction policy's DROP recovery after native I/O has stopped.
 
 | Field | Meaning |
 | --- | --- |
-| `write_workers` | Number of write lanes. Each lane has one worker thread and its own NIXL agent. Defaults to 1. |
+| `write_workers` | Number of write lanes. Each lane has one worker thread and shares the progress thread's NIXL agent. Defaults to 1. |
 | `max_write_batch` | Maximum entries dispatched together per worker. Defaults to 64. |
 | `max_inflight_writes` | Total queued and active G2 entries, or active direct-write entries, across workers. Defaults to 16 and must be at least `write_workers`. |
 | `spill_ahead_blocks` | How many spills one admission may start ahead of the waiter queued behind them. Defaults to 16. |
 
-Pools may differ in block size, as with hybrid attention (full, sliding-window and draft pools). Each G4 object is one whole pool slot, and its name includes that slot's size, so a slot of one pool never reads back as another's. A block that spans several pool slots, as when a pool's block is split across two pools of equal size, is stored as one object per slot. Slot 0 keeps the block's own name. Later slots append their position and pool to the key, so a layout that differs from the stored one finds nothing instead of reading one slot's bytes into another. A spill writes the later slots first and slot 0 last, so a presence check, which looks only for slot 0, never reports a block that is missing a slot. KVCR runs spills on `write_workers` lanes sharing the progress agent. Each storage plugin registers the G2 ranges once at startup and transfers blocks directly from them. Without local G2, the plugin registers the framework DRAM ranges for direct writes. A `deposit()` writes a single contiguous framework block per key directly to G4, and completes only after the write succeeds or fails. The framework must keep the source memory valid and unchanged until completion. Continue calling `poll_completed()` to dispatch and finish writes. Explicit multipart layouts are not supported for direct writes. When both object and DOCA_MEMOS targets are configured, a deposit succeeds only after both writes succeed.
+Pools may differ in block size, as with hybrid attention (full, sliding-window and draft pools). Each G4 object is one whole pool slot, and its name includes that slot's size, so a slot of one pool never reads back as another's. A block that spans several pool slots, as when a pool's block is split across two pools of equal size, is stored as one object per slot. Slot 0 keeps the block's own name. Later slots use a suffix on the stored name that identifies their position and pool and keeps them separate from ordinary block names. A spill writes the later slots first and publishes slot 0 last. Presence checks use slot 0 as the publication marker, and reads verify each requested slot. If an earlier development build wrote multipart blocks, use a fresh storage prefix and repopulate the cache. Old piece names could overlap ordinary block names. KVCR runs spills on `write_workers` lanes sharing the progress agent. Each storage plugin registers the G2 ranges once at startup and transfers blocks directly from them. Without local G2, the plugin registers the framework DRAM ranges for direct writes. A `deposit()` writes a single contiguous framework block per key directly to G4, and completes only after the write succeeds or fails. The framework must keep the source memory valid and unchanged until completion. Continue calling `poll_completed()` to dispatch and finish writes. Explicit multipart layouts are not supported for direct writes. When both object and DOCA_MEMOS targets are configured, a deposit succeeds only after both writes succeed.
 
 When a full pool needs room, one admission starts several spills rather than waiting for each in turn, so the write lanes stay busy. The window is the smallest of `spill_ahead_blocks`, `max_inflight_writes`, and a quarter of the pool, so most of a small pool stays resident. Later admissions wait until those spills land. G3 still reserves one victim per admission.
 
@@ -214,9 +218,9 @@ Each lane runs one batch at a time. KVCR divides `max_inflight_writes` across th
 
 ### Configure G4 reads and presence checks
 
-`query()` never calls storage. It reports a G4 block only from the cache, which a completed `probe()` presence check or a G4 write fills. A check names a block by its slot 0 size, and a key carries no pool. G4 therefore looks a key up under the size it last wrote or read it with, and tries each distinct pool block size for a key it has not seen. With one block size that is a single lookup, and each additional size adds one per unseen key until a lookup finds the block. `probe()` runs the check in the background and completes when it settles. After a probe finds the block, `query()` returns `(FETCHABLE, G4)` for the key. A key with no cached answer, and a missing, short or unreadable block, returns `(MISS, None)`. Answers stay cached for one second. A key whose read failed answers `MISS` for the same period, so the framework recomputes it instead of loading again from slow or failing storage.
+`query()` never calls storage. It reports a G4 block only from the cache, which a completed `probe()` presence check or a G4 write fills. A check names a block by its slot 0 size, and a key carries no pool. G4 therefore looks a key up under the size it last wrote or read it with, and tries each distinct pool block size for a key it has not seen. With one block size that is a single lookup, and each additional size adds one per unseen key until a lookup finds the block. `probe()` checks storage in the background. Multiple probes can wait for one in-flight check, and each reports `TIMEOUT / deadline` if the check is still pending at its own deadline. The check may update the presence cache after that deadline. After a probe finds the block, `query()` returns `(FETCHABLE, G4)` for the key. A key with no cached answer, and a missing, short or unreadable block, returns `(MISS, None)`. Answers stay cached for one second. A key whose read failed answers `MISS` for the same period, so the framework recomputes it instead of loading again from slow or failing storage.
 
-`fetch()` reads G4 blocks into G2 and returns a release handle. It takes the layout of whole pool slots the block was stored with, and a key whose slots are missing or stored under a different layout fails to load. Fetch keys with different layouts separately. `deliver()` reads into the framework's registered CPU buffers directly, without staging, when each destination is one contiguous CPU block of its pool's size. Other destinations stage through G2, which needs local DRAM, with one fetch per pool. A direct delivery creates no G2 residency. G4 reads use the same file, object or DOCA_MEMOS storage as writes. With both `obj` and `memos` configured, reads use `obj`.
+`fetch()` reads G4 blocks into G2 and returns a release handle. It takes the layout of whole pool slots the block was stored with, and a key whose slots are missing or stored under a different layout fails to load. Fetch keys with different layouts separately. `deliver()` reads into the framework's registered CPU buffers directly, without staging, when each destination is one contiguous CPU block of its pool's size. Other destinations stage through local DRAM in groups with the same layout. The storage read and the local copy share the delivery deadline. A direct delivery creates no G2 residency. G4 reads use the same file, object or DOCA_MEMOS storage as writes. With both `obj` and `memos` configured, reads use `obj`.
 
 Reads, checks, writes, and peer transfers share the KVCR NIXL agent in read/write synchronization mode. Use distinct NIXL plugin names for G3 and G4 when both are enabled. Reads and checks run on dedicated worker threads. Every read lane keeps one reader per distinct pool block size and reuses the shared G2 registrations and the framework CPU registrations for direct delivery. A load runs to completion on one lane and posts up to `max_inflight_reads` transfers of up to `max_read_batch` blocks before waiting. A new job goes to the lane with the fewest pending bytes.
 
@@ -225,15 +229,14 @@ Reads, checks, writes, and peer transfers share the KVCR NIXL agent in read/writ
 | `max_query_keys` | 64 | Keys per presence-check storage call |
 | `max_read_batch` | 64 | Blocks per read transfer |
 | `max_inflight_reads` | 4 | Concurrent POSIX read transfers within a load |
-| `read_workers` | 1 | Independent read lanes, each with its own NIXL agent and worker |
+| `read_workers` | 1 | Independent read lanes, each with one worker sharing the progress thread's NIXL agent |
 | `max_cached_keys` | 4,096 | Cached presence answers and failed-read markers |
-| `max_persisted_keys` | 65,536 | Remembered successful writes and reads |
-| `max_pending_queries` | 16 | Presence-check jobs |
+| `max_persisted_keys` | 65,536 | Remembered successful writes and reads. `query()` and reads trust these keys without a presence check, so G4 blocks must stay immutable and retained by their owner. |
+| `max_pending_queries` | 64 | Presence-check jobs |
 | `max_pending_query_keys` | 65,536 | Keys across all pending checks |
 | `max_pending_fills` | 16 | Combined managed fills and direct deliveries |
 | `max_pending_read_bytes` | 64 GiB | Combined queued and active read payloads |
 | `direct_delivery` | `True` | Read directly into contiguous framework CPU destinations. `False` stages every delivery through G2. |
-| `trust_own_writes` | `False` | Skip presence checks for keys this process wrote or read. Requires blocks to stay immutable and retained. |
 | `poll_interval_seconds` | 0.001 | Wait between native read status checks |
 | `breaker_failures` | 3 | Consecutive failed checks that open the breaker. 0 disables it. |
 | `breaker_min_backoff_seconds` | 1.0 | Wait before the first probe check |

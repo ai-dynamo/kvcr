@@ -64,6 +64,7 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _TIMEOUT_RESULT,
     _DeliveryBatch,
     _DeliveryRow,
     _Destinations,
@@ -374,12 +375,6 @@ class _KVCRCore:
         self._joined_completions: dict[
             OpHandle, tuple[set[BlockKey], dict[BlockKey, OpEntryResult]]
         ] = {}
-        self._g4_deliveries: dict[
-            OpHandle,
-            tuple[OpHandle, dict[BlockKey, list[_TransferRef]], float],
-        ] = {}
-        # Local copies started for G4 blocks, joined back onto the public handle.
-        self._g4_local_joins: dict[OpHandle, OpHandle] = {}
         # Both seeded from the clock rather than a constant, so a refusal sent before a
         # restart cannot complete a different operation that reused the number.
         handle_seed = time.monotonic_ns()
@@ -557,6 +552,11 @@ class _KVCRCore:
             needs_poll=self._remote_fw_dram.needs_progress_poll,
             schedule_poll=(
                 self._request_poll if self._schedule_poll_callback is not None else None
+            ),
+            owner_poll_delay=(
+                self._g4.probe_poll_delay
+                if self._g4 is not None and self._schedule_poll_callback is not None
+                else None
             ),
             has_g4=self._g4 is not None,
             g3_backend=g3_config.backend if g3_config is not None else None,
@@ -1021,10 +1021,8 @@ class _KVCRCore:
         if direct is False or (direct is None and self._local_dram is None):
             self._complete(op_handle, dict.fromkeys(blocks, _FAILED_RESULT))
         elif direct is None:
-            # Keep the managed fetch path for non-CPU destinations. A G4 block
-            # is one whole pool block, and a fetch names one layout, so each
-            # pool's keys stage through their own fetch.
-            # A block of several pool slots is one fetch of its whole layout.
+            local_dram = self._local_dram
+            assert local_dram is not None
             by_layout: dict[tuple[str, ...], dict[BlockKey, list[_TransferRef]]] = {}
             for key, refs in blocks.items():
                 layout = tuple(
@@ -1033,20 +1031,37 @@ class _KVCRCore:
                 by_layout.setdefault(layout, {})[key] = refs
             for layout in by_layout:
                 self._validate_expected_layout(list(layout))
-            if len(by_layout) > 1:
-                # The public operation completes once every layout's copy has.
-                self._joined_completions.setdefault(op_handle, (set(blocks), {}))
+
+            local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            # Each layout gets a local operation and reports to the same delivery.
+            self._joined_completions.setdefault(op_handle, (set(blocks), {}))
+            complete = functools.partial(self._complete, op_handle)
+            evict = self._remote_fw_dram.evicts_on_finish(request_id, None)
             for layout, group in by_layout.items():
-                fetch_handle = self._next_op_handle
-                self._g4_deliveries[fetch_handle] = (op_handle, group, deadline)
-                try:
-                    started = self.fetch(
-                        tuple(group), request_id, expected_layout=list(layout)
-                    )
-                    assert started == fetch_handle
-                except BaseException:
-                    self._g4_deliveries.pop(fetch_handle, None)
-                    raise
+                local_op_handle = self._next_op_handle
+                self._next_op_handle += 1
+                slots = local_dram.fetch(
+                    local_op_handle,
+                    tuple(group),
+                    dict.fromkeys(group, CacheTier.G4),
+                    request_id,
+                    deadline,
+                    hints=None,
+                    layout=list(layout),
+                    key_layout=layout,
+                    evict_on_finish=evict,
+                    on_complete=functools.partial(
+                        self._finish_g4_staging,
+                        local_op_handle,
+                        group,
+                        deadline,
+                        complete,
+                    ),
+                )
+                self._start_local_fill(
+                    CacheTier.G4, slots, request_id, deadline, evict_on_finish=evict
+                )
 
     def deposit(
         self,
@@ -1188,14 +1203,16 @@ class _KVCRCore:
                     probe_keys.append(key)
                 else:
                     initial_results[key] = _NOT_RESIDENT_RESULT
-            if g4_keys:
-                # The G4 presence check finishes later and joins the others.
+            if g4_keys and (initial_results or probe_keys):
+                # G4 and any other sources complete the public handle together.
                 self._joined_completions[op_handle] = (
                     {*initial_results, *probe_keys, *g4_keys},
                     {},
                 )
             if not probe_keys:
-                immediate_results = initial_results
+                immediate_results = (
+                    initial_results if initial_results or not g4_keys else None
+                )
             else:
                 immediate_results = self._remote_fw_dram.probe(
                     op_handle,
@@ -1419,6 +1436,8 @@ class _KVCRCore:
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)
+            # A G4 worker can finish while the owner is already in a poll.
+            or (self._g4 is not None and self._g4.has_poll_work())
         )
 
     # TODO: Wake the owner at the earliest actionable deadline for work waiting
@@ -2070,13 +2089,6 @@ class _KVCRCore:
         op_handle: OpHandle,
         entries: Mapping[BlockKey, OpEntryResult],
     ) -> None:
-        g4_delivery = self._g4_deliveries.pop(op_handle, None)
-        if g4_delivery is not None:
-            self._finish_g4_staging(g4_delivery, entries)
-            return
-        joined_public = self._g4_local_joins.pop(op_handle, None)
-        if joined_public is not None:
-            op_handle = joined_public
         joined = self._joined_completions.get(op_handle)
         if joined is not None:
             expected, completed = joined
@@ -2098,25 +2110,33 @@ class _KVCRCore:
 
     def _finish_g4_staging(
         self,
-        delivery: tuple[OpHandle, dict[BlockKey, list[_TransferRef]], float],
+        local_op_handle: OpHandle,
+        destinations: dict[BlockKey, list[_TransferRef]],
+        deadline: float,
+        complete: Callable[[Mapping[BlockKey, OpEntryResult]], None],
         entries: Mapping[BlockKey, OpEntryResult],
     ) -> None:
-        """Copy blocks a managed G4 fetch staged in G2 to the caller's buffers."""
-        deliver_handle, destinations, deadline = delivery
-        assert self._local_dram is not None
-        ready = {key: destinations[key] for key, r in entries.items() if r.success}
-        failed = {key: _FAILED_RESULT for key, r in entries.items() if not r.success}
-        self._joined_completions.setdefault(deliver_handle, (set(destinations), {}))
+        """Hand a completed G2 fill to the local copy while its slots are claimed."""
+        local_dram = self._local_dram
+        assert local_dram is not None
+        ready: dict[BlockKey, list[_TransferRef]] = {}
+        failed: dict[BlockKey, OpEntryResult] = {}
+        expired = self._clock() >= deadline
+        for key, result in entries.items():
+            if not result.success:
+                failed[key] = result
+            elif expired:
+                failed[key] = _TIMEOUT_RESULT
+            else:
+                ready[key] = destinations[key]
         try:
-            if ready:
-                # The public handle may already own a G2 copy. Delivering on it
-                # again would replace that pending operation.
-                copy_handle = self._next_op_handle
-                self._next_op_handle += 1
-                self._g4_local_joins[copy_handle] = deliver_handle
-                self._local_dram.deliver(copy_handle, ready, deadline=deadline)
             if failed:
-                self._complete(deliver_handle, failed)
+                complete(failed)
+            if ready:
+                # The copy takes its own claim before we release the fill's claim.
+                local_dram.deliver(
+                    local_op_handle, ready, deadline=deadline, on_complete=complete
+                )
         finally:
             self.release(
                 [

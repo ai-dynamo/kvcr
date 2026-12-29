@@ -20,12 +20,12 @@ from enum import Enum
 from itertools import count, islice
 from math import ceil
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 import msgspec
 from nixl import nixlBackendError
 
-from ..config import G4DocaMemosOptions, G4ObjectOptions, G4Options
+from ..config import G4DocaMemosOptions, G4FileOptions, G4ObjectOptions, G4Options
 from ..identity import KV_VERSION, MAX_BLOCK_KEY_BYTES, SharedBlockId
 from ..runtime.progress import (
     _FAILED_RESULT,
@@ -92,8 +92,29 @@ class G4LoadStatus(Enum):
     FAILED = "failed"
 
 
+@dataclass(frozen=True, slots=True)
+class _PieceKey:
+    """Identify a later piece when matching batched read and write results."""
+
+    block_key: BlockKey
+    piece_index: int
+    pool_name: str
+
+
+_StorageKey = BlockKey | _PieceKey
+
+
+def _piece_key(key: BlockKey, piece_index: int, label: str) -> _StorageKey:
+    # The first piece uses the BlockKey and is published last. Presence checks
+    # only need to look up that name.
+    if piece_index == 0:
+        return key
+    pool_name = label.partition(":")[0]
+    return _PieceKey(key, piece_index, pool_name)
+
+
 class G4QueryResult(msgspec.Struct, frozen=True, kw_only=True):
-    key: BlockKey
+    key: _StorageKey
     status: G4Availability
     size_bytes: int | None = None
     reason: str = ""
@@ -101,22 +122,16 @@ class G4QueryResult(msgspec.Struct, frozen=True, kw_only=True):
 
 @dataclass(frozen=True, slots=True)
 class G4LoadedBlock:
-    key: BlockKey
+    key: _StorageKey
     status: G4LoadStatus
-    data: bytes | None = None
     reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class G4Load:
-    """One outcome per requested key.
-
-    ``prefix_length`` is the leading run of loaded blocks. Later keys still
-    carry their own status and data.
-    """
+    """One outcome per requested slot."""
 
     blocks: tuple[G4LoadedBlock, ...]
-    prefix_length: int
 
 
 def _load_result(block: G4LoadedBlock | None, expired: bool) -> OpEntryResult:
@@ -152,8 +167,15 @@ def _block_id(prefix: str, key: BlockKey, block_size_bytes: int) -> SharedBlockI
     )
 
 
+def _storage_name(prefix: str, key: _StorageKey, size_bytes: int) -> str:
+    if isinstance(key, _PieceKey):
+        block_id = _block_id(prefix, key.block_key, size_bytes)
+        return block_id._piece_object_key(key.piece_index, key.pool_name)
+    return _block_id(prefix, key, size_bytes).object_key()
+
+
 class _FileLocator:
-    """Raw files named by ``SharedBlockId.file_path()``."""
+    """Resolve shared block and piece names under a file root."""
 
     mem_type = "FILE"
     size_required = True
@@ -173,12 +195,12 @@ class _FileLocator:
         except OSError:
             self._was_mount = False
 
-    def location(self, key: BlockKey) -> str:
+    def location(self, key: _StorageKey) -> str:
         return os.fspath(
-            _block_id(self._prefix, key, self.block_size_bytes).file_path(self._mount)
+            self._mount / _storage_name(self._prefix, key, self.block_size_bytes)
         )
 
-    def read_meta(self, key: BlockKey) -> str:
+    def read_meta(self, key: _StorageKey) -> str:
         return "ro:" + self.location(key)
 
     def reachable(self) -> bool:
@@ -204,10 +226,10 @@ class _ObjectLocator:
         self.block_size_bytes = block_size_bytes
         self._prefix = prefix
 
-    def location(self, key: BlockKey) -> str:
-        return _block_id(self._prefix, key, self.block_size_bytes).object_key()
+    def location(self, key: _StorageKey) -> str:
+        return _storage_name(self._prefix, key, self.block_size_bytes)
 
-    def read_meta(self, key: BlockKey) -> str:
+    def read_meta(self, key: _StorageKey) -> str:
         return self.location(key)
 
     def reachable(self) -> bool:
@@ -224,7 +246,7 @@ class _MemosLocator(_ObjectLocator):
     # A READ fails unless the stored value length equals the buffer length.
     tail_probe = False
 
-    def location(self, key: BlockKey) -> str:
+    def location(self, key: _StorageKey) -> str:
         name = super().location(key)
         return hashlib.sha256(name.encode()).hexdigest()[:32]
 
@@ -386,7 +408,7 @@ class _Fill:
     sizes: dict[BlockKey, int] = field(default_factory=dict)
     # For a block that spans several slots: the keys its slots are stored under, and
     # the size of slot 0, which names the block for presence checks.
-    pieces: dict[BlockKey, tuple[BlockKey, ...]] = field(default_factory=dict)
+    pieces: dict[BlockKey, tuple[_StorageKey, ...]] = field(default_factory=dict)
     heads: dict[BlockKey, int] = field(default_factory=dict)
     started_at: float | None = None
     abandoned: bool = False
@@ -427,7 +449,7 @@ class _G4Reader:
     """Check and read raw G4 blocks through one NIXL agent.
 
     The runner registers G2 and framework CPU destinations once, then reads
-    whole blocks straight into them. ``load`` exchanges validated Python bytes.
+    whole blocks straight into them.
     """
 
     def __init__(
@@ -469,14 +491,17 @@ class _G4Reader:
             # Opening the root mounts an automounted one first.
             locator.note_mount()
 
-    def location(self, key: BlockKey) -> str:
+    def location(self, key: _StorageKey) -> str:
         """Return a file path or object key."""
-        if _key_problem(key) is not None:
+        if (
+            _key_problem(key.block_key if isinstance(key, _PieceKey) else key)
+            is not None
+        ):
             raise ValueError("block hash must be 1..256 bytes")
         return self._locator.location(key)
 
     def query(
-        self, keys: Sequence[BlockKey], *, deadline: float | None = None
+        self, keys: Sequence[_StorageKey], *, deadline: float | None = None
     ) -> list[G4QueryResult]:
         """Report each key as available, missing, or check failed. No payload."""
         if self._closed:
@@ -486,9 +511,9 @@ class _G4Reader:
             return [_failed(key, "deadline") for key in keys]
         self._retry_cleanup()
         indexed: list[G4QueryResult | None] = [None] * len(keys)
-        pending: list[tuple[int, BlockKey]] = []
+        pending: list[tuple[int, _StorageKey]] = []
         for index, key in enumerate(keys):
-            problem = _key_problem(key)
+            problem = _key_problem(key.block_key if isinstance(key, _PieceKey) else key)
             if problem is not None:
                 indexed[index] = G4QueryResult(
                     key=key, status=G4Availability.CHECK_FAILED, reason=problem
@@ -537,55 +562,17 @@ class _G4Reader:
         own = time.monotonic() + self._timeout
         return own if deadline is None else min(own, deadline)
 
-    def load(self, keys: Sequence[BlockKey], deadline: float | None = None) -> G4Load:
-        """Load every key and return its own outcome.
-
-        ``prefix_length`` counts the leading loaded blocks. A missing key does
-        not skip the ones after it. ``deadline`` is a ``time.monotonic`` instant
-        that may only shorten the configured operation timeout.
-        """
-        deadline = self._operation_deadline(deadline)
-        queried = self.query(keys, deadline=deadline)
-        size = self._locator.block_size_bytes
-        blocks: list[G4LoadedBlock | None] = [None] * len(queried)
-        pending: list[int] = []
-        for index, result in enumerate(queried):
-            if result.status is G4Availability.AVAILABLE:
-                pending.append(index)
-            else:
-                status, reason = _status_from_query(result)
-                blocks[index] = G4LoadedBlock(result.key, status, reason=reason)
-        for start in range(0, len(pending), self._max_read_batch):
-            chunk = pending[start : start + self._max_read_batch]
-            buffer, pinned = _scratch(size * len(chunk))
-            base = ctypes.addressof(pinned)
-            group = [
-                (queried[index].key, base + position * size)
-                for position, index in enumerate(chunk)
-            ]
-            outcomes = self._read_group(
-                group, deadline, (buffer, pinned), pre_probe=False
-            )
-            for position, (index, outcome) in enumerate(
-                zip(chunk, outcomes, strict=True)
-            ):
-                if outcome.status is G4LoadStatus.LOADED:
-                    data = bytes(buffer[position * size : (position + 1) * size])
-                    outcome = G4LoadedBlock(outcome.key, outcome.status, data=data)
-                blocks[index] = outcome
-        return _finish_load([block for block in blocks if block is not None])
-
     def load_into(
         self,
-        slots: Sequence[tuple[BlockKey, int, int]],
+        slots: Sequence[tuple[_StorageKey, int, int]],
         deadline: float | None = None,
         *,
-        known_keys: frozenset[BlockKey] = frozenset(),
+        known_keys: frozenset[_StorageKey] = frozenset(),
         phases: Counter[str] | None = None,
     ) -> G4Load:
         """Load each payload straight into its ``(key, address, length)`` slot.
 
-        ``data`` stays empty. ``LOADED`` means the slot already holds the payload.
+        ``LOADED`` means the slot already holds the payload.
         Slots are read in transfers of up to ``max_read_batch`` blocks.
         ``phases``, when given, sums the time spent in each read phase.
         """
@@ -602,9 +589,9 @@ class _G4Reader:
 
     def _load_into(
         self,
-        slots: Sequence[tuple[BlockKey, int, int]],
+        slots: Sequence[tuple[_StorageKey, int, int]],
         deadline: float | None,
-        known_keys: frozenset[BlockKey],
+        known_keys: frozenset[_StorageKey],
     ) -> G4Load:
         deadline = self._operation_deadline(deadline)
         checked = iter(
@@ -653,15 +640,12 @@ class _G4Reader:
             eligible, self._read_groups(groups, deadline), strict=True
         ):
             blocks[index] = outcome
-        return _finish_load([block for block in blocks if block is not None])
+        return G4Load(tuple(block for block in blocks if block is not None))
 
     def _read_group(
         self,
-        group: Sequence[tuple[BlockKey, int]],
+        group: Sequence[tuple[_StorageKey, int]],
         deadline: float,
-        scratch: tuple[memoryview, Any] | None = None,
-        *,
-        pre_probe: bool = True,
     ) -> list[G4LoadedBlock]:
         """Read whole blocks, one ``(key, destination address)`` each.
 
@@ -675,13 +659,13 @@ class _G4Reader:
             # OBJ reports a short GET as success. Confirm the final byte exists
             # before transferring into a managed G2 slot, and again afterwards.
             done = (
-                not (self._locator.tail_probe and pre_probe)
+                not self._locator.tail_probe
                 or self._read_tails(keys, deadline) is not None
             ) and self._read_batch(
-                [(key, address, 0, size) for key, address in group], deadline, scratch
+                [(key, address, 0, size) for key, address in group], deadline
             )
             if not done:
-                return self._read_group_again(group, deadline, scratch, pre_probe)
+                return self._read_group_again(group, deadline)
             if not self._locator.tail_probe:
                 return [G4LoadedBlock(key, G4LoadStatus.LOADED) for key in keys]
             tails = self._read_tails(keys, deadline)
@@ -700,10 +684,8 @@ class _G4Reader:
 
     def _read_group_again(
         self,
-        group: Sequence[tuple[BlockKey, int]],
+        group: Sequence[tuple[_StorageKey, int]],
         deadline: float,
-        scratch: tuple[memoryview, Any] | None,
-        pre_probe: bool,
     ) -> list[G4LoadedBlock]:
         """Settle a failed transfer block by block.
 
@@ -719,16 +701,10 @@ class _G4Reader:
             ]
         if len(group) == 1:
             return [self._failed_read(group[0][0], deadline)]
-        return [
-            block
-            for item in group
-            for block in self._read_group(
-                [item], deadline, scratch, pre_probe=pre_probe
-            )
-        ]
+        return [block for item in group for block in self._read_group([item], deadline)]
 
     def _read_tails(
-        self, keys: Sequence[BlockKey], deadline: float
+        self, keys: Sequence[_StorageKey], deadline: float
     ) -> list[bytes] | None:
         """Read the last byte of each block with one transfer."""
         size = self._locator.block_size_bytes
@@ -745,7 +721,9 @@ class _G4Reader:
             else None
         )
 
-    def _check(self, keys: Sequence[BlockKey], deadline: float) -> list[G4QueryResult]:
+    def _check(
+        self, keys: Sequence[_StorageKey], deadline: float
+    ) -> list[G4QueryResult]:
         """Run ``query`` as the check phase of a load."""
         marks = {} if self._phases is not None and keys else None
         _mark(marks, "checking")
@@ -760,7 +738,7 @@ class _G4Reader:
             for scope, start, end in _phase_spans(_READ_PHASES, marks):
                 self._phases[scope] += end - start
 
-    def _failed_read(self, key: BlockKey, deadline: float) -> G4LoadedBlock:
+    def _failed_read(self, key: _StorageKey, deadline: float) -> G4LoadedBlock:
         again = self._check((key,), deadline)[0]
         if time.monotonic() >= deadline:
             return G4LoadedBlock(key, G4LoadStatus.FAILED, reason="deadline")
@@ -771,7 +749,7 @@ class _G4Reader:
 
     def _post_read_batch(
         self,
-        items: Sequence[tuple[BlockKey, int, int, int]],
+        items: Sequence[tuple[_StorageKey, int, int, int]],
         deadline: float,
         scratch: tuple[memoryview, Any] | None = None,
     ) -> tuple[_ReadResources, str] | None:
@@ -937,7 +915,7 @@ class _G4Reader:
 
     def _read_batch(
         self,
-        items: Sequence[tuple[BlockKey, int, int, int]],
+        items: Sequence[tuple[_StorageKey, int, int, int]],
         deadline: float,
         scratch: tuple[memoryview, Any] | None = None,
     ) -> bool:
@@ -948,7 +926,7 @@ class _G4Reader:
 
     def _read_groups(
         self,
-        groups: Sequence[Sequence[tuple[BlockKey, int]]],
+        groups: Sequence[Sequence[tuple[_StorageKey, int]]],
         deadline: float,
     ) -> list[G4LoadedBlock]:
         # OBJ needs tail probes; keep its validation path intact. POSIX can post
@@ -1001,7 +979,7 @@ class _G4Reader:
                         for key, _ in group
                     )
                 else:
-                    result.extend(self._read_group_again(group, deadline, None, True))
+                    result.extend(self._read_group_again(group, deadline))
         return result
 
     def _wait_for_pinned_read(self, resources: _ReadResources) -> None:
@@ -1102,7 +1080,7 @@ class _G4Reader:
             raise RuntimeError("G4 transfers or registrations are still active")
 
     def _query_chunk(
-        self, keys: list[BlockKey], deadline: float
+        self, keys: list[_StorageKey], deadline: float
     ) -> list[G4QueryResult]:
         # shortcut: OBJ queryMem fails the whole batch when any key errors,
         # retry by halves so missing and storage errors stay per key. Halving
@@ -1142,7 +1120,7 @@ class _G4Reader:
             self._read_progress = now
 
     def _split_query(
-        self, keys: list[BlockKey], deadline: float
+        self, keys: list[_StorageKey], deadline: float
     ) -> list[G4QueryResult]:
         if time.monotonic() >= deadline:
             return [_failed(key, "timeout") for key in keys]
@@ -1153,7 +1131,7 @@ class _G4Reader:
             keys[mid:], deadline
         )
 
-    def _one_info(self, key: BlockKey, info: object) -> G4QueryResult:
+    def _one_info(self, key: _StorageKey, info: object) -> G4QueryResult:
         if info is None:
             # NIXL reports a missing file or object as None. A missing result
             # can still be a write that is not visible yet; this does not retry.
@@ -1217,18 +1195,6 @@ def _handled_at(fill: _Fill) -> float | None:
     return time.monotonic() if fill.job is not None else None
 
 
-def _finish_load(blocks: list[G4LoadedBlock]) -> G4Load:
-    prefix = next(
-        (
-            i
-            for i, block in enumerate(blocks)
-            if block.status is not G4LoadStatus.LOADED
-        ),
-        len(blocks),
-    )
-    return G4Load(blocks=tuple(blocks), prefix_length=prefix)
-
-
 def _status_from_query(result: G4QueryResult) -> tuple[G4LoadStatus, str]:
     if result.reason == "timeout":
         return G4LoadStatus.FAILED, "deadline"
@@ -1244,7 +1210,7 @@ def _status_from_query(result: G4QueryResult) -> tuple[G4LoadStatus, str]:
     return G4LoadStatus.FAILED, result.reason or "storage_error"
 
 
-def _failed(key: BlockKey, reason: str) -> G4QueryResult:
+def _failed(key: _StorageKey, reason: str) -> G4QueryResult:
     return G4QueryResult(key=key, status=G4Availability.CHECK_FAILED, reason=reason)
 
 
@@ -1256,36 +1222,22 @@ def _parse_size(raw: object) -> int | None:
     return int(raw)
 
 
-def _require_keys(keys: Sequence[BlockKey]) -> None:
+def _require_keys(keys: Sequence[_StorageKey]) -> None:
     if isinstance(keys, (bytes, str)) or not isinstance(keys, Sequence):
         raise TypeError("keys must be a sequence of block keys")
 
 
-def _piece_key(key: BlockKey, index: int, label: str) -> BlockKey:
-    """Storage key of slot ``index`` of a block that spans several pool slots.
-
-    Slot 0 keeps the block's own key, so a block of one slot is named as before and
-    a presence check for the key finds slot 0. Later slots append their position and
-    pool, so a fetch that lays the block out differently finds nothing instead of
-    reading one slot's bytes into another.
-    """
-    if index == 0:
-        return key
-    pool = label.partition(":")[0]
-    derived = BlockKey(key + b"\x00" + f"{index}:{pool}".encode())
-    if len(derived) > MAX_BLOCK_KEY_BYTES:
-        raise ValueError("block key is too long to name its slots")
-    return derived
+_WriteKey = TypeVar("_WriteKey", bound=_StorageKey)
 
 
 @dataclass(frozen=True)
-class _Write:
-    key: BlockKey
+class _Write(Generic[_WriteKey]):
+    key: _WriteKey
     source: _MemDescriptor
     deadline: float
     started: float | None
     # The block's later slots, each stored as its own object under its _piece_key().
-    rest: tuple[tuple[BlockKey, _MemDescriptor], ...] = ()
+    rest: tuple[tuple[_StorageKey, _MemDescriptor], ...] = ()
 
     @property
     def size(self) -> int:
@@ -1301,7 +1253,7 @@ class _Write:
 class _WriteLane:
     executor: ThreadPoolExecutor
     capacity: int
-    batch: tuple[_Write, ...] = ()
+    batch: tuple[_Write[BlockKey], ...] = ()
     future: Future[set[BlockKey]] | None = None
     started: float | None = None
 
@@ -1351,6 +1303,17 @@ def _mark(marks: dict[str, float] | None, name: str) -> None:
         marks[name] = time.monotonic()
 
 
+@dataclass
+class _PendingProbeOp:
+    """One public probe waiting on the checks associated with its keys."""
+
+    op_handle: OpHandle
+    keys: tuple[BlockKey, ...]
+    deadline: float
+    request_id: str | None
+    results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
+
+
 class _G4:
     def __init__(
         self, options: G4Options, agent_name: str, kvcr: "_KVCRCore | None" = None
@@ -1372,7 +1335,7 @@ class _G4:
         # G3 uses file descriptors as IDs. Keep G4's dynamic IDs above int32.
         self._storage_ids = count(1 << 32)
         self._lanes: list[_WriteLane] = []
-        self._queued: deque[_Write] = deque()
+        self._queued: deque[_Write[BlockKey]] = deque()
         self._pending: set[BlockKey] = set()
         self._direct_deposits: dict[
             OpHandle, tuple[dict[BlockKey, OpEntryResult], set[BlockKey]]
@@ -1451,7 +1414,8 @@ class _G4:
         if memos is not None:
             backends.append((memos, _memos_params(memos)))
         if not backends:
-            backends.append((None, _file_params(self._config)))
+            assert self._config.file is not None
+            backends.append((None, _file_params(self._config.file)))
         return backends
 
     def _open_storage(
@@ -1463,9 +1427,9 @@ class _G4:
         try:
             plugins = agent.get_plugin_list()
             for storage, params in specs:
-                backend = (
-                    storage.backend if storage is not None else self._config.backend
-                )
+                target = storage or self._config.file
+                assert target is not None
+                backend = target.backend
                 if backend not in plugins:
                     raise RuntimeError(f"NIXL {backend} plugin is not available")
                 if backend in agent.backends:
@@ -1505,15 +1469,16 @@ class _G4:
         # the probe file is removed. NIXL cannot create exclusively, so a NIXL
         # query first refuses a pre-existing path, which is never opened or
         # removed.
-        root = self._config.root
-        assert root is not None
+        file = self._config.file
+        assert file is not None
+        root = file.root
         probe = root / f"{name}_{threading.get_ident()}_test"
         if agent.query_memory([(0, 0, 0, str(probe))], backend, "FILE")[0] is not None:
             raise RuntimeError(
                 f"G4 probe file {probe} already exists; refusing to reuse or "
                 "remove it. Remove it if it is a stale probe file."
             )
-        mode = "rw,create,direct" if self._config.use_direct_io else "rw,create"
+        mode = "rw,create,direct" if file.use_direct_io else "rw,create"
         try:
             created = agent.register_memory(
                 [(0, 0, 0, f"{mode}:{probe}")],
@@ -1611,6 +1576,7 @@ class _G4:
             self._direct_waiters.setdefault(key, []).append(op_handle)
         if waiting:
             self._direct_deposits[op_handle] = (results, waiting)
+            core._request_poll()
         else:
             core._complete(op_handle, results)
 
@@ -1636,15 +1602,11 @@ class _G4:
         self._key_sizes: OrderedDict[BlockKey, int] = OrderedDict()
         self._key_sizes_lock = threading.Lock()
         self._deliveries: list[tuple[_Fill, _Op]] = []
-        # Availability probes waiting for their presence checks: handle, keys,
-        # deadline and request id.
-        self._probes: list[
-            tuple[OpHandle, tuple[BlockKey, ...], float, str | None, float]
-        ] = []
-        # Answers kept for waiting probes, so a small cache cannot evict an
-        # answer before its probe reads it: key -> (present, answered at).
-        self._probe_answers: dict[BlockKey, tuple[bool, float]] = {}
-        self._probe_waiters: Counter[BlockKey] = Counter()
+        # The owner tracks each probe by handle and attaches it to checks by key.
+        self._pending_probe_ops: dict[OpHandle, _PendingProbeOp] = {}
+        self._probe_waiters: dict[BlockKey, dict[OpHandle, _PendingProbeOp]] = {}
+        # The progress thread reads this timestamp to wake the owner at expiry.
+        self._next_probe_deadline: float | None = None
         self._events: Counter[str] = Counter()
         self._telemetry_lock = threading.Lock()
         self._timings: deque[tuple[str, float, str]] = deque()
@@ -1655,8 +1617,10 @@ class _G4:
         self._query_executor: ThreadPoolExecutor | None = None
         self._size_executor: ThreadPoolExecutor | None = None
         self._query_readers: dict[int, _G4Reader] = {}
-        self._queries: dict[Future, list[BlockKey]] = {}
-        self._querying: set[BlockKey] = set()
+        self._queries: dict[
+            Future[tuple[list[G4QueryResult], float]], list[BlockKey]
+        ] = {}
+        # Includes queued keys so another probe can join before the worker starts.
         self._query_started: dict[BlockKey, float] = {}
         kvcr = self._kvcr
         self._telemetry_enabled = kvcr is not None and kvcr._stats is not None
@@ -1691,9 +1655,9 @@ class _G4:
         assert kvcr is not None
         locator: _FileLocator | _ObjectLocator | _MemosLocator
         target = options.obj or options.memos
-        if options.root is not None:
-            backend = options.backend
-            locator = _FileLocator(options.root, block_size, options.prefix)
+        if options.file is not None:
+            backend = options.file.backend
+            locator = _FileLocator(options.file.root, block_size, options.prefix)
         elif isinstance(target, G4DocaMemosOptions):
             backend = target.backend
             locator = _MemosLocator(target.prefix, block_size)
@@ -1709,7 +1673,7 @@ class _G4:
             max_read_batch=options.max_read_batch,
             max_inflight_reads=options.max_inflight_reads,
             operation_timeout_seconds=kvcr.config.operation_timeout_ms / 1000,
-            use_direct_io=options.root is not None and options.use_direct_io,
+            use_direct_io=options.file is not None and options.file.use_direct_io,
             poll_interval_seconds=options.poll_interval_seconds,
             storage_ids=self._storage_ids,
         )
@@ -1817,7 +1781,7 @@ class _G4:
                     self._event("read_failed_skipped")
                     continue
                 del self._read_failed[key]
-            if self._config.trust_own_writes and key in self._persisted:
+            if key in self._persisted:
                 self._persisted.move_to_end(key)
                 found.add(key)
                 self._event("check_skipped_known")
@@ -1827,96 +1791,65 @@ class _G4:
                 found.add(key)
         return found
 
-    def check_state(
-        self, keys: tuple[BlockKey, ...], request_id: str | None, since: float
-    ) -> tuple[set[BlockKey], set[BlockKey]]:
-        """Check storage for ``keys``, ignoring answers older than ``since``.
-
-        Enqueues a presence check for each key without an answer from after
-        ``since``, without blocking the caller. Returns the keys found in
-        storage and the keys whose check has not finished. A finished check is
-        saved in the cache that ``query`` reads.
-        """
-        if not self._query_readers or self._stopping.is_set():
-            return set(), set()
-        now = time.monotonic()
-        if self._telemetry_enabled:
-            self._log_slow_checks(keys, now, request_id)
+    def _queue_checks(self, keys: list[BlockKey], now: float) -> set[BlockKey]:
+        """Admit new keys up to the batch and pending limits."""
+        if not keys:
+            return set()
         mode = self._breaker.state(now)
         if mode == "open":
-            # Storage keeps failing or hanging: report a miss, call nothing.
             self._event("check_skipped_breaker")
-            return set(), set()
+            return set()
         if mode == "probe":
-            return set(), self._start_probe(keys, now)
-        stalled = self._check_stalled(now)
-        found = set()
-        unknown = set()
-        pending = []
-        for key in dict.fromkeys(keys):
-            if not self.accepts(key):
-                continue
-            answer = self._probe_answers.get(key)
-            if answer is None:
-                known = self._available.get(key)
-                if known is not None:
-                    answer = (known[0], known[1] - _QUERY_TTL_SECONDS)
-            if answer is not None and answer[1] >= since:
-                if answer[0]:
-                    found.add(key)
-            else:
-                started = self._query_started.get(key)
-                if started is not None and now - started >= self._operation_timeout():
-                    self._event("query_timeout")
-                    continue
-                if stalled and key not in self._querying:
-                    # The check worker is stuck. A new check would only queue
-                    # behind it, so answer now rather than after a wait.
-                    self._event("check_skipped_stalled")
-                    continue
-                unknown.add(key)
-                if key not in self._querying:
-                    pending.append(key)
-        if pending:
-            executor = self._query_executor
-            assert executor is not None
-            with self._query_lock:
-                # Keys that arrive before this call starts share it.
-                room = max(0, self._config.max_pending_query_keys - len(self._querying))
-                if len(pending) > room:
-                    self._event("query_capacity", len(pending) - room)
-                    unknown.difference_update(pending[room:])
-                pending = pending[:room]
-                if not pending:
-                    return found, unknown
-                cap = self._config.query_batch_keys
-                index = 0
-                while index < len(pending):
-                    open_query = self._open_query
-                    if open_query is not None and len(open_query) < cap:
-                        # Keys that arrive before the open batch starts share it.
-                        take = pending[index : index + cap - len(open_query)]
-                        open_query.extend(take)
-                    elif len(self._queries) < self._config.max_pending_queries:
-                        take = pending[index : index + cap]
-                        self._open_query = take
-                        future = executor.submit(
-                            self._timed,
-                            "g4_check",
-                            self._run_query,
-                            take,
-                            queued_at=now,
-                        )
-                        self._queries[future] = take
-                    else:
-                        rest = pending[index:]
-                        unknown.difference_update(rest)
-                        self._event("query_capacity", len(rest))
-                        break
-                    self._querying.update(take)
-                    self._query_started.update((key, now) for key in take)
-                    index += len(take)
-        return found, unknown
+            return self._start_breaker_probe(keys[0], now)
+        if self._check_stalled(now):
+            self._event("check_skipped_stalled", len(keys))
+            return set()
+
+        admitted: set[BlockKey] = set()
+        # The worker takes a snapshot of the batch under this same lock.
+        with self._query_lock:
+            room = self._config.max_pending_query_keys - len(self._query_started)
+            cap = self._config.query_batch_keys
+            while len(admitted) < min(room, len(keys)):
+                index = len(admitted)
+                batch = self._open_query
+                limit = min(room, index + cap)
+                if batch is not None and len(batch) < cap:
+                    take = keys[index : min(room, index + cap - len(batch))]
+                    batch.extend(take)
+                    self._query_started.update(dict.fromkeys(take, now))
+                elif len(self._queries) < self._config.max_pending_queries:
+                    take = keys[index:limit]
+                    self._open_query = take
+                    self._submit_check(take, now)
+                else:
+                    break
+                admitted.update(take)
+        self._event("query_capacity", len(keys) - len(admitted))
+        return admitted
+
+    def _submit_check(self, keys: list[BlockKey], now: float) -> None:
+        executor = self._query_executor
+        assert executor is not None
+        future = executor.submit(self._run_check, keys, now)
+        self._queries[future] = keys
+        self._query_started.update(dict.fromkeys(keys, now))
+        self._schedule_poll_on_completion(future)
+
+    def _run_check(
+        self, keys: list[BlockKey], queued_at: float
+    ) -> tuple[list[G4QueryResult], float]:
+        core = self._kvcr
+        assert core is not None
+        try:
+            results = self._timed(
+                "g4_check", self._run_query, keys, queued_at=queued_at
+            )
+        except Exception:
+            logger.warning("G4 presence check failed", exc_info=True)
+            results = []
+        # Probe deadlines use the core clock, including when it is overridden.
+        return results, core._clock()
 
     def _log_slow_checks(
         self, keys: tuple[BlockKey, ...], now: float, request_id: str | None
@@ -2020,11 +1953,11 @@ class _G4:
             answers = [future.result() for future in futures]
         else:
             answers = [readers[size].query(group) for size, group in groups]
-        for (size, _group), results in zip(groups, answers, strict=True):
-            for result in results:
-                found[result.key].append(result)
+        for (size, group), results in zip(groups, answers, strict=True):
+            for key, result in zip(group, results, strict=True):
+                found[key].append(result)
                 if result.status is G4Availability.AVAILABLE:
-                    self._note_size(result.key, size)
+                    self._note_size(key, size)
         return [self._merge_checks(found[key]) for key in keys], used
 
     @staticmethod
@@ -2078,28 +2011,19 @@ class _G4:
             ]
         )
 
-    def _start_probe(self, keys: tuple[BlockKey, ...], now: float) -> set[BlockKey]:
-        """Run one check, for the first key not already being checked."""
-        executor = self._query_executor
-        assert executor is not None
-        for key in dict.fromkeys(keys):
-            if not self.accepts(key) or key in self._querying:
-                continue
-            batch = [key]
-            with self._query_lock:
-                if len(self._queries) >= self._config.max_pending_queries:
-                    return set()
-                self._probe_batch = batch
-                self._breaker.begin_probe()
-                future = executor.submit(
-                    self._timed, "g4_check", self._run_query, batch, queued_at=now
-                )
-                self._queries[future] = batch
-                self._querying.add(key)
-                self._query_started[key] = now
-            self._event("breaker_probe")
-            return {key}
-        return set()
+    def _start_breaker_probe(self, key: BlockKey, now: float) -> set[BlockKey]:
+        """Try one new key to test whether the storage backend has recovered."""
+        with self._query_lock:
+            if (
+                len(self._queries) >= self._config.max_pending_queries
+                or len(self._query_started) >= self._config.max_pending_query_keys
+            ):
+                return set()
+            self._probe_batch = [key]
+            self._breaker.begin_probe()
+            self._submit_check(self._probe_batch, now)
+        self._event("breaker_probe")
+        return {key}
 
     def _event(self, reason: str, count: int = 1) -> None:
         if not count or not reason:
@@ -2165,11 +2089,11 @@ class _G4:
     def _submit_read(
         self, slots, deadline: float
     ) -> tuple[Future[G4Load], _ReadJob | None]:
-        kwargs: dict[str, Any] = {}
-        if self._config.trust_own_writes:
-            kwargs["known_keys"] = frozenset(
+        kwargs: dict[str, Any] = {
+            "known_keys": frozenset(
                 key for key, _address, _length in slots if key in self._persisted
             )
+        }
         size = sum(length for _key, _address, length in slots)
         # Least loaded lane; equal loads rotate so the lanes fill evenly.
         count = len(self._read_lanes)
@@ -2207,22 +2131,23 @@ class _G4:
 
         future.add_done_callback(release)
         self._pending_read_bytes += size
+        self._schedule_poll_on_completion(future)
         return future, job
 
     @staticmethod
     def _load_slots(
         lane: _ReadLane,
-        slots: tuple[tuple[BlockKey, int, int], ...],
+        slots: tuple[tuple[_StorageKey, int, int], ...],
         deadline: float,
         **kwargs,
     ) -> G4Load:
         """Read slots of every size on one lane, in the caller's slot order."""
-        by_size: dict[int, list[tuple[BlockKey, int, int]]] = {}
+        by_size: dict[int, list[tuple[_StorageKey, int, int]]] = {}
         for slot in slots:
             by_size.setdefault(slot[2], []).append(slot)
         if len(by_size) == 1 and slots[0][2] in lane.readers:
             return lane.readers[slots[0][2]].load_into(slots, deadline, **kwargs)
-        loaded: dict[BlockKey, G4LoadedBlock] = {}
+        loaded: dict[_StorageKey, G4LoadedBlock] = {}
         for size, group in by_size.items():
             reader = lane.readers.get(size)
             if reader is None:
@@ -2235,7 +2160,7 @@ class _G4:
                 (block.key, block)
                 for block in reader.load_into(group, deadline, **kwargs).blocks
             )
-        return _finish_load([loaded[key] for key, _address, _length in slots])
+        return G4Load(tuple(loaded[key] for key, _address, _length in slots))
 
     def start_deliver(self, op_handle, blocks, deadline: float) -> bool | None:
         """None selects managed staging for noncontiguous or remote destinations."""
@@ -2299,40 +2224,99 @@ class _G4:
         Completes through ``_complete`` once every presence check has settled
         or the deadline passes. Nothing is pinned, allocated or read.
         """
-        self._probe_waiters.update(keys)
-        probe = (op_handle, keys, deadline, request_id, time.monotonic())
-        self._probes.append(probe)
-        self._poll_probe(probe)
-
-    def _poll_probes(self) -> None:
-        for probe in tuple(self._probes):
-            self._poll_probe(probe)
-
-    def _poll_probe(self, probe) -> None:
         core = self._kvcr
         assert core is not None
-        op_handle, keys, deadline, request_id, since = probe
-        found, unknown = self.check_state(keys, request_id, since)
-        if unknown and not self._stopping.is_set():
-            if core._clock() < deadline:
-                return
-        else:
-            unknown = set()
-        results = {
-            key: _SUCCESS_RESULT
-            if key in found
-            else _TIMEOUT_RESULT
-            if key in unknown
-            else _NOT_RESIDENT_RESULT
-            for key in keys
-        }
-        self._probes.remove(probe)
+        # Harvest finished checks first so this request only joins active ones.
+        self._finish_checks()
+        now = time.monotonic()
+        if self._telemetry_enabled:
+            self._log_slow_checks(keys, now, request_id)
+        probe = _PendingProbeOp(op_handle, keys, deadline, request_id)
+        eligible = [key for key in keys if self.accepts(key)]
+        # The keys view also reflects admission of the new checks below.
+        pending = self._query_started.keys()
+        if core._clock() >= deadline:
+            core._complete(op_handle, dict.fromkeys(keys, _TIMEOUT_RESULT))
+            return
+        self._queue_checks([key for key in eligible if key not in pending], now)
         for key in keys:
-            self._probe_waiters[key] -= 1
-            if self._probe_waiters[key] <= 0:
-                del self._probe_waiters[key]
-                self._probe_answers.pop(key, None)
-        core._complete(op_handle, results)
+            if key in pending:
+                self._probe_waiters.setdefault(key, {})[op_handle] = probe
+            else:
+                probe.results[key] = _NOT_RESIDENT_RESULT
+        if len(probe.results) == len(keys):
+            core._complete(op_handle, probe.results)
+        else:
+            self._pending_probe_ops[op_handle] = probe
+            self._update_probe_deadline()
+
+    def _poll_probes(self) -> None:
+        core = self._kvcr
+        assert core is not None
+        now = core._clock()
+        stopping = self._stopping.is_set()
+        log_at = time.monotonic() if self._telemetry_enabled else None
+        for probe in tuple(self._pending_probe_ops.values()):
+            if len(probe.results) < len(probe.keys):
+                if log_at is not None:
+                    self._log_slow_checks(probe.keys, log_at, probe.request_id)
+                if not stopping and now < probe.deadline:
+                    continue
+                # Expiry detaches this waiter. Other probes and the presence cache
+                # can still use the check's eventual result.
+                pending = set(probe.keys) - probe.results.keys()
+                self._event("query_timeout", len(pending))
+                for key in pending:
+                    waiters = self._probe_waiters[key]
+                    del waiters[probe.op_handle]
+                    if not waiters:
+                        del self._probe_waiters[key]
+                    probe.results[key] = _TIMEOUT_RESULT
+            del self._pending_probe_ops[probe.op_handle]
+            core._complete(probe.op_handle, probe.results)
+        self._update_probe_deadline()
+
+    def _update_probe_deadline(self) -> None:
+        core = self._kvcr
+        assert core is not None
+        if core._schedule_poll_callback is None:
+            return
+        deadline = min(
+            (probe.deadline for probe in self._pending_probe_ops.values()), default=None
+        )
+        if deadline != self._next_probe_deadline:
+            self._next_probe_deadline = deadline
+            core._progress._signal_wake()
+
+    def probe_poll_delay(self) -> float | None:
+        deadline = self._next_probe_deadline
+        if deadline is None:
+            return None
+        assert self._kvcr is not None
+        return deadline - self._kvcr._clock()
+
+    def _schedule_poll_on_completion(self, future: Future) -> None:
+        core = self._kvcr
+        assert core is not None
+        if core._schedule_poll_callback is not None:
+            future.add_done_callback(lambda _: core._request_poll())
+
+    def has_poll_work(self) -> bool:
+        delay = self.probe_poll_delay()
+        return (
+            (delay is not None and delay <= 0)
+            or any(
+                len(probe.results) == len(probe.keys)
+                for probe in self._pending_probe_ops.values()
+            )
+            or bool(self._queued and any(lane.future is None for lane in self._lanes))
+            or any(
+                lane.future is not None and lane.future.done() for lane in self._lanes
+            )
+            or any(future.done() for future in self._queries)
+            or any(fill.future.done() for fill in self._fills)
+            or any(fill.future.done() for fill, _ in self._deliveries)
+        )
 
     def _finish_deliveries(self) -> None:
         core = self._kvcr
@@ -2385,7 +2369,7 @@ class _G4:
         assert core is not None
         if self._stopping.is_set() or not self._read_lanes or not all(blocks.values()):
             return False
-        pieces: dict[BlockKey, tuple[BlockKey, ...]] = {}
+        pieces: dict[BlockKey, tuple[_StorageKey, ...]] = {}
         heads: dict[BlockKey, int] = {}
         sizes: dict[BlockKey, int] = {}
         try:
@@ -2432,7 +2416,9 @@ class _G4:
         )
         return True
 
-    def _slot(self, key: BlockKey, ref: _TransferRef) -> tuple[BlockKey, int, int]:
+    def _slot(
+        self, key: _StorageKey, ref: _TransferRef
+    ) -> tuple[_StorageKey, int, int]:
         assert self._kvcr is not None
         region = self._kvcr._region(ref)
         if region.size not in self._block_sizes:
@@ -2500,34 +2486,45 @@ class _G4:
                 stats.increase_counter(G4_EVENTS_METRIC, occurrences, (reason,))
         self._finish_deliveries()
         self._count_stalled_check()
+        self._finish_checks()
+        self._reap_fills()
+
+    def _finish_checks(self) -> None:
+        """Publish worker results to the presence cache and waiting probes."""
         for future, keys in tuple(self._queries.items()):
             if not future.done():
                 continue
             del self._queries[future]
-            self._querying.difference_update(keys)
-            for key in keys:
-                self._query_started.pop(key, None)
-            try:
-                results = future.result()
-            except Exception:
-                logger.warning("G4 presence check failed", exc_info=True)
-                results = []
-            if self._telemetry_enabled:
+            if future.cancelled():
+                results, finished_at = [], float("inf")
+            else:
+                results, finished_at = future.result()
+            if results and self._telemetry_enabled:
                 self._count_expired_answers(results)
-            for result in results:
-                if result.status is G4Availability.CHECK_FAILED:
-                    self._event("check_failed")
-                elif result.status is G4Availability.MISSING:
-                    self._event("check_missing")
-                answered_at = time.monotonic()
-                present = result.status is G4Availability.AVAILABLE
-                if result.key in self._probe_waiters:
-                    self._probe_answers[result.key] = (present, answered_at)
-                self._available[result.key] = (
-                    present,
-                    answered_at + _QUERY_TTL_SECONDS,
+            answered_at = time.monotonic()
+            answers = {result.key: result for result in results}
+            for key in keys:
+                self._query_started.pop(key)
+                result = answers.get(key)
+                present = (
+                    result is not None and result.status is G4Availability.AVAILABLE
                 )
-                self._available.move_to_end(result.key)
+                if result is not None:
+                    if result.status is G4Availability.CHECK_FAILED:
+                        self._event("check_failed")
+                    elif result.status is G4Availability.MISSING:
+                        self._event("check_missing")
+                    self._available[key] = (present, answered_at + _QUERY_TTL_SECONDS)
+                    self._available.move_to_end(key)
+
+                # Use the worker's timestamp even if the owner polls later.
+                for probe in self._probe_waiters.pop(key, {}).values():
+                    if finished_at >= probe.deadline:
+                        probe.results[key] = _TIMEOUT_RESULT
+                    else:
+                        probe.results[key] = (
+                            _SUCCESS_RESULT if present else _NOT_RESIDENT_RESULT
+                        )
         if self._telemetry_enabled:
             self._event(
                 "query_key_evicted",
@@ -2535,7 +2532,6 @@ class _G4:
             )
         while len(self._available) > self._config.max_cached_keys:
             self._available.popitem(last=False)
-        self._reap_fills()
 
     def _reap_reads(self) -> None:
         if self._kvcr is None:
@@ -2572,8 +2568,8 @@ class _G4:
         handled_at = _handled_at(fill)
         self._fills.remove(fill)
         self._pending_read_bytes -= fill.bytes
-        loaded: dict[BlockKey, G4LoadedBlock] = {}
-        expired = core._clock() >= fill.deadline
+        loaded: dict[_StorageKey, G4LoadedBlock] = {}
+        expired = self._stopping.is_set() or core._clock() >= fill.deadline
         try:
             loaded = {block.key: block for block in fill.future.result().blocks}
         except CancelledError:
@@ -2582,19 +2578,17 @@ class _G4:
             logger.warning("G4 fill failed", exc_info=True)
         for key, names in fill.pieces.items():
             # A block that spans several slots is loaded only if every slot is.
-            parts = [loaded.get(name) for name in names]
             failed = next(
                 (
-                    part
-                    for part in parts
-                    if part is None or part.status is not G4LoadStatus.LOADED
+                    name
+                    for name in names
+                    if name not in loaded
+                    or loaded[name].status is not G4LoadStatus.LOADED
                 ),
                 None,
             )
             if failed is not None:
-                loaded[key] = (
-                    failed if failed.key == key else _failed_block(key, failed)
-                )
+                loaded[key] = _failed_block(key, loaded.get(failed))
             for name in names[1:]:
                 loaded.pop(name, None)
         for key in fill.blocks:
@@ -2606,7 +2600,7 @@ class _G4:
     def _record_deliver(
         self,
         fill: _Fill,
-        loaded: dict[BlockKey, G4LoadedBlock],
+        loaded: dict[_StorageKey, G4LoadedBlock],
         expired: bool,
         handled_at: float | None,
     ) -> None:
@@ -2705,7 +2699,7 @@ class _G4:
             "g4_pending_queries": len(self._queries),
             "g4_pending_fills": len(self._fills),
             "g4_pending_direct": len(self._deliveries),
-            "g4_pending_query_keys": len(self._querying),
+            "g4_pending_query_keys": len(self._query_started),
             "g4_pending_read_bytes": self._pending_read_bytes,
             "g4_pending_stores": len(self._pending),
             "g4_queued_writes": len(self._queued),
@@ -2780,6 +2774,7 @@ class _G4:
                 )
             )
             self._pending.add(key)
+            core._request_poll()
         except Exception:
             core._release_local_dram_sources(op_id)
             logger.warning("Could not prepare G4 spill", exc_info=True)
@@ -2836,6 +2831,7 @@ class _G4:
                 lane.future = lane.executor.submit(
                     self._write_batch_stamped, self._agent, lane.batch
                 )
+                self._schedule_poll_on_completion(lane.future)
 
     def _recover(
         self, meta: BlockMeta, reason: str
@@ -2845,7 +2841,7 @@ class _G4:
             meta, PlacementFailure(_G4_MOVE, CacheTier.LOCAL_G2, reason, 1)
         )
 
-    def _finish_store(self, item: _Write, published: bool) -> None:
+    def _finish_store(self, item: _Write[BlockKey], published: bool) -> None:
         core = self._kvcr
         assert core is not None
         key = item.key
@@ -2883,7 +2879,7 @@ class _G4:
         core._release_local_dram_sources(("g4_store", key))
 
     def _write_batch_stamped(
-        self, agent: Any, batch: tuple[_Write, ...]
+        self, agent: Any, batch: tuple[_Write[BlockKey], ...]
     ) -> set[BlockKey]:
         timed = any(item.started is not None for item in batch)
         try:
@@ -2895,7 +2891,9 @@ class _G4:
                     for item in batch:
                         self._store_resolved_at[item.key] = now
 
-    def _write_batch(self, agent: Any, batch: tuple[_Write, ...]) -> set[BlockKey]:
+    def _write_batch(
+        self, agent: Any, batch: tuple[_Write[BlockKey], ...]
+    ) -> set[BlockKey]:
         now = time.monotonic()
         live = [item for item in batch if item.deadline > now]
         # A spill that waited out its deadline never reaches storage. It also
@@ -2934,13 +2932,13 @@ class _G4:
         return published
 
     def _write_pieces(
-        self, agent: Any, live: list[_Write], phases: Counter[str] | None
-    ) -> set[BlockKey]:
+        self, agent: Any, live: list[_Write[_WriteKey]], phases: Counter[str] | None
+    ) -> set[_WriteKey]:
         """Write each item as one object and return the keys that landed."""
         opts = self._config
-        if opts.root is not None:
+        if opts.file is not None:
             published = self._write_target(
-                agent, live, opts.backend, opts.prefix, "FILE", phases=phases
+                agent, live, opts.file.backend, opts.prefix, "FILE", phases=phases
             )
         else:
             published = {item.key for item in live}
@@ -2960,39 +2958,35 @@ class _G4:
     def _write_target(
         self,
         agent: Any,
-        batch: list[_Write],
+        batch: list[_Write[_WriteKey]],
         backend: str,
         prefix: str,
         memory_type: str,
         *,
         memos: bool = False,
         phases: Counter[str] | None,
-    ) -> set[BlockKey]:
-        root = self._config.root if memory_type == "FILE" else None
-        direct = root is not None and self._config.use_direct_io
+    ) -> set[_WriteKey]:
+        file = self._config.file
+        root = file.root if memory_type == "FILE" and file is not None else None
+        direct = file is not None and file.use_direct_io
         mode = "rw,create,direct:" if direct else "rw,create:"
         alignment = os.sysconf("SC_PAGE_SIZE") if direct else 1
-        staged: dict[BlockKey, tuple[Path, Path]] = {}
-        items: list[_Write] = []
+        staged: dict[_WriteKey, tuple[Path, Path]] = {}
+        items: list[_Write[_WriteKey]] = []
         remote: list[tuple[int, int, int, str]] = []
-        published: set[BlockKey] = set()
+        published: set[_WriteKey] = set()
         marks = {"started": time.monotonic()} if phases is not None else None
         try:
             if root is not None:
                 self._check_root(root)
             for item in batch:
-                block = SharedBlockId(
-                    version=KV_VERSION,
-                    block_key=item.key,
-                    block_size_bytes=item.size,
-                    prefix=prefix,
-                )
+                name = _storage_name(prefix, item.key, item.size)
                 if item.source.addr % alignment or item.size % alignment:
                     logger.warning("G4 O_DIRECT address and size must be page-aligned")
                     self._event("write_rejected")
                     continue
                 if root is not None:
-                    path = block.file_path(root)
+                    path = root / name
                     try:
                         # Only a write that created a directory can have raced a
                         # mount that dropped, so only that one re-checks the root.
@@ -3005,10 +2999,8 @@ class _G4:
                     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
                     staged[item.key] = (temp, path)
                     name = f"{mode}{temp}"
-                else:
-                    name = block.object_key()
-                    if memos:
-                        name = hashlib.sha256(name.encode()).hexdigest()[:32]
+                elif memos:
+                    name = hashlib.sha256(name.encode()).hexdigest()[:32]
                 device = next(self._storage_ids)
                 remote.append((0, item.size, device, name))
                 items.append(item)
@@ -3091,11 +3083,11 @@ class _G4:
         agent: Any,
         backend: str,
         memory_type: str,
-        batch: list[_Write],
+        batch: list[_Write[_WriteKey]],
         local: list[tuple[int, int, int]],
         remote: list[tuple[int, int, int, str]],
         marks: dict[str, float] | None,
-    ) -> set[BlockKey]:
+    ) -> set[_WriteKey]:
         # OBJ may report the first failed descriptor while other callbacks are
         # still using the registered buffer. Give each object its own handle,
         # and post those handles together before polling any of them.
@@ -3106,7 +3098,7 @@ class _G4:
             else [[i] for i in range(len(batch))]
         )
         posted: list[tuple[list[int], Any, float, str | None]] = []
-        written: set[BlockKey] = set()
+        written: set[_WriteKey] = set()
         try:
             for indexes in groups:
                 deadline = max(batch[i].deadline for i in indexes)
@@ -3213,7 +3205,7 @@ def _clear_exception_frames(error: BaseException) -> None:
         pending.extend(getattr(current, "exceptions", ()))
 
 
-def _file_params(options: G4Options) -> dict[str, str]:
+def _file_params(options: G4FileOptions) -> dict[str, str]:
     params = dict(options.backend_options)
     if options.backend == "POSIX" and not any(
         name in params for name in ("use_uring", "use_aio", "use_posix_aio")

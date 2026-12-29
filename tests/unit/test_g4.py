@@ -40,9 +40,16 @@ from nixl import nixl_agent, nixl_agent_config, nixl_thread_sync_t, nixlBackendE
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.backends import unmanaged_storage
-from kvcr.backends.unmanaged_storage import _G4, _G4Reader, _piece_key, _Write
+from kvcr.backends.unmanaged_storage import (
+    _G4,
+    _G4Reader,
+    _piece_key,
+    _storage_name,
+    _Write,
+)
 from kvcr.config import (
     G4DocaMemosOptions,
+    G4FileOptions,
     G4ObjectOptions,
     G4Options,
     KVCRBackendConfigs,
@@ -198,7 +205,10 @@ def test_g4_opens_the_file_backend(
     tmp_path, monkeypatch, backend_options, params
 ) -> None:
     holder = _install_agent(monkeypatch, plugins=["POSIX"])
-    client = _G4(G4Options(root=tmp_path, backend_options=backend_options), "worker-g4")
+    client = _G4(
+        G4Options(file=G4FileOptions(root=tmp_path, backend_options=backend_options)),
+        "worker-g4",
+    )
     assert "agent" not in holder
     client.initialize_progress(_storage_progress("worker-g4"))
     agent = holder["agent"]
@@ -231,7 +241,7 @@ def test_g4_open_creates_the_probe_through_nixl_and_removes_it(
         return original(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", unlink)
-    client = _G4(G4Options(root=tmp_path), "worker-g4")
+    client = _G4(G4Options(file=G4FileOptions(root=tmp_path)), "worker-g4")
     client.initialize_progress(_storage_progress("worker-g4"))
     probe = _probe_path(tmp_path, "worker-g4")
     agent = holder["agent"]
@@ -248,7 +258,7 @@ def test_g4_open_never_removes_a_preexisting_probe_path(
     probe = _probe_path(tmp_path, "worker-g4")
     probe.write_bytes(b"user data")
     holder = _install_agent(monkeypatch, plugins=["POSIX"], existing=[probe])
-    client = _G4(G4Options(root=tmp_path), "worker-g4")
+    client = _G4(G4Options(file=G4FileOptions(root=tmp_path)), "worker-g4")
     with pytest.raises(RuntimeError, match="already exists"):
         client.initialize_progress(_storage_progress("worker-g4"))
     assert probe.read_bytes() == b"user data"
@@ -263,7 +273,7 @@ def test_g4_open_reports_a_registration_that_did_not_close(
     tmp_path: Path, monkeypatch
 ) -> None:
     holder = _install_agent(monkeypatch, plugins=["POSIX"], deregister_result=False)
-    client = _G4(G4Options(root=tmp_path), "worker-g4")
+    client = _G4(G4Options(file=G4FileOptions(root=tmp_path)), "worker-g4")
     with pytest.raises(RuntimeError, match="G4 probe registration did not close"):
         client.initialize_progress(_storage_progress("worker-g4"))
     agent = holder["agent"]
@@ -277,7 +287,8 @@ def test_g4_nixl_client_releases_an_open_root(
     tmp_path: Path, use_direct_io: bool
 ) -> None:
     client = _G4(
-        G4Options(root=tmp_path, use_direct_io=use_direct_io), "worker-g4-root"
+        G4Options(file=G4FileOptions(root=tmp_path, use_direct_io=use_direct_io)),
+        "worker-g4-root",
     )
     client.initialize_progress(_storage_progress("worker-g4"))
     assert client._agent is not None
@@ -287,7 +298,9 @@ def test_g4_nixl_client_releases_an_open_root(
 
 
 def test_g4_nixl_client_fails_for_an_unreachable_root(tmp_path: Path) -> None:
-    client = _G4(G4Options(root=tmp_path / "missing"), "worker-g4-missing")
+    client = _G4(
+        G4Options(file=G4FileOptions(root=tmp_path / "missing")), "worker-g4-missing"
+    )
     with pytest.raises(nixlBackendError):
         client.initialize_progress(_storage_progress("worker-g4"))
 
@@ -296,7 +309,9 @@ def test_g4_use_direct_io_opens_the_probe_with_o_direct(
     tmp_path: Path, monkeypatch
 ) -> None:
     holder = _install_agent(monkeypatch, plugins=["POSIX"])
-    client = _G4(G4Options(root=tmp_path, use_direct_io=True), "worker-g4")
+    client = _G4(
+        G4Options(file=G4FileOptions(root=tmp_path, use_direct_io=True)), "worker-g4"
+    )
     client.initialize_progress(_storage_progress("worker-g4"))
     probe = _probe_path(tmp_path, "worker-g4")
     assert holder["agent"].registrations == [
@@ -307,17 +322,17 @@ def test_g4_use_direct_io_opens_the_probe_with_o_direct(
 
 def test_use_direct_io_is_posix_only(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="POSIX file backend"):
-        G4Options(root=tmp_path, backend="GDS", use_direct_io=True)
+        G4Options(file=G4FileOptions(root=tmp_path, backend="GDS", use_direct_io=True))
     with pytest.raises(ValueError, match="boolean"):
-        G4Options(root=tmp_path, use_direct_io=1)  # type: ignore[arg-type]
+        G4Options(file=G4FileOptions(root=tmp_path, use_direct_io=1))  # type: ignore[arg-type]
 
 
 def test_g4_requires_the_nixl_plugin(tmp_path: Path, monkeypatch) -> None:
     _install_agent(monkeypatch, plugins=[])
     with pytest.raises(RuntimeError, match="POSIX plugin is not available"):
-        _G4(G4Options(root=tmp_path), "worker-g4").initialize_progress(
-            _storage_progress("worker-g4")
-        )
+        _G4(
+            G4Options(file=G4FileOptions(root=tmp_path)), "worker-g4"
+        ).initialize_progress(_storage_progress("worker-g4"))
 
 
 def _s3_options(
@@ -383,7 +398,7 @@ def test_g4_object_startup_queries_without_writing(monkeypatch, result) -> None:
 def test_g4_object_startup_rejects_conflicting_options(tmp_path, monkeypatch) -> None:
     obj = _s3_options(backend_options={"endpoint_override": "http://other"})
     with pytest.raises(ValueError, match="cannot use file options"):
-        G4Options(root=tmp_path, obj=obj)
+        G4Options(file=G4FileOptions(root=tmp_path), obj=obj)
     holder = _install_agent(monkeypatch, plugins=["OBJ"])
     with pytest.raises(ValueError, match="repeat configured fields"):
         _G4(G4Options(obj=obj), "worker-g4").initialize_progress(Mock())
@@ -442,7 +457,7 @@ def test_kvcr_memos_startup_queries_without_writing(monkeypatch, fail) -> None:
 def test_g4_memos_rejects_conflicting_storage(tmp_path) -> None:
     memos = G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr")
     with pytest.raises(ValueError, match="cannot use file options"):
-        G4Options(root=tmp_path, memos=memos)
+        G4Options(file=G4FileOptions(root=tmp_path), memos=memos)
 
 
 @pytest.mark.parametrize("response", [[None], [{}], [{"size": "16"}]])
@@ -616,7 +631,7 @@ def test_kvcr_opens_g4_with_framework_dram_only(tmp_path: Path) -> None:
         FakeNixlAgent(),
         FakePrimaryPinning(),
         FakeBytesControl(),
-        g4=G4Options(root=tmp_path),
+        g4=G4Options(file=G4FileOptions(root=tmp_path)),
     )
     assert kvcr._core._local_dram is None
     assert kvcr._core._g4._agent is not None
@@ -644,7 +659,9 @@ def test_kvcr_validates_g4_with_framework_dram_only(
             FakeNixlAgent(),
             FakePrimaryPinning(),
             FakeBytesControl(),
-            g4=G4Options(root=tmp_path / "missing", backend=backend),
+            g4=G4Options(
+                file=G4FileOptions(root=tmp_path / "missing", backend=backend)
+            ),
         )
 
 
@@ -653,7 +670,7 @@ def test_kvcr_opens_and_closes_the_g4_client(tmp_path: Path, monkeypatch) -> Non
 
     class _Recording:
         def __init__(self, options, agent_name, kvcr):
-            self._root = options.root
+            self._root = options.file.root
             self._agent_name = agent_name
             calls.append("construct")
 
@@ -684,7 +701,7 @@ def test_kvcr_opens_and_closes_the_g4_client(tmp_path: Path, monkeypatch) -> Non
         FakePrimaryPinning(),
         FakeBytesControl(),
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
-        g4=G4Options(root=tmp_path),
+        g4=G4Options(file=G4FileOptions(root=tmp_path)),
     )
     assert calls == ["construct", "start", ("open", tmp_path, "target-g4")]
     kvcr.close()
@@ -694,7 +711,7 @@ def test_kvcr_opens_and_closes_the_g4_client(tmp_path: Path, monkeypatch) -> Non
 def test_g4_nixl_client_keeps_a_preexisting_probe_file(tmp_path: Path) -> None:
     probe = _probe_path(tmp_path, "worker-g4-keep")
     probe.write_bytes(b"user data")
-    client = _G4(G4Options(root=tmp_path), "worker-g4-keep")
+    client = _G4(G4Options(file=G4FileOptions(root=tmp_path)), "worker-g4-keep")
     with pytest.raises(RuntimeError, match="already exists"):
         client.initialize_progress(_storage_progress("worker-g4"))
     assert probe.read_bytes() == b"user data"
@@ -769,8 +786,8 @@ def _write_payloads(store, entries):
     address = ctypes.addressof(buffer)
     agent = store._agent
     backend = (
-        store._config.backend
-        if store._config.obj is None
+        store._config.file.backend
+        if store._config.file is not None
         else store._config.obj.backend
     )
     registration = agent.register_memory(
@@ -862,7 +879,7 @@ def test_g4_direct_deposit_writes_framework_blocks(tmp_path, monkeypatch):
             FakePrimaryPinning(),
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
-            g4=G4Options(root=tmp_path, write_workers=2, trust_own_writes=True),
+            g4=G4Options(file=G4FileOptions(root=tmp_path), write_workers=2),
             inventory_sink=inventory.append,
         )
     ) as kvcr:
@@ -900,7 +917,7 @@ def test_g4_probe_reports_presence_without_reading(tmp_path):
             FakePrimaryPinning(),
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
-            g4=G4Options(root=tmp_path, write_workers=2, trust_own_writes=True),
+            g4=G4Options(file=G4FileOptions(root=tmp_path), write_workers=2),
         )
     ) as kvcr:
         stored = [BlockKey(b"first"), BlockKey(b"second")]
@@ -928,7 +945,7 @@ def test_g4_direct_deposit_waits_for_write_and_shares_inflight_key(tmp_path, suc
             FakePrimaryPinning(),
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
-            g4=G4Options(root=tmp_path),
+            g4=G4Options(file=G4FileOptions(root=tmp_path)),
             inventory_sink=inventory.append,
         )
     ) as kvcr:
@@ -971,7 +988,7 @@ def test_g4_direct_deposit_rejects_multipart_layout(tmp_path):
             FakePrimaryPinning(),
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
-            g4=G4Options(root=tmp_path),
+            g4=G4Options(file=G4FileOptions(root=tmp_path)),
         )
     ) as kvcr:
         key = BlockKey(b"key")
@@ -993,7 +1010,7 @@ def test_g4_direct_deposit_uses_aligned_framework_memory_for_direct_io(tmp_path)
             FakeBytesControl(),
             config=KVCRConfig(nixl_agent_name="target", pool_layouts=[("", size)]),
             framework_regions=[RegionDescriptor(addr=address, size=size)],
-            g4=G4Options(root=tmp_path, use_direct_io=True),
+            g4=G4Options(file=G4FileOptions(root=tmp_path, use_direct_io=True)),
         )
     ) as kvcr:
         key = BlockKey(b"direct-io")
@@ -1054,7 +1071,7 @@ def test_g4_direct_deposit_close_fails_undispatched_work(tmp_path):
         FakePrimaryPinning(),
         FakeBytesControl(),
         framework_regions=[_buffer_region(framework, 16)],
-        g4=G4Options(root=tmp_path),
+        g4=G4Options(file=G4FileOptions(root=tmp_path)),
     )
     key = BlockKey(b"queued")
     handle = kvcr.deposit({key: [_mem_descriptor()]})
@@ -1087,11 +1104,10 @@ def test_g4_spills_batches_through_native_posix(tmp_path, monkeypatch, workers, 
     primary.state = "DONE"
     inventory = []
     options = G4Options(
-        root=tmp_path,
+        file=G4FileOptions(root=tmp_path, use_direct_io=direct),
         prefix="model",
         max_inflight_writes=2,
         write_workers=workers,
-        use_direct_io=direct,
     )
     with closing(
         _new_kvcr(
@@ -1178,7 +1194,7 @@ def _pools_runner(root: Path, buffers: dict, *, events=None, pools=_POOLS, **opt
             local_dram=LocalDramOptions(
                 [(label, ctypes.addressof(g2[label]), size) for label, size in pools]
             ),
-            g4=G4Options(root=root, prefix="kvcr", **options),
+            g4=G4Options(file=G4FileOptions(root=root), prefix="kvcr", **options),
         ),
     )
     return runner, name, g2
@@ -1326,6 +1342,10 @@ def test_g4_round_trips_a_block_of_two_slots(tmp_path):
         label: ctypes.create_string_buffer(payload[label] + b"\xa5" * size, 2 * size)
         for label, size in _SLOTS
     }
+    # This valid independent key used to alias the second slot.
+    independent = BlockKey(key + b"\x001:kv_1")
+    independent_bytes = b"I" * 16
+    _put_file(tmp_path, independent, independent_bytes)
     events: list = []
     source, source_name, _g2 = _pools_runner(
         tmp_path, source_buffers, events=events, pools=_SLOTS
@@ -1340,7 +1360,7 @@ def test_g4_round_trips_a_block_of_two_slots(tmp_path):
         assert InventoryEvent((key,), CacheTier.G4, False) in events
         # Slot 0 keeps the block's own name. Later slots are named by position and pool.
         head = _block_id(key, 16).file_path(tmp_path)
-        tail = _block_id(_piece_key(key, 1, "kv_1"), 16).file_path(tmp_path)
+        tail = tmp_path / _storage_name("kvcr", _piece_key(key, 1, "kv_1"), 16)
         assert head.read_bytes() == payload["kv_0"]
         assert tail.read_bytes() == payload["kv_1"]
         assert head != tail
@@ -1370,6 +1390,19 @@ def test_g4_round_trips_a_block_of_two_slots(tmp_path):
         for label in layout:
             assert outputs[label].raw == payload[label]
         target.release((fetched[key].release_handle,))
+        _wait(
+            target,
+            target.deliver(
+                {
+                    independent: [
+                        MemoryRef(
+                            end_point_name=target_name, label="kv_1", element_index=0
+                        )
+                    ]
+                }
+            ),
+        )
+        assert outputs["kv_1"].raw == independent_bytes
     finally:
         target.close()
 
@@ -1445,7 +1478,7 @@ def test_g4_block_without_its_tail_slot_is_not_loaded(tmp_path):
             _wait(source, source.deposit({block: refs}, expected_layout=layout))
     finally:
         source.close()
-    _block_id(_piece_key(key, 1, "kv_1"), 16).file_path(tmp_path).unlink()
+    (tmp_path / _storage_name("kvcr", _piece_key(key, 1, "kv_1"), 16)).unlink()
 
     outputs = {label: ctypes.create_string_buffer(16) for label in layout}
     target, _name, _target_g2 = _pools_runner(tmp_path, outputs, pools=_SLOTS)
@@ -1517,7 +1550,7 @@ def test_g4_spills_blocks_of_pools_with_different_sizes(tmp_path):
             local_dram=LocalDramOptions(
                 [(label, ctypes.addressof(g2[label]), size) for label, size in pools]
             ),
-            g4=G4Options(root=tmp_path),
+            g4=G4Options(file=G4FileOptions(root=tmp_path)),
         )
     ) as kvcr:
         for i, (label, size) in enumerate(pools):
@@ -1566,7 +1599,7 @@ def test_g4_single_pool_writes_from_registered_g2(tmp_path, monkeypatch):
             FakeBytesControl(),
             framework_regions=[_buffer_region(framework, 16)],
             local_dram=LocalDramOptions([("", address, 16)]),
-            g4=G4Options(root=tmp_path, write_workers=2),
+            g4=G4Options(file=G4FileOptions(root=tmp_path), write_workers=2),
         )
     ) as kvcr:
         keys = tuple(BlockKey(value) for value in (b"a", b"b", b"c"))
@@ -1629,7 +1662,11 @@ def test_g4_partial_failure_and_concurrent_retry(storage, tmp_path, monkeypatch)
     resume = threading.Event()
     key = BlockKey(b"same-key")
     fresh = BlockKey(b"fresh-key")
-    options = G4Options(root=tmp_path) if is_file else G4Options(obj=_s3_options())
+    options = (
+        G4Options(file=G4FileOptions(root=tmp_path))
+        if is_file
+        else G4Options(obj=_s3_options())
+    )
     plugin = "POSIX" if is_file else "OBJ"
 
     def put(name, payload):
@@ -1745,7 +1782,7 @@ def test_g4_holds_g2_slot_while_native_write_cannot_release(
             FakeBytesControl(),
             framework_regions=[_buffer_region(fw, 16)],
             local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
-            g4=G4Options(root=tmp_path),
+            g4=G4Options(file=G4FileOptions(root=tmp_path)),
             inventory_sink=inventory.append,
         )
     ) as kvcr:
@@ -1781,7 +1818,16 @@ def _put_file(root: Path, key: BlockKey, payload: bytes, prefix="kvcr") -> Path:
     return path
 
 
-def _reader_runner(root: Path, destination, *, local=None, telemetry=False, **options):
+def _reader_runner(
+    root: Path,
+    destination,
+    *,
+    local=None,
+    telemetry=False,
+    schedule_poll=None,
+    operation_timeout_ms=1000,
+    **options,
+):
     pool = None
     if local is not None:
         pool = LocalDramOptions([("", ctypes.addressof(local), len(local))])
@@ -1795,10 +1841,12 @@ def _reader_runner(root: Path, destination, *, local=None, telemetry=False, **op
             nixl_agent_name="target",
             pool_layouts=[("", _SIZE)],
             enable_telemetry=telemetry,
+            operation_timeout_ms=operation_timeout_ms,
         ),
         framework_regions=[_buffer_region(destination, _SIZE)],
         local_dram=pool,
-        g4=G4Options(root=root, **options),
+        schedule_poll=schedule_poll,
+        g4=G4Options(file=G4FileOptions(root=root), **options),
     )
 
 
@@ -1809,13 +1857,112 @@ def test_query_answers_from_what_a_probe_saved(tmp_path) -> None:
     with closing(_reader_runner(tmp_path, destination)) as kvcr:
         # Query never calls storage, so an unprobed key is a miss.
         assert kvcr.query((present, absent)) == [(QueryStatus.MISS, None)] * 2
-        assert not kvcr._core._g4._querying
+        assert not kvcr._core._g4._query_started
         results = _probe_done(kvcr, (present, absent))
         assert results[present].success and not results[absent].success
         assert kvcr.query((present, absent)) == [
             (QueryStatus.FETCHABLE, CacheTier.G4),
             (QueryStatus.MISS, None),
         ]
+
+
+@pytest.mark.parametrize("finish_before_deadline", [False, True])
+def test_g4_probe_uses_the_check_completion_time(
+    tmp_path, monkeypatch, finish_before_deadline
+):
+    key = BlockKey(b"deadline")
+    _put_file(tmp_path, key, b"P" * _SIZE)
+    with closing(_reader_runner(tmp_path, ctypes.create_string_buffer(_SIZE))) as kvcr:
+        core = kvcr._core
+        now = 100.0
+        monkeypatch.setattr(core, "_clock", lambda: now)
+        gate = _hold_query_checks(monkeypatch, core._g4)
+        try:
+            handle = kvcr.probe((key,))
+            if not finish_before_deadline:
+                now += 2
+            gate.set()
+            for future in core._g4._queries:
+                future.result(timeout=2)
+            now += 2
+            result = _complete(kvcr, handle)[key]
+        finally:
+            gate.set()
+        if finish_before_deadline:
+            assert result.success
+        else:
+            assert result.status is OpEntryStatus.TIMEOUT
+            assert result.reason == Reason.DEADLINE.value
+        assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
+
+
+def test_g4_shared_check_preserves_each_probes_deadline(tmp_path, monkeypatch):
+    key = BlockKey(b"shared")
+    _put_file(tmp_path, key, b"P" * _SIZE)
+    with closing(_reader_runner(tmp_path, ctypes.create_string_buffer(_SIZE))) as kvcr:
+        core = kvcr._core
+        now = 100.0
+        monkeypatch.setattr(core, "_clock", lambda: now)
+        gate = _hold_query_checks(monkeypatch, core._g4)
+        try:
+            early = kvcr.probe((key,))
+            now += 0.5
+            later = kvcr.probe((key,))
+            assert len(core._g4._queries) == 1
+            now += 0.75
+            assert _complete(kvcr, early)[key].status is OpEntryStatus.TIMEOUT
+            gate.set()
+            assert _complete(kvcr, later)[key].success
+        finally:
+            gate.set()
+
+
+def test_g4_probe_deadline_wakes_owner_while_check_is_pending(tmp_path, monkeypatch):
+    poll_requested = threading.Event()
+    with closing(
+        _reader_runner(
+            tmp_path,
+            ctypes.create_string_buffer(_SIZE),
+            schedule_poll=poll_requested.set,
+            operation_timeout_ms=100,
+        )
+    ) as kvcr:
+        gate = _hold_query_checks(monkeypatch, kvcr._core._g4)
+        try:
+            key = BlockKey(b"stalled")
+            handle = kvcr.probe((key,))
+            assert poll_requested.wait(2)
+            result = dict(kvcr.poll_completed())[handle][key]
+            assert result.status is OpEntryStatus.TIMEOUT
+            assert result.reason == Reason.DEADLINE.value
+        finally:
+            gate.set()
+
+
+def test_g4_notifications_drive_deposit_probe_and_delivery(tmp_path):
+    poll_requested = threading.Event()
+    buffer = ctypes.create_string_buffer(b"P" * _SIZE, _SIZE)
+    with closing(
+        _reader_runner(tmp_path, buffer, schedule_poll=poll_requested.set)
+    ) as kvcr:
+        key = BlockKey(b"notified")
+        blocks = {key: [_mem_descriptor(0)]}
+
+        def wait_for_completion(handle):
+            deadline = time.monotonic() + 3
+            while True:
+                assert poll_requested.wait(max(0, deadline - time.monotonic()))
+                poll_requested.clear()
+                results = dict(kvcr.poll_completed())
+                if handle in results:
+                    assert results[handle][key].success
+                    return
+
+        wait_for_completion(kvcr.deposit(blocks))
+        wait_for_completion(kvcr.probe((key,)))
+        buffer.raw = b"\x00" * _SIZE
+        wait_for_completion(kvcr.deliver(blocks))
+        assert buffer.raw == b"P" * _SIZE
 
 
 def test_query_batches_are_capped_so_early_keys_do_not_wait(tmp_path) -> None:
@@ -1830,7 +1977,7 @@ def test_query_batches_are_capped_so_early_keys_do_not_wait(tmp_path) -> None:
             assert sorted(len(batch) for batch in g4._queries.values()) == [1, 2, 2]
         finally:
             gate.set()
-        _poll_until(kvcr, lambda _: not g4._querying)
+        _poll_until(kvcr, lambda _: not g4._query_started)
         assert kvcr.query(tuple(keys)) == [(QueryStatus.MISS, None)] * 5
 
 
@@ -1847,6 +1994,11 @@ def test_query_batches_beyond_the_pending_limit_are_dropped(tmp_path) -> None:
             kvcr.probe(tuple(keys))
             assert [len(batch) for batch in g4._queries.values()] == [2, 2]
             assert g4._events["query_capacity"] == 2
+            refused = BlockKey(b"over-capacity")
+            handle = kvcr.probe((refused,))
+            [(completed, results)] = kvcr.poll_completed()
+            assert completed == handle
+            assert results[refused].status is OpEntryStatus.UNAVAILABLE
         finally:
             gate.set()
 
@@ -1918,7 +2070,7 @@ def test_query_counts_answers_evicted_from_the_cache(tmp_path, monkeypatch) -> N
         g4 = kvcr._core._g4
         events = _record_g4_events(monkeypatch, g4)
         kvcr.probe(keys)
-        _poll_until(kvcr, lambda _: not g4._querying)
+        _poll_until(kvcr, lambda _: not g4._query_started)
         assert events["query_key_evicted"] == 1
         assert list(g4._available) == list(keys[1:])
 
@@ -2000,7 +2152,7 @@ def test_query_telemetry_off_counts_and_logs_nothing(
         with caplog.at_level(logging.WARNING, logger=unmanaged_storage.__name__):
             for _ in range(2):
                 kvcr.probe(keys)
-                _poll_until(kvcr, lambda _: not g4._querying)
+                _poll_until(kvcr, lambda _: not g4._query_started)
             gate = _hold_query_checks(monkeypatch, g4)
             try:
                 kvcr.probe(keys[:1])
@@ -2055,18 +2207,18 @@ def test_failed_read_answers_miss_until_the_ttl_ends(tmp_path, monkeypatch) -> N
         assert key not in kvcr._core._g4._persisted
 
 
-def test_trusted_own_writes_skip_the_presence_check(tmp_path) -> None:
+def test_own_writes_skip_the_presence_check(tmp_path) -> None:
     key = BlockKey(b"mine")
     destination = ctypes.create_string_buffer(_SIZE)
-    with closing(_reader_runner(tmp_path, destination, trust_own_writes=True)) as kvcr:
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
         g4 = kvcr._core._g4
         # Query reads the cache only, so it starts no check.
         assert kvcr.query((key,)) == [(QueryStatus.MISS, None)]
-        assert not g4._querying
+        assert not g4._query_started
         g4._remember_written(key, _SIZE)
         g4._available.clear()
         assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
-        assert not g4._querying
+        assert not g4._query_started
 
 
 def test_spilled_block_is_fetched_by_a_new_process(tmp_path) -> None:
@@ -2106,7 +2258,7 @@ def test_spilled_block_is_fetched_by_a_new_process(tmp_path) -> None:
                     )
                 ],
                 local_dram=LocalDramOptions([("", ctypes.addressof(pool), _SIZE)]),
-                g4=G4Options(root=tmp_path, prefix="kvcr"),
+                g4=G4Options(file=G4FileOptions(root=tmp_path), prefix="kvcr"),
             ),
         )
         return runner, name
@@ -2160,6 +2312,32 @@ def test_managed_delivery_stages_through_g2_when_direct_is_off(tmp_path) -> None
         # The G4 read filled the G2 slot. The copy to the framework buffer is a
         # primary-agent transfer, which this test fakes.
         assert pool.raw == b"staged-payload!!"
+
+
+def test_staged_delivery_preserves_per_key_result_and_deadline(tmp_path, monkeypatch):
+    present, missing = BlockKey(b"present"), BlockKey(b"missing")
+    _put_file(tmp_path, present, b"S" * _SIZE)
+    destination = ctypes.create_string_buffer(2 * _SIZE)
+    pool = ctypes.create_string_buffer(2 * _SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, local=pool, direct_delivery=False)
+    ) as kvcr:
+        core = kvcr._core
+        deadline = Mock(wraps=core._operation_deadline)
+        monkeypatch.setattr(core, "_operation_deadline", deadline)
+        result = _complete(
+            kvcr,
+            kvcr.deliver(
+                {
+                    present: [_mem_descriptor(0)],
+                    missing: [_mem_descriptor(1)],
+                }
+            ),
+        )
+        deadline.assert_called_once_with()
+        assert result[present].success
+        assert result[missing].status is OpEntryStatus.UNAVAILABLE
+        assert result[missing].reason == Reason.NOT_RESIDENT.value
 
 
 def test_read_capacity_refuses_before_any_io(tmp_path) -> None:
@@ -2226,18 +2404,26 @@ def test_close_releases_every_read_registration(tmp_path, monkeypatch) -> None:
     assert kvcr._core._g4.is_quiescent()
 
 
-def test_locators_name_blocks_as_the_writer_does(tmp_path) -> None:
+@pytest.mark.parametrize("piece_index", [0, 1])
+def test_locators_name_blocks_as_the_writer_does(tmp_path, piece_index) -> None:
     key = BlockKey(b"block-hash")
-    block = _block_id(key, 16)
-    assert unmanaged_storage._FileLocator(tmp_path, 16, "kvcr").location(key) == str(
-        block.file_path(tmp_path)
-    )
-    assert unmanaged_storage._ObjectLocator("kvcr", 16).location(key) == (
-        block.object_key()
-    )
+    pool_name = "kv_1"
+    storage_key = _piece_key(key, piece_index, pool_name)
+    object_key = _block_id(key, 16).object_key()
+    if piece_index:
+        pool_digest = hashlib.sha256(pool_name.encode()).hexdigest()
+        object_key += f".piece-{piece_index}-{pool_digest}"
+
+    assert _storage_name("kvcr", storage_key, 16) == object_key
+    file_locator = unmanaged_storage._FileLocator(tmp_path, 16, "kvcr")
+    assert file_locator.location(storage_key) == str(tmp_path / object_key)
     assert (
-        unmanaged_storage._MemosLocator("kvcr", 16).location(key)
-        == (hashlib.sha256(block.object_key().encode()).hexdigest()[:32])
+        unmanaged_storage._ObjectLocator("kvcr", 16).location(storage_key) == object_key
+    )
+    memos_locator = unmanaged_storage._MemosLocator("kvcr", 16)
+    assert (
+        memos_locator.location(storage_key)
+        == (hashlib.sha256(object_key.encode()).hexdigest()[:32])
     )
 
 
@@ -2379,7 +2565,6 @@ def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
         ("max_pending_fills", 0),
         ("max_pending_read_bytes", 0),
         ("direct_delivery", 1),
-        ("trust_own_writes", "yes"),
         ("poll_interval_seconds", 0),
         ("poll_interval_seconds", float("inf")),
         ("breaker_failures", -1),
@@ -2393,17 +2578,17 @@ def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
 )
 def test_g4_read_options_reject_invalid_values(tmp_path, name, value) -> None:
     with pytest.raises(ValueError, match=name):
-        G4Options(root=tmp_path, **{name: value})
+        G4Options(file=G4FileOptions(root=tmp_path), **{name: value})
 
 
 def test_g4_slow_query_log_accepts_a_short_interval(tmp_path) -> None:
-    assert G4Options(root=tmp_path, slow_query_log_seconds=0.001)
+    assert G4Options(file=G4FileOptions(root=tmp_path), slow_query_log_seconds=0.001)
 
 
 def test_g4_breaker_backoff_must_not_invert(tmp_path) -> None:
     with pytest.raises(ValueError, match="must not exceed"):
         G4Options(
-            root=tmp_path,
+            file=G4FileOptions(root=tmp_path),
             breaker_min_backoff_seconds=5,
             breaker_max_backoff_seconds=1,
         )
@@ -2580,7 +2765,7 @@ def test_full_pool_starts_a_bounded_window_of_spills(
             framework_regions=[_buffer_region(framework, 16)],
             local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
             g4=G4Options(
-                root=tmp_path,
+                file=G4FileOptions(root=tmp_path),
                 max_inflight_writes=8,
                 spill_ahead_blocks=spill_ahead,
             ),
@@ -2731,7 +2916,7 @@ def test_g4_counts_a_failed_spill_and_reports_write_depth(tmp_path, succeeds) ->
                 local_dram=LocalDramOptions(
                     [("", ctypes.addressof(local), len(local))]
                 ),
-                g4=G4Options(root=tmp_path),
+                g4=G4Options(file=G4FileOptions(root=tmp_path)),
             )
         ) as kvcr:
             first, second = BlockKey(b"old"), BlockKey(b"new")
@@ -2789,7 +2974,7 @@ def test_g4_counts_a_deposit_that_expired_waiting_for_a_g2_slot(tmp_path) -> Non
                 local_dram=LocalDramOptions(
                     [("", ctypes.addressof(local), len(local))]
                 ),
-                g4=G4Options(root=tmp_path),
+                g4=G4Options(file=G4FileOptions(root=tmp_path)),
             )
         ) as kvcr:
             first, second = BlockKey(b"old"), BlockKey(b"new")
@@ -2848,7 +3033,7 @@ def test_g4_times_the_wait_for_a_lane_apart_from_the_write(tmp_path, succeeds) -
                 local_dram=LocalDramOptions(
                     [("", ctypes.addressof(local), len(local))]
                 ),
-                g4=G4Options(root=tmp_path),
+                g4=G4Options(file=G4FileOptions(root=tmp_path)),
             )
         ) as kvcr:
             first, second = BlockKey(b"old"), BlockKey(b"new")
@@ -2893,7 +3078,7 @@ def _telemetry_kvcr(primary, framework, local, tmp_path):
         ),
         framework_regions=[_buffer_region(framework, 16)],
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
-        g4=G4Options(root=tmp_path),
+        g4=G4Options(file=G4FileOptions(root=tmp_path)),
     )
 
 

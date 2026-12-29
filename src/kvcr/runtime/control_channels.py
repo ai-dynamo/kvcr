@@ -28,7 +28,7 @@ _MAX_FRAME_BYTES = 1 << 20
 _TIMEOUT_SECONDS = 60.0
 _MAX_RECV_BATCH = 64
 _MAX_FDS = 2
-_ENCODER = msgspec.msgpack.Encoder()
+_ENCODER = msgspec.msgpack.Encoder(enc_hook=os.fspath)
 _T = TypeVar("_T")
 
 

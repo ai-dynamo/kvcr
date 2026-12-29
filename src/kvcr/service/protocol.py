@@ -22,8 +22,6 @@ import msgspec
 from ..backends.local_disk import _normalize_g3_backend_options
 from ..config import (
     G3Options,
-    G4DocaMemosOptions,
-    G4ObjectOptions,
     G4Options,
     LocalDramOptions,
     _normalize_backend_options,
@@ -67,117 +65,6 @@ class _G3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError("G3 file paths must be unique")
 
 
-class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """Serializable G4 configuration shared with a replacement Guard.
-
-    G4 is shared storage, so a Guard that takes a pool over keeps serving the
-    blocks its worker wrote. The claimant that opens G4 under these terms may
-    start long after this claim was accepted, so the root is resolved here.
-    """
-
-    root: str | None = None
-    backend: Annotated[str, msgspec.Meta(min_length=1)] = "POSIX"
-    backend_options: dict[str, str] = msgspec.field(default_factory=dict)
-    use_direct_io: bool = False
-    # Object credentials reach a replacement Guard over the service socket.
-    obj: G4ObjectOptions | None = None
-    memos: G4DocaMemosOptions | None = None
-    prefix: str = "kvcr"
-    max_write_batch: int = 64
-    max_inflight_writes: int = 16
-    write_workers: int = 1
-    spill_ahead_blocks: int = 16
-    max_query_keys: int = 64
-    max_read_batch: int = 64
-    max_inflight_reads: int = 4
-    read_workers: int = 1
-    max_cached_keys: int = 4096
-    max_persisted_keys: int = 65536
-    max_pending_queries: int = 16
-    max_pending_query_keys: int = 65536
-    max_pending_fills: int = 16
-    max_pending_read_bytes: int = 64 * 1024**3
-    direct_delivery: bool = True
-    trust_own_writes: bool = False
-    poll_interval_seconds: float = 0.001
-    breaker_failures: int = 3
-    breaker_min_backoff_seconds: float = 1.0
-    breaker_max_backoff_seconds: float = 30.0
-
-    def __post_init__(self) -> None:
-        if self.root is not None and not os.path.isabs(self.root):
-            raise ValueError("G4 file root must be absolute")
-        # Reuse the public validation rather than repeating it on the wire.
-        self.options()
-
-    @classmethod
-    def from_options(cls, options: G4Options) -> "_G4Config":
-        return cls(
-            root=(
-                str(options.root.expanduser().resolve())
-                if options.root is not None
-                else None
-            ),
-            backend=options.backend,
-            backend_options=dict(options.backend_options),
-            use_direct_io=options.use_direct_io,
-            obj=options.obj,
-            memos=options.memos,
-            prefix=options.prefix,
-            max_write_batch=options.max_write_batch,
-            max_inflight_writes=options.max_inflight_writes,
-            write_workers=options.write_workers,
-            spill_ahead_blocks=options.spill_ahead_blocks,
-            max_query_keys=options.max_query_keys,
-            max_read_batch=options.max_read_batch,
-            max_inflight_reads=options.max_inflight_reads,
-            read_workers=options.read_workers,
-            max_cached_keys=options.max_cached_keys,
-            max_persisted_keys=options.max_persisted_keys,
-            max_pending_queries=options.max_pending_queries,
-            max_pending_query_keys=options.max_pending_query_keys,
-            max_pending_fills=options.max_pending_fills,
-            max_pending_read_bytes=options.max_pending_read_bytes,
-            direct_delivery=options.direct_delivery,
-            trust_own_writes=options.trust_own_writes,
-            poll_interval_seconds=options.poll_interval_seconds,
-            breaker_failures=options.breaker_failures,
-            breaker_min_backoff_seconds=options.breaker_min_backoff_seconds,
-            breaker_max_backoff_seconds=options.breaker_max_backoff_seconds,
-        )
-
-    def options(self) -> G4Options:
-        return G4Options(
-            root=Path(self.root) if self.root is not None else None,
-            backend=self.backend,
-            backend_options=self.backend_options,
-            use_direct_io=self.use_direct_io,
-            obj=self.obj,
-            memos=self.memos,
-            prefix=self.prefix,
-            max_write_batch=self.max_write_batch,
-            max_inflight_writes=self.max_inflight_writes,
-            write_workers=self.write_workers,
-            spill_ahead_blocks=self.spill_ahead_blocks,
-            max_query_keys=self.max_query_keys,
-            max_read_batch=self.max_read_batch,
-            max_inflight_reads=self.max_inflight_reads,
-            read_workers=self.read_workers,
-            max_cached_keys=self.max_cached_keys,
-            max_persisted_keys=self.max_persisted_keys,
-            max_pending_queries=self.max_pending_queries,
-            max_pending_query_keys=self.max_pending_query_keys,
-            max_pending_fills=self.max_pending_fills,
-            max_pending_read_bytes=self.max_pending_read_bytes,
-            direct_delivery=self.direct_delivery,
-            trust_own_writes=self.trust_own_writes,
-            poll_interval_seconds=self.poll_interval_seconds,
-            breaker_failures=self.breaker_failures,
-            breaker_min_backoff_seconds=self.breaker_min_backoff_seconds,
-            breaker_max_backoff_seconds=self.breaker_max_backoff_seconds,
-        )
-
-
 class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One ordered pool region within a Guard-owned allocation."""
 
@@ -199,12 +86,17 @@ class _TierConfig(
     remote_fw_dram_backend_options: dict[
         Annotated[str, msgspec.Meta(min_length=1)], str
     ] = msgspec.field(default_factory=dict)
-    g4: _G4Config | None = None
+    g4: G4Options | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
-        if self.g4 is not None and len(self.pool_layouts) != 1:
-            raise ValueError("G4 requires one pool matching its contiguous block size")
+        if self.g4 is not None:
+            if len(self.pool_layouts) != 1:
+                raise ValueError(
+                    "G4 requires one pool matching its contiguous block size"
+                )
+            if self.g4.file is not None and not self.g4.file.root.is_absolute():
+                raise ValueError("G4 file root must be absolute")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -276,9 +168,18 @@ def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
     return (0,) if isinstance(response, _Error) else (2,)
 
 
-_CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
+def _decode_path(field: type, value: object) -> Path:
+    """Decode a wire path for validation by the Guard's tier config."""
+    if field is Path and isinstance(value, str):
+        return Path(value)
+    raise TypeError("G4 file root must be a path string")
+
+
+_CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim, dec_hook=_decode_path)
 _HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
-_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(
+    _Granted | _Error, dec_hook=_decode_path
+)
 _RELEASE_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Released | _Error)
 
 
@@ -457,6 +358,16 @@ class KVCRClient:
             if remote_fw_dram_backend_options is None
             else _normalize_backend_options(remote_fw_dram_backend_options)
         )
+        # Resolve the root in the claimant's working directory before handoff.
+        if g4 is not None and g4.file is not None:
+            g4 = msgspec.structs.replace(
+                g4,
+                file=msgspec.structs.replace(
+                    g4.file,
+                    root=g4.file.root.expanduser().resolve(),
+                    backend_options=dict(g4.file.backend_options),
+                ),
+            )
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
         request = msgspec.convert(
@@ -468,7 +379,7 @@ class KVCRClient:
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
                     "remote_fw_dram_backend_options": dram_backend_options,
-                    "g4": _G4Config.from_options(g4) if g4 else None,
+                    "g4": g4,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

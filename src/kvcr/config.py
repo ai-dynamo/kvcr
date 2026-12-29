@@ -148,17 +148,36 @@ def _validate_g4_backend_options(options: Mapping[str, str]) -> None:
         raise TypeError("G4 backend options must map strings to strings")
 
 
-class G4Options(msgspec.Struct, frozen=True, kw_only=True):
-    """Shared G4 storage through NIXL.
+class G4FileOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """Shared file storage through a NIXL file backend."""
 
-    Configure a file root or supply one or both of ``obj`` and ``memos``.
-    """
-
-    root: Path | None = None
+    root: Path
     backend: str = "POSIX"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
     # O_DIRECT for POSIX file opens. Other file backends reject it.
     use_direct_io: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.root, Path):
+            raise TypeError("G4 file root must be a path")
+        if type(self.backend) is not str or not self.backend:
+            raise ValueError("G4 file backend must be non-empty")
+        _validate_g4_backend_options(self.backend_options)
+        if type(self.use_direct_io) is not bool:
+            raise ValueError("use_direct_io must be a boolean")
+        if self.use_direct_io and self.backend != "POSIX":
+            raise ValueError("use_direct_io requires the POSIX file backend")
+        if self.use_direct_io and not getattr(os, "O_DIRECT", 0):
+            raise ValueError("use_direct_io requires O_DIRECT support")
+
+
+class G4Options(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Shared G4 storage through NIXL.
+
+    Configure ``file`` or supply one or both of ``obj`` and ``memos``.
+    """
+
+    file: G4FileOptions | None = None
     obj: G4ObjectOptions | None = None
     memos: G4DocaMemosOptions | None = None
     prefix: str = "kvcr"
@@ -180,6 +199,8 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     # transfers in flight.
     read_workers: int = 1
     max_cached_keys: int = 4096
+    # Keys this process wrote or read. Query and reads trust them without a
+    # presence check, so blocks must stay immutable and retained by their owner.
     max_persisted_keys: int = 65536
     max_pending_queries: int = 64
     # A presence-check batch is closed at this many keys. The single check
@@ -194,8 +215,6 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     max_pending_read_bytes: int = 64 * 1024**3
     # Read into framework CPU memory directly instead of staging through G2.
     direct_delivery: bool = True
-    # Requires files/objects to remain immutable and retained by their owner.
-    trust_own_writes: bool = False
     poll_interval_seconds: float = 0.001
     # Consecutive failed checks that open the breaker; 0 disables it. A check
     # that hangs past the operation timeout opens it at once.
@@ -229,9 +248,8 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"G4 {name} must be a positive integer")
-        for name in ("direct_delivery", "trust_own_writes"):
-            if type(getattr(self, name)) is not bool:
-                raise ValueError(f"G4 {name} must be a boolean")
+        if type(self.direct_delivery) is not bool:
+            raise ValueError("G4 direct_delivery must be a boolean")
         interval = self.poll_interval_seconds
         if (
             isinstance(interval, bool)
@@ -265,27 +283,13 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
             raise TypeError("G4 obj must be G4ObjectOptions")
         if self.memos is not None and not isinstance(self.memos, G4DocaMemosOptions):
             raise TypeError("G4 memos must be G4DocaMemosOptions")
-        if self.obj is not None or self.memos is not None:
-            if (
-                self.root is not None
-                or self.backend != "POSIX"
-                or self.backend_options
-                or self.use_direct_io is not False
-            ):
-                storage = "object" if self.obj is not None else "memos"
-                raise ValueError(f"G4 {storage} storage cannot use file options")
-            return
-        if not isinstance(self.root, Path):
-            raise TypeError("G4 file root must be a path")
-        if type(self.backend) is not str or not self.backend:
-            raise ValueError("G4 file backend must be non-empty")
-        _validate_g4_backend_options(self.backend_options)
-        if type(self.use_direct_io) is not bool:
-            raise ValueError("use_direct_io must be a boolean")
-        if self.use_direct_io and self.backend != "POSIX":
-            raise ValueError("use_direct_io requires the POSIX file backend")
-        if self.use_direct_io and not getattr(os, "O_DIRECT", 0):
-            raise ValueError("use_direct_io requires O_DIRECT support")
+        if self.file is not None and (self.obj is not None or self.memos is not None):
+            storage = "object" if self.obj is not None else "memos"
+            raise ValueError(f"G4 {storage} storage cannot use file options")
+        if self.file is not None and not isinstance(self.file, G4FileOptions):
+            raise TypeError("G4 file must be G4FileOptions")
+        if self.file is None and self.obj is None and self.memos is None:
+            raise ValueError("G4 requires file, obj, or memos storage")
 
 
 class KVCRBackendConfigs(msgspec.Struct, frozen=True):
