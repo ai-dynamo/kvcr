@@ -1190,7 +1190,10 @@ def test_named_reference_validation_and_address_reporting():
             FakePrimaryPinning(),
             FakeBytesControl(),
             config,
-            framework_regions=[regions[0], regions[0]],
+            framework_regions=[
+                regions[0],
+                RegionDescriptor(addr=3000, size=16, label="pool:*"),
+            ],
         )
 
 

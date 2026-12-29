@@ -88,6 +88,7 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_NIXL_MEMORY_ALIASES = {"cpu": "DRAM", "cuda": "VRAM"}
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -129,6 +130,7 @@ def _batch_indices(
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
     maximum = (1 << 64) - 1
     counts: dict[str, int] = {}
+    ranges = defaultdict(list)
     for region in regions:
         if not isinstance(region, RegionDescriptor):
             raise ValueError("registration requires RegionDescriptor entries")
@@ -157,6 +159,27 @@ def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
         counts[region.mem_type] = counts.get(region.mem_type, 0) + region.count
         if counts[region.mem_type] > 2**31:
             raise ValueError("registration indices exceed int32 range")
+        mem_type = _NIXL_MEMORY_ALIASES.get(region.mem_type, region.mem_type)
+        device = 0 if mem_type == "DRAM" else region.device_Id
+        ranges[mem_type, device].append((region, region.addr + extent))
+
+    for spans in ranges.values():
+        spans.sort(key=lambda span: span[0].addr)
+        for i, (left, end) in enumerate(spans):
+            for j in range(i + 1, len(spans)):
+                right, _ = spans[j]
+                if right.addr >= end:
+                    break
+                # With a common stride every right element has the same
+                # offset in a left row. It must fit entirely in the gap.
+                if left.stride and left.stride == right.stride:
+                    offset = (right.addr - left.addr) % left.stride
+                    if left.size <= offset and offset + right.size <= left.stride:
+                        continue
+                raise ValueError(
+                    "memory registrations must not overlap: "
+                    f"{left.label!r} and {right.label!r}"
+                )
 
 
 def _noop_timer() -> None:
@@ -225,16 +248,6 @@ class _KVCRCore:
         self.pool_layouts = list(config.pool_layouts)
         _validate_pool_layouts(self.pool_layouts)
         self._block_sizes = dict(self.pool_layouts)
-        memory_regions = list(backend_configs.framework_regions)
-        _validate_memory_regions(memory_regions)
-        framework_regions = {region.label: region for region in memory_regions}
-        if len(framework_regions) != len(memory_regions):
-            raise ValueError("framework registration names must be unique")
-        if any(
-            region.size != self._block_sizes.get(region.label.partition(":")[0])
-            for region in memory_regions
-        ):
-            raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         grace_ms = self.config.partial_delivery_grace_ms
@@ -366,6 +379,19 @@ class _KVCRCore:
             if local_dram_config is not None
             else None
         )
+        # Validate both owners together before opening files or registering memory.
+        framework = list(backend_configs.framework_regions)
+        pools = self._local_dram._pools.memory_regions if self._local_dram else ()
+        _validate_memory_regions([*framework, *pools])
+        framework_regions = {region.label: region for region in framework}
+        if len(framework_regions) != len(framework):
+            raise ValueError("framework registration names must be unique")
+        if any(
+            region.size != self._block_sizes.get(region.label.partition(":")[0])
+            for region in framework
+        ):
+            raise ValueError("registration elements must match configured pool sizes")
+        self._memory_regions = (framework_regions, {r.label: r for r in pools})
         self._capacity_low_watermarks = {
             name: ceil(
                 length // block_size * self.config.capacity_low_watermark_percent / 100
@@ -416,13 +442,6 @@ class _KVCRCore:
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
-        kvcr_regions = (
-            {region.label: region for region in self._local_dram._pools.memory_regions}
-            if self._local_dram is not None
-            else {}
-        )
-        self._memory_regions = (framework_regions, kvcr_regions)
-        _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)

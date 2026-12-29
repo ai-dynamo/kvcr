@@ -6,7 +6,6 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import msgspec
 import pytest
 import test_kvcr_remote_source
 from _kvcr_test_utils import (
@@ -153,10 +152,7 @@ def test_source_path_connects_pin_to_transfer(recording, monkeypatch, level):
         FakeBytesControl(),
     )
     source = _new_kvcr(agent, pinning, control, name="source")
-    message = msgspec.msgpack.decode(_start_write_message(9, BlockKey(b"k0")))
-    message["keys"].append(b"k1")
-    message["dst_descriptors"] *= 2
-    control.incoming.append(msgspec.msgpack.encode(message))
+    control.incoming.append(_start_write_message(9, BlockKey(b"k0"), BlockKey(b"k1")))
     _poll_until(source, lambda _: bool(pinning.pending))
     pending = next(iter(source._core._remote_fw_dram._sources._source_pin_ops.values()))
     state = pending.nvtx_state

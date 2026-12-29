@@ -466,7 +466,7 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         assert target.results[both][key].reason == "layout_mismatch"
     result = target.results[fetch][key]
     assert result.success and result.descriptors == [target.ref(0, ":b")]
-    assert target.local.raw[:16] == b"b" * 16
+    assert target.local.raw[:16] == source.pieces.raw[16:]
     assert target.kvcr.query([key], "req") == remote
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
@@ -487,7 +487,7 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     delivery = target.kvcr.deliver({key: [target.ref(1, ":a")]}, "req")
     pair.until(lambda: delivery in target.results and pair.idle())
     assert target.results[delivery][key].success
-    assert target.primary.raw[16:] == b"a" * 16
+    assert target.pieces.raw[16:] == source.pieces.raw[:16]
     local = [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert source.kvcr.query([key]) == local
 
@@ -524,14 +524,14 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
 
     peer.now = 0.75
     agent.state = "PROC"
-    peer.primary[:16] = b"c" * 16
+    peer.pieces[:16] = b"c" * 16
     deposit = target.deposit({key: [peer.ref(0, ":c")]})
     _wait_until(lambda: len(agent.transfers) == 2)
     local = target.fetch([key], "req", expected_layout=["!:a", "!:b", ":c"])
     success = outcome is OpEntryStatus.SUCCESS
     reply = _write_done_notification(handle, success=success)
     if success:
-        peer.local[16:32] = peer.primary[16:]
+        peer.local[16:32] = peer.pieces[16:]
     if outcome is not OpEntryStatus.TIMEOUT:
         agent.notifs["source"] = [reply]
         _wait_until(lambda: not target._core._progress._completed.empty())
@@ -558,7 +558,7 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
         assert not peer.events
         retry = target.deposit({key: [peer.ref(1, ":b")]})
         assert dict(_poll_until(target, bool))[retry][key].success
-    assert peer.local.raw[:48] == b"a" * 16 + b"b" * 16 + b"c" * 16
+    assert peer.local.raw[:48] == b"x" * 16 + b"y" * 16 + b"c" * 16
     assert peer.events == [InventoryEvent((key,), CacheTier.LOCAL_G2, False)]
 
 
@@ -736,7 +736,7 @@ def test_remote_completion_rejects_invalid_notification(
     keys = (BlockKey(b"k0"), BlockKey(b"k1"))
     target.submit_hint(_router_hint("tcp://source:1"), request_id="req")
     op_handle = target.deliver(
-        {key: [_mem_descriptor()] for key in keys}, request_id="req"
+        {key: [_mem_descriptor(i)] for i, key in enumerate(keys)}, request_id="req"
     )
     _wait_until(lambda: bool(control.sent))
     agent.notifs["source"] = [
@@ -1074,7 +1074,7 @@ def test_kvcr_deliver_propagates_source_pin_miss():
 
     # The source then fails a pull of the other key; the miss is still remembered.
     failed_handle = target.deliver(
-        {key: [_mem_descriptor()], other_group: [_mem_descriptor()]}, request_id="req"
+        {key: [_mem_descriptor()], other_group: [_mem_descriptor(1)]}, request_id="req"
     )
     _wait_until(lambda: len(target_control.sent) == 2)
     assert _decode_control_message(target_control.sent[1][1])["keys"] == [other_group]
@@ -1992,7 +1992,7 @@ def test_kvcr_deliver_fails_closed_on_mixed_hint_sources():
     kvcr.submit_hint(_router_hint("tcp://source-B:1"), request_id="req")
 
     op_handle = kvcr.deliver(
-        {key_a: [_mem_descriptor()], key_b: [_mem_descriptor()]}, request_id="req"
+        {key_a: [_mem_descriptor()], key_b: [_mem_descriptor(1)]}, request_id="req"
     )
 
     assert list(kvcr.poll_completed()) == [
@@ -2397,6 +2397,7 @@ class _Peer:
     def __init__(self, name, slots=2, key_adapter=None, config=None):
         self.name = name
         self.primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
+        self.pieces = ctypes.create_string_buffer(b"x" * 16 + b"y" * 16, 32)
         self.local = ctypes.create_string_buffer(16 * slots)
         self.agent = _CopyingWriteAgent(metadata=name.encode())
         self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
@@ -2410,7 +2411,7 @@ class _Peer:
             key_adapter=key_adapter,
             framework_regions=[
                 _buffer_region(self.primary, 16),
-                _buffer_region(self.primary, 16, ":*"),
+                _buffer_region(self.pieces, 16, ":*"),
             ],
             local_dram=LocalDramOptions(
                 [("", ctypes.addressof(self.local), len(self.local))]
@@ -2866,13 +2867,13 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     )
     assert len(source.agent.xfers) == xfers_before
     tail_bytes = b"d" * 16
-    target.primary[16:] = tail_bytes
+    target.pieces[16:] = tail_bytes
     # Use different buffers so only the delivery can write the expected bytes.
     delivery = target.kvcr.deliver({partial_key: [target.ref(0, ":tail")]}, "tail")
     deposit_layout(target, partial_key, [target.ref(1, ":tail")])
     pair.until(lambda: delivery in target.results)
     assert target.results[delivery] == _op_entries({partial_key: True})
-    assert target.primary.raw[:16] == tail_bytes
+    assert target.pieces.raw[:16] == tail_bytes
     assert len(source.agent.xfers) == xfers_before
 
 
