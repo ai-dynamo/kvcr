@@ -1060,18 +1060,25 @@ class _KVCRCore:
                 results=hint_fetch.results if hint_fetch else None,
             )
             for source in (CacheTier.G3, CacheTier.REMOTE_G2):
-                self._start_local_fill(
+                blocks = {
+                    key: destination
+                    for key, destination in destinations.items()
+                    if sources[key] is source
+                }
+                if not blocks:
+                    continue
+                failure = self._start_local_fill(
                     source,
-                    {
-                        key: destination
-                        for key, destination in destinations.items()
-                        if sources[key] is source
-                    },
+                    blocks,
                     request_id,
                     deadline,
                     evict_on_finish=evict,
                     named_source=named_source,
                 )
+                if failure is not None:
+                    self._complete_local_dram_fill(
+                        blocks, success=False, failures=dict.fromkeys(blocks, failure)
+                    )
         return op_handle
 
     def release(self, handles: Collection[ReleaseHandle]) -> list[ReleaseResult]:
@@ -1472,22 +1479,21 @@ class _KVCRCore:
         *,
         evict_on_finish: bool,
         named_source: _NamedSource | None = None,
-    ) -> None:
-        if not blocks:
-            return
+    ) -> OpEntryResult | None:
+        """Return a synchronous rejection, or None if completion is pending."""
         fill_handle = self._next_fill_handle
         self._next_fill_handle -= 1
-        failure: OpEntryResult | None = _FAILED_RESULT
         if source is CacheTier.G3:
             if self._g3 is not None and self._g3.start_fill(
                 fill_handle,
                 blocks,
                 deadline,
             ):
-                failure = None
-        elif source is CacheTier.REMOTE_G2:
+                return None
+            return _FAILED_RESULT
+        if source is CacheTier.REMOTE_G2:
             # Independent operations retain their named source across deferral.
-            failure = self._remote_fw_dram.fetch(
+            return self._remote_fw_dram.fetch(
                 blocks,
                 request_id,
                 deadline,
@@ -1495,12 +1501,7 @@ class _KVCRCore:
                 evict_on_finish=evict_on_finish,
                 named_source=named_source,
             )
-        else:
-            raise ValueError(f"unsupported local fill source {source.value}")
-        if failure is not None:
-            self._complete_local_dram_fill(
-                blocks, success=False, failures=dict.fromkeys(blocks, failure)
-            )
+        raise ValueError(f"unsupported local fill source {source.value}")
 
     def _claim_local_dram_sources(
         self,

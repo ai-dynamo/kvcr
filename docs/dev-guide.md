@@ -531,7 +531,8 @@ The status describes the operation, not the reporting worker, and it only answer
 | `deadline` | `TIMEOUT` | `timeout` | Drop the route for this request |
 | `cancelled`, `stopping`, `shutdown`, `route_changed` | `ABORTED` | `aborted` | Drop the route |
 | `refused`, `source_restarted`, `metadata_required` | `ABORTED` | `aborted` | Re-exchange metadata |
-| `pin_failed`, `layout_mismatch` | `FAILED` | `failed` | Remember the miss; keep the route |
+| `pin_failed` | `FAILED` | `failed` | Remember the miss and keep the route |
+| `layout_mismatch` | `FAILED` | `failed` | Keep the route. For this request, remember the last rejected layout and pieces per key for `fetch`, or the whole key for `deliver`. |
 | `create_error`, `transfer_failed`, `setup_failed`, `invalid_result`, `malformed`, `remote_failure` | `FAILED` | `failed` | Drop the route |
 | `control_error`, `invalid_notification` | `FAILED` | `failed` | Drop the route; WARNING log |
 

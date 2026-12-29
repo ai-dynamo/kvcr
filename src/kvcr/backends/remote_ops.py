@@ -26,7 +26,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram
+    from .remote_fw_dram import _RemoteFWDram, _RequestHint
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -276,6 +276,7 @@ class _TargetPullOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     request_id: str | None = None
+    fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
@@ -578,6 +579,7 @@ class _TargetPullOp(_RemoteOp):
                 else Reason.DEADLINE.value
             )
             self.state = _TargetPullState.WAITING_TERMINAL
+            self.fetch_hint = None
             if trace is not None:
                 trace.cancel_requested("target.cancel_requested", cancelled)
             config = backend._kvcr.config

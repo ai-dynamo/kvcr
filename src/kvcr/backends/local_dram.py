@@ -32,6 +32,7 @@ from ..types import (
     OpEntryResult,
     OpHandle,
     PlacementAction,
+    Reason,
     TransferError,
 )
 from .local_dram_pools import (
@@ -535,8 +536,9 @@ class _LocalDram:
         return destinations
 
     def _prepare_fetch(
-        self, op: _PendingResidencyOp, key: BlockKey
+        self, op: _PendingResidencyOp, key: BlockKey, *, retry: bool = False
     ) -> list[_TransferRef] | None:
+        """Return destinations for batching or submit a single retry directly."""
         if key in op.results:
             return None
         layout = op.requested_layout
@@ -557,9 +559,17 @@ class _LocalDram:
             else:
                 op.results[key] = _FAILED_RESULT
             return None
+        rejected = None
+        if source is CacheTier.REMOTE_G2 and named is None:
+            remote = self._kvcr._remote_fw_dram
+            rejected = remote.rejected_layout(key, op.request_id)
         if residency is None:
             if source is None or self._kvcr._clock() >= op.deadline:
                 op.results[key] = _FAILED_RESULT
+                return None
+            # A new reservation needs every requested piece from the peer.
+            if rejected and rejected == (op.full_layout, layout):
+                op.results[key] = remote.remembered_fetch_miss(key)
                 return None
             reserved, waiting = self._reserve_fill(key, op, source)
             if not reserved:
@@ -617,19 +627,40 @@ class _LocalDram:
                 if residency.slots[index][0] in residency.pending_labels
                 and not residency.writers[index]
             ]
-            if missing and self._kvcr._clock() >= op.deadline:
+            if not missing:
+                return None
+            if self._kvcr._clock() >= op.deadline:
                 # Expired while waiting: do not start a fill that cannot finish.
                 op.results[key] = _FAILED_RESULT
-            elif missing:
-                self._pools._remove_evictable(key, residency)
-                residency.remote_indices = tuple(missing)
-                for index in missing:
-                    residency.writers[index] += 1
-                residency.claim_count += 1
-                op.remote_fill_keys.add(key)
-                return self._pools._descriptors(
-                    [residency.slots[index] for index in missing]
+                return None
+            if rejected and rejected == (
+                op.full_layout,
+                tuple(residency.slots[i][0] for i in missing),
+            ):
+                op.results[key] = remote.remembered_fetch_miss(key)
+                return None
+            refs = self._pools._descriptors([residency.slots[i] for i in missing])
+            if retry:
+                # The waiter already holds a claim. Handle rejection before adding
+                # a writer so it cannot recursively wake the other waiters.
+                failure = self._kvcr._start_local_fill(
+                    source,
+                    {key: refs},
+                    op.request_id,
+                    op.deadline,
+                    evict_on_finish=op.evict_on_finish,
+                    named_source=named,
                 )
+                if failure is not None:
+                    op.results[key] = failure
+                    return None
+            residency.remote_indices = tuple(missing)
+            for index in missing:
+                residency.writers[index] += 1
+            residency.claim_count += 1
+            op.remote_fill_keys.add(key)
+            if not retry:
+                return refs
         return None
 
     def complete_fill(
@@ -911,7 +942,9 @@ class _LocalDram:
                 and failures
                 and key in failures
                 and fill_request_id is not None
+                and failure.reason != Reason.LAYOUT_MISMATCH.value
             ):
+                # For a mismatch each waiter must check its own missing pieces.
                 failed_pieces = residency.pending_pieces(indices)
 
             # Releasing the final claim may retire this residency and wake a waiter.
@@ -942,15 +975,11 @@ class _LocalDram:
                         and residency_op.request_id == fill_request_id
                         and not failed_pieces.isdisjoint(residency_op.requested_layout)
                     ):
-                        # Same request, same hint: a retry would only see the
-                        # hint this failure invalidated, so share the failure.
-                        # Other requests retry with their own hint.
                         residency_op.results[key] = failure
+                    else:
+                        self._prepare_fetch(residency_op, key, retry=True)
+                    if key in residency_op.results:
                         affected_residency_ops[op_id] = residency_op
-                        continue
-                    if not self._resolve_fetch_waiter(key, residency_op):
-                        continue
-                    affected_residency_ops[op_id] = residency_op
 
                 deliver_op = self._pending_deliver_ops.get(op_id)
                 if (
@@ -1008,23 +1037,6 @@ class _LocalDram:
                 _LOGGED_HINT_ISSUES.add("block_hash:encode_failed")
                 logger.warning("Cannot encode block hash for %r", key, exc_info=True)
             return None
-
-    def _resolve_fetch_waiter(
-        self,
-        key: BlockKey,
-        residency_op: _PendingResidencyOp,
-    ) -> bool:
-        refs = self._prepare_fetch(residency_op, key)
-        if refs:
-            self._kvcr._start_local_fill(
-                residency_op.fill_sources[key],
-                {key: refs},
-                residency_op.request_id,
-                residency_op.deadline,
-                evict_on_finish=residency_op.evict_on_finish,
-                named_source=residency_op.named_source,
-            )
-        return key in residency_op.results
 
     def _reserve_fill(
         self,
@@ -1304,8 +1316,10 @@ class _LocalDram:
                 op.capacity_waiters.remove(waiter.key)
                 if op.sources is not None:
                     self._start_deposits(op, (waiter.key,))
-                elif self._resolve_fetch_waiter(waiter.key, op):
-                    self._finish_residency_if_ready(op)
+                else:
+                    self._prepare_fetch(op, waiter.key, retry=True)
+                    if waiter.key in op.results:
+                        self._finish_residency_if_ready(op)
                 if waiter.key in op.capacity_waiters and not any(
                     self._pools._free_slots.values()
                 ):

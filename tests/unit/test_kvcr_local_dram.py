@@ -455,7 +455,7 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     assert kvcr.query([key]) == [(QueryStatus.MISS, None)]
 
 
-def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
+def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome(monkeypatch) -> None:
     pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(16)]
     source = ctypes.create_string_buffer(b"_" * 8 + b"a" * 8 + b"b" * 8)
     agent = FakeNixlAgent()
@@ -465,15 +465,32 @@ def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
     kvcr._core._clock = lambda: now
     key = BlockKey(b"partial")
     layout = ["swa:a", "swa:b", "full"]
-    first = kvcr.deposit({key: [_mem_descriptor(0, "swa:a")]}, expected_layout=layout)
-    assert dict(_poll_until(kvcr, bool))[first][key].success
+    piece_a = {key: [_mem_descriptor(0, "swa:a")]}
+    piece_b = {key: [_mem_descriptor(1, "swa:b")]}
+
+    # Before any piece commits, failure of swa:b must leave the swa:a fetch pending.
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, "state", "PROC")
+        first = kvcr.deposit(piece_a, expected_layout=layout)
+        _wait_until(lambda: len(agent.transfers) == 1)
+        fetch_a = kvcr.fetch([key], expected_layout=["swa:a", "!swa:b", "!full"])
+        patch.setattr(agent, "make_prepped_xfer", Mock(side_effect=RuntimeError))
+        failed = kvcr.deposit(piece_b)
+        completed = dict(_poll_until(kvcr, bool))
+        assert set(completed) == {failed}
+        assert completed[failed][key].status is OpEntryStatus.FAILED
+    completed = dict(_poll_until(kvcr, lambda done: len(done) == 2))
+    assert completed[first][key].success and completed[fetch_a][key].success
+    claim = completed[fetch_a][key].release_handle
+    assert kvcr.release([claim]) == [(claim, True)]
+
     subset = ["swa:a", "swa:b", "!full"]
     fetches = [kvcr.fetch([key], expected_layout=subset) for _ in range(8)]
     unrelated = kvcr.fetch([key], expected_layout=["!swa:a", "!swa:b", "full"])
 
     now = 0.75
     agent.state = "PROC"
-    deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
+    deposit = kvcr.deposit(piece_b)
     _wait_until(lambda: len(agent.transfers) == 2)
     # Only waiters for swa:b follow the in-flight deposit past their deadline.
     now = 1.25
@@ -491,32 +508,6 @@ def test_fetch_waiting_for_a_piece_follows_the_deposit_outcome() -> None:
         assert claim is not None
         assert kvcr.release([claim]) == [(claim, True)]
     assert pools[1].raw == b"a" * 8 + b"b" * 8
-
-
-def test_failed_parallel_piece_does_not_fail_waiting_fetch(monkeypatch):
-    pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(16)]
-    source = ctypes.create_string_buffer(b"_" * 8 + b"a" * 8 + b"b" * 8)
-    agent = FakeNixlAgent()
-    kvcr = _two_pool_kvcr(agent, pools, source, labeled=True)
-    key = BlockKey(b"partial")
-    first = kvcr.deposit(
-        {key: [_mem_descriptor(0, "swa:a")]}, expected_layout=["swa:a", "swa:b"]
-    )
-    _wait_until(lambda: len(agent.transfers) == 1)
-    fetch = kvcr.fetch([key], expected_layout=["swa:a", "!swa:b"])
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(agent, "make_prepped_xfer", Mock(side_effect=RuntimeError))
-            failed = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
-            completed = dict(_poll_until(kvcr, lambda done: failed in dict(done)))
-            assert set(completed) == {failed}
-            assert not completed[failed][key].success
-    finally:
-        agent.state = "DONE"
-    completed = dict(_poll_until(kvcr, lambda done: len(done) == 2))
-    assert completed[first][key].success and completed[fetch][key].success
-    claim = completed[fetch][key].release_handle
-    assert kvcr.release([claim]) == [(claim, True)]
 
 
 def test_local_dram_rejects_overlapping_pools() -> None:

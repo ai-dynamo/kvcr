@@ -292,9 +292,12 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert local["swa"].raw == b"a" * page + b"b" * page
     kvcr.release((result.release_handle,))
 
-    # Replace the disk entry and verify that all of its units can be reused.
+    # Replace the disk entry with a local share that excludes a peer's piece.
+    share = [*layout, "!peer:c"]
     for index in (1, 2):
-        handle = kvcr.deposit({keys[index]: _hybrid_refs(index, layout)})
+        handle = kvcr.deposit(
+            {keys[index]: _hybrid_refs(index, layout)}, expected_layout=share
+        )
         assert dict(_poll_until(kvcr, bool))[handle][keys[index]].success
     assert kvcr.query(keys[:2]) == [
         (QueryStatus.MISS, None),
@@ -306,6 +309,14 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert primary["swa"].raw[4 * page :] == b"A" * page + b"B" * page
     g3 = kvcr._core._g3
     assert len(g3._free_slots) == g3._total_slots - 4
+    probe = kvcr.probe([keys[1]])
+    assert (
+        dict(kvcr.poll_completed())[probe][keys[1]].status is OpEntryStatus.UNAVAILABLE
+    )
+    handle = kvcr.fetch([keys[1]], expected_layout=share)
+    result = dict(_poll_until(kvcr, bool))[handle][keys[1]]
+    assert result.success and [ref.label for ref in result.descriptors] == list(layout)
+    kvcr.release([result.release_handle])
 
 
 def test_delivery_combines_local_and_g3_pieces(tmp_path, make_blocks):

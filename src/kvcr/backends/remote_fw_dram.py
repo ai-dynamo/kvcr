@@ -15,7 +15,7 @@ import logging
 import math
 import time
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
@@ -80,8 +80,11 @@ if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
 
+# The peer validates both the full layout and the pieces requested remotely.
+_RejectedLayout = tuple[tuple[str, ...], tuple[str, ...]]
 
-@dataclass(frozen=True)
+
+@dataclass
 class _RequestHint:
     source: str | None
     block_hashes: frozenset[int]
@@ -89,7 +92,28 @@ class _RequestHint:
     evict_on_finish: bool = False
     failed: bool = False
     missing_keys: frozenset[BlockKey] = frozenset()
+    rejected_layouts: dict[BlockKey, _RejectedLayout] | None = None
     trace: _nvtx._LifecycleTrace | None = field(default=None, repr=False, compare=False)
+
+    def remember_misses(self, op: _TargetPullOp) -> None:
+        if not op.unserved:
+            if self.missing_keys:
+                self.missing_keys -= op.completed_keys
+            return
+        attempted: Collection[BlockKey] = op.ordered_keys
+        if op.local_fill and Reason.LAYOUT_MISMATCH.value in op.unserved.values():
+            attempted = set(op.ordered_keys)
+            for key, refs in zip(op.ordered_keys, op.dst_descriptors):
+                if op.unserved.get(key) != Reason.LAYOUT_MISMATCH.value:
+                    continue
+                attempted.remove(key)
+                if op.fetch_hint is not self:
+                    continue  # A replacement hint can retry this layout.
+                if self.rejected_layouts is None:
+                    self.rejected_layouts = {}
+                labels = tuple(ref.label for ref in refs)
+                self.rejected_layouts[key] = op.key_layout, labels
+        self.missing_keys = self.missing_keys.union(attempted) - op.completed_keys
 
 
 @dataclass(frozen=True)
@@ -185,7 +209,7 @@ class _RemoteFWDram:
         if request_id is not None:
             previous = self._request_hints.get(request_id)
             if previous is not None and previous.source != src:
-                self._request_hints[request_id] = replace(previous, failed=True)
+                previous.failed = True
                 if previous.trace is not None:
                     previous.trace.mark(
                         "hint.rejected",
@@ -249,6 +273,21 @@ class _RemoteFWDram:
             return named.move_keys is not None
         hint = self._request_hints.get(request_id)
         return hint is not None and hint.evict_on_finish and not hint.failed
+
+    def rejected_layout(
+        self, key: BlockKey, request_id: str | None
+    ) -> _RejectedLayout | None:
+        hint = self._request_hints.get(request_id)
+        if hint is not None and hint.rejected_layouts:
+            return hint.rejected_layouts.get(key)
+        return None
+
+    def remembered_fetch_miss(self, key: BlockKey) -> OpEntryResult:
+        return _failed_result(
+            self._reject_pull(
+                "remote_fetch", self._kvcr._timer(), (key,), Reason.REMEMBERED_MISS
+            )
+        )
 
     def _hinted_pull_keys(
         self,
@@ -372,12 +411,9 @@ class _RemoteFWDram:
                     ),
                 )
             if current_hint.submitted_at is not None:
-                self._request_hints[request_id] = replace(
-                    current_hint, submitted_at=None
-                )
-                kvcr._record_duration(
-                    "hint_wait", current_hint.submitted_at, "complete"
-                )
+                submitted_at = current_hint.submitted_at
+                current_hint.submitted_at = None
+                kvcr._record_duration("hint_wait", submitted_at, "complete")
 
         key_layout = ()
         if local_fill:
@@ -399,6 +435,7 @@ class _RemoteFWDram:
             dst_descriptors=tuple(tuple(blocks[key]) for key in keys),
             # Explicit operations have no request advice to update on completion.
             request_id=request_id if current_hint is not None else None,
+            fetch_hint=current_hint if local_fill else None,
             move=evict_on_finish,
             g2_only=named_source is not None,
             handed_off=named_source.handed_off if named_source is not None else None,
@@ -582,7 +619,7 @@ class _RemoteFWDram:
             return
         request_hint = self._request_hints.get(request_id)
         if request_hint is not None:
-            self._request_hints[request_id] = replace(request_hint, failed=True)
+            request_hint.failed = True
 
     def close_main(self) -> None:
         if self._closed:
@@ -625,11 +662,7 @@ class _RemoteFWDram:
                 op.request_id is not None
                 and (hint := self._request_hints.get(op.request_id)) is not None
             ):
-                self._request_hints[op.request_id] = replace(
-                    hint,
-                    missing_keys=hint.missing_keys.union(op.ordered_keys)
-                    - completed_keys,
-                )
+                hint.remember_misses(op)
             if op.local_fill:
                 if op.state is _TargetPullState.QUARANTINED:
                     # DISCARDING already failed callers, but still owns the slots.

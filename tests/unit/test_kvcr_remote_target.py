@@ -439,46 +439,52 @@ def test_remote_fetch_preserves_block_layout_and_bytes(
     _poll_until(source, lambda _: (key not in source._core._block_record_map) is gone)
 
 
-@pytest.mark.parametrize(
-    ("first_piece_ready", "action"), [(False, "kv.fetch"), (True, "kv.evict_on_fetch")]
-)
-def test_remote_subset_fetch_waits_for_declared_piece(pair, first_piece_ready, action):
+@pytest.mark.parametrize("request_both_first", [False, True])
+def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     source, target = pair.source, pair.target
     key = BlockKey((123).to_bytes(8, "big"))
-    layout, subset = [":a", ":b"], ["!:a", ":b"]
-    first = source.kvcr.deposit({key: [source.ref(0, ":a")]}, expected_layout=layout)
-    _wait_until(lambda: len(source.agent.xfers) == 1)
-    if first_piece_ready:
-        source.agent.state = "DONE"
-        pair.until(lambda: first in source.results)
-        assert source.results[first][key].success
-        source.agent.state = "PROC"
-
-    hint = _router_hint(source.control.endpoint, action_type=action)
-    target.kvcr.submit_hint(hint, "req")
-    fetch = target.kvcr.fetch([key], "req", expected_layout=subset)
-    sources = source.kvcr._core._remote_fw_dram._sources
-    pair.until(lambda: bool(sources._source_pin_ops))
-    assert _start_write_sent(target.control)["key_layout"] == layout
-    assert len(source.agent.xfers) == 1 and fetch not in target.results
-    assert source.pinning.searches == []
-
-    second = source.kvcr.deposit({key: [source.ref(1, ":b")]})
-    _wait_until(lambda: len(source.agent.xfers) == 2)
     source.agent.state = "DONE"
+    deposit = source.kvcr.deposit(
+        {key: [source.ref(0, ":a"), source.ref(1, ":b")]},
+        expected_layout=[":a", ":b", "!:c"],
+    )
+    pair.until(lambda: deposit in source.results)
+    assert source.results[deposit][key].success
+
+    hint = _router_hint(source.control.endpoint, action_type="kv.evict_on_fetch")
+    target.kvcr.submit_hint(hint, "req")
+    remote = [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
+    assert target.kvcr.query([key], "req") == remote
+    if request_both_first:
+        # A mismatch for b+c must not prevent the queued request for b alone.
+        layout = ["!:a", ":b", ":c"]
+        both = target.kvcr.fetch([key], "req", expected_layout=layout)
+    subset = ["!:a", ":b", "!:c"]
+    fetch = target.kvcr.fetch([key], "req", expected_layout=subset)
     pair.until(lambda: fetch in target.results and pair.idle())
-    assert source.results[second][key].success
-    assert len(source.agent.xfers) == 3 and len(source.agent.xfers[-1][1]) == 1
+    if request_both_first:
+        assert target.results[both][key].reason == "layout_mismatch"
     result = target.results[fetch][key]
     assert result.success and result.descriptors == [target.ref(0, ":b")]
     assert target.local.raw[:16] == b"b" * 16
-    assert source.kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
-    for requested, available in ((None, False), (subset, True)):
-        probe = target.kvcr.probe([key], expected_layout=requested)
-        assert dict(target.kvcr.poll_completed())[probe][key].success is available
-    excluded = target.kvcr.fetch([key], expected_layout=layout)
-    assert not dict(target.kvcr.poll_completed())[excluded][key].success
     target.kvcr.release([result.release_handle])
+    assert source.kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert target.kvcr.query([key], "req") == remote
+    if request_both_first:
+        # With b local, the same layout now asks the peer for just c.
+        retry = target.kvcr.fetch([key], "req", expected_layout=layout)
+        pair.until(lambda: retry in target.results)
+        assert target.results[retry][key].reason == "layout_mismatch"
+        again = target.kvcr.fetch([key], "req", expected_layout=["!:a", "!:b", ":c"])
+        assert (
+            dict(target.kvcr.poll_completed())[again][key].reason == "remembered_miss"
+        )
+    for request in (None, "req"):
+        whole = target.kvcr.probe([key], request)
+        part = target.kvcr.probe([key], request, expected_layout=subset)
+        pair.until(lambda: whole in target.results and part in target.results)
+        assert not target.results[whole][key].success
+        assert target.results[part][key].success
 
 
 @pytest.mark.parametrize(
@@ -567,31 +573,34 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     assert not kvcr._core._local_dram._pools._public_claims
 
 
-def test_inline_retry_finishes_a_waiting_delivery_once(peer, monkeypatch):
+def test_inline_rejection_finishes_waiters_without_recursion(peer, monkeypatch):
     kvcr = peer.kvcr
     key = BlockKey(b"k")
-    deposit = kvcr.deposit({key: [_mem_descriptor()]})
-    delivery = kvcr.deliver({key: [_mem_descriptor()]})
+    deposit = kvcr.deposit({key: [peer.ref(0, ":a"), peer.ref(1, ":b")]})
+    delivery = kvcr.deliver({key: [peer.ref(0, ":a")]})
     _wait_until(lambda: peer.agent.transfers)
     peer.now = 0.5
     kvcr.submit_hint(_router_hint("tcp://source:1"), "req")
-    fetch = kvcr.fetch([key], "req")
+    # Alternating pieces used to nest one rejected retry inside the next.
+    fetches = [
+        kvcr.fetch([key], "req", expected_layout=subset)
+        for subset in ([":a", "!:b"], ["!:a", ":b"]) * 128
+    ]
     kvcr.discard_hint("req")  # A retry after the failed copy is rejected inline.
 
-    # Visit the delivery before the fetch, independently of the hash seed.
+    # Visit the delivery before the fetches, independently of the hash seed.
     record = kvcr._core._block_record_map[key]
     monkeypatch.setattr(
         type(record),
         "active_op_ids",
         property(lambda r: sorted(r.in_flight_ops or (), reverse=True)),
     )
-    peer.now = 1.25  # Only the later fetch can still retry.
+    peer.now = 1.25  # Only the later fetches can still retry.
     peer.agent.state = "DONE"
     _wait_until(lambda: peer.agent.released_xfers)
-    completed = _poll_until(kvcr, lambda done: len(done) >= 3)
-    assert Counter(handle for handle, _ in completed) == Counter(
-        [deposit, fetch, delivery]
-    )
+    expected = [deposit, delivery, *fetches]
+    completed = _poll_until(kvcr, lambda done: len(done) >= len(expected))
+    assert Counter(handle for handle, _ in completed) == Counter(expected)
     assert all(not entries[key].success for _, entries in completed)
     assert kvcr.poll_completed() == [] and key not in kvcr._core._block_record_map
 
@@ -2010,12 +2019,9 @@ def test_kvcr_deliver_fails_closed_when_hint_source_missing():
 
 
 @pytest.mark.parametrize("select_with_query", [False, True])
-@pytest.mark.parametrize(
-    ("fail_remote", "exclude_local_tail"),
-    [(False, False), (True, False), (False, True)],
-)
+@pytest.mark.parametrize("fail_remote", [False, True])
 def test_kvcr_request_scoped_sources_survive_local_deposits(
-    select_with_query, fail_remote, exclude_local_tail
+    select_with_query, fail_remote
 ):
     agent = _CopyingWriteAgent(metadata=b"target-md")
     control = FakeBytesControl()
@@ -2073,8 +2079,7 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
 
     agent.state = "DONE"
     deposit = kvcr.deposit(
-        {key: [_mem_descriptor(0, ":a")]},
-        expected_layout=[":a", "!:b" if exclude_local_tail else ":b"],
+        {key: [_mem_descriptor(0, ":a")]}, expected_layout=[":a", ":b"]
     )
     assert kvcr.query((key,), "req-a") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
     assert dict(_poll_until(kvcr, bool))[deposit][key].success
@@ -2109,8 +2114,6 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     assert claim is not None
     assert kvcr.query([key], "req-b") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
     assert kvcr.release([claim]) == [(claim, True)]
-    if exclude_local_tail:
-        return
     deposit = kvcr.deposit({key: [_mem_descriptor(1, ":b")]})
     assert dict(_poll_until(kvcr, bool))[deposit][key].success
     assert kvcr.query([key], "req-b") == [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)]
@@ -2378,10 +2381,9 @@ class _Peer:
         self.agent = _CopyingWriteAgent(metadata=name.encode())
         self.control = FakeBytesControl(f"tcp://{name}:1", answers=False)
         self.events, self.results = [], {}
-        self.pinning = FakePrimaryPinning()
         self.kvcr = _new_kvcr(
             self.agent,
-            self.pinning,
+            FakePrimaryPinning(),
             self.control,
             config=config,
             name=name,
