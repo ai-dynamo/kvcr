@@ -58,6 +58,9 @@ def test_partial_round_trip(local_cache, make_blocks):
     assert dict(_poll_until(kvcr, bool))[partial] == _op_entries(
         dict.fromkeys(_KEYS, True)
     )
+    # Both keys have the same layout, but only the first is ready.
+    ready = kvcr.deposit(make_blocks(_KEYS[:1], layout[1:], [1]))
+    assert dict(_poll_until(kvcr, bool))[ready][_KEYS[0]].success
 
     keys = list(_KEYS)
     labels = layout[::-1]

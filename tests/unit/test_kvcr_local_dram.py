@@ -186,7 +186,8 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         assert {r["event"] for r in records} >= {"ready", "inventory_accepted"}
 
 
-def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
+@pytest.mark.parametrize("declared", [True, False])
+def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared):
     payload = b"a" * 8 + b"b" * 8 + b"c" * 8 + b"d" * 8 + b"e" * 8 + b"f" * 8
     primary = ctypes.create_string_buffer(payload, len(payload))
     local = ctypes.create_string_buffer(len(payload))
@@ -217,7 +218,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
 
     submit = Mock(wraps=kvcr._core._progress.submit)
     monkeypatch.setattr(kvcr._core._progress, "submit", submit)
-    deposit = kvcr.deposit(blocks, expected_layout=layout)
+    deposit = kvcr.deposit(blocks, expected_layout=layout if declared else None)
     copy = submit.call_args.args[0]
     assert dict(_poll_until(kvcr, bool))[deposit] == expected
     residency = kvcr._core._block_record_map[keys[1]].local_dram
@@ -226,6 +227,9 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
         for ref, dst in zip(residency.refs, copy.dst_descriptors[3:], strict=True)
     )
     primary.raw = b"\0" * len(payload)
+    if not declared:
+        # Same request order, different stored orders.
+        blocks[keys[0]].reverse()
     delivery = kvcr.deliver(blocks)
     assert dict(_poll_until(kvcr, bool))[delivery] == expected
     assert primary.raw == payload
