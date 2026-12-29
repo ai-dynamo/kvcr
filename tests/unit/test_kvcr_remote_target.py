@@ -467,7 +467,6 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     result = target.results[fetch][key]
     assert result.success and result.descriptors == [target.ref(0, ":b")]
     assert target.local.raw[:16] == b"b" * 16
-    target.kvcr.release([result.release_handle])
     assert source.kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert target.kvcr.query([key], "req") == remote
     if request_both_first:
@@ -485,6 +484,15 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         pair.until(lambda: whole in target.results and part in target.results)
         assert not target.results[whole][key].success
         assert target.results[part][key].success
+
+    # A failed b+c fetch must not strand either slot after the b reader leaves.
+    target.kvcr.release([result.release_handle])
+    target.kvcr.discard_hint("req")
+    other = BlockKey(b"other")
+    target.agent.state = "DONE"
+    replacement = target.kvcr.deposit({other: [target.ref(0), target.ref(1)]})
+    pair.until(lambda: replacement in target.results)
+    assert target.results[replacement][other].success
 
 
 @pytest.mark.parametrize(

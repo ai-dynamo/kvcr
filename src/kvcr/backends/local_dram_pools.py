@@ -119,6 +119,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     retire_on_release: bool = False
     key_layout: tuple[str, ...] | None = None
     pending_labels: set[str] | None = None
+    retain_partial: bool = False  # A successful deposit can be continued later.
     pending_deposits: int = 0
     writers: list[int] | None = None
     remote_indices: tuple[int, ...] | None = None
@@ -155,6 +156,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             and self.retire_on_release == other.retire_on_release
             and self.key_layout == other.key_layout
             and self.pending_labels == other.pending_labels
+            and self.retain_partial == other.retain_partial
             and self.pending_deposits == other.pending_deposits
             and self.writers == other.writers
             and self.remote_indices == other.remote_indices
@@ -168,6 +170,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         """Drop the fill bookkeeping once nothing is pending or in flight."""
         if not self.pending_labels:
             self.pending_labels = None
+            self.retain_partial = False
             # Writer counts are held only by pending deposits and a remote fill.
             if not self.pending_deposits and self.remote_indices is None:
                 self.writers = None
@@ -534,14 +537,14 @@ class _LocalDramPools:
         deadline = state.read_grace.get(key)
         return deadline is not None and self._kvcr._clock() < deadline
 
-    def _expire_read_grace(self) -> None:
-        # Only the owner removes deadlines and restores eviction queue entries.
+    def _expire_read_grace(self) -> bool:
+        """Settle unclaimed copies after grace expires and report freed slots."""
         state = self._source_state
         if not state.read_grace:
-            return
+            return False
         now = self._kvcr._clock()
         if now < self._next_grace_check:
-            return
+            return False
         expired = []
         with state.lock:
             while state.read_grace:
@@ -552,8 +555,13 @@ class _LocalDramPools:
                     break
                 key, _ = state.read_grace.popitem(last=False)
                 expired.append(key)
+        freed = False
         for key in expired:
-            self._make_evictable(key)
+            record = self._kvcr._block_record_map.get(key)
+            residency = record.local_dram if record is not None else None
+            if residency is not None and not residency.claim_count:
+                freed |= self._after_last_claim(key, residency)
+        return freed
 
     def _drain_source_completions(self) -> None:
         if self._draining_source_completions:
@@ -561,9 +569,8 @@ class _LocalDramPools:
         self._draining_source_completions = True
         state = self._source_state
         completions = state.completions
-        freed = False
         try:
-            self._expire_read_grace()
+            freed = self._expire_read_grace()
             while True:
                 try:
                     keys, sources, success = completions.get_nowait()
@@ -847,16 +854,23 @@ class _LocalDramPools:
         residency.claim_count -= 1
         if record.pending_invalidation:
             self._kvcr._invalidation_handler.notify(key)
-        if residency.claim_count == 0:
-            self._after_last_claim(key, residency)
+        if not residency.claim_count and self._after_last_claim(key, residency):
+            if not self._kvcr._closed and not self._draining_source_completions:
+                self._resume_capacity_waiters()
 
     def _after_last_claim(self, key: BlockKey, residency: _LocalDramResidency) -> bool:
         state = self._source_state
         record = self._kvcr._block_record_map[key]
         if residency.state is _LocalDramState.READY and not residency.retire_on_release:
-            if not record.pending_invalidation and key not in state.read_grace:
+            if key in state.read_grace:
+                return False
+            if not residency.pending_labels:
                 self._make_evictable(key)
-            return False
+                return False
+            # A narrower fetch may succeed after the original fill failed.
+            # Only a deposit promises to supply the remaining pieces.
+            if residency.retain_partial:
+                return False
         with state.lock:
             if residency.source_readers:
                 return False
@@ -868,8 +882,6 @@ class _LocalDramPools:
         else:
             self._free(residency.slots)
             self._kvcr._prune_block_record(key)
-        if not self._kvcr._closed and not self._draining_source_completions:
-            self._resume_capacity_waiters()
         return True
 
     def _drop(self, key: BlockKey) -> None:

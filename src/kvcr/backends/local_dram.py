@@ -109,6 +109,7 @@ class _PendingResidencyOp(_Op):
     active_keys: set[BlockKey] = field(default_factory=set)
     requested_layout: tuple[str, ...] | None = None
     key_layout: tuple[str, ...] | None = None
+    matched_layout: tuple[str, ...] | None = field(default=None, init=False)
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
@@ -445,6 +446,8 @@ class _LocalDram:
                     index for index in indices if residency.slots[index][0] in pending
                 )
                 if not selected_indices:
+                    if pending:
+                        residency.retain_partial = True
                     op.results[key] = (
                         self._pools._new_public_claim(key, residency)
                         if op.claim_on_ready
@@ -581,10 +584,12 @@ class _LocalDram:
             residency = record.local_dram
         elif (
             op.key_layout != residency.key_layout
-            and op.full_layout != residency.full_layout
+            and op.matched_layout != residency.key_layout
         ):
-            op.results[key] = _FAILED_RESULT
-            return None
+            if op.full_layout != residency.full_layout:
+                op.results[key] = _FAILED_RESULT
+                return None
+            op.matched_layout = residency.key_layout
         residency.prepare_label_index()
         indices = _layout_indices(
             residency.layout, layout, indices_by_label=residency.indices_by_label
@@ -912,6 +917,8 @@ class _LocalDram:
                     if not pending:
                         self._pools._residency_observer(key, record)
                         committed.append(key)
+            if key_success and pending and writer is not None:
+                residency.retain_partial = True
             residency.settle()
             if writer is not None:
                 if key not in writer.results:

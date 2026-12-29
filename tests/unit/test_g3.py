@@ -418,6 +418,8 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     ):
         probe = kvcr.probe((first,), expected_layout=probe_layout)
         assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
+    handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})
+    assert dict(_poll_until(kvcr, bool))[handle][first].success
     # The same subset can fill an existing reservation without changing it.
     handle = kvcr.fetch((first,), expected_layout=subset)
     piece = dict(_poll_until(kvcr, bool))[handle][first]

@@ -274,7 +274,6 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     fetch = kvcr.fetch([key], expected_layout=["!swa:a", "swa:b", "!swa:c", "!peer:d"])
     fetched = dict(kvcr.poll_completed())[fetch][key]
     assert fetched.success and fetched.descriptors == [_mem_descriptor(1, "swa:b")]
-    assert kvcr._core._block_record_map[key].local_dram.key_layout == tuple(layout)
     assert kvcr.release([fetched.release_handle]) == [(fetched.release_handle, True)]
     assert events == []
     kvcr.align_sequence([key])
@@ -308,6 +307,7 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
         mirror.apply(*call.args)
     recovered = mirror.take_records()[key].local_dram
     assert recovered.slots == tuple(zip(layout, range(3)))
+    assert recovered.key_layout == tuple(layout)
     assert not recovered.pending_labels
     published = journal.publish.call_count
     states[agent.transfers[0]] = "ERR"

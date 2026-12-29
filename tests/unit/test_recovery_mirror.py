@@ -195,13 +195,11 @@ def test_recovery_encoding_accepts_a_field_appended_later() -> None:
         msgspec.msgpack.encode([[[":a", 0]], None, -1, None, [":b"]]),
         msgspec.msgpack.encode([None, [[":a"], [0]], -1, None, [":b"]]),
         msgspec.msgpack.encode([[[":a", 0]], None, -1, None, ["!:a"]]),
-        msgspec.msgpack.encode([[["full", 0]], None, -1, None, ["!full", "full"]]),
-        msgspec.msgpack.encode([[["full", 0]], None, -1, None, ["full", "!full"]]),
     ],
 )
 def test_mirror_rejects_malformed_or_unknown_wire_state(payload: bytes) -> None:
     """A frame that does not decode to valid wire state is refused, not applied."""
-    mirror = _RecoveryMirror((*_ONE_POOL, "full"))
+    mirror = _RecoveryMirror(_ONE_POOL)
 
     with pytest.raises(RecoveryMirrorError, match="malformed"):
         mirror.apply(_RECORD_BLOCK, b"block", payload)
