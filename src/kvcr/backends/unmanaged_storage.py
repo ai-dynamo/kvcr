@@ -2496,8 +2496,8 @@ class _G4:
 
             for scope, elapsed, result in timings:
                 stats.observe_histogram(DURATION_METRIC, elapsed, (scope, result))
-            for reason, count in events.items():
-                stats.increase_counter(G4_EVENTS_METRIC, count, (reason,))
+            for reason, occurrences in events.items():
+                stats.increase_counter(G4_EVENTS_METRIC, occurrences, (reason,))
         self._finish_deliveries()
         self._count_stalled_check()
         for future, keys in tuple(self._queries.items()):
