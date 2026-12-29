@@ -1025,6 +1025,15 @@ def test_startup_rollback_gives_back_every_pool_but_a_wedged_one(
     assert [path.name.split("-")[1] for path in tmp_path.iterdir()] == ["pool_0"]
 
 
+@pytest.mark.parametrize("nodes", ["0", "1,-1", "0,1024", "1,"])
+def test_invalid_guard_numa_nodes_rejected_before_purge(tmp_path, monkeypatch, nodes):
+    monkeypatch.setenv("KVCR_GUARD_NUMA_NODES", nodes)
+    with patch.object(_PoolRegistry, "_purge_orphaned_pools") as purge:
+        with pytest.raises(ValueError, match="KVCR_GUARD_NUMA_NODES"):
+            _new_registry(tmp_path, guard_count=2)
+        purge.assert_not_called()
+
+
 def test_startup_allocation_failure_rolls_back_before_listener(
     tmp_path: Path,
 ) -> None:

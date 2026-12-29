@@ -220,6 +220,8 @@ Keep public APIs typed and small. Prefer explicit configuration over hidden proc
 
 ### KVCR guard service
 
+Optionally set `KVCR_GUARD_NUMA_NODES` to one comma-separated preferred memory node per Guard, in rank order. Leave it unset to use the service’s normal memory policy.
+
 The KVCR guard service owns pool lifecycle. It pre-allocates `--guard-count` Guard-owned pool groups before exposing its socket. Every group has the same ordered set of usable pool sizes from `--pool-sizes-gb`. A worker claims a whole group by Guard index; its pools outlive that worker but not the service.
 
 Before starting, ensure `/run/kvcr` and `/dev/shm/kvcr` exist and are writable by the user running the service:

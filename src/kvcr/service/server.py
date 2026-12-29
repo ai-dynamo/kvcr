@@ -70,6 +70,19 @@ _ORPHANED_POOL_NAME = re.compile(rf"{re.escape(_POOL_PREFIX)}-.+-[0-9a-f]{{32}}"
 _GB = 1 << 30
 
 
+def _pool_nodes(count: int) -> tuple[int | None, ...]:
+    """Validate every node before the registry starts purging or allocating."""
+    value = os.getenv("KVCR_GUARD_NUMA_NODES")
+    if value is None:
+        return (None,) * count
+    parts = value.split(",")
+    if len(parts) != count or any(
+        not re.fullmatch("[0-9]{1,4}", node) or int(node) >= 1024 for node in parts
+    ):
+        raise ValueError("KVCR_GUARD_NUMA_NODES requires one node (0-1023) per Guard")
+    return tuple(map(int, parts))
+
+
 class _PoolRegistry:
     """A directory of pool groups, each owned by one Guard thread.
 
@@ -97,6 +110,7 @@ class _PoolRegistry:
         self.on_uncontained_failure = functools.partial(
             logger.critical, "Uncontained KVCR pool failure: %s"
         )
+        nodes = _pool_nodes(guard_count)
         self._purge_orphaned_pools()
         mapping_bytes = journal_bytes + sum(pool_sizes_bytes)
         for rank in range(guard_count):
@@ -106,6 +120,7 @@ class _PoolRegistry:
                     pool_size_bytes=mapping_bytes,
                     journal_bytes=journal_bytes,
                     pool_dir=self._pool_dir,
+                    preferred_node=nodes[rank],
                 )
                 # Built with the group, not a claim: a Guard that cannot attach its
                 # allocation is better discovered at startup than when a worker dies.

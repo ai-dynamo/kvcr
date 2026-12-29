@@ -6,10 +6,12 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import io
 import os
 import stat
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated
 
@@ -224,6 +226,7 @@ class _KVCRPoolOwner:
         pool_size_bytes: int,
         journal_bytes: int,
         pool_dir: str | os.PathLike[str],
+        preferred_node: int | None = None,
     ) -> "_KVCRPoolOwner":
         """Create the file and reserve its data space.
 
@@ -234,8 +237,8 @@ class _KVCRPoolOwner:
         return memmap.create_pool(
             pool_dir,
             pool_size_bytes,
-            lambda directory, backing: cls._create(
-                pool_id, pool_size_bytes, journal_bytes, directory, backing
+            lambda path, size: cls._create(
+                pool_id, pool_size_bytes, journal_bytes, path, size, preferred_node
             ),
         )
 
@@ -247,6 +250,7 @@ class _KVCRPoolOwner:
         journal_bytes: int,
         directory: Path,
         backing_bytes: int,
+        preferred_node: int | None = None,
     ) -> "_KVCRPoolOwner":
         generation = uuid.uuid4().hex
         path = directory / _pool_filename(pool_id, generation)
@@ -276,7 +280,21 @@ class _KVCRPoolOwner:
         try:
             os.fchmod(file_descriptor, _POOL_MODE)
             os.ftruncate(file_descriptor, backing_bytes)
-            _populate_pages(file_descriptor, 0, backing_bytes)
+            if preferred_node is None:
+                _populate_pages(file_descriptor, 0, backing_bytes)
+            else:
+                # The thread owns both its placement policy and a separate fd.
+                # Interrupting the join must not let it populate a reused fd.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    file = io.FileIO(os.dup(file_descriptor), "r+")
+                    try:
+                        task = worker.submit(
+                            _populate_on_node, file, backing_bytes, preferred_node
+                        )
+                    except RuntimeError:
+                        file.close()
+                        raise
+                    task.result()
             memmap.map_range(file_descriptor, backing_bytes).close()  # refuse early
         except BaseException:
             os.close(file_descriptor)
@@ -389,6 +407,23 @@ def _unlink_if_identity(path: Path, identity: tuple[int, int]) -> None:
         return
     if (file_stat.st_dev, file_stat.st_ino) == identity:
         path.unlink()
+
+
+def _populate_on_node(file: io.FileIO, length: int, node: int) -> None:
+    """Run only on a private, short-lived thread. Linux may spill to other nodes."""
+    with file:
+        if not 0 <= node < 1024:
+            raise OSError(errno.EINVAL, "Invalid preferred NUMA node")
+        bits = 8 * ctypes.sizeof(ctypes.c_ulong)
+        mask = (ctypes.c_ulong * (1024 // bits))()
+        mask[node // bits] = 1 << (node % bits)
+        policy = ctypes.CDLL("libnuma.so.1", use_errno=True).set_mempolicy
+        policy.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong]
+        policy.restype = ctypes.c_int
+        if policy(1, mask, 1024) != 0:  # MPOL_PREFERRED
+            err = ctypes.get_errno()
+            raise OSError(err, f"NUMA node {node}: {os.strerror(err)}")
+        _populate_pages(file.fileno(), 0, length)
 
 
 def _populate_pages(file_descriptor: int, offset: int, length: int) -> None:
