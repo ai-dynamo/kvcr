@@ -1027,7 +1027,11 @@ class _KVCRCore:
                 if named_source is not None:
                     sources[key] = CacheTier.REMOTE_G2
                 elif self._g3 is not None and self._g3.is_ready(key):
-                    if not self._g3.is_ready(key, declaration):
+                    # A fetch can request fewer pieces than the DRAM reservation.
+                    layout = (
+                        residency.key_layout if residency is not None else declaration
+                    )
+                    if not self._g3.is_ready(key, layout):
                         raise ValueError(
                             "fetch layout must match existing G3 key layout"
                         )

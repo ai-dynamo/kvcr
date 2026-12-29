@@ -369,6 +369,13 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
+    # A peer cannot reserve a different local share alongside the disk copy.
+    subset = ["!full", "!swa:a", "swa:b"]
+    prefetch = kvcr._core.fetch(
+        (first,), expected_layout=subset, source_endpoint="tcp://source:1"
+    )
+    assert dict(kvcr.poll_completed())[prefetch] == _op_entries({first: False})
+
     # Probe the selected G3 layout without reading disk or contacting a peer.
     layout = ["full", "swa:a", "swa:b"]
     with (
@@ -398,8 +405,11 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     ):
         probe = kvcr.probe((first,), expected_layout=probe_layout)
         assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
-    handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})
-    assert dict(_poll_until(kvcr, bool))[handle][first].success
+    # The same subset can fill an existing reservation without changing it.
+    handle = kvcr.fetch((first,), expected_layout=subset)
+    piece = dict(_poll_until(kvcr, bool))[handle][first]
+    assert piece.success and [ref.label for ref in piece.descriptors] == ["swa:b"]
+    kvcr.release((piece.release_handle,))
     handle = kvcr.fetch((first,), expected_layout=layout)
     result = dict(_poll_until(kvcr, bool))[handle][first]
     assert result.success and result.release_handle is not None

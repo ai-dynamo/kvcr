@@ -1020,6 +1020,9 @@ class _LocalDram:
     ) -> tuple[bool, bool]:
         layout = op.requested_layout
         record = self._kvcr._block_record(key)
+        # G2 and G3 share one recovery layout, even when a peer supplies the fill.
+        if record.g3 is not None and not self._kvcr._g3.is_ready(key, op.key_layout):
+            return False, False
         size_bytes = sum(
             self._pools._regions[label.partition(":")[0]][2] for label in layout
         )
