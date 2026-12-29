@@ -238,6 +238,11 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared)
     assert dict(_poll_until(kvcr, bool))[delivery] == expected
     assert primary.raw == payload
 
+    primary.raw = b"\0" * len(payload)
+    partial = kvcr.deliver({keys[1]: blocks[keys[1]][1:]})
+    assert dict(_poll_until(kvcr, bool))[partial][keys[1]].success
+    assert primary.raw == b"\0" * 32 + b"e" * 8 + b"f" * 8
+
 
 def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> None:
     pools = [ctypes.create_string_buffer(8), ctypes.create_string_buffer(24)]
