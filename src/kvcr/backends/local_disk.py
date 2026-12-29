@@ -6,7 +6,7 @@ import fcntl
 import logging
 import os
 from collections import deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -412,10 +412,8 @@ class _G3:
         pools = self._kvcr._local_dram._pools
         pools._update_capacity_pressure()
         try:
-            source = list(
-                pools.source_refs(sources[key], range(len(sources[key].slots)))
-            )
-            if not self._start_store(op_id, {key: source}, deadline):
+            refs = pools.source_refs(sources[key], slice(None))
+            if not self._start_store(op_id, {key: refs}, deadline):
                 self._recover_store_failure(key, "G3 destination unavailable")
                 return (PlacementAction.KEEP, None), False
         except Exception:
@@ -468,7 +466,7 @@ class _G3:
     def _start_store(
         self,
         op_id: _OpId,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
         deadline: float,
     ) -> bool:
         keys = frozenset(blocks)
@@ -664,11 +662,7 @@ class _G3:
     ) -> None:
         record = self._kvcr._block_record_map[key]
         self._kvcr._policy.decide_recovery(
-            self._kvcr._block_meta(
-                key,
-                record,
-                self._kvcr._local_dram._pools._size_bytes(record.local_dram),
-            ),
+            self._kvcr._block_meta(key, record, record.local_dram.size_bytes),
             PlacementFailure(
                 attempted=(PlacementAction.MOVE_TO, CacheTier.G3),
                 source=CacheTier.LOCAL_G2,
@@ -690,7 +684,7 @@ class _G3:
 
     def _reserve(
         self,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
         protected: frozenset[BlockKey],
     ) -> tuple[_Reservation, ...]:
         reservations = []

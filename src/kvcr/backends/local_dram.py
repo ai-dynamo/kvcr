@@ -587,7 +587,6 @@ class _LocalDram:
                 op.results[key] = _FAILED_RESULT
                 return None
             op.matched_layout = residency.key_layout
-        residency.prepare_label_index()
         indices = _layout_indices(
             residency.layout, layout, indices_by_label=residency.indices_by_label
         )
@@ -906,9 +905,7 @@ class _LocalDram:
                     record.last_access = now
                     if not was_ready:
                         self._kvcr._on_ingest(
-                            self._kvcr._block_meta(
-                                key, record, self._pools._size_bytes(residency)
-                            ),
+                            self._kvcr._block_meta(key, record, residency.size_bytes),
                             source,
                         )
                     if not pending:

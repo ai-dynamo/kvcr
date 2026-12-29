@@ -226,6 +226,10 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared)
         ref is dst
         for ref, dst in zip(residency.refs, copy.dst_descriptors[3:], strict=True)
     )
+    repeated = kvcr.deposit(invalid)
+    assert dict(kvcr.poll_completed())[repeated] == _op_entries(
+        {keys[0]: True, keys[1]: False}
+    )
     primary.raw = b"\0" * len(payload)
     if not declared:
         # Same request order, different stored orders.
@@ -556,7 +560,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     _wait_until(lambda: bool(agent.transfers))
     local_dram = kvcr._core._local_dram
     residency = kvcr._core._block_record_map[first].local_dram
-    assert local_dram._pools._size_bytes(residency) == 32
+    assert residency.size_bytes == 32
     pool_counts = residency.pool_counts
     assert dict(pool_counts) == {"full": 1, "swa": 2}
     duplicate = kvcr.deposit({first: descriptors})
@@ -1748,10 +1752,10 @@ def test_a_recovered_pool_deposits_into_free_rows_then_evicts_to_admit_more() ->
         [(":first", 2)], _LocalDramState.READY, key_layout=(":first", "!peer:other")
     )
     residency = records[BlockKey(b"first")].local_dram
-    residency._cached_size = 8  # Cached with a different pool size.
+    residency.size_bytes = 8  # Recovered from a core with a different pool size.
     install_recovery_records(kvcr._core, records)
     assert residency.indices_by_label == {":first": 0}
-    assert local_dram._pools._size_bytes(residency) == 16
+    assert residency.size_bytes == 16
 
     fresh = (BlockKey(b"fresh0"), BlockKey(b"fresh1"))
     operation = kvcr.deposit(
