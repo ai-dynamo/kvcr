@@ -23,9 +23,10 @@ class RegionDescriptor(msgspec.Struct, frozen=True, kw_only=True):
     """Registered memory containing ``count`` fixed-size transfer elements.
 
     ``stride=0`` means contiguous elements. Registration includes any gaps
-    between elements. Ranges of the same memory type on the same device
-    must not overlap. Framework registration names must be unique: ``pool``,
-    ``pool:part``, or ``pool:*`` to share a buffer across parts.
+    between elements. DRAM ranges must not overlap regardless of device ID.
+    For other memory types, ranges must be disjoint per type and device.
+    Framework registration names must be unique. Use ``pool`` or ``pool:part``
+    for exact matches and ``pool:*`` to share a buffer across unmatched parts.
     """
 
     mem_type: str = "DRAM"

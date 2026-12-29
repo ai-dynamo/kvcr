@@ -88,7 +88,7 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
-_Destinations = defaultdict[RegionDescriptor, set[int]]
+_Destinations = defaultdict[str, set[int]]
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -160,7 +160,8 @@ def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
         if counts[region.mem_type] > 2**31:
             raise ValueError("registration indices exceed int32 range")
         # NIXL registers the full extent, including gaps between elements.
-        ranges[region.mem_type, region.device_Id].append(
+        device = 0 if region.mem_type == "DRAM" else region.device_Id
+        ranges[region.mem_type, device].append(
             (region.addr, region.addr + extent, region.label)
         )
     for spans in ranges.values():
@@ -1638,7 +1639,7 @@ class _KVCRCore:
                 labels.add(ref.label)
             if destinations is not None:
                 # Distinct part labels may resolve to the same wildcard region.
-                indices = destinations[region]
+                indices = destinations[region.label]
                 if ref.element_index in indices:
                     raise ValueError("duplicate delivery destination")
                 indices.add(ref.element_index)
