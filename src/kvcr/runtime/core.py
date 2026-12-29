@@ -249,6 +249,8 @@ class _KVCRCore:
         self.pool_layouts = list(config.pool_layouts)
         _validate_pool_layouts(self.pool_layouts)
         self._block_sizes = dict(self.pool_layouts)
+        sizes = set(self._block_sizes.values())
+        self._uniform_block_size = sizes.pop() if len(sizes) == 1 else None
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         grace_ms = self.config.partial_delivery_grace_ms
@@ -1562,6 +1564,8 @@ class _KVCRCore:
         )
 
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
+        if self._uniform_block_size is not None and isinstance(refs, (tuple, list)):
+            return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
     @staticmethod

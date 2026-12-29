@@ -1156,7 +1156,8 @@ def test_named_reference_validation_and_address_reporting():
         "VRAM",
         3,
     )
-    assert core._descriptor_bytes([internal, internal]) == 32
+    refs = [internal, internal]
+    assert core._descriptor_bytes(refs) == core._descriptor_bytes(iter(refs)) == 32
     with pytest.raises(ValueError, match="element_index"):
         kvcr.deliver(
             {
