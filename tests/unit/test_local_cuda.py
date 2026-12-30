@@ -27,6 +27,7 @@ from _kvcr_test_utils import (
 )
 
 from kvcr import KVCR, KVCRBindings
+from kvcr.backends import local_dram
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import progress as progress_module
 from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
@@ -443,7 +444,16 @@ def test_cuda_concurrent_deliveries(runtime, gpu):
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])
-def test_cuda_error_drains_independently_of_other_copies(runtime, gpu, failure):
+def test_cuda_error_drains_independently_of_other_copies(
+    runtime, gpu, failure, monkeypatch
+):
+    # Logging failures must not turn an ambiguous launch into a free slot.
+    for log, method in [
+        (progress_module.logger, "warning"),
+        (progress_module.logger, "info"),
+        (local_dram.logger, "debug"),
+    ]:
+        monkeypatch.setattr(log, method, Mock(side_effect=OSError("log full")))
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")

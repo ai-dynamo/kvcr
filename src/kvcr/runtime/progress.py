@@ -13,6 +13,7 @@ import traceback
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing.connection import Connection
@@ -307,7 +308,8 @@ class _KVCRProgress:
                 # An error can be from earlier asynchronous work. Only a
                 # successful query proves these buffers can be returned.
                 if state.outcome is not False:
-                    logger.warning("CUDA copy progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("CUDA copy progress failed", exc_info=True)
                 state.outcome = False
                 return None
             if not done:
@@ -319,11 +321,12 @@ class _KVCRProgress:
                 return False, None
             if not self._logged_local_cuda:
                 self._logged_local_cuda = True
-                logger.info(
-                    "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
-                    state.remote_side_agent,
-                    stream.device,
-                )
+                with suppress(Exception):
+                    logger.info(
+                        "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        state.remote_side_agent,
+                        stream.device,
+                    )
             return True, None
         agent = self.nixl_agent
         outcome = state.outcome
@@ -420,11 +423,14 @@ class _KVCRProgress:
                 stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
                 return transfer_id, True
         except _CudaContextUnavailable:
-            logger.warning("CUDA context activation failed", exc_info=True)
+            with suppress(Exception):
+                logger.warning("CUDA context activation failed", exc_info=True)
         except Exception:
             # A copy may have launched. Drain the stream before releasing buffers.
-            logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
+            # A user log handler must not prevent returning the drain handle.
+            with suppress(Exception):
+                logger.warning("CUDA copy submission failed", exc_info=True)
             return transfer_id, False
 
         del self._active_transfers[transfer_id]
