@@ -630,9 +630,11 @@ class _KVCRCore:
         ready = _LocalDramState.READY
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
-        layout, requested = self._validate_expected_layout(expected_layout)
-        if layout != requested:
-            raise ValueError("A whole-block query cannot exclude pieces")
+        layout = None
+        if expected_layout is not None:
+            layout, requested = self._validate_expected_layout(expected_layout)
+            if layout != requested:
+                raise ValueError("A whole-block query cannot exclude pieces")
         for key in keys:
             record = records.get(key)
             if record is not None and record.pending_invalidation:
@@ -640,10 +642,15 @@ class _KVCRCore:
                 continue
             residency = record.local_dram if record is not None else None
             if (
-                residency is not None
-                and layout is not None
-                and not residency.matches_layout(layout)
+                layout is not None
+                and residency is not None
                 and residency.state is ready
+                and (
+                    residency.retire_on_release
+                    or residency.pending_labels
+                    or residency.key_layout != layout
+                    or residency.layout != layout
+                )
             ):
                 if key not in remote_keys:
                     statuses.append(_QUERY_MISS)

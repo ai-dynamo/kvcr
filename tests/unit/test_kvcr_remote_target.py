@@ -2189,6 +2189,12 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     if fail_remote:
         kvcr.submit_hint(_router_hint("tcp://different:1"), request_id="req-b")
         assert kvcr.query([key], "req-b") == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        assert kvcr.query([key], "req-b", expected_layout=[":a", ":b"]) == [
+            (QueryStatus.HIT, CacheTier.LOCAL_G2)
+        ]
+        assert kvcr.query([key], "req-b", expected_layout=[":b", ":a"]) == [
+            (QueryStatus.MISS, None)
+        ]
         fallback_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
         assert dict(kvcr.poll_completed())[fallback_probe] == _op_entries({key: True})
         framework[:] = b"\0" * 32
