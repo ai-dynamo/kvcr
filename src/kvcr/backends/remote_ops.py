@@ -5,6 +5,7 @@
 import logging
 from collections import Counter
 from collections.abc import Collection, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
@@ -801,10 +802,12 @@ class _SourceWriteOp(_RemoteOp):
                     "transfer_submit", submit_started_at, result
                 )
                 if not submitted:
-                    logger.warning(
-                        "KVCR start_write submission failed for op=%d",
-                        self.op_handle,
-                    )
+                    # Keep draining the write even if its warning fails.
+                    with suppress(Exception):
+                        logger.warning(
+                            "KVCR start_write submission failed for op=%d",
+                            self.op_handle,
+                        )
                 observed_work = True
             except Exception:
                 logger.warning(

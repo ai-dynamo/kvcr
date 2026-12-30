@@ -27,7 +27,9 @@ from _kvcr_test_utils import (
 )
 
 from kvcr import KVCR, KVCRBindings
+from kvcr.backends import local_dram
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
+from kvcr.runtime import local_cuda
 from kvcr.runtime import progress as progress_module
 from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
 
@@ -225,14 +227,11 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
     progress = kvcr._core._progress
-    interval = progress_module._IDLE_WAIT_SECONDS
     normal_wait = progress._wait_for_work
 
-    # Advance half an interval per sleep, independent of OS timer precision.
+    # Advance 0.5 ms per sleep, independent of OS timer precision.
     sleeps = []
-    clock = SimpleNamespace(
-        monotonic=lambda: len(sleeps) * interval / 2, sleep=sleeps.append
-    )
+    clock = SimpleNamespace(monotonic=lambda: len(sleeps) * 0.0005, sleep=sleeps.append)
     monkeypatch.setattr(progress_module, "time", clock)
 
     def wait(seconds):
@@ -243,8 +242,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     monkeypatch.setattr(progress, "_wait_for_work", wait)
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-    assert len(sleeps) == 2
-    assert all(0 < seconds < interval for seconds in sleeps)
+    assert sleeps == [50e-6] * 8
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed"])
@@ -390,6 +388,8 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     handle = kvcr.deposit({A: [_mem_descriptor(label="full")]})
     if stage == "query":
         _expect(kvcr, handle, {A: False})
+        caplog.set_level(logging.DEBUG, logger=progress_module.__name__)
+        monkeypatch.setattr(progress_module.logger, "debug", Mock(side_effect=OSError))
         error = "active transfers"
     elif stage == "unregister":
         _expect(kvcr, handle, {A: True})
@@ -420,7 +420,7 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     assert retained() is not None
 
 
-def test_cuda_concurrent_deliveries(runtime, gpu):
+def test_cuda_concurrent_deliveries(runtime, gpu, monkeypatch):
     agent = FakeNixlAgent()
     host = ctypes.create_string_buffer(8)
     addr = ctypes.addressof(gpu)
@@ -437,13 +437,27 @@ def test_cuda_concurrent_deliveries(runtime, gpu):
     runtime.first_stream_status = 0
     _expect(kvcr, first, {A: True})
     assert gpu.raw[16:28] == b"aaaa....bbbb"
-    runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (0,)]
+    runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (1,)]
+    warning = Mock(side_effect=OSError("log full"))
+    monkeypatch.setattr(local_cuda.logger, "warning", warning)
     kvcr.close()
     assert runtime.cudaStreamDestroy.call_count == 2
+    assert warning.call_count == 2
+    runtime.cudaHostUnregister.assert_called_once_with(ctypes.addressof(host))
+    assert agent.deregistered == [2, 1]
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])
-def test_cuda_error_drains_independently_of_other_copies(runtime, gpu, failure):
+def test_cuda_error_drains_independently_of_other_copies(
+    runtime, gpu, failure, monkeypatch
+):
+    # Logging failures must not turn an ambiguous launch into a free slot.
+    for log, method in [
+        (progress_module.logger, "warning"),
+        (progress_module.logger, "info"),
+        (local_dram.logger, "debug"),
+    ]:
+        monkeypatch.setattr(log, method, Mock(side_effect=OSError("log full")))
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")

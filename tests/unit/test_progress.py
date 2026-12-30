@@ -9,7 +9,7 @@ import socket
 import threading
 import weakref
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -397,11 +397,18 @@ def test_progress_submits_and_completes_transfer(
     assert telemetry < release
 
 
-def test_progress_retries_release_while_operation_is_active() -> None:
+@pytest.mark.parametrize("submit_exception", [False, True])
+def test_progress_retries_release_while_operation_is_active(
+    monkeypatch, submit_exception: bool
+) -> None:
+    warning = Mock(side_effect=OSError("log full"))
+    monkeypatch.setattr(progress_module.logger, "warning", warning)
     agent = _TransferAgent()
-    agent.state = "ERR"
-    agent.submit_exception = True
-    agent.release_failures = 2
+    agent.state = "PROC"
+    agent.submit_exception = submit_exception
+    agent.transfer_result = "UNKNOWN"
+    release = Mock(side_effect=[RuntimeError("release failed"), False, True])
+    monkeypatch.setattr(agent, "release_xfer_handle", release)
     progress = _transfer_progress(agent)
     transfer_id, submitted = progress.submit_transfer(
         "READ",
@@ -411,13 +418,14 @@ def test_progress_retries_release_while_operation_is_active() -> None:
     )
 
     assert not submitted
+    warning.assert_called_once()
+    assert progress.poll_transfer(transfer_id) is None
+    release.assert_not_called()
+    agent.state = "ERR"
     assert progress.poll_transfer(transfer_id) is None
     assert progress.poll_transfer(transfer_id) is None
-    result = progress.poll_transfer(transfer_id)
-    assert result is not None
-    success, _ = result
-    assert not success
-    assert agent.events.count("release-transfer:1") == 3
+    assert progress.poll_transfer(transfer_id) == (False, None)
+    assert release.call_args_list == [call(1)] * 3
 
 
 def test_progress_reports_rejected_transfer_submission() -> None:
@@ -438,7 +446,10 @@ def test_progress_reports_rejected_transfer_submission() -> None:
     assert not success
 
 
-def test_progress_treats_poll_exception_as_terminal_failure() -> None:
+def test_progress_treats_poll_exception_as_terminal_failure(monkeypatch) -> None:
+    monkeypatch.setattr(
+        progress_module.logger, "warning", Mock(side_effect=OSError("log full"))
+    )
     agent = _TransferAgent()
     agent.check_exception = True
     progress = _transfer_progress(agent)
@@ -1151,3 +1162,38 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_cuda_completion_keeps_other_copies_polling_briefly(monkeypatch, failed):
+    progress = _transfer_progress(_TransferAgent(), prepare=False)
+    now = 1.0
+    waits = []
+    clock = Mock(wraps=progress_module.time, monotonic=lambda: now, sleep=waits.append)
+    monkeypatch.setattr(progress_module, "time", clock)
+    progress._cuda = Mock()
+    progress._cuda.poll.side_effect = [True, False, False, False, True]
+    for i in range(2):
+        stream = progress_module._CudaStream(0, i, None)
+        progress._active_transfers[i] = progress_module._TransferState(stream, "gpu")
+    if failed:
+        progress._active_transfers[0].outcome = False
+    assert progress.poll_transfer(0) == (not failed, None)
+
+    # Check the wait immediately, then at 3.9 and 4.1 ms after completion.
+    elapsed = iter((0, 0.0039, 0.0041))
+
+    def poll(p, _):
+        nonlocal now
+        if p.poll_transfer(1) is not None:
+            p._stop_requested = True
+        else:
+            now = 1.0 + next(elapsed)
+        return {}, False
+
+    progress._poll = poll
+    progress._wait_for_work = waits.append
+    progress._activate.set()
+    progress._run()
+    progress.raise_if_failed()
+    assert waits == ([0.001] * 3 if failed else [50e-6, 50e-6, 0.001])
