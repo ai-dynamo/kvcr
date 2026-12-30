@@ -158,7 +158,7 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None, expected_layout=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
