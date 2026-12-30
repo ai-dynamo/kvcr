@@ -261,7 +261,7 @@ class _KVCRProgress:
         self._nixl_agent_name = nixl_agent_name
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
-        self._logged_local_cuda = False
+        self._logged_cuda: set[str] = set()
         self._healthy_cuda_pending = False
         self._cuda_poll_until = 0.0
         self._active_transfers: dict[int, _TransferState] = {}
@@ -338,7 +338,10 @@ class _KVCRProgress:
             assert self._cuda is not None
             stream = state.handle
             try:
-                done = self._cuda.poll(stream)
+                done = self._cuda.poll(
+                    stream,
+                    state.remote_side_agent if state.outcome is not False else None,
+                )
             except Exception:
                 # An error can be from earlier asynchronous work. Only a
                 # successful query proves these buffers can be returned.
@@ -357,14 +360,15 @@ class _KVCRProgress:
             # A completed copy frees bandwidth for remaining streams.
             if self._active_transfers:
                 self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
-            if (
-                not self._logged_local_cuda
-                and state.remote_side_agent == self._nixl_agent_name
-            ):
-                self._logged_local_cuda = True
+            path = (
+                "local" if state.remote_side_agent == self._nixl_agent_name else "IPC"
+            )
+            if path not in self._logged_cuda:
+                self._logged_cuda.add(path)
                 with suppress(Exception):
                     logger.info(
-                        "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        "KVCR %s cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        path,
                         state.remote_side_agent,
                         stream.device,
                     )
@@ -524,7 +528,7 @@ class _KVCRProgress:
         deadline: float,
         capture_telemetry: bool,
     ) -> tuple[int, bool] | None:
-        """Return None only if no copy was launched and no imports remain."""
+        """Return None only if no copy launched and no temporary imports remain."""
         if self._cuda is None or agent not in self._catalogs:
             return None
         if isinstance(dst, _DeliveryBatch):
@@ -536,6 +540,7 @@ class _KVCRProgress:
                 dst,
                 ipc,
                 lambda ref: _resolve_region(ref, regions, owner),
+                agent=agent,
                 clock=clock,
                 deadline=deadline,
             )
@@ -722,6 +727,8 @@ class _KVCRProgress:
         ):
             raise RuntimeError("cannot release prepared memory with active transfers")
         prepared = self._prepared.get(agent_name, {})
+        if self._cuda is not None:
+            self._cuda.release_imports(agent_name)
         for mem_type, (handle, _) in list(prepared.items()):
             if self.nixl_agent.release_dlist_handle(handle) is False:
                 raise RuntimeError("NIXL prepared memory did not close")
@@ -1045,6 +1052,8 @@ class _KVCRProgress:
         self._stop_requested = True
         deadline = time.monotonic() + _OP_CLEANUP_TIMEOUT_SECONDS
         while self._in_flight_ops:
+            if self._cuda is not None:
+                self._cuda.poll_leases(self._active_transfers)
             events, _ = self._poll(self, [])
             for op_id, op in list(self._in_flight_ops.items()):
                 closed = op.close(self)
@@ -1060,6 +1069,8 @@ class _KVCRProgress:
             time.sleep(_IDLE_WAIT_SECONDS)
 
     def _run_one_iteration(self) -> bool:
+        if self._cuda is not None and self._cuda.ipc_identity:
+            self._cuda.poll_leases(self._active_transfers)
         published = self._publish_completed(self._batch_size)
         submissions: list[object] = []
         while len(submissions) < self._batch_size:

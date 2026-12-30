@@ -165,7 +165,7 @@ By default, KVCR tries to register GPU-facing local DRAM pools with CUDA at star
 
 When CUDA copies are pending and the progress thread has no other work, it sleeps for 50 µs between checks. Each successful CUDA submission or completion renews a shared 4 ms polling window. After 4 ms without progress, the thread resumes interruptible waits. The short sleeps can reduce completion latency, but they cost CPU time and cannot be interrupted by new submissions or peer messages.
 
-With UCX configured for remote transfers, set `KVCR_CUDA_IPC=1` on both peers to try direct DRAM-to-GPU delivery on the same host, with NIXL as fallback. Use this only with trusted peers because IPC exposes the entire CUDA allocation. If the source dies, the destination may remain quarantined even after Guard promotion.
+With UCX configured for remote transfers, set `KVCR_CUDA_IPC=1` on both peers to try direct DRAM-to-GPU delivery on the same host, with NIXL as fallback. Use this only with trusted peers because IPC exposes the entire CUDA allocation. KVCR reuses imports across deliveries when peers share a network namespace. Keep exported allocations alive until `close()` succeeds. If the source dies, the destination may remain quarantined even after Guard promotion.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
