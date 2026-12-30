@@ -62,7 +62,9 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _DeliveryBatch,
     _DeliveryRow,
+    _Destinations,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -1624,9 +1626,12 @@ class _KVCRCore:
             return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
-    def _grouped_descriptor_bytes(
-        self, groups: Iterable[Collection[_TransferRef]]
-    ) -> int:
+    def _grouped_descriptor_bytes(self, groups: _Destinations) -> int:
+        if isinstance(groups, _DeliveryBatch):
+            row_bytes = sum(
+                self._block_sizes[label.partition(":")[0]] for label in groups.labels
+            )
+            return row_bytes * len(groups)
         if self._uniform_block_size is not None:
             return self._uniform_block_size * sum(map(len, groups))
         return self._descriptor_bytes(chain.from_iterable(groups))

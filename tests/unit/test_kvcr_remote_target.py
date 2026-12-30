@@ -2259,17 +2259,18 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
 
 
 @pytest.mark.parametrize(
-    ("eager_ctrl_connect", "missing_indices"),
+    ("eager_ctrl_connect", "missing_indices", "batched"),
     [
-        (False, ()),
-        (True, ()),
-        (False, (1,)),
-        (False, (0,)),
+        (False, (), False),
+        (True, (), True),
+        (False, (1,), False),
+        (False, (0,), True),
     ],
 )
 def test_remote_framework_dram_transfers_available_keys(
     eager_ctrl_connect: bool,
     missing_indices: tuple[int, ...],
+    batched: bool,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2326,10 +2327,17 @@ def test_remote_framework_dram_transfers_available_keys(
         source_control.incoming.extend(message for _, message in target_control.sent)
         target_control.sent = []
 
-    op_handle = target.deliver(
-        {key: [_mem_descriptor(index)] for index, key in enumerate(keys)},
-        request_id="req",
+    blocks = (
+        MemoryRefBatch(
+            end_point_name="target",
+            keys=keys,
+            labels=[""],
+            element_indices=range(len(keys)),
+        )
+        if batched
+        else {key: [_mem_descriptor(index)] for index, key in enumerate(keys)}
     )
+    op_handle = target.deliver(blocks, request_id="req")
     _start_write_sent(target_control)
     source_control.incoming.extend(message for _, message in target_control.sent)
 

@@ -484,7 +484,7 @@ class _TargetPullOp(_RemoteOp):
                         ):
                             reason = Reason.DEADLINE
             invalid = type(event.get("success")) is not bool
-            completed_indices: Collection[int] = ()
+            completed_indices: Sequence[int] = ()
             try:
                 if invalid:
                     raise TypeError("invalid success flag")
@@ -537,9 +537,7 @@ class _TargetPullOp(_RemoteOp):
                 or (trace is not None and trace.tracer.level == "medium")
             ):
                 completed_bytes = backend._kvcr._grouped_descriptor_bytes(
-                    self.dst_descriptors
-                    if len(completed_indices) == len(self.dst_descriptors)
-                    else (self.dst_descriptors[i] for i in completed_indices)
+                    _select_destinations(self.dst_descriptors, completed_indices)
                 )
             if trace is not None:
                 if not success and reason is Reason.REMOTE_FAILURE:
