@@ -274,7 +274,10 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     assert kvcr.poll_completed() == []
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_allocated_slots"] == 3
-    assert kvcr.query([key]) == [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    fetching = [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key]) == fetching
+    assert kvcr.query([key], expected_layout=layout[:2]) == fetching
+    assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
 
     # b finishes while a is still copying; the duplicate reuses b without a DMA.
     states[agent.transfers[1]] = "DONE"
@@ -321,6 +324,10 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     recovered = mirror.take_records()[key].local_dram
     assert recovered.slots == tuple(zip(layout, range(3)))
     assert recovered.key_layout == tuple(layout)
+    assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key], expected_layout=layout) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     assert not recovered.pending_labels
     published = journal.publish.call_count
     states[agent.transfers[0]] = "ERR"
@@ -380,6 +387,9 @@ def test_failed_labelled_deposit_keeps_previous_parts(monkeypatch, timeout) -> N
             _wait_until(lambda: len(agent.transfers) == 2)
             now = 5.0
         assert not dict(_poll_until(kvcr, bool))[failed][key].success
+        assert kvcr.query([key], expected_layout=["swa:b"]) == [
+            (QueryStatus.MISS, None)
+        ]
         if timeout:
             assert agent.transfers[-1] not in agent.released_xfers
             assert dram_pools.telemetry_state()["local_g2_free_slots"] == 1
@@ -407,12 +417,17 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     kvcr._core._clock = lambda: now
     key = BlockKey(b"partial")
     pieces = [_mem_descriptor(0, "swa:a"), _mem_descriptor(1, "swa:b")]
-    first = kvcr.deposit({key: pieces[:1]}, expected_layout=["swa:a", "swa:b"])
+    layout = ["swa:a", "swa:b"]
+    first = kvcr.deposit({key: pieces[:1]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[first][key].success
     initial_transfers = len(agent.transfers)
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
+    assert kvcr.query([key], expected_layout=layout[:1]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -420,12 +435,15 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     if case == "pending":
         deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
         _wait_until(lambda: len(agent.transfers) == initial_transfers + 1)
+        assert kvcr.query([key], expected_layout=layout) == [
+            (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+        ]
     delivery = kvcr.deliver({key: [_mem_descriptor(0, "swa:b")]})
     assert kvcr.poll_completed() == []
     assert len(agent.transfers) == initial_transfers + int(case == "pending")
     assert source.raw[8:16] == b"a" * 8
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
-    fetch = kvcr.fetch([key], expected_layout=["swa:a", "swa:b"])
+    fetch = kvcr.fetch([key], expected_layout=layout)
     subset = kvcr.fetch([key], expected_layout=["!swa:a", "swa:b"])
     assert kvcr.poll_completed() == []
     kvcr._core._key_adapter = SimpleNamespace(
@@ -449,6 +467,9 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         agent.state = "DONE"
     completed = dict(_poll_until(kvcr, lambda done: len(done) == 4))
     assert completed[deposit][key].success and completed[delivery][key].success
+    assert kvcr.query([key], expected_layout=layout[::-1]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     assert source.raw[8:16] == b"b" * 8
     for handle, expected in ((fetch, pieces), (subset, pieces[1:])):
         result = completed[handle][key]
@@ -1130,6 +1151,9 @@ def test_source_completions_refresh_lru_before_resuming_capacity_waiters(
     deposit = kvcr.deposit(blocks)
     assert list(kvcr.poll_completed()) == []
     local.retire_sources((retiring,))
+    assert kvcr.query([retiring], expected_layout=[""]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     if completion_order == "spill_first":
         local.release_sources((retiring,))
         kvcr.align_sequence([retiring])

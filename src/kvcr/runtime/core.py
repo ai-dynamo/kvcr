@@ -615,6 +615,7 @@ class _KVCRCore:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best available local or remote path for each key.
 
@@ -626,8 +627,14 @@ class _KVCRCore:
         records = self._block_record_map
         filling = _LocalDramState.FILLING
         ready = _LocalDramState.READY
+        discarding = _LocalDramState.DISCARDING
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
+        requested = None
+        if expected_layout is not None:
+            _, requested = self._validate_expected_layout(expected_layout)
+            # Keys can share a layout, but their pending writes are independent.
+            checked_layout, matches = requested, True
         for key in keys:
             record = records.get(key)
             if record is not None and record.pending_invalidation:
@@ -654,11 +661,38 @@ class _KVCRCore:
                     if not self._is_complete_local_residency(residency):
                         statuses.append(_QUERY_MISS)
                         continue
-            if residency is not None and residency.state is ready:
-                statuses.append(_QUERY_HIT)
-            elif residency is not None and residency.state is filling:
-                statuses.append(_QUERY_FETCHING)
-            elif record is not None and record.g3 is not None:
+            if requested is None:
+                if residency is not None and residency.state is ready:
+                    statuses.append(_QUERY_HIT)
+                    continue
+                if residency is not None and residency.state is filling:
+                    statuses.append(_QUERY_FETCHING)
+                    continue
+            elif residency is not None and residency.state is not discarding:
+                if residency.key_layout != checked_layout:
+                    checked_layout = residency.key_layout
+                    matches = residency.can_wait_for_pieces(requested)
+                if matches:
+                    pending = residency.pending_labels
+                    if not pending or pending.isdisjoint(requested):
+                        statuses.append(_QUERY_HIT)
+                        continue
+                    if (
+                        residency.pending_deposits
+                        or residency.remote_indices is not None
+                    ):
+                        if requested != residency.key_layout:
+                            pending = pending.intersection(requested)
+                        if pending <= self._local_dram._active_fill_labels(key):
+                            statuses.append(_QUERY_FETCHING)
+                            continue
+                # A fetch for other pieces leaves the selected peer usable.
+                if key in remote_keys and self._remote_fw_dram.query(key, request_id):
+                    statuses.append(_QUERY_REMOTE)
+                else:
+                    statuses.append(_QUERY_MISS)
+                continue
+            if record is not None and record.g3 is not None:
                 statuses.append(_QUERY_G3)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
