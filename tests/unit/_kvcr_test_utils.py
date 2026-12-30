@@ -351,6 +351,7 @@ class FakeNixlAgent:
         def selected(handle, indices):
             result = []
             for index in indices:
+                index = int(index)
                 for addr, size, device, stride, count in handle[1]:
                     if 0 <= index < count:
                         result.append((addr + index * stride, size, device))

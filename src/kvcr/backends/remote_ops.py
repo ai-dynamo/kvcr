@@ -4,7 +4,7 @@
 
 import logging
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -18,6 +18,8 @@ from ..runtime.core import TRANSFER_BLOCKS_METRIC, UNSERVED_BLOCKS_METRIC, logge
 from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
+    _DeliveryBatch,
+    _Destinations,
     _KVCRProgress,
     _ProgressOp,
     _RegionMaps,
@@ -43,7 +45,7 @@ class _StartWrite(_PeerMessage, tag="start_write"):
     op_handle: OpHandle
     remaining_timeout_ms: float
     keys: tuple[BlockKey, ...]
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
+    dst_descriptors: _Destinations
     key_layout: tuple[str, ...] = ()
     source_incarnation: str | None = None
     move: bool = False
@@ -82,6 +84,7 @@ class _TargetMetadata(_PeerMessage, tag="target_metadata"):
 
 class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     op_handle: OpHandle | None = None
+    supports_delivery_batch: bool = msgspec.field(name="supports_batch", default=False)
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):
@@ -136,6 +139,21 @@ _ControlMessage = (
     | _LayoutProbeAck
 )
 _CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
+
+
+def _select_destinations(
+    destinations: _Destinations, positions: Sequence[int]
+) -> _Destinations:
+    """Keep the selected rows in the same order as the source claims."""
+    if len(positions) == len(destinations):
+        return destinations
+    if isinstance(destinations, _DeliveryBatch):
+        return _DeliveryBatch(
+            destinations.endpoint,
+            destinations.labels,
+            tuple(destinations.element_indices[i] for i in positions),
+        )
+    return tuple(destinations[i] for i in positions)
 
 
 # Known reasons map identically for whole-write failures and unserved blocks.
@@ -275,7 +293,7 @@ class _TargetPullOp(_RemoteOp):
     _backend: "_RemoteFWDram" = field(repr=False, compare=False)
     # Keys sent to the source; keys also includes remembered misses.
     ordered_keys: tuple[BlockKey, ...] = ()
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
+    dst_descriptors: _Destinations = ()
     request_id: str | None = None
     fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
@@ -314,7 +332,7 @@ class _TargetPullOp(_RemoteOp):
             return False, False
         # The source acks only a target_metadata that carries metadata, and an
         # earlier ack may have gone stale before this operation resumed.
-        backend._metadata_acked_sources.discard(endpoint)
+        backend._metadata_acked_sources.pop(endpoint, None)
         if not backend._send_control(progress, endpoint, _TargetMetadata()):
             return None
         return False, True
@@ -350,7 +368,7 @@ class _TargetPullOp(_RemoteOp):
                 )
             else:
                 # A stale ACK from the dead peer may have re-acked the endpoint.
-                backend._metadata_acked_sources.discard(self.remote_ctrl_ep)
+                backend._metadata_acked_sources.pop(self.remote_ctrl_ep, None)
             if now >= self.deadline:
                 if self.awaiting_source:
                     logger.warning(
@@ -383,6 +401,14 @@ class _TargetPullOp(_RemoteOp):
                 if awaiting is not None:
                     return awaiting
             else:
+                destinations = self.dst_descriptors
+                if isinstance(destinations, _DeliveryBatch) and not (
+                    backend._metadata_acked_sources.get(self.remote_ctrl_ep)
+                ):
+                    destinations = tuple(destinations)
+                    now = backend._kvcr._clock()
+                    if now >= self.deadline:
+                        return False, True
                 sent = backend._send_control(
                     progress,
                     self.remote_ctrl_ep,
@@ -391,7 +417,7 @@ class _TargetPullOp(_RemoteOp):
                         remaining_timeout_ms=(self.deadline - now) * 1000,
                         source_incarnation=self.source_incarnation,
                         keys=self.ordered_keys,
-                        dst_descriptors=self.dst_descriptors,
+                        dst_descriptors=destinations,
                         key_layout=self.key_layout if self.local_fill else (),
                         move=self.move,
                         g2_only=self.g2_only,
@@ -650,7 +676,7 @@ class _SourceWriteOp(_RemoteOp):
     remote_agent: str
     op_handle: int
     source_keys: tuple[BlockKey, ...]
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
+    dst_descriptors: _Destinations
     _backend: "_RemoteFWDram" = field(repr=False, compare=False)
     src_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     # Retain the source restriction across progress retries and owner admission.
@@ -775,7 +801,9 @@ class _SourceWriteOp(_RemoteOp):
                 transfer_id, submitted = progress.submit_transfer(
                     "WRITE",
                     tuple(chain.from_iterable(self.src_descriptors)),
-                    tuple(chain.from_iterable(self.dst_descriptors)),
+                    self.dst_descriptors
+                    if isinstance(self.dst_descriptors, _DeliveryBatch)
+                    else tuple(chain.from_iterable(self.dst_descriptors)),
                     remote_side_agent=self.remote_agent,
                     backend=backend._options.backend,
                     notif_msg=_write_done_notif(
