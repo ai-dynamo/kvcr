@@ -16,7 +16,6 @@ import math
 import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -485,7 +484,7 @@ class _RemoteFWDram:
                 op_handle,
                 source,
                 len(keys),
-                kvcr._descriptor_bytes(chain.from_iterable(op.dst_descriptors)),
+                kvcr._grouped_descriptor_bytes(op.dst_descriptors),
             )
         try:
             if local_fill:
@@ -1268,7 +1267,7 @@ class _RemoteFWDram:
                 len(keys),
                 # Pinless destinations are validated later; don't inspect them.
                 (
-                    self._kvcr._descriptor_bytes(chain.from_iterable(dst_descriptors))
+                    self._kvcr._grouped_descriptor_bytes(dst_descriptors)
                     if self._framework_pinning
                     else "unvalidated"
                 ),

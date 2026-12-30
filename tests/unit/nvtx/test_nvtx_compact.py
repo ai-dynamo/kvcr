@@ -250,17 +250,22 @@ def test_target_only_scans_descriptors_at_medium_without_telemetry(
         _nvtx, "memory_kind", lambda refs, regions: calls.append("memory") or 1
     )
     kvcr, agent, control = make_target()
+    grouped_bytes = kvcr._core._grouped_descriptor_bytes
     monkeypatch.setattr(
         kvcr._core,
         "_grouped_descriptor_bytes",
-        lambda refs: calls.append("bytes") or 16,
+        lambda groups: calls.append("bytes") or grouped_bytes(groups),
     )
     kvcr.submit_hint(_router_hint("tcp://source:1"), "request")
-    handle = kvcr.deliver({BlockKey(b"key"): [_mem_descriptor()]}, "request")
+    blocks = {
+        BlockKey(b"a"): [_mem_descriptor(0)],
+        BlockKey(b"b"): [_mem_descriptor(1), _mem_descriptor(2)],
+    }
+    handle = kvcr.deliver(blocks, "request")
     _start_write_sent(control)
     assert bool(calls) == (level == "medium")
     calls.clear()
-    agent.notifs["source"] = [_write_done_notification(handle)]
+    agent.notifs["source"] = [_write_done_notification(handle, completed_indices=(1,))]
     assert handle in dict(_poll_until(kvcr, bool))
     assert calls == (["bytes"] if level == "medium" else [])
     if level == "off":
@@ -268,4 +273,4 @@ def test_target_only_scans_descriptors_at_medium_without_telemetry(
         return
     [event] = payloads(recording, "target.write_done.received")
     assert int(event["completed_blocks"]) == 1
-    assert int(event["completed_bytes"]) == (16 if level == "medium" else -1)
+    assert int(event["completed_bytes"]) == (32 if level == "medium" else -1)

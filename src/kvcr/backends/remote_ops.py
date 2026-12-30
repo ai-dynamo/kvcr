@@ -960,9 +960,7 @@ class _SourceWriteOp(_RemoteOp):
             self.op_id[1],
             self.route[0],
             len(self.source_keys) if self.success else 0,
-            self._backend._kvcr._descriptor_bytes(
-                chain.from_iterable(self.src_descriptors)
-            )
+            self._backend._kvcr._grouped_descriptor_bytes(self.src_descriptors)
             if self.success
             else 0,
             result,
