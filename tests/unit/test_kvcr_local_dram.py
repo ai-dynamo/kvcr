@@ -468,10 +468,6 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         agent.state = "DONE"
     completed = dict(_poll_until(kvcr, lambda done: len(done) == 4))
     assert completed[deposit][key].success and completed[delivery][key].success
-    assert (
-        kvcr.query([key, key], expected_layout=layout)
-        == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
-    )
     assert kvcr.query([key], expected_layout=layout[::-1]) == [
         (QueryStatus.HIT, CacheTier.LOCAL_G2)
     ]

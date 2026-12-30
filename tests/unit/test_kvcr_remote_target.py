@@ -599,8 +599,13 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     remote = _start_write_sent(peer.control)["op_handle"]
     full = kvcr.deposit({key: refs}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[full][key].success
+    statuses = kvcr.query((key, other), expected_layout=layout)
     peer.agent.notifs["source"] = [_write_done_notification(remote, success=False)]
     results = dict(_poll_until(kvcr, bool))[fetch]
+    assert statuses == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2),
+        (QueryStatus.FETCHING, CacheTier.LOCAL_G2),
+    ]
     assert results[other].status is OpEntryStatus.FAILED
     assert results[key].success and results[key].descriptors == refs
     handle = results[key].release_handle
