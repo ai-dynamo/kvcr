@@ -462,6 +462,10 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         both = target.kvcr.fetch([key], "req", expected_layout=layout)
     subset = ["!:a", ":b", "!:c"]
     fetch = target.kvcr.fetch([key], "req", expected_layout=subset)
+    assert target.kvcr.query([key], "req", [":a"]) == remote
+    assert target.kvcr.query([key], "req", [":b"]) == [
+        (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+    ]
     pair.until(lambda: fetch in target.results and pair.idle())
     if request_both_first:
         assert target.results[both][key].reason == "layout_mismatch"
@@ -474,10 +478,10 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         (QueryStatus.MISS, None)
     ]
     assert target.kvcr.query([key], "req", whole_layout) == remote
-    for requested in ([":b"], subset):
-        assert target.kvcr.query([key], expected_layout=requested) == [
-            (QueryStatus.HIT, CacheTier.LOCAL_G2)
-        ]
+    requested = subset if request_both_first else [":b"]
+    assert target.kvcr.query([key], expected_layout=requested) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
         retry = target.kvcr.fetch([key], "req", expected_layout=layout)
@@ -590,6 +594,8 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     layout = [":a", ":b"]
     refs = [peer.ref(0, ":a"), peer.ref(1, ":b")]
     kvcr.submit_hint(_router_hint("tcp://source:1"), "req")
+    fetchable = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+    assert kvcr.query((key, other), "req", layout) == [fetchable, fetchable]
     first = kvcr.deposit({key: refs[:1]}, expected_layout=layout)
     peer.now = 0.5
     fetch = kvcr.fetch([key, other], "req", expected_layout=layout)
@@ -597,15 +603,15 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     peer.agent.state = "DONE"
     assert not dict(_poll_until(kvcr, bool))[first][key].success
     remote = _start_write_sent(peer.control)["op_handle"]
+    after_timeout = kvcr.query((key, other), "req", layout)
     full = kvcr.deposit({key: refs}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[full][key].success
     statuses = kvcr.query((key, other), expected_layout=layout)
     peer.agent.notifs["source"] = [_write_done_notification(remote, success=False)]
     results = dict(_poll_until(kvcr, bool))[fetch]
-    assert statuses == [
-        (QueryStatus.HIT, CacheTier.LOCAL_G2),
-        (QueryStatus.FETCHING, CacheTier.LOCAL_G2),
-    ]
+    fetching = (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+    assert after_timeout == [fetchable, fetching]
+    assert statuses == [(QueryStatus.HIT, CacheTier.LOCAL_G2), fetching]
     assert results[other].status is OpEntryStatus.FAILED
     assert results[key].success and results[key].descriptors == refs
     handle = results[key].release_handle

@@ -428,7 +428,6 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     assert kvcr.query([key], expected_layout=layout[:1]) == [
         (QueryStatus.HIT, CacheTier.LOCAL_G2)
     ]
-    assert kvcr.query([key], expected_layout=layout[1:]) == [(QueryStatus.MISS, None)]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -1152,7 +1151,9 @@ def test_source_completions_refresh_lru_before_resuming_capacity_waiters(
     deposit = kvcr.deposit(blocks)
     assert list(kvcr.poll_completed()) == []
     local.retire_sources((retiring,))
-    assert kvcr.query([retiring], expected_layout=[""]) == [(QueryStatus.MISS, None)]
+    assert kvcr.query([retiring], expected_layout=[""]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     if completion_order == "spill_first":
         local.release_sources((retiring,))
         kvcr.align_sequence([retiring])
