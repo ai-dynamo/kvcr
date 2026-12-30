@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import test_g3
 from _nvtx_test_utils import payloads, spans
 
 from kvcr import _nvtx
@@ -135,20 +136,15 @@ def test_deliver_repeats_its_return_and_range_by_size(recording, medium):
     assert len(spans(recording, "op.deliver.lifecycle.1", "end")) == 1
 
 
-@pytest.mark.parametrize("route", ["local", "remote", "g3", "mixed"])
-def test_deliver_repeats_its_range_by_route_at_low(recording, route):
-    trace = _nvtx.create_tracer().operation(_kvcr(), 42, {b"k": (object(),)}, None)
-    trace.routed(route)
-    trace.routed("remote" if route != "remote" else "local")  # the first route wins
-    entry = SimpleNamespace(success=True, status=None, reason=None)
-    trace.completed({b"k": entry})
-    trace.returned()
-    names = {name for _, name, _, _ in recording.events}
-    assert {name for name in names if name.startswith("op.deliver.lifecycle.")} == {
-        f"op.deliver.lifecycle.{route}"
-    }
-    assert len(spans(recording, f"op.deliver.lifecycle.{route}", "end")) == 1
-    assert not recording.ranges
+def test_g3_and_local_delivers_name_their_route(recording, tmp_path):
+    # One deliver is served from KVCR DRAM, a later one from G3.
+    test_g3.test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path)
+    routes = [
+        name
+        for kind, name, *_ in recording.events
+        if kind == "end" and name.startswith("op.deliver.lifecycle.")
+    ]
+    assert routes == ["op.deliver.lifecycle.local", "op.deliver.lifecycle.g3"]
 
 
 def test_no_route_after_the_lifecycle_ended(recording):

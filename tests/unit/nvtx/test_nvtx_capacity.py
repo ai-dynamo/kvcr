@@ -22,19 +22,13 @@ def _capacity_marks(recording):
     return {name: payloads(recording, name) for name in names}
 
 
-def test_free_slots_emit_nothing(recording):
-    agent = FakeNixlAgent()
-    agent.state = "DONE"
-    kvcr, _buffers = _local_kvcr(agent)
-    _deposit(kvcr, (b"a", b"b"))
-    assert not any(_capacity_marks(recording).values())
-
-
 def test_full_dram_evicts_and_marks_blocks_and_bytes(recording):
     agent = FakeNixlAgent()
     agent.state = "DONE"
     kvcr, _buffers = _local_kvcr(agent)
     _deposit(kvcr, (b"a", b"b"))
+    # Free slots: allocation emits nothing.
+    assert not any(_capacity_marks(recording).values())
     _deposit(kvcr, (b"c", b"d"))
     evicted = _capacity_marks(recording)["dram.evict"]
     assert sum(int(p["completed_blocks"]) for p in evicted) == 2

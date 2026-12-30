@@ -19,7 +19,14 @@ from _kvcr_test_utils import (
     _wait_until,
     _write_done_notification,
 )
-from _nvtx_test_utils import make_target, payloads, reason_of, spans, wait_for_payload
+from _nvtx_test_utils import (
+    completion_order,
+    make_target,
+    payloads,
+    reason_of,
+    spans,
+    wait_for_payload,
+)
 
 from kvcr import _nvtx
 from kvcr.backends.remote_fw_dram import _RemoteFWDram, _TargetPullOp, _TargetPullState
@@ -138,6 +145,7 @@ def test_shutdown_closes_unreturned_caller_range(recording):
     assert int(unreturned["status"]) == _nvtx.Status.UNRESOLVED
     assert reason_of(unreturned) == _nvtx.Reason.SHUTDOWN
     assert len(spans(recording, "op.deliver.lifecycle", "end")) == 1
+    assert len(spans(recording, "op.completion_wait", "end")) == 1
     assert not kvcr._core._nvtx_operations
     assert not recording.ranges
 
@@ -266,6 +274,9 @@ def test_target_receipt_consumption_and_caller_return(
     assert int(received["target_incarnation_hi"]) != 0
     assert not kvcr._core._nvtx_operations
     assert len(spans(recording, "op.deliver.lifecycle", "end")) == 1
+    assert len(spans(recording, "op.deliver.lifecycle.remote", "end")) == 1
+    order = completion_order(recording, "op")
+    assert order == sorted(order)
     assert not recording.stack
     kvcr.discard_hint(request)
     assert len(payloads(recording, "hint.discarded")) == 1
@@ -346,6 +357,12 @@ def test_public_mixed_delivery_waits_for_both_branches(
     assert reason_of(returned) == (
         _nvtx.Reason.NONE if remote_success else _nvtx.Reason.REMOTE_FAILURE
     )
+    routes = {
+        name
+        for _, name, *_ in recording.events
+        if name.startswith("op.deliver.lifecycle.")
+    }
+    assert routes == {"op.deliver.lifecycle.mixed"}
     assert (
         int(returned["request_hi"]),
         int(returned["request_lo"]),

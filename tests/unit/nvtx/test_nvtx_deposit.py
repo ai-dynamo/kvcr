@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from _kvcr_test_utils import FakeNixlAgent, _mem_descriptor, _poll_until
-from _nvtx_test_utils import payloads, spans
+from _nvtx_test_utils import completion_order, payloads, spans
 from test_nvtx_local_copy import _BLOCK, _local_kvcr
 
 from kvcr._nvtx import Status
@@ -36,6 +36,9 @@ def test_deposit_lifecycle_and_completion(recording):
         assert int(result["op_handle"]) == handle
         assert int(result["status"]) == Status.SUCCESS
         assert int(result["completed_blocks"]) == 2
+    # The wait for the caller is a range from queued to returned.
+    order = completion_order(recording, "op.deposit")
+    assert order == sorted(order)
     # Low detail: no size-named repeats and no deliver marks for a deposit.
     names = {name for _, name, _, _ in recording.events}
     assert not [

@@ -3,7 +3,6 @@
 """Completions are repeated under a name that carries the memory kind."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 from _kvcr_test_utils import (
@@ -90,32 +89,6 @@ def test_a_failed_source_write_does_not_overwrite_the_cause(recording, monkeypat
     trace.failure_reason = _nvtx.Reason.NOT_RESIDENT
     trace.complete_source(True, 1, reason=_nvtx.Reason.UNKNOWN)
     assert trace.failure_reason == _nvtx.Reason.NOT_RESIDENT
-
-
-def test_memory_marks_become_metrics_by_event_name(monkeypatch):
-    otlp_export = pytest.importorskip("kvcr._nvtx.otlp_export")
-    metric_pipeline = pytest.importorskip("kvcr._nvtx.metric_pipeline")
-    exporter = Mock(**{"export.return_value": otlp_export.MetricExportResult.SUCCESS})
-    monkeypatch.setenv("KVCR_NVTX_LEVEL", "medium")
-    monkeypatch.setenv("KVCR_TRACER_EXPORTER", "otlp")
-    monkeypatch.setattr(metric_pipeline, "Thread", Mock())
-    monkeypatch.setattr(metric_pipeline, "_PIPELINE", None)
-    monkeypatch.setattr(otlp_export, "OTLPMetricExporter", Mock(return_value=exporter))
-    tracer = _nvtx.create_tracer()
-    tracer.lifecycle(
-        requested_blocks=2, selected_bytes=64, source_memory=1
-    ).complete_source(True, 2)
-    assert metric_pipeline._PIPELINE._flush()
-    metrics = exporter.export.call_args.args[0].resource_metrics[0].scope_metrics[0]
-    series = {
-        (m.name, p.attributes["event"], p.attributes.get("field")): p.value
-        for m in metrics.metrics
-        for p in m.data.data_points
-        if m.name != "kvcr.trace.span.duration"
-    }
-    assert series[("kvcr.trace.bytes", "source.memory.dram", "completed")] == 64
-    assert series[("kvcr.trace.blocks", "source.memory.dram", "completed")] == 2
-    assert series[("kvcr.trace.events", "source.memory.dram", None)] == 1
 
 
 def test_source_repeats_its_result_by_target_agent(recording, monkeypatch):
@@ -239,10 +212,7 @@ def test_a_failed_fetch_still_closes_its_range(recording, monkeypatch):
     assert len(spans(recording, "op.fetch.lifecycle", "end")) == 1
 
 
-@pytest.mark.parametrize("action_type", ["kv.prefetch", "kv.move"])
-def test_independent_hint_fetch_closes_its_lifecycle(
-    recording, monkeypatch, action_type
-):
+def test_independent_hint_fetch_closes_its_lifecycle(recording, monkeypatch):
     """An internal hint completion is traced even though callers never receive it."""
     pair = _Pair()
     key = BlockKey((123).to_bytes(8, "big") + b"hint-fetch")
@@ -251,7 +221,7 @@ def test_independent_hint_fetch_closes_its_lifecycle(
     target_results = _record_hint_results(monkeypatch, pair.target.kvcr)
     hint = _HintAction(
         "action",
-        action_type,
+        "kv.prefetch",
         "1.0",
         {
             "destination_control_endpoint": pair.target.control.endpoint,

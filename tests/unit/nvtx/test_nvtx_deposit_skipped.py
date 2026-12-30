@@ -26,22 +26,15 @@ def _skipped(recording):
     }
 
 
-def test_first_deposit_marks_nothing(recording):
-    agent = FakeNixlAgent()
-    agent.state = "DONE"
-    kvcr, _buffers = _local_kvcr(agent)
-    handle = kvcr.deposit(_blocks((b"a", b"b")))
-    _poll_until(kvcr, lambda done: handle in dict(done))
-    assert _skipped(recording) == {"resident": (0, 0), "inflight": (0, 0)}
-
-
 def test_resident_blocks_are_marked_with_bytes(recording):
     agent = FakeNixlAgent()
     agent.state = "DONE"
     kvcr, _buffers = _local_kvcr(agent)
-    for _ in range(2):
+    for expected in ((0, 0), (2, 2 * _BLOCK)):
         handle = kvcr.deposit(_blocks((b"a", b"b")))
         _poll_until(kvcr, lambda done: handle in dict(done))
+        # The first deposit copies; the second finds both blocks resident.
+        assert _skipped(recording)["resident"] == expected
     assert _skipped(recording) == {"resident": (2, 2 * _BLOCK), "inflight": (0, 0)}
     marks = payloads(recording, "op.deposit.skipped.resident")
     assert all(int(p["status"]) == _nvtx.Status.SUCCESS for p in marks)
