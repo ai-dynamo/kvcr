@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Optional CUDA 13 copies owned by the progress thread."""
 
+import ctypes
+import ctypes.util
 import logging
 import os
 import time
+import types
 import weakref
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -24,8 +27,65 @@ if TYPE_CHECKING:
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 _MAX_GEOMETRY_CACHE = 256
 _SLOT_INDEX = itemgetter(1)
+_CUDA_SUCCESS = 0
+_CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM = 1
 
 logger = logging.getLogger(__name__)
+
+
+class _CudaMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CudaMemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _CudaMemLocation),
+        ("dstLocHint", _CudaMemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+def _load_ctypes_cudart() -> Any | None:
+    if ctypes.sizeof(ctypes.c_void_p) != 8 or ctypes.sizeof(ctypes.c_size_t) != 8:
+        return None
+    lib_name = ctypes.util.find_library("cudart") or "libcudart.so"
+    try:
+        lib = ctypes.CDLL(lib_name)
+    except OSError:
+        return None
+    if not hasattr(lib, "cudaMemcpyBatchAsync"):
+        return None
+    try:
+        lib.cudaMemcpyBatchAsync.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_CudaMemcpyAttributes),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        lib.cudaMemcpyBatchAsync.restype = ctypes.c_int
+    except AttributeError:
+        return None
+    return lib
+
+
+def _coalesce_contiguous(
+    src: np.ndarray, dst: np.ndarray, sizes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if src.size <= 1:
+        return src, dst, sizes
+    cont = (src[1:] == src[:-1] + sizes[:-1]) & (dst[1:] == dst[:-1] + sizes[:-1])
+    if not bool(cont.any()):
+        return src, dst, sizes
+    starts = np.empty(src.size, dtype=np.bool_)
+    starts[0] = True
+    starts[1:] = ~cont
+    idx = np.flatnonzero(starts)
+    return src[idx], dst[idx], np.add.reduceat(sizes, idx)
 
 
 @dataclass(slots=True, frozen=True)
@@ -42,6 +102,7 @@ class _CompactGeometry:
     gpu_min_count: int
     dram_min_count: int
     sizes_list: list[int]
+    sizes_arr: np.ndarray
 
 
 class _CudaContextUnavailable(RuntimeError):
@@ -67,13 +128,29 @@ class _CudaCopier:
     """
 
     def __init__(
-        self, runtime: Any, driver: Any, devices: int, resolve_region: _ResolveRegion
+        self,
+        runtime: Any,
+        driver: Any,
+        devices: int,
+        resolve_region: _ResolveRegion,
+        *,
+        ctypes_lib: Any | None = None,
     ) -> None:
         self._rt = runtime
         self._driver = driver
+        self._ct_lib = ctypes_lib
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
+        self._high_priority: dict[int, int] = {}
+        if ctypes_lib is not None:
+            self._ct_attr = _CudaMemcpyAttributes(
+                srcAccessOrder=_CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                srcLocHint=_CudaMemLocation(0, 0),
+                dstLocHint=_CudaMemLocation(0, 0),
+                flags=0,
+            )
+            self._ct_attr_idx = ctypes.c_size_t(0)
         self_ref = weakref.ref(self)
 
         @lru_cache(maxsize=_MAX_GEOMETRY_CACHE)
@@ -116,7 +193,10 @@ class _CudaCopier:
             error, count = runtime.cudaGetDeviceCount()
             if error or not count:
                 return None
-            return cls(runtime, driver, count, resolve_region)
+            ctypes_lib = (
+                _load_ctypes_cudart() if isinstance(runtime, types.ModuleType) else None
+            )
+            return cls(runtime, driver, count, resolve_region, ctypes_lib=ctypes_lib)
         except Exception:
             logger.debug("CUDA batch copies unavailable", exc_info=True)
             return None
@@ -255,12 +335,21 @@ class _CudaCopier:
             gpu_min_count=min(gpu_counts),
             dram_min_count=min(dram_counts),
             sizes_list=dram_sizes,
+            sizes_arr=np.asarray(dram_sizes, dtype=np.uint64),
         )
 
     def prepare_compact_batch(
         self, compact: "_CompactCopy"
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        """Build native arrays for both H2D and D2H from cached geometry."""
+    ) -> (
+        tuple[
+            _CudaStream,
+            list[int] | np.ndarray,
+            list[int] | np.ndarray,
+            list[int] | np.ndarray,
+        ]
+        | None
+    ):
+        """Build native arrays (layer-major coalesced) for H2D/D2H from cached geometry."""
         k = len(compact.fw_indices)
         p = len(compact.labels)
         total = k * p
@@ -284,11 +373,22 @@ class _CudaCopier:
             raise ValueError("memory reference element_index is outside its region")
         fw_u = fw_idx.view(np.uint64)[:, None]
         dram_u = dram_2d.view(np.uint64)
-        gpu_addrs = (geom.gpu_bases + fw_u * geom.gpu_strides).ravel().tolist()
-        host_addrs = (geom.dram_bases + dram_u * geom.dram_sizes).ravel().tolist()
-        sizes = geom.sizes_list * k
-        return self._finish_batch(
-            geom.device, gpu_addrs, host_addrs, sizes, compact.deliver, geom.vram_addrs
+        # Transpose to (p, k) so contiguous pages within a layer coalesce cleanly.
+        gpu_arr = np.ascontiguousarray((geom.gpu_bases + fw_u * geom.gpu_strides).T).ravel()
+        host_arr = np.ascontiguousarray((geom.dram_bases + dram_u * geom.dram_sizes).T).ravel()
+        sizes_arr = np.repeat(geom.sizes_arr, k)
+        src_arr, dst_arr = (host_arr, gpu_arr) if compact.deliver else (gpu_arr, host_arr)
+        src_arr, dst_arr, sizes_arr = _coalesce_contiguous(src_arr, dst_arr, sizes_arr)
+        if self._ct_lib is not None:
+            return self._finish_batch_arrays(
+                geom.device, src_arr, dst_arr, sizes_arr, geom.vram_addrs
+            )
+        return self._finish_batch_arrays(
+            geom.device,
+            src_arr.tolist(),
+            dst_arr.tolist(),
+            sizes_arr.tolist(),
+            geom.vram_addrs,
         )
 
     def _region_pair(
@@ -302,6 +402,32 @@ class _CudaCopier:
             return None
         return vram, dram
 
+    def _finish_batch_arrays(
+        self,
+        device: int | None,
+        src: list[int] | np.ndarray,
+        dst: list[int] | np.ndarray,
+        sizes: list[int] | np.ndarray,
+        vram_addrs: Collection[int],
+    ) -> (
+        tuple[
+            _CudaStream,
+            list[int] | np.ndarray,
+            list[int] | np.ndarray,
+            list[int] | np.ndarray,
+        ]
+        | None
+    ):
+        if device is None or not 0 <= device < len(self._idle):
+            return None
+        idle = self._idle[device]
+        if not idle and not self._create_stream(device):
+            return None
+        for addr in vram_addrs:
+            if not self._compatible(addr, idle[-1]):
+                return None
+        return idle.pop(), src, dst, sizes
+
     def _finish_batch(
         self,
         device: int | None,
@@ -311,18 +437,8 @@ class _CudaCopier:
         deliver: bool,
         vram_addrs: Collection[int],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        if device is None or not 0 <= device < len(self._idle):
-            return None
-        idle = self._idle[device]
-        if not idle and not self._create_stream(device):
-            return None
-        for addr in vram_addrs:
-            if not self._compatible(addr, idle[-1]):
-                return None
-        stream = idle.pop()
-        if deliver:
-            return stream, host_addrs, gpu_addrs, sizes
-        return stream, gpu_addrs, host_addrs, sizes
+        src, dst = (host_addrs, gpu_addrs) if deliver else (gpu_addrs, host_addrs)
+        return self._finish_batch_arrays(device, src, dst, sizes, vram_addrs)
 
     def _compatible(self, addr: int, stream: _CudaStream) -> bool:
         # A custom context can coexist with the primary on the same GPU.
@@ -392,11 +508,25 @@ class _CudaCopier:
         if not self._primary_active(device):
             return False
         with self._device(device) as context:
-            error, stream = self._rt.cudaStreamCreateWithFlags(
-                self._rt.cudaStreamNonBlocking
-            )
+            priority = self._high_priority.get(device)
+            if priority is None and hasattr(self._rt, "cudaDeviceGetStreamPriorityRange"):
+                try:
+                    p_err, least, greatest = self._rt.cudaDeviceGetStreamPriorityRange()
+                    if not p_err:
+                        priority = min(least, greatest)
+                        self._high_priority[device] = priority
+                except Exception:
+                    priority = None
+            if priority is not None and hasattr(self._rt, "cudaStreamCreateWithPriority"):
+                error, stream = self._rt.cudaStreamCreateWithPriority(
+                    self._rt.cudaStreamNonBlocking, priority
+                )
+            else:
+                error, stream = self._rt.cudaStreamCreateWithFlags(
+                    self._rt.cudaStreamNonBlocking
+                )
             if error:
-                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
+                raise RuntimeError(f"cudaStreamCreate failed: {error}")
             # Keep ownership even if restoring the previous context fails.
             self._idle[device].append(_CudaStream(device, stream, context))
         return True
@@ -425,9 +555,9 @@ class _CudaCopier:
     def submit(
         self,
         stream: _CudaStream,
-        src: list[int],
-        dst: list[int],
-        sizes: list[int],
+        src: list[int] | np.ndarray,
+        dst: list[int] | np.ndarray,
+        sizes: list[int] | np.ndarray,
         *,
         clock: Callable[[], float],
         deadline: float,
@@ -436,9 +566,21 @@ class _CudaCopier:
         with self._activate(stream.context):
             if clock() >= deadline:
                 return False
-            (error,) = self._rt.cudaMemcpyBatchAsync(
-                dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
-            )
+            if self._ct_lib is not None and isinstance(src, np.ndarray):
+                error = self._ct_lib.cudaMemcpyBatchAsync(
+                    dst.ctypes.data_as(ctypes.c_void_p),
+                    src.ctypes.data_as(ctypes.c_void_p),
+                    sizes.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_size_t(sizes.size),
+                    ctypes.byref(self._ct_attr),
+                    ctypes.byref(self._ct_attr_idx),
+                    ctypes.c_size_t(1),
+                    ctypes.c_void_p(int(stream.handle)),
+                )
+            else:
+                (error,) = self._rt.cudaMemcpyBatchAsync(
+                    dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
+                )
         if error:
             raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
         return True
