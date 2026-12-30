@@ -212,13 +212,13 @@ When the framework asks the KVCR whether a block is available, the KVCR responds
 - `HIT(tier)` - locally available at the reported tier at the time of the query (some pieces may be pending or excluded)
 - `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
-- `MISS(None)` - not found in any tier the KVCR currently knows about
+- `MISS(None)` - no known match for this query on the selected path
 
 These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
 
 `query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
-With `expected_layout`, a local DRAM hit requires all pieces of that exact ordered layout to be ready. Excluded labels are invalid for this check. Use `probe` for a subset or to check a peer.
+With `expected_layout`, a local DRAM hit requires every piece of the exact ordered layout to be ready. A partial local copy can return `MISS` even when `fetch` could fill the missing pieces from disk. An initial fill still returns `FETCHING`. The check applies only to local DRAM hits and rejects excluded labels. Use `probe` for a subset or to check a peer.
 
 `probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default or for the pieces specified by `expected_layout`. The operation returns a handle, and `poll_completed` reports a result per key.
 
