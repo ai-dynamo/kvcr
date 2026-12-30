@@ -181,7 +181,6 @@ class KVCR:
         blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
-        *,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         """Asynchronously copy blocks into KVCR-managed storage."""
