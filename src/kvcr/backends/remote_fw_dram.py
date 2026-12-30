@@ -1117,9 +1117,7 @@ class _RemoteFWDram:
                     and op.source_incarnation is None
                 ):
                     op.source_incarnation = incarnation
-        # Prefer the legacy format on conflicting ACKs. During rollback, a stale
-        # ACK arriving before the older worker replies can still cause a delivery
-        # to fail. We accept this rare race to avoid tracking metadata exchanges.
+        # Prefer the legacy format on conflicting ACKs during a rollback.
         acked = self._metadata_acked_sources
         acked[source_endpoint] = payload.supports_delivery_batch and acked.get(
             source_endpoint, True

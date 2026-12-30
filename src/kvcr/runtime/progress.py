@@ -690,7 +690,8 @@ class _KVCRProgress:
             min_count = min(count for count, _ in resolved[0].values())
             if max(batch.element_indices) >= min_count:
                 raise ValueError("memory reference element_index is outside its region")
-            # NIXL consumes contiguous int32 indices in key-major order.
+            # All rows share the framework labels checked above. Registration
+            # limits each prepared list to 2**31 elements, so offsets fit int32.
             rows = np.asarray(batch.element_indices, dtype=np.int32)
             bases = np.asarray(indices, dtype=np.int32)
             return handle, np.add.outer(rows, bases).ravel()

@@ -516,6 +516,11 @@ class _TargetPullOp(_RemoteOp):
                     else _known_reason(event.get("reason"))
                     or Reason.REMOTE_FAILURE.value
                 )
+                # A stale ACK may advertise batch support after a source rollback.
+                if self.failure_reason == Reason.MALFORMED.value and isinstance(
+                    self.dst_descriptors, _DeliveryBatch
+                ):
+                    backend._invalidate_control_peer(self.remote_ctrl_ep)
             unserved_counts = self._record_unserved(scope)
             # The most common unserved reason labels zero-block completions.
             dominant = (

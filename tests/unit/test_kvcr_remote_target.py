@@ -1296,11 +1296,8 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     _wait_until(lambda: len(control.sent) == 2)
     assert len(control.sent) == 2
     control.sent = []
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    ack = {"type": "target_metadata_ack", "sender_control_endpoint": source}
+    control.incoming.append(msgspec.msgpack.encode(ack))
     _wait_until(lambda: not control.incoming)
 
     kvcr.submit_hint(_router_hint(source), request_id="acked")
@@ -1328,7 +1325,10 @@ def test_kvcr_metadata_ack_retry_lifecycle():
 
     # The failed send dropped the source's answer, so a delivery waits for a new one.
     control.recv = Mock(wraps=control.recv)
-    reconnected = kvcr.deliver({key: [_mem_descriptor()]}, request_id="reconnect")
+    batch = MemoryRefBatch(
+        end_point_name="target", keys=[key], labels=[""], element_indices=[0]
+    )
+    reconnected = kvcr.deliver(batch, request_id="reconnect")
     received = control.recv.call_count
     # A receive is counted when it starts, and the pass that picks up the delivery
     # receives before progressing it; the third receive follows that whole pass.
@@ -1336,14 +1336,24 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     assert [
         _decode_control_message(message)["type"] for _, message in control.sent
     ] == ["target_metadata"]
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    # A delayed ACK advertises batch support after the source rolled back.
+    ack["supports_batch"] = True
+    control.incoming.append(msgspec.msgpack.encode(ack))
     start_write = _start_write_sent(control)
-    agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
-    assert _poll_until(kvcr, bool) == [(reconnected, _op_entries({key: True}))]
+    agent.notifs["source"] = [
+        _write_done_notif(start_write["op_handle"], False, reason="malformed")
+    ]
+    assert _poll_until(kvcr, bool) == [
+        (reconnected, _op_entries({key: (OpEntryStatus.FAILED, "malformed")}))
+    ]
+    assert isinstance(start_write["dst_descriptors"], dict)
+
+    kvcr.submit_hint(_router_hint(source), request_id="next")
+    handle = kvcr.deliver(batch, request_id="next")
+    next_write = _start_write_sent(control, 1)
+    agent.notifs["source"] = [_write_done_notification(next_write["op_handle"])]
+    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+    assert isinstance(next_write["dst_descriptors"], list)
 
 
 @pytest.mark.parametrize("terminal,success", [(True, True), (False, False)])
