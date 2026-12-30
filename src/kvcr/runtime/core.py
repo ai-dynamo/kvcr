@@ -10,15 +10,15 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from itertools import islice
+from itertools import count, islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
 import msgspec
 import numpy as np
 
-from ..backends.local_disk import _G3, _G3Residency
-from ..backends.local_dram import _LocalDram, _NamedSource
+from ..backends.local_disk import _G3, _G3Residency, _G3TransferOp
+from ..backends.local_dram import _LocalCopyOp, _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _label_index,
     _layout_indices,
@@ -33,8 +33,8 @@ from ..config import (
     _normalize_backend_options,
     _validate_pool_layouts,
 )
+from ..hints import hint_handler
 from ..hints.dispatcher import HintDispatcher
-from ..hints.hint_handler import _IndependentHintHandler
 from ..policy import G3LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
@@ -84,6 +84,13 @@ TRANSFER_BYTES_METRIC = "kvcr_transfer_bytes"
 TRANSFER_BLOCKS_METRIC = "kvcr_transfer_blocks"
 UNSERVED_BLOCKS_METRIC = "kvcr_unserved_blocks"
 STATE_METRIC = "kvcr_state"
+
+# query() results; module constants avoid two enum lookups per key.
+_MISS = (QueryStatus.MISS, None)
+_LOCAL_HIT = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+_LOCAL_FETCHING = (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+_G3_FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.G3)
+_REMOTE_FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
 
 _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
@@ -317,7 +324,7 @@ class _KVCRCore:
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
             raise ValueError("G3 requires configured local DRAM")
-        # Serialize caller metadata transactions with progress-side source claims.
+        # Serialize caller metadata transactions with progress-side ones.
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
@@ -326,6 +333,7 @@ class _KVCRCore:
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
+        self._capacity_check_pending = False
         self._closed = False
         self._outstanding_operations = 0
         self._framework_pin_keys: dict[PinHandle, set[BlockKey]] = {}
@@ -334,15 +342,22 @@ class _KVCRCore:
         ] = {}
 
         self._completion_queue: list[OpResult] = []
+        # Appended under the state lock, in the order residency changed; only
+        # the caller's thread pops, so the sink never runs beside framework code.
+        self._inventory_events: deque[InventoryEvent] = deque()
         self._resilience_errors: deque[Exception] = deque()
         self._pending_progress_items: list[object] = []
+        self._background_error: Exception | None = None
+        # Finished cache work waits here until progress gets the state lock.
+        self._background_items: deque[object] = deque()
         self._joined_completions: dict[
             OpHandle, tuple[set[BlockKey], dict[BlockKey, OpEntryResult]]
         ] = {}
         # Both seeded from the clock rather than a constant, so a refusal sent before a
         # restart cannot complete a different operation that reused the number.
         handle_seed = time.monotonic_ns()
-        self._next_op_handle: OpHandle = OpHandle(handle_seed)
+        # CPython advances integer count atomically across caller/progress threads.
+        self._op_handles = count(handle_seed)
         self._next_fill_handle: OpHandle = OpHandle(-handle_seed)
 
         # Operational clock and optional telemetry clock.
@@ -363,8 +378,10 @@ class _KVCRCore:
         )
 
         # Import lazily to keep the concrete backend private to KVCR setup.
+        from ..backends import remote_ops
         from ..backends.dangling_ops import _log_resilience_event
         from ..backends.remote_fw_dram import _RemoteFWDram
+        from ..backends.remote_sources import _SourcePinOp
 
         self._invalidation_handler = _InvalidationHandler(self)
         self._on_resilience_event_callback = (
@@ -443,7 +460,19 @@ class _KVCRCore:
             else None
         )
         # Built after the backends so hint handlers can bind to them.
-        self._independent_hint_handler = _IndependentHintHandler(self)
+        self._independent_hint_handler = hint_handler._IndependentHintHandler(self)
+
+        # Only cache work finishes on progress. Framework buffers, uncertain
+        # transfers and unrecognized completions always return to the caller.
+        self._finalized_on_progress = {
+            remote_ops._Invalidate: lambda op: True,
+            remote_ops._KeysToFetch: lambda op: True,
+            _SourcePinOp: lambda op: op.g2_only,
+            remote_ops._SourceWriteOp: lambda op: op.g2_only and not op.uncertain,
+            remote_ops._TargetPullOp: self._remote_fw_dram.route_pull_completion,
+            _G3TransferOp: lambda op: op.kind != "deliver",
+            _LocalCopyOp: lambda op: op.deliver_op_id is None and not op.uncertain,
+        }
         self._hints_dispatcher = HintDispatcher(self)
 
         def initialize_progress(progress: _KVCRProgress) -> None:
@@ -469,6 +498,7 @@ class _KVCRCore:
             self._remote_fw_dram.poll_progress,
             self._remote_fw_dram.flush_progress,
             close_progress,
+            consume_completed=self._consume_completed,
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
             dram_backends=dram_backends,
@@ -477,7 +507,10 @@ class _KVCRCore:
             register_dram_for_gpu=config.register_dram_for_gpu,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
-            needs_poll=self._remote_fw_dram.needs_progress_poll,
+            needs_poll=lambda: (
+                self._remote_fw_dram.needs_progress_poll()
+                or self._hints_dispatcher.needs_progress_poll()
+            ),
             schedule_poll=(
                 self._request_poll if self._schedule_poll_callback is not None else None
             ),
@@ -554,8 +587,9 @@ class _KVCRCore:
         self._hints_dispatcher.submit(hints, request_id)
 
     def discard_hint(self, request_id: str) -> None:
-        self._remote_delivery_keys.pop(request_id, None)
-        self._remote_fw_dram.discard_hint(request_id)
+        with self._state_lock:
+            self._remote_delivery_keys.pop(request_id, None)
+            self._remote_fw_dram.discard_hint(request_id)
 
     def resolve_hashes(
         self, hashes: Collection[int]
@@ -563,28 +597,31 @@ class _KVCRCore:
         dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
         dict[int, str],
     ]:
-        """Find readable DRAM on the owner thread. The transfer claims it later."""
-        source_index = self._local_dram._pools._source_state.index
+        """Snapshot matching keys and readable DRAM layouts under the reader lock."""
+        state = self._local_dram._pools._source_state
         groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
         failures: dict[int, str] = {}
         ready = defaultdict(dict)
-        for block_hash in hashes:
-            key = self._block_hash_map.get(block_hash)
-            if key is None:
-                failures[block_hash] = "not_found"
-                continue
-            if isinstance(key, set):
-                matches, reason = key, "ambiguous_hash"
-            elif (local := source_index.get(key)) is not None:
-                ready[local.key_layout][key] = block_hash
-                continue
-            else:
-                matches, reason = (key,), "source_not_transferable"
-            if self._retained_g3 and all(
-                self._block_record_map[k].local_dram is None for k in matches
-            ):
-                reason = "not_found"
-            failures[block_hash] = reason
+        pending = iter(hashes)
+        while batch := tuple(islice(pending, 4096)):
+            with state.lock:
+                for block_hash in batch:
+                    key = self._block_hash_map.get(block_hash)
+                    if key is None:
+                        failures[block_hash] = "not_found"
+                        continue
+                    if isinstance(key, set):
+                        matches, reason = key, "ambiguous_hash"
+                    elif (local := state.index.get(key)) is not None:
+                        ready[local.key_layout][key] = block_hash
+                        continue
+                    else:
+                        matches, reason = (key,), "source_not_transferable"
+                    if self._retained_g3 and all(
+                        self._block_record_map[k].local_dram is None for k in matches
+                    ):
+                        reason = "not_found"
+                    failures[block_hash] = reason
         for layout, keys in ready.items():
             sizes = tuple(
                 self._block_sizes[label.partition(":")[0]]
@@ -603,6 +640,14 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
+    def _has_complete_local(self, key: BlockKey) -> bool:
+        record = self._block_record_map.get(key)
+        return (
+            record is not None
+            and not record.pending_invalidation
+            and self._is_complete_local_residency(record.local_dram)
+        )
+
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
     def query(
@@ -616,16 +661,17 @@ class _KVCRCore:
         may also use opportunistic querying when enabled.
         A remote selection persists until a fetch leaves the full key locally
         ready or the caller discards the hint.
+        Residency is advisory. Fetch and delivery revalidate it before use.
         """
         statuses = []
-        remote_keys = self._remote_delivery_keys.get(request_id, ())
+        remote_keys = self._remote_delivery_keys.get(request_id)
         for key in keys:
             record = self._block_record_map.get(key)
             if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_MISS)
                 continue
             residency = record.local_dram if record is not None else None
-            if key in remote_keys:
+            if remote_keys is not None and key in remote_keys:
                 fetching_locally = (
                     residency is not None
                     and residency.state is _LocalDramState.FILLING
@@ -640,27 +686,35 @@ class _KVCRCore:
                 )
                 if not fetching_locally:
                     if self._remote_fw_dram.query(key, request_id):
-                        statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
-                        continue
-                    if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
-                        continue
+                        statuses.append(_REMOTE_FETCHABLE)
+                    else:
+                        statuses.append(
+                            _LOCAL_HIT if self._has_complete_local(key) else _MISS
+                        )
+                    continue
             if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
+                statuses.append(_LOCAL_HIT)
             elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+                statuses.append(_LOCAL_FETCHING)
             elif record is not None and record.g3 is not None:
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+                statuses.append(_G3_FETCHABLE)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
-                if not remote_keys:
+                if remote_keys is None:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
+                # Only the caller adds selections; progress removes them once
+                # a fetch has published READY. Select, then look again, so a
+                # fetch that completed since the first look wins.
                 remote_keys.add(key)
+                if self._has_complete_local(key):
+                    remote_keys.discard(key)
+                    statuses.append(_LOCAL_HIT)
+                    continue
+                statuses.append(_REMOTE_FETCHABLE)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_MISS)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
@@ -754,8 +808,7 @@ class _KVCRCore:
         blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = next(self._op_handles)
         deadline = self._operation_deadline()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
@@ -854,8 +907,7 @@ class _KVCRCore:
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         declaration, local_layout = self._validate_expected_layout(expected_layout)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = next(self._op_handles)
         local_dram = self._local_dram
         if local_dram is None:
             keys = (
@@ -920,8 +972,7 @@ class _KVCRCore:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
         _, requested = self._validate_expected_layout(expected_layout)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
+        op_handle = next(self._op_handles)
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
             initial_results: dict[BlockKey, OpEntryResult] = {}
@@ -1010,10 +1061,9 @@ class _KVCRCore:
             ("",) if expected_layout is None else expected_layout
         )
         whole_key = len(requested) == len(declaration)
-        op_handle = self._next_op_handle
-        self._next_op_handle += 1
         local_dram = self._local_dram
         ordered_keys = tuple(dict.fromkeys(keys))
+        op_handle = next(self._op_handles)
         with self._state_lock:
             if local_dram is None:
                 self._complete(
@@ -1031,6 +1081,7 @@ class _KVCRCore:
                     set(ordered_keys) if move else None,
                     block_hashes=source_hashes,
                     handed_off=hint_fetch.hint.handed_off if hint_fetch else None,
+                    hint_keys=hint_fetch.hint.protected if hint_fetch else None,
                 )
                 if source_endpoint is not None
                 else None
@@ -1129,22 +1180,24 @@ class _KVCRCore:
                 self._request_poll()
 
     def _poll_once(self) -> list[OpResult]:
+        if self._background_error is not None:
+            # Completion processing failed on progress; report it here, once.
+            error, self._background_error = self._background_error, None
+            raise error
         self._notify_transfer_errors(self._progress.take_completed())
         progress_items = self._pending_progress_items
         self._pending_progress_items = []
         with self._state_lock:
             if not self._closed:
-                if self._g3 is not None:
-                    progress_items = self._g3.poll_main(progress_items)
-                if self._local_dram is not None:
-                    progress_items = self._local_dram.poll_main(progress_items)
-                self._remote_fw_dram.poll_main(progress_items)
-                self._drain_invalidation()
-        self._independent_hint_handler.poll()
-        completed = self._completion_queue
-        self._completion_queue = []
-        if self._independent_hint_handler._pending_operations:
-            completed = self._independent_hint_handler.finish(completed)
+                self._poll_backends(progress_items, on_caller=True)
+            completed = self._completion_queue
+            self._completion_queue = []
+            try:
+                self._deliver_inventory()
+            except BaseException:
+                # The sink may have queued newer results before interrupting this poll.
+                self._completion_queue[:0] = completed
+                raise
         if self._nvtx_operations:
             for handle, _ in completed:
                 trace = self._nvtx_operations.pop(handle, None)
@@ -1168,6 +1221,9 @@ class _KVCRCore:
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)
+            or bool(self._inventory_events)
+            or self._capacity_check_pending
+            or self._background_error is not None
         )
 
     # TODO: Wake the owner at the earliest actionable deadline for work waiting
@@ -1196,6 +1252,87 @@ class _KVCRCore:
         if self._invalidation_handler._dirty:
             self._invalidation_handler.drain()
 
+    def _poll_backends(self, items: list[object], *, on_caller: bool) -> None:
+        """Both threads process completions in the same order under the state lock."""
+        if self._g3 is not None:
+            items = self._g3.poll_main(items)
+        if self._local_dram is not None:
+            if not on_caller:
+                self._local_dram._pools._new_readers = False
+            items = self._local_dram.poll_main(items)
+        self._remote_fw_dram.poll_main(items, on_caller=on_caller)
+        self._drain_invalidation()
+
+    def _consume_completed(self, completed: list[object]) -> tuple[list[object], bool]:
+        """Finish one batch of cache work and return caller items and backlog status."""
+        if self._progress._stop_requested or self._progress._close_requested:
+            return completed, False
+        self._hints_dispatcher.poll()
+        framework = []
+        for item in completed:
+            finalize = self._finalized_on_progress.get(type(item))
+            if finalize is not None and finalize(item):
+                self._background_items.append(item)
+            else:
+                framework.append(item)
+        hints, local = self._independent_hint_handler, self._local_dram
+        if not (
+            self._background_items
+            or hints._completed
+            or hints._deferred
+            or self._invalidation_handler._dirty
+            or local is not None
+            and (
+                local._pools._new_readers
+                or not local._pools._source_state.completions.empty()
+                or hints._pending_operations
+                and self._clock() >= local._next_expiry
+            )
+        ):
+            return framework, False
+        # Wait briefly for a polling caller, unless results are ready to hand back.
+        if not self._state_lock.acquire(timeout=0 if framework else 0.0002):
+            return framework, False
+        batch: list[object] = []
+        try:
+            pending = self._background_items
+            budget = hint_handler._HOLD_KEYS
+            for _ in range(min(64, len(pending))):
+                item = pending.popleft()
+                batch.append(item)
+                try:
+                    budget -= len(item.keys)
+                except AttributeError:  # A _KeysToFetch carries layout groups instead.
+                    budget -= sum(len(group.keys) for group in item.groups)
+                if budget <= 0:
+                    break
+            self._poll_backends(batch, on_caller=False)
+            if hints._deferred or hints._completed:
+                hints.poll_locked()
+                self._drain_invalidation()
+            # A reader or fill can consume the last slot without a public completion.
+            if (
+                self._capacity_needed_callback is not None
+                and self._schedule_poll_callback is not None
+                and not self._capacity_check_pending
+                and local is not None
+                and local._pools.needs_capacity_poll()
+            ):
+                self._capacity_check_pending = True
+                self._request_poll()
+        except Exception as error:
+            self._record_background_error(error)
+        finally:
+            self._state_lock.release()
+        return framework, bool(self._background_items)
+
+    def _record_background_error(self, error: Exception) -> None:
+        # The caller's next poll raises the first error from the batch or its cleanup.
+        logger.warning("KVCR background completion failed", exc_info=True)
+        if self._background_error is None:
+            self._background_error = error
+            self._request_poll()
+
     def _notify_transfer_errors(self, progress_items: list[object]) -> None:
         # Notify before cleanup can return a buffer to its allocator. Retain the
         # batch if user code raises, consuming each notification exactly once.
@@ -1217,16 +1354,18 @@ class _KVCRCore:
 
     def get_stats(self) -> TelemetryStats | None:
         self._progress.raise_if_failed()
-        stats = self._stats
-        if stats is None:
+        if self._stats is None:
             return None
+        replacement = self._stats_factory() if self._stats_factory else None
         with self._state_lock:
+            stats, self._stats = self._stats, replacement
             resources = {
                 "block_records": len(self._block_record_map),
                 "in_flight_ops": self._outstanding_operations,
                 "framework_pins": len(self._framework_pin_keys),
                 "pinned_keys": sum(map(len, self._framework_pin_keys.values())),
-                "connected_remotes": self._remote_fw_dram._connected_remote_count,
+                # Progress owns the table; its length is one atomic read.
+                "connected_remotes": len(self._remote_fw_dram._remote_agents_by_target),
                 "completed": len(self._completion_queue),
             }
             if self._local_dram is not None:
@@ -1236,12 +1375,14 @@ class _KVCRCore:
                 resources.update(self._g3.telemetry_state())
         for resource, value in resources.items():
             stats.set_gauge(STATE_METRIC, value, (resource,))
-        self._stats = self._stats_factory() if self._stats_factory else None
         return stats
 
     def close(self) -> None:
         if self._closed:
             return
+        if self._progress.on_thread():
+            # Refuse before anything stops: the loop cannot join itself.
+            raise RuntimeError("KVCR.close() cannot run inside a KVCR callback")
         with self._poll_schedule_lock:
             self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
@@ -1271,6 +1412,8 @@ class _KVCRCore:
                 "KVCR progress loop is not quiescent after close"
             )
 
+        # A timed-out worker may queue its last event just before it stops.
+        self._deliver_inventory()
         self._closed = True
         for trace in self._nvtx_operations.values():
             trace.shutdown_unresolved("op.shutdown_unreturned")
@@ -1286,6 +1429,7 @@ class _KVCRCore:
     def _close_hint_handlers(self) -> None:
         with self._state_lock:
             self._hints_dispatcher.close()
+            self._background_items.clear()
 
     def _close_main_resources(self) -> None:
         self._remote_delivery_keys.clear()
@@ -1353,15 +1497,18 @@ class _KVCRCore:
                     statuses.count((QueryStatus.MISS, None)),
                     remote._options.opportunistic_query,
                     hint is not None,
-                    hint.failed if hint is not None else None,
+                    hint.state.failed if hint is not None else None,
                 )
 
     def _update_block_hash_index(
         self, key: BlockKey, record: _BlockRecord | None
     ) -> None:
-        """Update the owner's hash index after a residency change."""
-        if record is None or record.block_hash is None:
-            return
+        if record is not None and record.block_hash is not None:
+            with self._local_dram._pools._source_state.lock:
+                self._index_residency(key, record)
+
+    def _index_residency(self, key: BlockKey, record: _BlockRecord) -> None:
+        """Keep hash resolution consistent with the source reader index."""
         block_hash = record.block_hash
         local = record.local_dram
         resident = record.g3 is not None or bool(
@@ -1393,25 +1540,43 @@ class _KVCRCore:
         *,
         removed: bool,
     ) -> bool:
+        """Queue a residency change for the sink; a caller also delivers the queue.
+
+        Return False if there is no sink, or if it failed on an event delivered here.
+        """
         if not keys:
             return True
-        callback = self._inventory_sink_callback
-        kind = "removed" if removed else "stored"
-        if callback is None:
+        if self._inventory_sink_callback is None:
             if self._key_history_enabled:
+                kind = "removed" if removed else "stored"
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
-        event = InventoryEvent(tuple(keys), tier, removed)
-        try:
-            callback(event)
-        except Exception:
+        self._inventory_events.append(InventoryEvent(tuple(keys), tier, removed))
+        if self._progress.on_thread():
+            # A standalone invalidation has no public completion to wake the sink.
+            self._request_poll()
+            return True
+        return self._deliver_inventory()
+
+    def _deliver_inventory(self) -> bool:
+        """Deliver events in order on the caller and report whether all succeeded."""
+        callback = self._inventory_sink_callback
+        pending = self._inventory_events
+        accepted = True
+        # One at a time, so nothing waits outside the queue while progress
+        # appends to it or the sink calls back into KVCR.
+        while pending:
+            event = pending.popleft()
+            outcome = "inventory_accepted"
+            try:
+                callback(event)
+            except Exception:
+                logger.warning("KVCR inventory sink failed", exc_info=True)
+                outcome, accepted = "inventory_failed", False
             if self._key_history_enabled:
-                self._log_key_history("inventory_failed", event.keys, tier, kind)
-            logger.warning("KVCR inventory sink failed", exc_info=True)
-            return False
-        if self._key_history_enabled:
-            self._log_key_history("inventory_accepted", event.keys, tier, kind)
-        return True
+                kind = "removed" if event.removed else "stored"
+                self._log_key_history(outcome, event.keys, event.tier, kind)
+        return accepted
 
     def _log_key_history(
         self,
@@ -1446,6 +1611,7 @@ class _KVCRCore:
             offset += len(batch)
 
     def _update_capacity_pressure(self, reclaimable_slots: Mapping[str, int]) -> None:
+        self._capacity_check_pending = False
         callback = self._capacity_needed_callback
         if callback is None:
             return
@@ -1793,6 +1959,9 @@ class _KVCRCore:
         trace = self._nvtx_operations.get(op_handle)
         if trace is not None:
             trace.completed(entries)
+        if op_handle in self._independent_hint_handler._pending_operations:
+            self._independent_hint_handler._completed.append((op_handle, entries))
+            return
         self._completion_queue.append((op_handle, entries))
         if (
             self._schedule_poll_callback is not None

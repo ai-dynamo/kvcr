@@ -38,13 +38,13 @@ class _PolicyInvoker:
     ) -> float | None:
         try:
             score = self._policy.eviction_score(meta, source)
+            if type(score) in (int, float) and math.isfinite(score):
+                return float(score)
         except Exception:
             logger.warning("KVCR eviction_score failed", exc_info=True)
             return previous_score
-        if type(score) not in (int, float) or not math.isfinite(score):
-            logger.warning("KVCR eviction_score returned invalid score %r", score)
-            return previous_score
-        return float(score)
+        logger.warning("KVCR eviction_score returned invalid score %r", score)
+        return previous_score
 
     def decide_ingest(
         self,

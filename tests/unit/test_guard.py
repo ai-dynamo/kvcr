@@ -297,7 +297,7 @@ def test_delayed_lease_end_cannot_touch_a_replacement(operation) -> None:
     replacement = Mock(incarnation="replacement")
     guard._phase = _Phase.PRIMARY
     guard._reserved = _Phase.PROMOTING
-    guard._serving = True
+    _give_serving_core(guard)  # The actor can poll before the assertions below.
     guard._pool_lease.current = lease
     guard._pool_lease.poll_pidfd = Mock(return_value=None)
     guard._release = Mock()
