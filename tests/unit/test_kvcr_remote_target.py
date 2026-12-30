@@ -57,6 +57,7 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
+    MemoryRefBatch,
     OpEntryResult,
     OpEntryStatus,
     PlacementAction,
@@ -1043,6 +1044,8 @@ def test_kvcr_deliver_propagates_source_pin_miss():
     _wait_until(lambda: bool(target_control.sent))
     frame = _decode_control_message(target_control.sent[0][1])
     assert frame["type"] == "layout_probe" and frame["keys"] == [other_group]
+    # A late reply from a previous process must not upgrade the legacy source.
+    target_control.incoming.append(source_control.sent[0][1])
     target_control.incoming.append(_layout_ack(probe, other_group))
     expected = _op_entries(
         {key: (OpEntryStatus.UNAVAILABLE, "remembered_miss"), other_group: True}
@@ -1050,9 +1053,15 @@ def test_kvcr_deliver_propagates_source_pin_miss():
     assert _poll_until(target, bool) == [(probe, expected)]
     target_control.sent.clear()
 
-    other_destination = [_mem_descriptor(8)]
+    # This source acknowledged metadata without advertising batch support.
     mixed_handle = target.deliver(
-        {key: [_mem_descriptor()], other_group: other_destination}, request_id="req"
+        MemoryRefBatch(
+            end_point_name="target",
+            keys=[key, other_group],
+            labels=[""],
+            element_indices=[0, 8],
+        ),
+        request_id="req",
     )
     _wait_until(lambda: bool(target_control.sent))
     message = _decode_control_message(target_control.sent[0][1])
@@ -1287,11 +1296,8 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     _wait_until(lambda: len(control.sent) == 2)
     assert len(control.sent) == 2
     control.sent = []
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    ack = {"type": "target_metadata_ack", "sender_control_endpoint": source}
+    control.incoming.append(msgspec.msgpack.encode(ack))
     _wait_until(lambda: not control.incoming)
 
     kvcr.submit_hint(_router_hint(source), request_id="acked")
@@ -1319,7 +1325,10 @@ def test_kvcr_metadata_ack_retry_lifecycle():
 
     # The failed send dropped the source's answer, so a delivery waits for a new one.
     control.recv = Mock(wraps=control.recv)
-    reconnected = kvcr.deliver({key: [_mem_descriptor()]}, request_id="reconnect")
+    batch = MemoryRefBatch(
+        end_point_name="target", keys=[key], labels=[""], element_indices=[0]
+    )
+    reconnected = kvcr.deliver(batch, request_id="reconnect")
     received = control.recv.call_count
     # A receive is counted when it starts, and the pass that picks up the delivery
     # receives before progressing it; the third receive follows that whole pass.
@@ -1327,14 +1336,24 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     assert [
         _decode_control_message(message)["type"] for _, message in control.sent
     ] == ["target_metadata"]
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    # A delayed ACK advertises batch support after the source rolled back.
+    ack["supports_batch"] = True
+    control.incoming.append(msgspec.msgpack.encode(ack))
     start_write = _start_write_sent(control)
-    agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
-    assert _poll_until(kvcr, bool) == [(reconnected, _op_entries({key: True}))]
+    agent.notifs["source"] = [
+        _write_done_notif(start_write["op_handle"], False, reason="malformed")
+    ]
+    assert _poll_until(kvcr, bool) == [
+        (reconnected, _op_entries({key: (OpEntryStatus.FAILED, "malformed")}))
+    ]
+    assert isinstance(start_write["dst_descriptors"], dict)
+
+    kvcr.submit_hint(_router_hint(source), request_id="next")
+    handle = kvcr.deliver(batch, request_id="next")
+    next_write = _start_write_sent(control, 1)
+    agent.notifs["source"] = [_write_done_notification(next_write["op_handle"])]
+    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+    assert isinstance(next_write["dst_descriptors"], list)
 
 
 @pytest.mark.parametrize("terminal,success", [(True, True), (False, False)])
@@ -2436,8 +2455,8 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self, source_config=None):
-        self.source = _Peer("source", config=source_config)
+    def __init__(self, source_config=None, *, source_slots=2):
+        self.source = _Peer("source", slots=source_slots, config=source_config)
         self.target = _Peer("target")
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
@@ -2490,6 +2509,38 @@ def pair():
     yield pair
     pair.source.agent.state = pair.target.agent.state = "DONE"
     pair.until(pair.idle)
+
+
+def test_remote_batch_preserves_key_and_piece_order():
+    pair = _Pair(source_slots=4)
+    source, target = pair.source, pair.target
+    source.agent.state = "DONE"
+    hashes = (123, 456)
+    keys = tuple(BlockKey(h.to_bytes(8, "big")) for h in hashes)
+    deposit = source.kvcr.deposit(
+        {
+            keys[0]: [source.ref(0), source.ref(0, ":part")],
+            keys[1]: [source.ref(1, ":part"), source.ref(1)],
+        }
+    )
+    pair.until(lambda: deposit in source.results)
+    assert all(entry.success for entry in source.results[deposit].values())
+
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, hashes), "req")
+    batch = MemoryRefBatch(
+        end_point_name="target", keys=keys, labels=[":part", ""], element_indices=[1, 0]
+    )
+    delivery = target.kvcr.deliver(batch, "req")
+    batch.element_indices.clear()
+    pair.until(lambda: delivery in target.results and pair.idle())
+    assert _start_write_sent(target.control)["dst_descriptors"] == {
+        "endpoint": "target",
+        "labels": [":part", ""],
+        "indices": [1, 0],
+    }
+    assert all(entry.success for entry in target.results[delivery].values())
+    assert target.pieces.raw == b"y" * 16 + b"x" * 16
+    assert target.primary.raw == b"b" * 16 + b"a" * 16
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):

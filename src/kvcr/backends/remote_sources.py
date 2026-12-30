@@ -3,16 +3,21 @@
 """Caller-owned source acquisition and framework pin lifetime for remote writes."""
 
 import logging
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .. import _nvtx
 from ..runtime.core import logger
-from ..runtime.progress import _Op, _OpId, _TransferRef
+from ..runtime.progress import _DeliveryBatch, _Destinations, _Op, _OpId, _TransferRef
 from ..types import BlockKey, MemoryRef, PinHandle, PinRequestId, PinResult, Reason
 from .local_dram_pools import _layout_indices, _LocalDramResidency, _LocalDramState
-from .remote_ops import _NvtxState, _SourceWriteOp, _SourceWriteState
+from .remote_ops import (
+    _NvtxState,
+    _select_destinations,
+    _SourceWriteOp,
+    _SourceWriteState,
+)
 
 if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
@@ -35,7 +40,7 @@ class _SourcePinOp(_Op):
     op_handle: int
     # Preserve request positions even when keys drops rejected dependencies.
     ordered_keys: tuple[BlockKey, ...]
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
+    dst_descriptors: _Destinations
     route: tuple[str, int] = ("", 0)
     key_layout: tuple[str, ...] = ()
     move: bool = False
@@ -51,6 +56,11 @@ class _SourcePinOp(_Op):
     # Keys whose framework pin request errored, as opposed to found nothing.
     pin_failed_keys: set[BlockKey] = field(default_factory=set)
     nvtx_state: _NvtxState | None = None
+
+    def labels_at(self, index: int) -> Sequence[str]:
+        if isinstance(self.dst_descriptors, _DeliveryBatch):
+            return self.dst_descriptors.labels
+        return [ref.label for ref in self.dst_descriptors[index]]
 
 
 @dataclass
@@ -192,7 +202,6 @@ class _RemoteSources:
             if source_pin.g2_only and (residency is None or residency.pending_labels):
                 unserved.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
                 continue
-            destination = source_pin.dst_descriptors[index]
             if residency is None:
                 record = kvcr._block_record_map.get(key)
                 if record is None or record.fw_mem is None:
@@ -209,7 +218,7 @@ class _RemoteSources:
                 layout = residency.full_layout
             else:
                 layout = residency.key_layout
-            labels = [descriptor.label for descriptor in destination]
+            labels = source_pin.labels_at(index)
             if source_pin.key_layout and source_pin.key_layout != layout:
                 indices = None
             elif residency is not None:
@@ -249,20 +258,22 @@ class _RemoteSources:
                 if residency is not None
                 else tuple(source[span] for span in indices)
             )
+        destinations = source_pin.dst_descriptors
+        if not waiting:
+            destinations = _select_destinations(destinations, completed_indices)
         if not waiting and not force_failure and not self._backend._framework_pinning:
             # Validate once, after selection: the selected destinations, or the
             # whole request when nothing was selected so a bad peer is refused.
             if not self._backend._pinless_destinations_valid(
                 source_pin.op_handle,
                 route_name,
-                [source_pin.dst_descriptors[i] for i in completed_indices]
-                if completed_indices
-                else source_pin.dst_descriptors,
+                destinations or source_pin.dst_descriptors,
             ):
                 force_failure = True
                 failure_reason = Reason.INVALID_RESULT
                 completed_indices.clear()
                 selected_sources.clear()
+                destinations = ()
         if mismatched:
             logger.warning(
                 "KVCR start_write layout mismatch op=%d keys=%d",
@@ -312,9 +323,7 @@ class _RemoteSources:
             op_id=source_pin.op_id,
             remote_agent=source_pin.remote_agent,
             op_handle=source_pin.op_handle,
-            dst_descriptors=tuple(
-                source_pin.dst_descriptors[index] for index in completed_indices
-            ),
+            dst_descriptors=destinations,
             route=source_pin.route,
             nvtx_state=source_pin.nvtx_state,
             _backend=self._backend,
@@ -533,20 +542,19 @@ class _RemoteSources:
         claimed = state.partials_by_op.get(op.op_id, ())
         partials = {}
         unavailable = []
-        for key, dst in zip(op.ordered_keys, op.dst_descriptors):
+        for index, key in enumerate(op.ordered_keys):
             residency = sources.get(key)
-            if (
-                key in claimed
-                or residency is None
-                or not residency.is_partial_delivery(op.key_layout, len(dst))
-            ):
+            if key in claimed or residency is None:
+                continue
+            labels = op.labels_at(index)
+            if not residency.is_partial_delivery(op.key_layout, len(labels)):
                 continue
             if (
                 residency.retire_on_release
                 or kvcr._block_record_map[key].pending_invalidation
             ):
                 unavailable.append(key)
-            elif residency.can_wait_for_pieces([ref.label for ref in dst]):
+            elif residency.can_wait_for_pieces(labels):
                 partials[key] = None
         if partials:
             with state.lock:

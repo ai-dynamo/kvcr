@@ -15,7 +15,7 @@ import msgspec
 
 from ..config import LocalDramOptions
 from ..runtime.policy_runtime import _EvictionQueue
-from ..runtime.progress import _OpId, _TransferRef
+from ..runtime.progress import _DeliveryBatch, _Destinations, _OpId, _TransferRef
 from ..types import (
     BlockKey,
     CacheTier,
@@ -428,7 +428,7 @@ class _LocalDramPools:
     def acquire_readers(
         self,
         keys: tuple[BlockKey, ...],
-        destinations: tuple[tuple[_TransferRef, ...], ...],
+        destinations: _Destinations,
         key_layout: tuple[str, ...],
         *,
         allow_missing: bool = False,
@@ -444,6 +444,10 @@ class _LocalDramPools:
         With ``allow_missing``, skipped indices are recorded in ``unserved`` by
         reason.
         """
+        if isinstance(destinations, _DeliveryBatch):
+            shared_labels, rows = destinations.labels, ()
+        else:
+            shared_labels, rows = (), destinations
         skipped = {} if unserved is None else unserved
         state = self._source_state
         if not state.lock.acquire(blocking=False):
@@ -451,14 +455,15 @@ class _LocalDramPools:
         try:
             claims = []
             matched_layout = None
-            for index, (key, destination) in enumerate(zip(keys, destinations)):
+            previous = None
+            indices = None
+            for index, key in enumerate(keys):
                 residency = state.index.get(key)
                 if residency is None:
                     if allow_missing and key not in state.index:
                         skipped.setdefault(Reason.NOT_RESIDENT.value, []).append(index)
                         continue
                     return False
-                available = cast(tuple[_TransferRef, ...], residency.refs)
                 if key_layout and residency.key_layout != matched_layout:
                     if key_layout != residency.full_layout:
                         if not allow_missing:
@@ -469,24 +474,26 @@ class _LocalDramPools:
                         )
                         continue
                     matched_layout = residency.key_layout
-                requested = [ref.label for ref in destination]
-                if residency.layout == tuple(requested):
-                    refs = available
+                requested = shared_labels or [ref.label for ref in rows[index]]
+                if len(requested) == 1 and residency.indices_by_label is not None:
+                    position = residency.indices_by_label.get(requested[0])
+                    refs = None if position is None else (residency.refs[position],)
                 else:
-                    indices = _layout_indices(
-                        residency.layout,
-                        requested,
-                        indices_by_label=residency.indices_by_label,
+                    match = residency.layout, requested
+                    if match != previous:
+                        previous = match
+                        indices = residency.delivery_indices(requested)
+                    refs = (
+                        None
+                        if indices is None
+                        else self.source_refs(residency, indices)
                     )
-                    if indices is None:
-                        if allow_missing:
-                            logger.debug("KVCR start_write layout mismatch key=%r", key)
-                            skipped.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(
-                                index
-                            )
-                            continue
+                if refs is None:
+                    if not allow_missing:
                         return False
-                    refs = tuple(available[index] for index in indices)
+                    logger.debug("KVCR start_write layout mismatch key=%r", key)
+                    skipped.setdefault(Reason.LAYOUT_MISMATCH.value, []).append(index)
+                    continue
                 claims.append((index, residency, refs))
             result = tuple(claims)
             for index, residency, _ in result:

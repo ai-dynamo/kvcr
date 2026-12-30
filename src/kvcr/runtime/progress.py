@@ -105,6 +105,30 @@ class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
         return (_TransferRef(self.endpoint, self.index, label) for label in self.labels)
 
 
+class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
+    """Framework destinations sharing one layout, in delivery order."""
+
+    endpoint: Annotated[str, msgspec.Meta(min_length=1)]
+    labels: Annotated[tuple[str, ...], msgspec.Meta(min_length=1)]
+    element_indices: tuple[Annotated[int, msgspec.Meta(ge=0)], ...] = msgspec.field(
+        name="indices"
+    )
+
+    def __len__(self) -> int:
+        return len(self.element_indices)
+
+    def refs_for_element(self, element_index: int) -> tuple[_TransferRef, ...]:
+        return tuple(
+            _TransferRef(self.endpoint, element_index, label) for label in self.labels
+        )
+
+    def __iter__(self):
+        return (self.refs_for_element(index) for index in self.element_indices)
+
+
+_Destinations = tuple[tuple[_TransferRef, ...], ...] | _DeliveryBatch
+
+
 class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
     """Uniform local DRAM <-> VRAM batch sharing one endpoint and label order."""
 
@@ -114,19 +138,20 @@ class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
     slot_rows: tuple[Sequence[tuple[str, int]], ...]
     deliver: bool
 
-    def expand_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
-        endpoint = self.endpoint
-        labels = self.labels
-        fw = tuple(
-            _TransferRef(endpoint, index, label)
-            for index in self.fw_indices
-            for label in labels
-        )
-        dram = tuple(
-            _TransferRef(endpoint, slot, label, framework=False)
+    def dram_refs(self) -> tuple[_TransferRef, ...]:
+        return tuple(
+            _TransferRef(self.endpoint, slot, label, framework=False)
             for row in self.slot_rows
             for label, slot in row
         )
+
+    def expand_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
+        fw = tuple(
+            _TransferRef(self.endpoint, index, label)
+            for index in self.fw_indices
+            for label in self.labels
+        )
+        dram = self.dram_refs()
         return (dram, fw) if self.deliver else (fw, dram)
 
 
@@ -404,15 +429,21 @@ class _KVCRProgress:
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
-            if compact is not None:
-                src, dst = compact.expand_refs()
+            nixl_dst: Sequence[_TransferRef] | _DeliveryBatch = dst
+            if compact is not None and compact.deliver:
+                src = compact.dram_refs()
+                nixl_dst = _DeliveryBatch(
+                    compact.endpoint, compact.labels, compact.fw_indices
+                )
+            elif compact is not None:
+                src, nixl_dst = compact.expand_refs()
             # Both CUDA preparation and rebuilding the references take time.
             if (cuda is not None or compact is not None) and clock() >= deadline:
                 return None
             return self.submit_transfer(
                 "WRITE",
                 src,
-                dst,
+                nixl_dst,
                 remote_side_agent=self.nixl_agent_name,
                 backend=self._local_dram_backend,
             )
@@ -448,7 +479,9 @@ class _KVCRProgress:
         self,
         operation: str,
         local_descriptors: Sequence[_TransferRef] | Sequence[_MemDescriptor],
-        remote_descriptors: Sequence[_TransferRef] | Sequence[_MemDescriptor],
+        remote_descriptors: Sequence[_TransferRef]
+        | Sequence[_MemDescriptor]
+        | _DeliveryBatch,
         *,
         remote_side_agent: str,
         backend: str | None = None,
@@ -463,7 +496,8 @@ class _KVCRProgress:
             raise ValueError("NIXL remote-side agent must be non-empty")
         agent = self.nixl_agent
         if any(
-            isinstance(descriptors[0], _MemDescriptor)
+            not isinstance(descriptors, _DeliveryBatch)
+            and isinstance(descriptors[0], _MemDescriptor)
             and descriptors[0].mem_type == "FILE"
             for descriptors in (local_descriptors, remote_descriptors)
         ):
@@ -613,13 +647,18 @@ class _KVCRProgress:
         self._catalogs.pop(agent_name, None)
 
     def _prepared_indices(
-        self, agent_name: str, descriptors: Sequence[_TransferRef]
-    ) -> tuple[Any, list[int]]:
-        """Use API/wire-validated metadata; recheck every index's type and bounds."""
+        self, agent_name: str, descriptors: Sequence[_TransferRef] | _DeliveryBatch
+    ) -> tuple[Any, list[int] | np.ndarray]:
+        """Resolve API or wire references against the current prepared catalog."""
         catalog = self._catalogs.get(agent_name)
         if catalog is None:
             raise ValueError(f"no prepared memory for agent {agent_name!r}")
         owner, regions = catalog
+        # Resolve only the first row of the registered grid for a shared layout.
+        batch = None
+        if isinstance(descriptors, _DeliveryBatch):
+            batch = descriptors
+            descriptors = batch.refs_for_element(0)
         refs = iter(descriptors)
         first_ref = next(refs)
         first = _resolve_region(first_ref, regions, owner)
@@ -647,6 +686,15 @@ class _KVCRProgress:
                         "memory reference element_index is outside its region"
                     )
             indices.append(offset + index)
+        if batch is not None:
+            min_count = min(count for count, _ in resolved[0].values())
+            if max(batch.element_indices) >= min_count:
+                raise ValueError("memory reference element_index is outside its region")
+            # All rows share the framework labels checked above. Registration
+            # limits each prepared list to 2**31 elements, so offsets fit int32.
+            rows = np.asarray(batch.element_indices, dtype=np.int32)
+            bases = np.asarray(indices, dtype=np.int32)
+            return handle, np.add.outer(rows, bases).ravel()
         return handle, indices
 
     def _release_transfer(self, transfer_id: int, state: _TransferState) -> bool:
