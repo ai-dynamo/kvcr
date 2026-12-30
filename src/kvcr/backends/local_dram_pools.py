@@ -1155,6 +1155,11 @@ class _LocalDramPools:
             or residency.retire_on_release
             or residency.pending_labels
             or key in self._source_state.read_grace
+            # A queued hint slice needs this copy until its fetch acquires a claim.
+            or (
+                (reserved := self._kvcr._independent_hint_handler._reserved_hits)
+                and (key, residency.key_layout) in reserved
+            )
         )
 
     def _make_evictable(self, key: BlockKey) -> None:
@@ -1167,7 +1172,7 @@ class _LocalDramPools:
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, residency.size_bytes),
             CacheTier.LOCAL_G2,
-            previous_score=self._evictable.score(key),
+            previous_score=self._evictable.score(key, include_suspended=True),
         )
         # The progress thread can acquire a reader while the policy scores this copy.
         current = self._kvcr._block_record_map.get(key)
@@ -1188,9 +1193,11 @@ class _LocalDramPools:
             for pool, count in residency.pool_counts:
                 evictable_slots[pool] += count
 
-    def _remove_evictable(self, key: BlockKey, residency: _LocalDramResidency) -> None:
+    def _remove_evictable(
+        self, key: BlockKey, residency: _LocalDramResidency, *, suspend: bool = False
+    ) -> None:
         self._unscored.discard(key)
-        if self._evictable.remove(key):
+        if self._evictable.remove(key, suspend=suspend):
             evictable_slots = self._evictable_slots
             for pool, count in residency.pool_counts:
                 evictable_slots[pool] -= count

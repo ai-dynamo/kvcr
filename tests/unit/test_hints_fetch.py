@@ -3,6 +3,9 @@
 """Request advice and independent prefetch/move hint execution."""
 
 import threading
+from collections import deque
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock
 
 import msgspec
@@ -29,9 +32,11 @@ from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetPullOp
 from kvcr.config import KVCRConfig, RemoteFWDramOptions
 from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
+from kvcr.hints.hint_handler import _IndependentHintHandler
 from kvcr.hints.hint_types import _KVInvalidateHint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
 from kvcr.hints.results import HintResult, HintStatus
+from kvcr.runtime.core import _KVCRCore
 from kvcr.runtime.progress import _wait_for_wake
 from kvcr.service.recovery_journal import _attach_journal, _decode_recovery_record
 from kvcr.types import BlockKey, CacheTier, InventoryEvent, OpEntryStatus, QueryStatus
@@ -744,11 +749,16 @@ def test_prefetch_defers_capacity_scan_to_owner(pair, pressure, monkeypatch):
         scan.assert_called()
 
 
-def test_move_retry_preserves_an_earlier_hit(pair):
+@pytest.mark.parametrize("sliced", [False, True])
+def test_move_retry_preserves_an_earlier_hit(pair, monkeypatch, sliced):
     source, target = pair.source, pair.target
-    source.agent.state = "DONE"
-    tail = source.kvcr.deposit({_TAIL_KEY: [source.ref(1, ":tail")]})
-    assert dict(_poll_until(source.kvcr, bool))[tail][_TAIL_KEY].success
+    if sliced:
+        monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+        source.deposit(_TAIL_KEY, 1)
+    else:
+        source.agent.state = "DONE"
+        tail = source.kvcr.deposit({_TAIL_KEY: [source.ref(1, ":tail")]})
+        assert dict(_poll_until(source.kvcr, bool))[tail][_TAIL_KEY].success
     claim = target.deposit(b"occupied", protected=True)
     target.deposit(_KEY)
     local = target.kvcr._core._local_dram
@@ -795,7 +805,12 @@ def test_prefetch_wakes_owner_for_new_pressure(pair, side):
 
 
 @pytest.mark.parametrize("action", ["kv.prefetch", "kv.move"])
-def test_finished_layout_group_can_be_evicted_while_another_transfers(pair, action):
+@pytest.mark.parametrize("sliced", [False, True])
+def test_finished_layout_group_can_be_evicted_while_another_transfers(
+    pair, action, sliced, monkeypatch
+):
+    if sliced:
+        monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
     tail = source.kvcr.deposit({_TAIL_KEY: [source.ref(1, ":tail")]})
@@ -812,6 +827,233 @@ def test_finished_layout_group_can_be_evicted_while_another_transfers(pair, acti
         pair.until(pair.idle)
     [report] = pair.target_reports
     assert report.status is HintStatus.COMPLETED and not report.failures
+
+
+def test_large_move_is_admitted_in_slices_that_cannot_evict_each_other(
+    pair, monkeypatch
+):
+    """One message and one report; a later slice finds the earlier one claimed."""
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+    pair.source.deposit(_TAIL_KEY, 1)
+    claim = pair.target.deposit(b"occupied", protected=True)
+    pair.target.deposit(_KEY, 1)  # The other slot caches the first slice already.
+    core = pair.target.kvcr._core
+    fetch, slices = core.fetch, []
+
+    def admit(keys, **kwargs):
+        queued = len(core._background_items)
+        slices.append((keys, queued))
+        return fetch(keys, **kwargs)
+
+    monkeypatch.setattr(core, "fetch", admit)
+    _submit(pair, "kv.move", hashes=(123, 124, 999))
+    pair.source.agent.state = "DONE"
+    pair.until(lambda: pair.target_reports, poll=False)
+    assert pair.target.kvcr.release([claim]) == [(claim, True)]
+    _idle(pair, poll=False)
+    assert slices == [((_KEY,), 1), ((_TAIL_KEY,), 0)]  # One slice per hold.
+    sent = [_decode_control_message(raw)["type"] for _, raw in pair.source.control.sent]
+    assert sent.count("keys_to_fetch") == 1
+    [report] = pair.target_reports
+    assert report.status is HintStatus.FAILED
+    assert report.failures == {124: "operation_failed"}
+    keys = (_KEY, _TAIL_KEY)
+    assert pair.target.kvcr.query(keys) == [_HIT, _MISS]
+    pair.until(lambda: pair.source.kvcr.query(keys) == [_MISS, _HIT], poll=False)
+
+
+@pytest.mark.parametrize("pressure", ["first_slice", "caller"])
+def test_sliced_move_preserves_a_later_cached_key(pair, monkeypatch, pressure):
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+    source, target = pair.source, pair.target
+    source.deposit(_TAIL_KEY, 1)
+    target.deposit(_TAIL_KEY, 1)  # Oldest destination resident.
+    if pressure == "first_slice":
+        target.deposit(b"unrelated")  # The first slice must make room for _KEY.
+
+    _submit(pair, "kv.move", hashes=(123, 124))
+    _invalidate(source.kvcr, (_TAIL_KEY,))  # The destination now holds the only copy.
+    assert source.kvcr.query((_TAIL_KEY,)) == [_MISS]
+    source.agent.state = target.agent.state = "DONE"
+    if pressure == "caller":
+        core = target.kvcr._core
+        consume = core._progress._consume_completed
+        paused, resume = threading.Event(), threading.Event()
+
+        def between_slices(items):
+            result = consume(items)
+            if core._independent_hint_handler._slices and not resume.is_set():
+                paused.set()
+                assert resume.wait(3)
+            return result
+
+        monkeypatch.setattr(core._progress, "_consume_completed", between_slices)
+        try:
+            pair.until(paused.is_set, poll=False)
+            fetched = target.kvcr.fetch((_TAIL_KEY,))
+            hit = dict(_poll_until(target.kvcr, bool))[fetched][_TAIL_KEY]
+            target.kvcr.release([hit.release_handle])  # Still not evictable.
+            handle = target.kvcr.deposit({b"caller": [target.ref()]})
+            assert core._local_dram._pools._reclaimable_slots() == {"": 0}
+        finally:
+            resume.set()
+        # The first slice reserved the other slot, so this caller cannot fit.
+        pair.until(lambda: handle in target.results)
+        assert not target.results.pop(handle)[b"caller"].success
+
+    pair.until(lambda: pair.target_reports, poll=False)
+    _idle(pair, poll=False)
+    [report] = pair.target_reports
+    assert report.status is HintStatus.COMPLETED
+    assert target.kvcr.query((_KEY, _TAIL_KEY)) == [_HIT, _HIT]
+    assert target.kvcr._core._local_dram._pools._reclaimable_slots() == {"": 2}
+
+
+def test_interrupted_slice_preserves_another_hints_reservation(pair, monkeypatch):
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+    target = pair.target
+    core = target.kvcr._core
+    handler = core._independent_hint_handler
+    target.deposit(_TAIL_KEY)
+    claim = target.deposit(b"occupied", 1, protected=True)
+    target.agent.state = "DONE"
+    groups = (_group(sizes=(32,)), _group(keys=(_TAIL_KEY,), block_hashes=(124,)))
+    with core._state_lock:
+        for name in ("first", "second"):
+            request = _KeysToFetch(
+                name, None, False, groups, sender_incarnation="source",
+                sender_control_endpoint=pair.source.control.endpoint,
+            )  # fmt: skip
+            handler.requested(request)
+        # Interrupt the first continuation before the second can claim the hit.
+        handler._finish_slices([core._background_items.popleft()])
+        deposit = target.kvcr.deposit({b"caller": [target.ref()]})
+    pair.until(lambda: deposit in target.results)
+    assert not target.results[deposit][b"caller"].success
+    assert target.kvcr.query((_TAIL_KEY,)) == [_HIT]
+    target.kvcr.release([claim])
+
+
+def test_sliced_prefetch_can_evict_a_replacement_with_another_layout(pair, monkeypatch):
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+    source, target = pair.source, pair.target
+    source.deposit(_TAIL_KEY, 1)
+    target.deposit(_TAIL_KEY, 1)
+    core = target.kvcr._core
+    queued = core._background_items
+    fetch, later = core.fetch, []
+
+    def hold_continuation(keys, **kwargs):
+        if keys == (_KEY,):
+            later.append(queued.pop())  # Allow caller transfers to finish first.
+        return fetch(keys, **kwargs)
+
+    monkeypatch.setattr(core, "fetch", hold_continuation)
+    _submit(pair, "kv.prefetch", hashes=(123, 124))
+    pair.until(lambda: later, poll=False)
+    _invalidate(target.kvcr, (_TAIL_KEY,))
+    target.agent.state = "DONE"
+    handle = target.kvcr.deposit(
+        {_TAIL_KEY: [target.ref(1, ":tail")]}, expected_layout=[":tail"]
+    )
+    assert dict(_poll_until(target.kvcr, bool))[handle][_TAIL_KEY].success
+    assert core._local_dram._pools._reclaimable_slots() == {"": 1}
+    target.deposit(b"caller")  # Only the incompatible replacement can be evicted.
+    assert target.kvcr.query((_TAIL_KEY,)) == [_MISS]
+    with core._state_lock:
+        queued.appendleft(later.pop())
+    source.agent.state = "DONE"
+    pair.until(lambda: pair.target_reports, poll=False)
+    _idle(pair, poll=False)
+    [report] = pair.target_reports
+    assert report.status is HintStatus.COMPLETED
+
+
+@pytest.mark.parametrize("cause", ["hash", "invalid_score", "interrupted"])
+def test_failed_slice_preserves_the_older_eviction_candidate(pair, monkeypatch, cause):
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 1)
+    source, target = pair.source, pair.target
+    core = target.kvcr._core
+    local, policy = core._local_dram, core._policy._policy
+    poll_main, score = local.poll_main, policy.eviction_score
+
+    def interrupt(items):
+        if any(id(item) in core._independent_hint_handler._slices for item in items):
+            raise RuntimeError("interrupted slice")
+        return poll_main(items)
+
+    def rescore(meta, tier):
+        return float("nan") if meta.block_key == _TAIL_KEY else score(meta, tier)
+
+    if cause != "interrupted":
+        core._key_adapter = _ConstantHashAdapter()  # Rejects hash 124.
+    source.deposit(_TAIL_KEY, 1)
+    target.deposit(_TAIL_KEY, 1)
+    claim = None
+    if cause == "interrupted":
+        monkeypatch.setattr(local, "poll_main", interrupt)
+    else:
+        claim = target.deposit(_KEY, protected=cause == "invalid_score")
+    if cause == "invalid_score":
+        monkeypatch.setattr(policy, "eviction_score", rescore)
+    _submit(pair, "kv.move", hashes=(123, 124))
+    source.agent.state = "DONE"
+    pair.until(lambda: pair.target_reports, poll=False)
+    if cause == "interrupted":
+        with pytest.raises(RuntimeError, match="interrupted slice"):
+            target.kvcr.poll_completed()
+        assert not local._pools._public_claims
+    [report] = pair.target_reports  # A lost slice fails like a rejected one.
+    assert report.failures == {124: "operation_failed"}
+    # The cached key is the older block: the next caller can evict it again.
+    target.deposit(b"new")
+    assert target.kvcr.query((_KEY, _TAIL_KEY)) == [_HIT, _MISS]
+    if claim is not None:
+        assert target.kvcr.release([claim]) == [(claim, True)]
+    _idle(pair, poll=False)  # The first slice's claim ended with the hint.
+
+
+def test_interrupted_slice_still_settles_if_restoring_a_hit_fails(monkeypatch):
+    monkeypatch.setattr("kvcr.hints.hint_handler._HOLD_KEYS", 2)
+    core = Mock(_state_lock=threading.Lock(), _g3=None, _background_error=None)
+    core._background_items, core._finalized_on_progress = deque(), {}
+    core._poll_backends = partial(_KVCRCore._poll_backends, core)
+    core._record_background_error = partial(_KVCRCore._record_background_error, core)
+    core._block_sizes = {"": 16}
+    core._validate_expected_layout = partial(_KVCRCore._validate_expected_layout, core)
+    core._progress._stop_requested = core._progress._close_requested = False
+    hit_keys = (_TAIL_KEY, b"another-hit")
+    hit = SimpleNamespace(key_layout=("",), claim_count=0)
+    core._block_record_map = dict.fromkeys(
+        hit_keys, SimpleNamespace(local_dram=hit, pending_invalidation=False)
+    )
+    handler = core._independent_hint_handler = _IndependentHintHandler(core)
+    groups = (
+        _group(keys=(_KEY, b"another-miss"), block_hashes=(1, 2), sizes=(32,)),
+        _group(keys=hit_keys, block_hashes=(3, 4)),
+    )
+    request = _KeysToFetch(
+        "action", None, False, groups,
+        sender_incarnation="source", sender_control_endpoint="tcp://source:1",
+    )  # fmt: skip
+    handler.requested(request)
+    # The first slice failed its layout check. Interrupt the queued slice, then
+    # make restoring its first hit fail as well.
+    local = core._local_dram
+    first_error = RuntimeError("interrupted slice")
+    local.poll_main.side_effect = first_error
+    restore = local._pools._make_evictable
+    restore.side_effect = [RuntimeError("restoring hit"), None]
+
+    assert _KVCRCore._consume_completed(core, []) == ([], False)
+    assert not core._state_lock.locked()
+    assert core._background_error is first_error
+    assert [call.args[0] for call in restore.call_args_list] == list(hit_keys)
+    assert not handler._slices and not handler._reserved_hits
+    [((result,), _)] = core._hints_dispatcher.report.call_args_list  # Reported once.
+    assert result.status is HintStatus.FAILED
+    expected = dict.fromkeys((1, 2), "incompatible_layout")
+    assert result.failures == expected | dict.fromkeys((3, 4), "operation_failed")
 
 
 def test_one_hold_finalizes_a_bounded_number_of_keys(pair, monkeypatch):

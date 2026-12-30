@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
@@ -28,7 +28,10 @@ if TYPE_CHECKING:
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
 
+    _CachedHit = tuple[BlockKey, tuple[str, ...]]
+
 # Keys progress finalizes per hold of the state lock; an operation is never split.
+# A destination admits a larger hint in slices of this size, one per hold.
 _HOLD_KEYS = 256
 
 
@@ -129,6 +132,10 @@ class _PendingHint:
     handed_off: set[BlockKey] | None
     # A retry must exclude the whole hint, even after sibling claims end.
     protected: frozenset[BlockKey]
+    queued: int = 0
+    held: list[tuple[OpHandle, dict[BlockKey, OpEntryResult]]] = field(
+        default_factory=list
+    )
 
 
 @dataclass
@@ -148,6 +155,10 @@ class _IndependentHintHandler(_HintHandler):
         self._deferred: dict[tuple[OpHandle, BlockKey], _PendingResidencyOp] = {}
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[OpHandle, _HintFetch] = {}
+        # The queue or current batch owns each slice until its lock hold ends.
+        self._slices: dict[int, tuple[_PendingHint | None, tuple[_CachedHit, ...]]] = {}
+        # Overlapping hints can reserve the same cached hit independently.
+        self._reserved_hits: Counter[_CachedHit] = Counter()
 
     # Source: the hint's recipient.
 
@@ -199,6 +210,13 @@ class _IndependentHintHandler(_HintHandler):
                     if key not in handed_off and (result is None or result.success):
                         failures[h] = "protected"
                         by_hash.pop(h, None)
+            if self._reserved_hits:
+                # A queued slice would fetch a dropped hit back.
+                for (layout, _), keys in groups.items():
+                    for key, h in keys.items():
+                        if (key, layout) in self._reserved_hits:
+                            failures[h] = "protected"
+                            by_hash.pop(h, None)
             queued = set(core._invalidation_handler.submit(by_hash.values()))
             core._drain_invalidation()
             for h, key in by_hash.items():
@@ -234,6 +252,55 @@ class _IndependentHintHandler(_HintHandler):
             )
         )
 
+    def _admitted(self, pending: _PendingHint) -> None:
+        pending.queued -= 1
+        if not pending.queued:
+            # Release finished groups first, even if a later transfer stalls.
+            self._completed.extendleft(reversed(pending.held))
+            pending.held.clear()
+
+    def _finish_slices(self, batch: list[object]) -> None:
+        core = self._core
+        pools = core._local_dram._pools
+        for item in batch:
+            continuation = self._slices.pop(id(item), None)
+            if continuation is None:
+                continue
+            lost, hits = continuation
+            for hit in hits:
+                users = self._reserved_hits.pop(hit)
+                if users > 1:
+                    self._reserved_hits[hit] = users - 1
+                    continue
+                # An admitted hit normally has a fetch claim. Restore only a
+                # copy still eligible for the reservation that just ended.
+                key, layout = hit
+                record = core._block_record_map.get(key)
+                if record is None or record.pending_invalidation:
+                    continue
+                copy = record.local_dram
+                if (
+                    copy is not None
+                    and copy.key_layout == layout
+                    and not copy.claim_count
+                ):
+                    try:
+                        pools._make_evictable(key)
+                    except Exception as error:
+                        pools._unscored.add(key)
+                        core._record_background_error(error)
+            if lost is not None:
+                # A backend error dropped this slice before its fetches ran.
+                self._admitted(lost)
+                for group in item.groups:
+                    try:
+                        self._complete(
+                            _HintFetch(lost, dict(zip(group.block_hashes, group.keys))),
+                            {},
+                        )
+                    except Exception as error:
+                        core._record_background_error(error)
+
     # Destination: the request's recipient.
 
     def defer(self, key: BlockKey, op: _PendingResidencyOp) -> bool:
@@ -260,8 +327,16 @@ class _IndependentHintHandler(_HintHandler):
         if deferred:
             # A deferred capacity waiter paused the caller's pass; continue it.
             local._resume_capacity_waiters()
-        while self._completed:
+        # Returning all the claims in one pass would undo the admission bound.
+        budget = _HOLD_KEYS
+        while self._completed and budget > 0:
             handle, entries = self._completed.popleft()
+            pending = self._pending_operations[handle].hint
+            if pending.queued:
+                # Keep early hits off the eviction queue while later slices allocate.
+                pending.held.append((handle, entries))
+                continue
+            budget -= len(entries)
             self._complete(self._pending_operations.pop(handle), entries)
 
     def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
@@ -318,7 +393,58 @@ class _IndependentHintHandler(_HintHandler):
             return
 
         handed_off: set[BlockKey] | None = set() if request.move else None
-        pending = _PendingHint(receipt, len(groups), handed_off, keys)
+        pending, cached = self._slices.get(id(request), (None, ()))
+        if pending is not None:
+            self._slices[id(request)] = None, cached  # Admitted in this hold.
+        elif key_count <= _HOLD_KEYS:
+            pending = _PendingHint(receipt, len(groups), handed_off, keys)
+        else:
+            # Admit _HOLD_KEYS keys per hold of the state lock, splitting a layout
+            # group if needed. Later slices queue behind work that arrived since.
+            slices, room = [[]], _HOLD_KEYS
+            for group in groups:
+                start = 0
+                while start < len(group.keys):
+                    if not room:
+                        slices.append([])
+                        room = _HOLD_KEYS
+                    end = min(start + room, len(group.keys))
+                    slices[-1].append(
+                        msgspec.structs.replace(
+                            group,
+                            keys=group.keys[start:end],
+                            block_hashes=group.block_hashes[start:end],
+                        )
+                    )
+                    room -= end - start
+                    start = end
+            pending = _PendingHint(
+                receipt,
+                sum(map(len, slices)),
+                handed_off,
+                protected=keys,
+                queued=len(slices),
+            )
+            records, pools = core._block_record_map, core._local_dram._pools
+            for part in slices[1:]:
+                later = msgspec.structs.replace(request, groups=tuple(part))
+                # Earlier fetches and callers between holds can both evict a hit
+                # before its slice gets a fetch claim: keep it out of the queue.
+                cached = []
+                for group in part:
+                    layout = group.key_layout
+                    if self._layout_sizes(layout) != group.sizes:
+                        continue
+                    for key in group.keys:
+                        record = records.get(key)
+                        local = record.local_dram if record is not None else None
+                        if local is not None and local.key_layout == layout:
+                            cached.append((key, layout))
+                            pools._remove_evictable(key, local, suspend=True)
+                self._reserved_hits.update(cached)
+                self._slices[id(later)] = pending, tuple(cached)
+                core._background_items.append(later)
+            groups = slices[0]
         for group in groups:
             operation = _HintFetch(pending, dict(zip(group.block_hashes, group.keys)))
             if self._layout_sizes(group.key_layout) != group.sizes:
@@ -345,6 +471,8 @@ class _IndependentHintHandler(_HintHandler):
                         receipt.action_type, "admission"
                     )
                 self._complete(operation, {})
+        if pending.queued:
+            self._admitted(pending)
 
     def _layout_sizes(self, layout: tuple[str, ...]) -> tuple[int, ...] | None:
         """Return piece sizes for a layout this destination can store."""
@@ -398,3 +526,5 @@ class _IndependentHintHandler(_HintHandler):
         self._completed.clear()
         self._deferred.clear()
         self._pending_operations.clear()
+        self._slices.clear()
+        self._reserved_hits.clear()

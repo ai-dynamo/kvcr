@@ -1323,8 +1323,12 @@ class _KVCRCore:
         except Exception as error:
             self._record_background_error(error)
         finally:
-            self._state_lock.release()
-        return framework, bool(self._background_items)
+            try:
+                if hints._slices:
+                    hints._finish_slices(batch)
+            finally:
+                self._state_lock.release()
+        return framework, bool(self._background_items or hints._completed)
 
     def _record_background_error(self, error: Exception) -> None:
         # The caller's next poll raises the first error from the batch or its cleanup.
