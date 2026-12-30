@@ -39,7 +39,7 @@ A, B = BlockKey(b"a"), BlockKey(b"b")
 @pytest.fixture
 def runtime(monkeypatch):
     def query(stream):
-        return (rt.first_stream_status if stream == "first" else 0,)
+        return (rt.first_stream_status if stream in ("first", 0x5678) else 0,)
 
     def copy(dst, src, sizes, count, attrs, indices, num_attrs, stream):
         assert len(dst) == len(src) == len(sizes) == count
@@ -447,7 +447,7 @@ def test_cuda_concurrent_deliveries(runtime, gpu, monkeypatch):
     assert agent.deregistered == [2, 1]
 
 
-@pytest.mark.parametrize("failure", ["launch", "query"])
+@pytest.mark.parametrize("failure", ["launch", "query", "driver"])
 def test_cuda_error_drains_independently_of_other_copies(
     runtime, gpu, failure, monkeypatch
 ):
@@ -461,20 +461,34 @@ def test_cuda_error_drains_independently_of_other_copies(
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")
+    if failure == "driver":
+        _, fake_v2, _ = _enable_fake_ctypes(runtime, fail_code=7)
+        runtime.CUresult = Mock(return_value="ERR_7")
+        monkeypatch.setattr(
+            ctypes, "CDLL", lambda _n: SimpleNamespace(cuMemcpyBatchAsync_v2=fake_v2)
+        )
     kvcr = _new_local_kvcr(agent, host, 2, framework_regions=[region])
     copy = runtime.cudaMemcpyBatchAsync.side_effect
     if failure == "launch":
         runtime.cudaMemcpyBatchAsync.side_effect = RuntimeError("ambiguous launch")
         runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
+    elif failure == "driver":
+        runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     else:
         runtime.first_stream_status = 1
-    first = kvcr.deposit({A: [_mem_descriptor()]})
+    first_blocks = (
+        _ref((A,), ("",), (0,)) if failure == "driver" else {A: [_mem_descriptor()]}
+    )
+    first = kvcr.deposit(first_blocks)
     _wait_until(lambda: runtime.cudaStreamQuery.called)
     runtime.cudaMemcpyBatchAsync.side_effect = copy
+    # Non-compact dict deposit uses runtime.cudaMemcpyBatchAsync even with ctypes on.
     second = kvcr.deposit({B: [_mem_descriptor(1)]})
     _expect(kvcr, second, {B: True})
     assert host.raw[4:] == b"bbbb"
     assert not agent.transfers
+    if failure == "driver":
+        runtime.CUresult.assert_called_once_with(7)
     # A successful query after an error proves quiescence only.
     runtime.first_stream_status = 0
     _expect(kvcr, first, {A: False})
@@ -524,6 +538,24 @@ def test_cuda_native_round_trip(monkeypatch):
         if supported:
             error, attrs = rt.cudaPointerGetAttributes(address)
             assert not error and attrs.type == rt.cudaMemoryType.cudaMemoryTypeHost
+        cuda = kvcr._core._progress._cuda
+        assert cuda is not None
+        expect_native = (
+            13000 <= driver.CUDA_VERSION < 14000
+            and driver.cuDriverGetVersion()[1] >= 13000
+        )
+        assert (cuda._ct_copy is not None) is expect_native
+        ct_devices = []
+        if cuda._ct_copy is not None:
+            assert cuda._ct_copy.__name__ == "cuMemcpyBatchAsync_v2"
+            ct_submit = cuda._ct_copy
+
+            def ct_copy(*args):
+                error, device = driver.cuCtxGetDevice()
+                ct_devices.append(None if error else int(device))
+                return ct_submit(*args)
+
+            monkeypatch.setattr(cuda, "_ct_copy", ct_copy)
         _round_trip(kvcr)
         expected[:, :size] = expected.flip(0)[:, :size]
         assert torch.equal(gpu.cpu(), expected)
@@ -542,7 +574,10 @@ def test_cuda_native_round_trip(monkeypatch):
         )
         expected[:2, :size] = expected[:2, :size].flip(0)
         assert torch.equal(gpu.cpu(), expected)
-        assert devices == [gpu.device.index] * 4
+        assert devices + ct_devices == [gpu.device.index] * 4
+        if expect_native:
+            assert devices == [gpu.device.index] * 2
+            assert ct_devices == [gpu.device.index] * 2
     finally:
         kvcr.close()
         error, after = rt.cudaPointerGetAttributes(address)
@@ -595,24 +630,70 @@ def _batch_sizes(runtime):
     return [list(c.args[2]) for c in runtime.cudaMemcpyBatchAsync.call_args_list]
 
 
-def test_compact_round_trip_hetero_sizes_telemetry_and_cache(runtime, monkeypatch):
+def _enable_fake_ctypes(runtime, *, attrs_ptr=0x1234, fail_code=0):
+    calls = []
+    attrs_obj = SimpleNamespace(srcAccessOrder=None, getPtr=lambda: attrs_ptr)
+
+    def fake_v2(dsts, srcs, sizes, count, a_ptr, attr_idx_ptr, num_attrs, stream):
+        idx = ctypes.cast(attr_idx_ptr, ctypes.POINTER(ctypes.c_size_t)).contents.value
+        assert (a_ptr, idx, num_attrs) == (attrs_ptr, 0, 1)
+        s = list((ctypes.c_uint64 * count).from_address(sizes))
+        calls.append((s, stream))
+        if fail_code:
+            return fail_code
+        d = (ctypes.c_uint64 * count).from_address(dsts)
+        src = (ctypes.c_uint64 * count).from_address(srcs)
+        for i in range(count):
+            ctypes.memmove(d[i], src[i], s[i])
+        return 0
+
+    runtime.CUDA_VERSION = 13030
+    runtime.cuDriverGetVersion = lambda: (0, 13010)
+    runtime.CUmemcpyAttributes_v1 = lambda: attrs_obj
+    runtime.CUmemcpySrcAccessOrder = SimpleNamespace(
+        CU_MEMCPY_SRC_ACCESS_ORDER_STREAM=1
+    )
+    runtime.CUresult = lambda code: f"ERR_{code}"
+    runtime.cudaStreamCreateWithFlags = Mock(side_effect=[(0, 0x5678), (0, 0x5679)])
+    return attrs_obj, Mock(side_effect=fake_v2), calls
+
+
+@pytest.mark.parametrize("use_ctypes", [False, True], ids=["python", "ctypes"])
+def test_compact_round_trip_hetero_sizes_telemetry_and_cache(
+    runtime, monkeypatch, use_ctypes
+):
     agent = FakeNixlAgent()
+    if use_ctypes:
+        attrs_obj, fake_v2, ct_calls = _enable_fake_ctypes(runtime)
+        monkeypatch.setattr(
+            ctypes, "CDLL", lambda _name: SimpleNamespace(cuMemcpyBatchAsync_v2=fake_v2)
+        )
     kvcr, gpu_a, gpu_b, _hosts = _hetero_kvcr(agent, enable_telemetry=True)
     cuda = kvcr._core._progress._cuda
     assert cuda is not None
+    if use_ctypes:
+        assert cuda._ct_copy is fake_v2 and attrs_obj.srcAccessOrder == 1
     build = Mock(wraps=cuda._build_compact_geometry)
     monkeypatch.setattr(cuda, "_build_compact_geometry", build)
 
     _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: True, B: True})
     _expect(kvcr, kvcr.deliver(_ref((A, B), ("a", "b"), (2, 3))), {A: True, B: True})
     assert build.call_args_list == [call("target", ("a", "b"))]
-    assert not agent.transfers and _batch_sizes(runtime) == [[4, 8, 4, 8], [4, 8, 4, 8]]
+    sizes = [s for s, _ in ct_calls] if use_ctypes else _batch_sizes(runtime)
+    assert not agent.transfers and sizes == [[4, 8, 4, 8], [4, 8, 4, 8]]
     assert gpu_a.raw[8:16] == b"a0a0a1a1" and gpu_b.raw[16:32] == b"B0B0B0B0B1B1B1B1"
     assert _byte_counters(kvcr) == [(24, ("local_fill",)), (24, ("local_deliver",))]
+    if use_ctypes:
+        assert not runtime.cudaMemcpyBatchAsync.called
+        assert all(stream == 0x5678 for _, stream in ct_calls)
 
-    # Nonzero-offset partial delivery exercises #286's slice(1, 2) return.
+    # Nonzero-offset partial delivery exercises #286's slice(1, 2) return and k == 1.
     _expect(kvcr, kvcr.deliver(_ref((A,), ("b",), (3,))), {A: True})
-    assert _batch_sizes(runtime)[-1] == [8] and gpu_b.raw[24:32] == b"B0B0B0B0"
+    last_sizes = ct_calls[-1][0] if use_ctypes else _batch_sizes(runtime)[-1]
+    assert last_sizes == [8] and gpu_b.raw[24:32] == b"B0B0B0B0"
+    if use_ctypes:
+        geom = cuda._compact_geometry("target", ("b",))
+        assert geom is not None and not geom.dram_sizes.flags.writeable
 
 
 def test_compact_hetero_bounds_and_quarantine(runtime):
@@ -678,3 +759,50 @@ def test_compact_partial_split_and_framework_control(runtime):
     assert gpu_a.raw[8:16] == b"a0a0a1a1" and gpu_b.raw[16:32] == b"B0B0B0B0B1B1B1B1"
     with pytest.raises(ValueError, match="local key layout"):
         kvcr.deposit(partial, expected_layout=["b"])
+
+
+def test_load_cu_memcpy_batch_gating(runtime, monkeypatch):
+    ptr, size = ctypes.c_void_p, ctypes.c_size_t
+    load = lambda: local_cuda._CudaCopier(runtime, runtime, 2, lambda _r: None)._ct_copy  # noqa: E731
+    legacy = SimpleNamespace(argtypes=None, restype=None)
+    fake_v2 = SimpleNamespace(argtypes=None, restype=None)
+    cdll = Mock(return_value=SimpleNamespace(cuMemcpyBatchAsync_v2=fake_v2))
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+
+    for cuda_ver, ver_ret in (
+        (12090, (0, 13010)),
+        (14000, (0, 13010)),
+        (13030, (0, 12090)),
+        (13030, (35, 13010)),
+    ):
+        _enable_fake_ctypes(runtime)
+        runtime.CUDA_VERSION = cuda_ver
+        runtime.cuDriverGetVersion = lambda ret=ver_ret: ret
+        assert load() is None
+    assert not cdll.called
+
+    # Zero getPtr, missing libcuda.so.1, and missing _v2 (9-arg legacy) fall back.
+    _enable_fake_ctypes(runtime, attrs_ptr=0)
+    assert load() is None
+    cdll.side_effect = OSError("missing")
+    _enable_fake_ctypes(runtime)
+    assert load() is None
+    cdll.side_effect = None
+    cdll.return_value = SimpleNamespace(cuMemcpyBatchAsync=legacy)
+    assert load() is None and legacy.argtypes is None
+
+    # CUDA 14+ driver with CUDA 13 bindings binds the version-suffixed _v2 ABI.
+    cdll.return_value = SimpleNamespace(cuMemcpyBatchAsync_v2=fake_v2)
+    runtime.cuDriverGetVersion = lambda: (0, 14000)
+    assert load() is fake_v2
+    assert fake_v2.argtypes == (
+        ptr,
+        ptr,
+        ptr,
+        size,
+        ptr,
+        ctypes.POINTER(size),
+        size,
+        ptr,
+    )
+    assert fake_v2.restype is ctypes.c_int
