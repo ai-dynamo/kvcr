@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import msgspec
 
 from ..config import LocalDramOptions
+from ..policy import LRUPolicy
 from ..runtime.policy_runtime import _EvictionQueue
 from ..runtime.progress import _OpId, _TransferRef
 from ..types import (
@@ -1061,6 +1062,22 @@ class _LocalDramPools:
                         continue
                     if residency.source_readers:
                         continue
+                policy = self._kvcr._policy._policy
+                if (
+                    isinstance(policy, LRUPolicy)
+                    and type(policy).eviction_score is LRUPolicy.eviction_score
+                ):
+                    cur_score = self._evictable.score(key)
+                    if cur_score is not None:
+                        ts = record.last_access if record.last_access is not None else -1.0
+                        pos = record.position
+                        if pos > 65535:
+                            pos = 65535
+                        true_score = float(ts - (pos if pos > 0 else 0) * 1e-5)
+                        if true_score > cur_score:
+                            pools = frozenset(p for p, _ in residency.pool_counts)
+                            self._evictable.insert(key, true_score, pools)
+                            continue
                 size_bytes = residency.size_bytes
                 decision, eviction_pending = self._kvcr._decide_eviction(
                     self._kvcr._block_meta(key, record, size_bytes),

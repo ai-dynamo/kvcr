@@ -307,6 +307,7 @@ class _LocalDram:
         )
         self._pending_residency_ops: dict[_OpId, _PendingResidencyOp] = {}
         self._pending_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
+        self._op_steps: dict[_OpId, float] = {}
         self._capacity_waiters: deque[_CapacityWaiter] = deque()
         self._resuming_capacity_waiters = False
         self._abandon_grace = (
@@ -950,6 +951,8 @@ class _LocalDram:
         affected_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
         deliver_keys: dict[_OpId, list[BlockKey]] = {}
         now = self._kvcr._clock()
+        fill_step = self._kvcr._next_logical_step()
+        deferred_releases: list[tuple[BlockKey, _BlockRecord, _LocalDramResidency]] = []
         offset = 0
         for key, indices in zip(ordered_keys, local_indices):
             start = offset
@@ -1000,7 +1003,8 @@ class _LocalDram:
                         ):
                             refs = dst_descriptors[start:offset]
                         self._pools._publish_source(key, residency, refs)
-                    record.last_access = now
+                    if record.last_access is None or fill_step > record.last_access:
+                        record.last_access = fill_step
                     if not was_ready:
                         self._kvcr._on_ingest(
                             self._kvcr._block_meta(key, record, residency.size_bytes),
@@ -1031,9 +1035,16 @@ class _LocalDram:
                         if not key_success and key not in op.results:
                             op.results[key] = failure
                             affected_residency_ops[op_id] = op
-            self._pools._release_claim(key, residency)
-            if record.local_dram is None:
-                failed.append(key)
+            if (
+                key_success
+                and residency.state is _LocalDramState.READY
+                and not residency.retire_on_release
+            ):
+                deferred_releases.append((key, record, residency))
+            else:
+                self._pools._release_claim(key, residency)
+                if record.local_dram is None:
+                    failed.append(key)
 
             failed_pieces = None
             if (
@@ -1092,6 +1103,10 @@ class _LocalDram:
                         deliver_op.results[key] = failure
                     affected_deliver_ops[op_id] = deliver_op
 
+        for rel_key, rel_record, rel_residency in reversed(deferred_releases):
+            self._pools._release_claim(rel_key, rel_residency)
+            if rel_record.local_dram is None:
+                failed.append(rel_key)
         self._pools._update_capacity_pressure()
         if self._kvcr._key_history_enabled:
             self._kvcr._log_key_history("ready", committed, CacheTier.LOCAL_G2)
@@ -1178,6 +1193,8 @@ class _LocalDram:
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         now = self._kvcr._clock()
+        if op.op_id not in self._op_steps:
+            self._op_steps[op.op_id] = self._kvcr._next_logical_step()
         previous = None
         indices = None
         for key in keys:
@@ -1251,6 +1268,10 @@ class _LocalDram:
         if copy.deliver_op_id is None:
             raise RuntimeError("local delivery has no owning operation")
         op = self._pending_deliver_ops.get(copy.deliver_op_id)
+        step = self._op_steps.get(copy.deliver_op_id)
+        if copy.success and step is None:
+            step = self._kvcr._next_logical_step()
+        deferred_releases: list[tuple[BlockKey, _LocalDramResidency]] = []
         for key in copy.ordered_keys:
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
@@ -1261,12 +1282,18 @@ class _LocalDram:
             ):
                 raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
             if copy.success:
-                self._kvcr._record_access((key,))
-            self._pools._release_claim(key, residency)
+                assert step is not None
+                self._kvcr._record_access_at((key,), step)
+            if not residency.retire_on_release:
+                deferred_releases.append((key, residency))
+            else:
+                self._pools._release_claim(key, residency)
             if op is not None:
                 op.claimed_keys.remove(key)
                 op.active_keys.discard(key)
                 op.results[key] = _SUCCESS_RESULT if copy.success else _FAILED_RESULT
+        for rel_key, rel_residency in reversed(deferred_releases):
+            self._pools._release_claim(rel_key, rel_residency)
         self._pools._update_capacity_pressure()
         if op is not None:
             self._finish_deliver_if_ready(op)
@@ -1308,6 +1335,7 @@ class _LocalDram:
             or self._pending_deliver_ops.pop(op.op_id, None) is None
         ):
             return
+        self._op_steps.pop(op.op_id, None)
         # Submitted copies retain their claims until native completion.
         self._pools.release_sources(op.claimed_keys - op.active_keys)
         op.claimed_keys.clear()

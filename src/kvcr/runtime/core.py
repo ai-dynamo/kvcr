@@ -353,6 +353,7 @@ class _KVCRCore:
 
         # Operational clock and optional telemetry clock.
         self._clock: _Clock = time.monotonic
+        self._logical_step: float = 0.0
         stats_factory = self._stats_factory if self.config.enable_telemetry else None
         telemetry_enabled = stats_factory is not None
         self._stats = stats_factory() if stats_factory is not None else None
@@ -695,7 +696,7 @@ class _KVCRCore:
                 return
 
             timestamp = (
-                self._clock()
+                self._next_logical_step()
                 if use_current_time
                 else max(
                     (
@@ -709,8 +710,11 @@ class _KVCRCore:
             blocks = []
             local_dram, g3 = self._local_dram, self._g3
             for key, (position, record) in records.items():
-                record.last_access = timestamp
-                if record.position != position:
+                if timestamp is not None and (
+                    record.last_access is None or timestamp > record.last_access
+                ):
+                    record.last_access = timestamp
+                if position >= 0 and (record.position < 0 or position < record.position):
                     record.position = position
                     residency = record.local_dram
                     if record.g3 is not None or (
@@ -1770,12 +1774,20 @@ class _KVCRCore:
             position=record.position,
         )
 
-    def _record_access(self, keys: Collection[BlockKey]) -> None:
-        now = self._clock()
+    def _next_logical_step(self) -> float:
+        step = self._logical_step + 1.0
+        self._logical_step = step
+        return step
+
+    def _record_access_at(self, keys: Collection[BlockKey], step: float) -> None:
         for key in keys:
             record = self._block_record_map[key]
             record.access_count += 1
-            record.last_access = now
+            if record.last_access is None or step > record.last_access:
+                record.last_access = step
+
+    def _record_access(self, keys: Collection[BlockKey]) -> None:
+        self._record_access_at(keys, self._next_logical_step())
 
     def _prune_block_record(self, key: BlockKey) -> None:
         record = self._block_record_map.get(key)

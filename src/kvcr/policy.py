@@ -3,7 +3,6 @@
 """Public policy API for controlling KVCR placement and eviction."""
 
 import logging
-from math import ulp
 
 from .types import (
     BlockMeta,
@@ -136,9 +135,10 @@ class LRUPolicy(FIFOPolicy):
         source: CacheTier,
     ) -> float:
         timestamp = meta.last_access if meta.last_access is not None else -1.0
-        # Small tail-first bias at monotonic-clock scale; epoch times amplify it.
-        # Very close access times can also reorder.
-        return timestamp - max(meta.position, 0) * ulp(timestamp)
+        pos = meta.position
+        if pos > 65535:
+            pos = 65535
+        return timestamp - (pos if pos > 0 else 0) * 1e-5
 
 
 class G3LRUPolicy(LRUPolicy):
