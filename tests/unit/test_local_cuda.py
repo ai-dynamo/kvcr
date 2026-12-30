@@ -29,6 +29,7 @@ from _kvcr_test_utils import (
 from kvcr import KVCR, KVCRBindings
 from kvcr.backends import local_dram
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
+from kvcr.runtime import local_cuda
 from kvcr.runtime import progress as progress_module
 from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
 
@@ -419,7 +420,7 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     assert retained() is not None
 
 
-def test_cuda_concurrent_deliveries(runtime, gpu):
+def test_cuda_concurrent_deliveries(runtime, gpu, monkeypatch):
     agent = FakeNixlAgent()
     host = ctypes.create_string_buffer(8)
     addr = ctypes.addressof(gpu)
@@ -436,9 +437,14 @@ def test_cuda_concurrent_deliveries(runtime, gpu):
     runtime.first_stream_status = 0
     _expect(kvcr, first, {A: True})
     assert gpu.raw[16:28] == b"aaaa....bbbb"
-    runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (0,)]
+    runtime.cudaStreamDestroy.side_effect = [RuntimeError("destroy failed"), (1,)]
+    warning = Mock(side_effect=OSError("log full"))
+    monkeypatch.setattr(local_cuda.logger, "warning", warning)
     kvcr.close()
     assert runtime.cudaStreamDestroy.call_count == 2
+    assert warning.call_count == 2
+    runtime.cudaHostUnregister.assert_called_once_with(ctypes.addressof(host))
+    assert agent.deregistered == [2, 1]
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])

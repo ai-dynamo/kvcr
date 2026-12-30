@@ -7,7 +7,7 @@ import os
 import time
 import weakref
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain
@@ -465,9 +465,11 @@ class _CudaCopier:
                     with self._activate(stream.context):
                         (error,) = self._rt.cudaStreamDestroy(stream.handle)
                     if error:
-                        logger.warning("cudaStreamDestroy failed: %s", error)
+                        with suppress(Exception):
+                            logger.warning("cudaStreamDestroy failed: %s", error)
                 except Exception:
-                    logger.warning("cudaStreamDestroy failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("cudaStreamDestroy failed", exc_info=True)
 
         if not self._registered_pools:
             return
