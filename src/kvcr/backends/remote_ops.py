@@ -137,6 +137,24 @@ _ControlMessage = (
 _CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
 
 
+class _ControlRoute(msgspec.Struct):
+    # Inspect the discriminator without allocating the peer message's body.
+    type: object = msgspec.UNSET
+
+
+_CONTROL_ROUTE_DECODER = msgspec.msgpack.Decoder(_ControlRoute)
+
+
+def _decode_control_message(message: bytes) -> _ControlMessage | bytes:
+    """Decode a typed peer message; an untagged hint envelope stays undecoded."""
+    try:
+        return _CONTROL_DECODER.decode(message)
+    except msgspec.ValidationError:
+        if _CONTROL_ROUTE_DECODER.decode(message).type is not msgspec.UNSET:
+            raise
+        return message
+
+
 # Known reasons map identically for whole-write failures and unserved blocks.
 _STATUS_BY_REASON = {
     Reason.NOT_RESIDENT: OpEntryStatus.UNAVAILABLE,

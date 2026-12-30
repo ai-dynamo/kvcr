@@ -27,6 +27,7 @@ _FRAME_HEADER = struct.Struct("!I")
 _MAX_FRAME_BYTES = 1 << 20
 _TIMEOUT_SECONDS = 60.0
 _MAX_RECV_BATCH = 64
+_CONTROL_POLL_BYTES = 1 << 20
 _MAX_FDS = 2
 _ENCODER = msgspec.msgpack.Encoder()
 _T = TypeVar("_T")
@@ -323,9 +324,11 @@ class ZmqPeerControlChannel:
         try:
             if not socket.poll(0):
                 return messages
-            while len(messages) < _MAX_RECV_BATCH:
+            budget = _CONTROL_POLL_BYTES
+            while len(messages) < _MAX_RECV_BATCH and budget > 0:
                 message = socket.recv(flags=zmq.NOBLOCK)
                 messages.append((message, time.monotonic()))
+                budget -= len(message)
         except zmq.Again:
             return messages
         except zmq.ZMQError:

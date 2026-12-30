@@ -24,6 +24,7 @@ import msgspec
 
 from .. import _nvtx
 from ..config import RemoteFWDramOptions
+from ..runtime.control_channels import _CONTROL_POLL_BYTES, _MAX_RECV_BATCH
 from ..runtime.core import (
     DURATION_METRIC,
     TRANSFER_BYTES_METRIC,
@@ -49,8 +50,8 @@ from ..types import (
 )
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
 from .remote_ops import (
-    _CONTROL_DECODER,
     _ControlMessage,
+    _decode_control_message,
     _decode_notif,
     _failed_result,
     _Invalidate,
@@ -179,6 +180,8 @@ class _RemoteFWDram:
         self._sources = _RemoteSources(self, kvcr)
 
         # Progress-thread state: G2 control and outbound events.
+        self._received_control: deque[tuple[bytes, float]] = deque()
+        self._undecodable_logged = False
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
@@ -856,6 +859,7 @@ class _RemoteFWDram:
                     reason=Reason.SHUTDOWN.value,
                 )
         self._pending_local_sources.clear()
+        self._received_control.clear()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
             close_control()
@@ -863,19 +867,43 @@ class _RemoteFWDram:
     def _process_control_messages(self, progress: _KVCRProgress) -> bool:
         if self._control is None:
             return False
-        try:
-            messages = self._control.recv()
-        except Exception:
-            logger.warning("KVCR control receive failed", exc_info=True)
-            return False
-        handled = False
-        for message, received_at in messages:
+        messages = self._received_control
+        if not messages:
             try:
-                payload = _CONTROL_DECODER.decode(message)
-            except msgspec.ValidationError as error:
-                handled |= self._handle_malformed_start_write(progress, message, error)
+                messages.extend(self._control.recv())
+            except Exception:
+                logger.warning("KVCR control receive failed", exc_info=True)
+                return False
+        handled = False
+        # Custom channels may return larger batches than the built-in socket.
+        # Bound routing work before parsing hints so native completions get a turn.
+        budget = _CONTROL_POLL_BYTES
+        for _ in range(min(len(messages), _MAX_RECV_BATCH)):
+            if budget <= 0:
+                break
+            message, received_at = messages.popleft()
+            budget -= len(message)
+            try:
+                payload = _decode_control_message(message)
+            except Exception as error:  # Any undecodable input.
+                if isinstance(
+                    error, msgspec.ValidationError
+                ) and self._handle_malformed_start_write(progress, message, error):
+                    handled = True
+                    continue
+                # Neither a peer message nor a hint envelope: warn once.
+                logger.log(
+                    logging.DEBUG if self._undecodable_logged else logging.WARNING,
+                    "KVCR control frame dropped: undecodable; bytes=%d head=%r: %s",
+                    len(message),
+                    bytes(message[:16]),
+                    error,
+                )
+                self._undecodable_logged = True
                 continue
-            except (TypeError, msgspec.DecodeError):
+            if payload is message:
+                self._kvcr._hints_dispatcher.submit_raw(message)
+                handled = True
                 continue
             handled_at = self._kvcr._timer()
             if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
@@ -917,7 +945,7 @@ class _RemoteFWDram:
                 self._record_progress_duration(
                     f"control_{payload.__struct_config__.tag}", handled_at, "handled"
                 )
-        return handled
+        return handled or bool(messages)
 
     def _send_control(
         self,

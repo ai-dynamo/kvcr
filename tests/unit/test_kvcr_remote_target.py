@@ -2579,6 +2579,7 @@ class _Pair:
             or peer.kvcr._core._progress._in_flight_ops
             or peer.kvcr._core._hints_dispatcher.needs_progress_poll()
             or peer.control.incoming
+            or peer.kvcr._core._remote_fw_dram._received_control
             or not peer.kvcr._core._progress._submissions.empty()
             for peer in (self.source, self.target)
         )

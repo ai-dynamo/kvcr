@@ -31,7 +31,7 @@ from test_kvcr_remote_target import _Pair
 from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.remote_ops import _FetchGroup, _KeysToFetch, _TargetPullOp
 from kvcr.config import KVCRConfig, RemoteFWDramOptions
-from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
+from kvcr.hints.dispatcher import _INBOX_CAPACITY, _LOGGED_HANDLER_ERRORS
 from kvcr.hints.hint_handler import _IndependentHintHandler
 from kvcr.hints.hint_types import _KVInvalidateHint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
@@ -469,6 +469,75 @@ def test_independent_no_retain_controls_full_and_partial_deposits(
     _idle(pair, poll=False)
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_control_hint_backpressure_preserves_peer_control(pair, shutdown, monkeypatch):
+    core = pair.source.kvcr._core
+    destination = pair.target.kvcr._core
+    pending = destination._background_items
+    dispatcher = core._hints_dispatcher
+    inbox = dispatcher._inbox
+    envelope = _envelope(
+        _fetch("fetch", "tcp://replacement:9", [123]),
+        _fetch("evict", "tcp://replacement:9", [123], "kv.evict_on_fetch"),
+        _independent("good", pair.target.control.endpoint, [123], "kv.move"),
+        _HintAction("set", "kv.no_retain", "1.0", {
+            "block_hashes": [999], "no_retain": True,
+        }),
+        _HintAction("drop", "kv.invalidate", "1.0", {"block_hashes": [999]}),
+    )  # fmt: skip
+    prefix = [
+        ("fetch", HintStatus.REJECTED, "request_scoped_hint"),
+        ("evict", HintStatus.REJECTED, "request_scoped_hint"),
+        ("set", HintStatus.COMPLETED, None),
+        ("good", HintStatus.ACCEPTED, None),
+    ]
+    overflow = _envelope(
+        _independent("overflow", pair.target.control.endpoint, [999], "kv.prefetch")
+    )
+    with core._state_lock, destination._state_lock:
+        with monkeypatch.context() as patch:
+            queued_per_turn = []
+            patch.setattr(
+                dispatcher, "poll", lambda: queued_per_turn.append(len(dispatcher._raw))
+            )
+            patch.setattr("kvcr.backends.remote_fw_dram._CONTROL_POLL_BYTES", 1024)
+            pair.source.control.incoming.extend(
+                [msgspec.msgpack.encode(envelope)]
+                + [msgspec.msgpack.encode(overflow)] * (_INBOX_CAPACITY + 1)
+            )
+            _await_control_turn(pair.source.kvcr, pair.source.control, "queued")
+            # Routing is bounded per turn and decodes nothing before a poll.
+            assert len(dispatcher._raw) == _INBOX_CAPACITY + 2 and not inbox
+            assert any(0 < count < 64 for count in queued_per_turn)
+        pair.until(
+            lambda: any(isinstance(item, _KeysToFetch) for item in pending), poll=False
+        )
+        # Only the blocked socket envelope is decoded. API slots stay available.
+        assert dispatcher._socket_batch and not inbox
+        assert len(dispatcher._raw) == _INBOX_CAPACITY + 1
+        # Both locks are held: the invalidation and the destination's admission
+        # wait, the rule is set without a lock, peer control stays responsive.
+        for peer in (pair.source, pair.target):
+            _await_control_turn(peer.kvcr, peer.control, "admission")
+        assert not pair.target_reports and core._no_retain == {999}
+        assert _take(pair.source_reports) == prefix
+        if shutdown:
+            for peer in (pair.source, pair.target):
+                peer.kvcr.close()
+            # Queued hints are discarded, not run: nothing more is reported.
+            assert not dispatcher.needs_progress_poll() and not pending
+            assert not pair.source_reports and not pair.target_reports
+            return
+    _wait_until(lambda: len(pair.source_reports) == _INBOX_CAPACITY + 2)
+    reports = _take(pair.source_reports)
+    assert reports[0] == ("drop", HintStatus.FAILED, None)
+    assert set(reports[1:]) == {("overflow", HintStatus.FAILED, None)}
+    pair.source.agent.state = "DONE"
+    pair.until(lambda: pair.target_reports, poll=False)
+    assert pair.target_reports[-1].status is HintStatus.COMPLETED
+    _idle(pair, poll=False)
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -497,7 +566,17 @@ def test_independent_hints_are_rejected_at_the_source_before_resolution(
             "destination_control_endpoint"
         )
     remote = kvcr._core._remote_fw_dram
-    kvcr.submit_hint(_envelope(hint), request_id)
+    if request_id is None:
+        raw = msgspec.msgpack.encode(_envelope(hint))
+        peer = msgspec.msgpack.encode(_KeysToFetch("x", None, False, ()))
+        # Undecodable strings are dropped, at ingress and at the deferred parse.
+        remote._control.incoming += [
+            peer.replace(b"\xa1x", b"\xa1\xff"),
+            raw.replace(b"\xa2a1", b"\xa2\xff\xfe"),
+            raw,
+        ]
+    else:
+        kvcr.submit_hint(_envelope(hint), request_id)
     _wait_until(lambda: results)
     assert [
         (r.action_type, r.status, r.reason, r.request_id, r.message_id) for r in results
@@ -601,7 +680,7 @@ def test_query_keeps_remote_selection_after_duplicate_local_hit(pair, monkeypatc
     class Keys(list):
         def __iter__(self):
             yield self[0]
-            target.submit_hint(invalidate)
+            pair.target.control.incoming.append(msgspec.msgpack.encode(invalidate))
             # Progress queues the removal for this caller, who is inside query().
             _wait_until(lambda: removal in target._core._inventory_events)
             yield self[1]
@@ -644,7 +723,7 @@ def test_query_sees_a_prefetch_that_finishes_during_lookup(pair, monkeypatch, se
 
 @pytest.mark.parametrize("action", ["kv.prefetch", "kv.move"])
 @pytest.mark.parametrize(
-    "carrier", [None, "unrelated-request"], ids=["standalone", "piggyback"]
+    "carrier", [None, "unrelated-request"], ids=["direct", "piggyback"]
 )
 @pytest.mark.parametrize("first", ["cached", "hint", "framework"])
 def test_independent_transfer_preserves_carrier_and_releases_claims(
@@ -675,7 +754,14 @@ def test_independent_transfer_preserves_carrier_and_releases_claims(
         handle = target.fetch((_KEY,), "req")
         pair.until(lambda: len(source.agent.xfers) > before, poll=False)
     with source.kvcr._core._state_lock:
-        _submit(pair, action, carrier, (123, 999))
+        if carrier is None:
+            hint = _independent(
+                "action", pair.target.control.endpoint, [123, 999], action
+            )
+            source.control.incoming.append(msgspec.msgpack.encode(_envelope(hint)))
+            _wait_until(lambda: pair.source_reports)
+        else:
+            _submit(pair, action, carrier, (123, 999))
     assert remote._request_hints == advice
     if carrier:
         source.kvcr.discard_hint(carrier)

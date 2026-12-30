@@ -304,7 +304,7 @@ KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when
 
 `kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and the grace period for partial peer deliveries, and waits for existing readers to drain.
 
-Independent hints do not depend on framework polling: each peer advances them on its progress thread and reports their results in its local log. Each peer's next `poll_completed()` hands the resulting inventory events to its sink. After an uncertain transfer, each peer still reclaims the affected memory through `poll_completed()` once native access has stopped.
+Independent hints do not depend on framework polling: each peer advances them on its progress thread and reports their results in its local log. A router can also send them directly to a KVCR's control endpoint; on this path, request-scoped hints are rejected and envelopes over the size or backlog limit are dropped. Each peer's next `poll_completed()` hands the resulting inventory events to its sink. After an uncertain transfer, each peer still reclaims the affected memory through `poll_completed()` once native access has stopped.
 
 ### Peer control and liveness
 
