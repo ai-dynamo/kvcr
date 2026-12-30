@@ -45,8 +45,7 @@ _LAYOUT_MISMATCH_RESULT = OpEntryResult(
 )
 _IDLE_WAIT_SECONDS = 0.001
 _CUDA_POLL_SECONDS = 0.00005
-_CUDA_TAIL_SECONDS = 0.007
-_CUDA_TAIL_POLL_SECONDS = 0.00015
+_CUDA_PROGRESS_SECONDS = 0.004
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
@@ -230,7 +229,8 @@ class _KVCRProgress:
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
         self._logged_local_cuda = False
-        self._cuda_poll_delay: float | None = None
+        self._poll_cuda_soon = False
+        self._cuda_poll_until = 0.0
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -315,19 +315,15 @@ class _KVCRProgress:
                 state.outcome = False
                 return None
             if not done:
-                if state.outcome is None:
-                    # A fresh copy takes priority over older copies in this iteration.
-                    past_fast = time.monotonic() - stream.fast_poll_until
-                    if past_fast < 0:
-                        self._cuda_poll_delay = _CUDA_POLL_SECONDS
-                    elif (
-                        past_fast < _CUDA_TAIL_SECONDS and self._cuda_poll_delay is None
-                    ):
-                        self._cuda_poll_delay = _CUDA_TAIL_POLL_SECONDS
+                if state.outcome is None and time.monotonic() < self._cuda_poll_until:
+                    self._poll_cuda_soon = True
                 return None
             del self._active_transfers[transfer_id]
             if state.outcome is False:
                 return False, None
+            # A completed copy frees bandwidth for remaining streams.
+            if self._active_transfers:
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
             if not self._logged_local_cuda:
                 self._logged_local_cuda = True
                 with suppress(Exception):
@@ -429,7 +425,7 @@ class _KVCRProgress:
             if cuda.submit(
                 stream, sources, destinations, sizes, clock=clock, deadline=deadline
             ):
-                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
                 return transfer_id, True
         except _CudaContextUnavailable:
             with suppress(Exception):
@@ -823,15 +819,16 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
-                self._cuda_poll_delay = None
+                self._poll_cuda_soon = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
-                if self._cuda_poll_delay is not None:
-                    # CUDA cannot wake the input pollers, which use whole milliseconds.
-                    time.sleep(self._cuda_poll_delay)
+                if self._poll_cuda_soon:
+                    # CUDA cannot wake the input pollers, which use whole
+                    # milliseconds. Yield briefly while copies make progress.
+                    time.sleep(_CUDA_POLL_SECONDS)
                     continue
                 if (
                     self._in_flight_ops

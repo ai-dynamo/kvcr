@@ -241,7 +241,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     monkeypatch.setattr(progress, "_wait_for_work", wait)
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-    assert sleeps == [50e-6] * 2 + [150e-6] * 14
+    assert sleeps == [50e-6] * 8
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed"])

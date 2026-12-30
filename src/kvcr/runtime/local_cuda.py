@@ -57,7 +57,6 @@ class _CudaStream:
     device: int
     handle: Any
     context: Any
-    fast_poll_until: float = 0.0
 
 
 class _CudaCopier:
