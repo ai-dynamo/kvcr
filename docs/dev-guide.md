@@ -163,6 +163,8 @@ Same-process copies between DRAM and GPU memory use CUDA 13 batching by default 
 
 By default, KVCR tries to register GPU-facing local DRAM pools with CUDA at startup. This can speed up copies but may pin entire pools until shutdown. Set `KVCRConfig.register_dram_for_gpu` to `False` to skip registration while keeping CUDA batching. At `INFO` level, KVCR logs a summary of CUDA pool registration and each agent's first successful CUDA batch.
 
+When the progress thread has no other work, it sleeps for 50 µs between CUDA checks for the first millisecond after submission. It then sleeps for 150 µs between checks until the copy completes or 8 ms have elapsed since submission. After that it resumes interruptible waits. Overlapping copies share this loop, so new submissions can keep polling frequent. This can reduce completion latency at the cost of extra CPU time.
+
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
