@@ -845,7 +845,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
     kvcr.release(claims)  # A claim on s1 is still valid.
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
     full_held = sum(key not in evicted for key in (f1, grouped))
-    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._evictable_slots == {"full": full_held, "swa": swa_held}
     assert dram._capacity_eviction_key is None
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
