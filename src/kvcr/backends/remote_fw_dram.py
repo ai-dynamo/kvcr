@@ -180,7 +180,7 @@ class _RemoteFWDram:
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
-        self._telemetry_enabled = kvcr.config.enable_telemetry
+        self._telemetry_enabled = kvcr._stats is not None
         self._remote_agents_by_target: dict[str, tuple[bytes, str, _RegionMaps]] = {}
         # Bumped whenever a name's route is replaced: NIXL hands the same
         # handle back for a reused name, so queued operations from the dead
