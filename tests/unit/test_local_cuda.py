@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 from _kvcr_test_utils import (
     _OPEN_KVCRS,
+    FakeBytesControl,
     FakeNixlAgent,
     FakePrimaryPinning,
     _mem_descriptor,
@@ -101,6 +102,12 @@ def _region(addr, device, size=4, stride=8, label=":*"):
 
 def _expect(kvcr, handle, entries, timeout=1):
     assert _poll_until(kvcr, bool, timeout=timeout) == [(handle, _op_entries(entries))]
+
+
+def _ref(keys, labels, indices):
+    return MemoryRefBatch(
+        end_point_name="target", keys=keys, labels=labels, element_indices=indices
+    )
 
 
 def _round_trip(kvcr):
@@ -296,18 +303,14 @@ def test_cuda_checks_each_allocation_on_stream_reuse(runtime, gpu, owner, device
         (0, SimpleNamespace(device=device, type=kind)),
     ]
     first = {A: [_mem_descriptor(0, ":a")]}
-    mixed = {B: [_mem_descriptor(1, ":a"), _mem_descriptor(1, ":b")]}
     _expect(kvcr, kvcr.deposit(first), {A: True})
     assert not agent.transfers
-    _expect(kvcr, kvcr.deposit(mixed), {B: True})
+    _expect(kvcr, kvcr.deposit(_ref([B], [":a", ":b"], [1])), {B: True})
     assert host.raw == b"aaaabbbb...."
     assert agent.transfers == agent.released_xfers == [1]
     _expect(kvcr, kvcr.deliver(first), {A: True})
-    compact = MemoryRefBatch(
-        end_point_name="target", keys=[B], labels=[":a", ":b"], element_indices=[2]
-    )
     gpu[16:24] = b"_" * 8
-    _expect(kvcr, kvcr.deliver(compact), {B: True})
+    _expect(kvcr, kvcr.deliver(_ref([B], [":a", ":b"], [2])), {B: True})
     assert agent.transfers == agent.released_xfers == [1, 2]
     assert agent.xfer_backends == [["LIBFABRIC"], ["LIBFABRIC"]]
     assert gpu.raw[16:24] == b"bbbb...."
@@ -510,9 +513,154 @@ def test_cuda_native_round_trip(monkeypatch):
         _round_trip(kvcr)
         expected[:, :size] = expected.flip(0)[:, :size]
         assert torch.equal(gpu.cpu(), expected)
-        assert devices == [gpu.device.index] * 2
+        batch_keys = (BlockKey(b"c"), BlockKey(b"d"))
+        _expect(
+            kvcr,
+            kvcr.deposit(_ref(batch_keys, (":k",), (0, 1))),
+            dict.fromkeys(batch_keys, True),
+            10,
+        )
+        _expect(
+            kvcr,
+            kvcr.deliver(_ref(batch_keys, (":k",), (1, 0))),
+            dict.fromkeys(batch_keys, True),
+            10,
+        )
+        expected[:2, :size] = expected[:2, :size].flip(0)
+        assert torch.equal(gpu.cpu(), expected)
+        assert devices == [gpu.device.index] * 4
     finally:
         kvcr.close()
         error, after = rt.cudaPointerGetAttributes(address)
         host.close()
     assert not error and after.type == before.type
+
+
+def _hetero_kvcr(
+    agent,
+    *,
+    enable_telemetry=False,
+    framework_control=None,
+    on_resilience_event=None,
+):
+    """Two pools with distinct piece sizes (4, 8) and DRAM capacities (4, 2)."""
+    gpu_a = ctypes.create_string_buffer(b"a0a0a1a1a2a2a3a3")
+    gpu_b = ctypes.create_string_buffer(b"B0B0B0B0B1B1B1B1B2B2B2B2B3B3B3B3")
+    host_a, host_b = ctypes.create_string_buffer(16), ctypes.create_string_buffer(16)
+    kvcr = _new_kvcr(
+        agent,
+        FakePrimaryPinning(),
+        framework_control,
+        config=KVCRConfig(
+            "target",
+            [("a", 4), ("b", 8)],
+            nixl_listen_port=1,
+            enable_telemetry=enable_telemetry,
+        ),
+        framework_regions=[
+            _region(ctypes.addressof(gpu_a), 1, size=4, stride=4, label="a"),
+            _region(ctypes.addressof(gpu_b), 1, size=8, stride=8, label="b"),
+        ],
+        local_dram=LocalDramOptions(
+            [("a", ctypes.addressof(host_a), 16), ("b", ctypes.addressof(host_b), 16)]
+        ),
+        on_resilience_event=on_resilience_event,
+    )
+    return kvcr, gpu_a, gpu_b, (host_a, host_b)
+
+
+def _byte_counters(kvcr):
+    return [
+        (val, labels)
+        for kind, name, val, labels in kvcr.get_stats().records
+        if kind == "counter" and "bytes" in name
+    ]
+
+
+def _batch_sizes(runtime):
+    return [list(c.args[2]) for c in runtime.cudaMemcpyBatchAsync.call_args_list]
+
+
+def test_compact_round_trip_hetero_sizes_telemetry_and_cache(runtime, monkeypatch):
+    agent = FakeNixlAgent()
+    kvcr, gpu_a, gpu_b, _hosts = _hetero_kvcr(agent, enable_telemetry=True)
+    cuda = kvcr._core._progress._cuda
+    assert cuda is not None
+    build = Mock(wraps=cuda._build_compact_geometry)
+    monkeypatch.setattr(cuda, "_build_compact_geometry", build)
+
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: True, B: True})
+    _expect(kvcr, kvcr.deliver(_ref((A, B), ("a", "b"), (2, 3))), {A: True, B: True})
+    assert build.call_args_list == [call("target", ("a", "b"))]
+    assert not agent.transfers and _batch_sizes(runtime) == [[4, 8, 4, 8], [4, 8, 4, 8]]
+    assert gpu_a.raw[8:16] == b"a0a0a1a1" and gpu_b.raw[16:32] == b"B0B0B0B0B1B1B1B1"
+    assert _byte_counters(kvcr) == [(24, ("local_fill",)), (24, ("local_deliver",))]
+
+    # Nonzero-offset partial delivery exercises #286's slice(1, 2) return.
+    _expect(kvcr, kvcr.deliver(_ref((A,), ("b",), (3,))), {A: True})
+    assert _batch_sizes(runtime)[-1] == [8] and gpu_b.raw[24:32] == b"B0B0B0B0"
+
+
+def test_compact_hetero_bounds_and_quarantine(runtime):
+    from kvcr.runtime.progress import _CompactCopy
+
+    events = []
+    kvcr, _gpu_a, _gpu_b, _hosts = _hetero_kvcr(
+        FakeNixlAgent(), enable_telemetry=True, on_resilience_event=events.append
+    )
+    cuda = kvcr._core._progress._cuda
+    assert cuda is not None
+    # Real pool registrations enforce distinct DRAM capacities: a=4, b=2.
+    copy = lambda fw, d0, d1: _CompactCopy(  # noqa: E731
+        "target", ("a", "b"), (fw,), ((("a", d0), ("b", d1)),), False
+    )
+    stream, *_ = cuda.prepare_compact_batch(copy(0, 3, 1))
+    cuda.release(stream)
+    for fw, d0, d1 in ((-1, 0, 0), (4, 0, 0), (0, -1, 0), (0, 3, 2), (0, 4, 1)):
+        with pytest.raises(ValueError, match="outside its region"):
+            cuda.prepare_compact_batch(copy(fw, d0, d1))
+
+    # Distinct framework (2, 3) vs. DRAM (0, 1) indices verify both sides on quarantine.
+    runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
+    kvcr._core._clock = lambda: 10.0 if runtime.cudaStreamQuery.called else 0.0
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (2, 3))), {A: False, B: False})
+    runtime.first_stream_status = 0
+    _poll_until(kvcr, lambda _: any(e.state == "quiesced" for e in events))
+    dep_err = next(e for e in events if e.state == "uncertain")
+    assert [(r.label, r.element_index) for r in dep_err.source_blocks[A]] == [
+        ("a", 2),
+        ("b", 2),
+    ]
+    assert [(r.label, r.element_index) for r in dep_err.source_blocks[B]] == [
+        ("a", 3),
+        ("b", 3),
+    ]
+    assert [(r.label, r.element_index) for r in dep_err.destination_regions] == [
+        ("a", 0),
+        ("b", 0),
+        ("a", 1),
+        ("b", 1),
+    ]
+    assert _byte_counters(kvcr) == []
+
+
+def test_compact_partial_split_and_framework_control(runtime):
+    kvcr, gpu_a, gpu_b, _hosts = _hetero_kvcr(
+        FakeNixlAgent(), framework_control=FakeBytesControl()
+    )
+    partial = _ref((A,), ("a",), (0,))
+    _expect(kvcr, kvcr.deposit(partial, expected_layout=["b", "a"]), {A: True})
+    gpu_a.raw = b"XXXX" + gpu_a.raw[4:]
+    runtime.cudaMemcpyBatchAsync.reset_mock()
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: True, B: True})
+    assert sorted(_batch_sizes(runtime)) == [[4, 8], [8]]
+    residency = kvcr._core._block_record_map[B].local_dram
+    assert residency is not None
+    assert [(r.label, r.element_index) for r in residency.refs] == [
+        ("a", 1),
+        ("b", 1),
+    ]
+    _expect(kvcr, kvcr.deliver(_ref((A, B), ("a", "b"), (2, 3))), {A: True, B: True})
+    assert gpu_a.raw[8:16] == b"a0a0a1a1" and gpu_b.raw[16:32] == b"B0B0B0B0B1B1B1B1"
+    with pytest.raises(ValueError, match="local key layout"):
+        kvcr.deposit(partial, expected_layout=["b"])
