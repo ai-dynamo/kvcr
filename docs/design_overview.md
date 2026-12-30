@@ -158,7 +158,7 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
 kvcr.query(block_key_list, request_id=None, expected_layout=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
@@ -196,7 +196,7 @@ For valid inputs describing the same ordered references, both forms use the same
 
 `deposit`/`deliver` - the framework initiates both; `deposit` pushes a block into the KVCR-owned pool and may retain an evictable copy, while `deliver` places a block into a framework-provided GPU or host-memory destination. `poll_completed` drives owner-thread KVCR work and reports outcomes, optionally paired with `schedule_poll` to arrange a poll turn when work is ready. A successful deposit means the source memory is safe to reuse; a successful delivery means the destination is ready.
 
-Partial deposits use the keyword-only argument `expected_layout` to declare the full, fixed key layout. A leading `!` excludes a piece from local storage; a fetch can exclude additional pieces without changing an existing reservation. Concrete `MemoryRef` labels carry no marker, and excluding repeated pools requires named pieces. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete local shares remain non-evictable; only complete local shares are recovered and advertised to the router.
+Partial deposits use `expected_layout` to declare the full, fixed key layout. A leading `!` excludes a piece from local storage; a fetch can exclude additional pieces without changing an existing reservation. Concrete `MemoryRef` labels carry no marker, and excluding repeated pools requires named pieces. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete local shares remain non-evictable; only complete local shares are recovered and advertised to the router.
 
 `fetch`/`release` - the framework asks KVCR to make a block resident in its DRAM pool and keep it pinned. After successful completion, the framework can use `deliver` to copy it into a framework-provided destination and call `release` when the pool claim is no longer needed.
 
@@ -218,9 +218,7 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 `query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
-With `expected_layout`, a local DRAM hit requires every piece of the exact ordered layout to be ready. A partial local copy can return `MISS` even when `fetch` could fill the missing pieces from disk. An initial fill still returns `FETCHING`. The check applies only to local DRAM hits and rejects excluded labels. Use `probe` for a subset or to check a peer.
-
-`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default or for the pieces specified by `expected_layout`. The operation returns a handle, and `poll_completed` reports a result per key.
+With `expected_layout`, `query` reports a local DRAM `HIT` only if every piece is ready and the full layout matches in order. `probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default or for the pieces specified by `expected_layout`. The operation returns a handle, and `poll_completed` reports a result per key.
 
 Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
 
