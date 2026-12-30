@@ -531,8 +531,6 @@ class _KVCRProgress:
         """Return None only if no copy launched and no temporary imports remain."""
         if self._cuda is None or agent not in self._catalogs:
             return None
-        if isinstance(dst, _DeliveryBatch):
-            dst = tuple(chain.from_iterable(dst))
         owner, regions = self._catalogs[agent]
         try:
             batch = self._cuda.prepare_ipc(

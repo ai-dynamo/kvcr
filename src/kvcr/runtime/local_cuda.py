@@ -28,7 +28,13 @@ from ..types import RegionDescriptor
 from .cuda_ipc import _connect_lease, _ExportLeases
 
 if TYPE_CHECKING:
-    from .progress import _CompactCopy, _RegionMaps, _TransferRef, _TransferState
+    from .progress import (
+        _CompactCopy,
+        _DeliveryBatch,
+        _RegionMaps,
+        _TransferRef,
+        _TransferState,
+    )
 
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 _Vector = list[int] | np.ndarray
@@ -264,6 +270,7 @@ class _CudaCopier:
         self._allocations: dict[int, _IpcAllocation] = {}
         self._leases: _ExportLeases | None = None
         self._imports: dict[str, _CachedImports] = {}
+        self._logged_lease_fallback = False
         self._lease_poll = select.poll()
         self._next_lease_poll = 0.0
         self._devices: dict[bytes, int] = {}
@@ -742,7 +749,7 @@ class _CudaCopier:
     def prepare_ipc(
         self,
         src: Sequence["_TransferRef"],
-        dst: Sequence["_TransferRef"],
+        dst: "Sequence[_TransferRef] | _DeliveryBatch",
         ipc: _IpcWrite,
         resolve_peer: _ResolveRegion,
         *,
@@ -751,20 +758,28 @@ class _CudaCopier:
         deadline: float,
     ) -> _CudaBatch | None:
         """Prepare a peer write, releasing partial imports before fallback."""
+        from .progress import _DeliveryBatch, _TransferRef
+
         if (
             not self.is_ipc_peer(ipc.identity)
             or not src
             or not dst
-            or not dst[0].framework
             or not ipc.allocations
         ):
+            return None
+        target = (
+            _TransferRef(dst.endpoint, 0, dst.labels[0])
+            if isinstance(dst, _DeliveryBatch)
+            else dst[0]
+        )
+        if not target.framework:
             return None
         first = self._resolve_region(src[0])
         if first.mem_type != "DRAM":
             return None
         stream = None
         try:
-            imports = _IpcImports(ipc, resolve_peer(dst[0]), clock, deadline)
+            imports = _IpcImports(ipc, resolve_peer(target), clock, deadline)
             stream = self._acquire_ipc(imports.device_uuid)
             if stream is None:
                 return None
@@ -772,7 +787,14 @@ class _CudaCopier:
             if cache is not None and cache.token == ipc.lease:
                 imports.cached = cache.for_stream(stream)
             with self._activate(stream.context):
-                batch = self.prepare_batch(src, dst, (resolve_peer, imports, stream))
+                if isinstance(dst, _DeliveryBatch):
+                    batch = self._prepare_ipc_rows(
+                        src, dst, resolve_peer, imports, stream
+                    )
+                else:
+                    batch = self.prepare_batch(
+                        src, dst, (resolve_peer, imports, stream)
+                    )
             if batch is not None:
                 stream.lease = ipc.lease
                 return batch
@@ -785,6 +807,51 @@ class _CudaCopier:
             except Exception as error:
                 raise _IpcCleanupPending(stream) from error
         return None
+
+    def _prepare_ipc_rows(
+        self,
+        src: Sequence["_TransferRef"],
+        dst: "_DeliveryBatch",
+        resolve_peer: _ResolveRegion,
+        imports: _IpcImports,
+        stream: _CudaStream,
+    ) -> _CudaBatch | None:
+        """Resolve each imported column once, then emit addresses in key order."""
+        if len(src) != len(dst) * len(dst.labels):
+            return None
+        device = None
+        columns = []
+        sizes = []
+        # Wire indices are nonnegative, so the largest one bounds every row.
+        last = dst.refs_for_element(max(dst.element_indices))
+        for ref, host in zip(last, src):
+            if host.label != ref.label:
+                return None
+            pair = self._region_pair(resolve_peer(ref), host, device)
+            if pair is None:
+                return None
+            vram, dram, gpu_stride, host_stride = pair
+            device = vram.device_Id
+            view = self._import_view(stream, imports, vram, ref.label)
+            columns.append((ref.label, view.addr, gpu_stride, dram, host_stride))
+            sizes.append(vram.size)
+
+        gpu_addrs, host_addrs = [], []
+        framework = src[0].framework
+        hosts = iter(src)
+        for index in dst.element_indices:
+            for label, base, stride, dram, host_stride in columns:
+                host = next(hosts)
+                if host.label != label or host.framework is not framework:
+                    return None
+                slot = host.element_index
+                if type(slot) is not int or not 0 <= slot < dram.count:
+                    raise ValueError(
+                        "memory reference element_index is outside its region"
+                    )
+                gpu_addrs.append(base + index * stride)
+                host_addrs.append(dram.addr + slot * host_stride)
+        return stream, host_addrs, gpu_addrs, sizes * len(dst)
 
     def _acquire_ipc(self, device_uuid: bytes) -> _CudaStream | None:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
@@ -924,7 +991,7 @@ class _CudaCopier:
             if error:
                 raise RuntimeError(f"cudaStreamQuery failed: {error}")
             if stream.imports:
-                if agent and stream.lease:
+                if agent:
                     self._cache_imports(agent, stream)
                 self._close_imports(stream.imports)
         stream.lease = b""
@@ -941,18 +1008,23 @@ class _CudaCopier:
     def _cache_imports(self, agent: str, stream: _CudaStream) -> None:
         # Subscribe before write_done so the exporter can revoke at close.
         cache = self._imports.get(agent)
-        if cache is None:
-            peer = _connect_lease(stream.lease)
-            if peer is None:
-                return
+        if cache is None and (peer := _connect_lease(stream.lease)) is not None:
             self._lease_poll.register(peer, select.POLLIN)
             cache = self._imports[agent] = _CachedImports(stream.lease, peer)
-        if cache.token == stream.lease:
+        if cache is not None and cache.token == stream.lease:
             cached = cache.for_stream(stream)
             # Overlapping first writes may each have opened the same handle.
             for allocation in tuple(stream.imports):
                 if allocation not in cached:
                     cached[allocation] = stream.imports.pop(allocation)
+        elif not self._logged_lease_fallback:
+            self._logged_lease_fallback = True
+            with suppress(Exception):
+                logger.info(
+                    "KVCR CUDA IPC lease unavailable for %s, opening and closing "
+                    "imports per write",
+                    agent,
+                )
 
     def poll_leases(self, transfers: dict[int, "_TransferState"]) -> None:
         if not self._imports or time.monotonic() < self._next_lease_poll:

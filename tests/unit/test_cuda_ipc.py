@@ -3,6 +3,7 @@
 """CUDA IPC eligibility, peer delivery and cleanup."""
 
 import ctypes
+import logging
 import mmap
 import multiprocessing
 import threading
@@ -35,7 +36,7 @@ from kvcr.runtime import local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
 from kvcr.runtime.cuda_ipc import _connect_lease, _ExportLeases
-from kvcr.types import BlockKey, OpEntryStatus, RegionDescriptor
+from kvcr.types import BlockKey, MemoryRefBatch, OpEntryStatus, RegionDescriptor
 
 
 def test_cuda_ipc_requires_another_process_on_the_same_boot(monkeypatch):
@@ -114,7 +115,7 @@ def _ipc_pair(
     rt.cudaIpcGetMemHandle = Mock(return_value=(0, Handle(b"ticket")))
     rt.cudaIpcOpenMemHandle = Mock(side_effect=open_handle)
     rt.cudaIpcCloseMemHandle = Mock(return_value=(0,))
-    pair = _Pair(source_config=source_config, gpu_target=True)
+    pair = _Pair(source_config=source_config, source_slots=4, gpu_target=True)
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
     source.kvcr.deposit({_IPC_KEY: [source.ref(1, ":k"), source.ref(0, ":v")]})
@@ -228,12 +229,27 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
 
 
 def _check_discovery(pair, rt, *, fallbacks):
-    target = pair.target
-    for index in (0, 1):
-        assert _deliver_and_wait(pair, [target.ref(index, ":k")]).success
-        assert rt.cudaIpcOpenMemHandle.call_count == int(index >= fallbacks)
-    assert len(pair.source.agent.transfers) == 1 + fallbacks  # Initial deposit.
-    assert target.primary.raw == (b"?" * 48 + b"y" * 16) * 2
+    source, target = pair.source, pair.target
+    assert _deliver_and_wait(pair, [target.ref(1, ":k")]).success
+    assert rt.cudaIpcOpenMemHandle.call_count == int(fallbacks == 0)
+    assert target.primary.raw == b"?" * 112 + b"y" * 16
+    other = BlockKey((124).to_bytes(8, "big"))
+    source.kvcr.deposit({other: [source.ref(1, ":v"), source.ref(0, ":k")]})
+    assert _poll_until(source.kvcr, bool)[0][1][other].success
+    batch = MemoryRefBatch(
+        end_point_name="target",
+        keys=[other, _IPC_KEY],
+        labels=[":v", ":k"],
+        element_indices=[1, 0],
+    )
+    handle = target.kvcr.deliver(batch, "req")
+    pair.until(lambda: handle in target.results and pair.idle())
+    assert all(r.success for r in target.results[handle].values())
+    assert (
+        target.primary.raw == b"x" * 16 + b"?" * 32 + b"y" * 32 + b"?" * 32 + b"x" * 16
+    )
+    assert rt.cudaIpcOpenMemHandle.call_count == int(fallbacks < 2)
+    assert len(source.agent.transfers) == 2 + fallbacks  # Two deposits.
 
 
 @pytest.mark.parametrize("case", ["slow_export", "extent", "uuid"])
@@ -251,7 +267,8 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
         primary = pair.target.primary
         short = (0, ctypes.addressof(primary), len(primary) - 1)
         rt.cuMemGetAddressRange = Mock(
-            wraps=rt.cuMemGetAddressRange, side_effect=[short, DEFAULT, DEFAULT]
+            wraps=rt.cuMemGetAddressRange,
+            side_effect=[short, DEFAULT, DEFAULT, DEFAULT],
         )
     else:
         # The first scan misses the target, the second misses only its neighbor.
@@ -519,7 +536,8 @@ def test_cuda_ipc_disconnect_does_not_confirm_unmapping():
         leases.close()
 
 
-def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch):
+def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=local_cuda.__name__)
     rt = _fake_cuda_runtime(monkeypatch)
     monkeypatch.setenv("KVCR_CUDA_IPC", "1")
     copier = local_cuda._CudaCopier.create(({}, {}), Mock())
@@ -527,8 +545,9 @@ def test_cuda_ipc_retries_only_unclosed_imports(monkeypatch):
     stream.imports = {b"k": 123, b"v": 456}
     rt.cudaIpcCloseMemHandle = Mock(side_effect=[(0,), (1,), (0,)])
     with pytest.raises(RuntimeError, match="cudaIpcCloseMemHandle"):
-        copier.poll(stream)
-    assert copier.poll(stream)
+        copier.poll(stream, "peer")
+    assert copier.poll(stream, "peer")
+    assert caplog.text.count("CUDA IPC lease unavailable for peer") == 1
     closed, failed, retried = rt.cudaIpcCloseMemHandle.call_args_list
     assert closed != failed and retried == failed
 
