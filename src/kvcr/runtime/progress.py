@@ -112,7 +112,7 @@ class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
     slot_rows: tuple[Sequence[tuple[str, int]], ...]
     deliver: bool
 
-    def pair_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
+    def expand_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
         endpoint = self.endpoint
         labels = self.labels
         fw = tuple(
@@ -395,7 +395,7 @@ class _KVCRProgress:
         # could start a new transfer after the operation deadline.
         if batch is None:
             if compact is not None:
-                src, dst = compact.pair_refs()
+                src, dst = compact.expand_refs()
             # Both CUDA preparation and rebuilding the references take time.
             if (cuda is not None or compact is not None) and clock() >= deadline:
                 return None

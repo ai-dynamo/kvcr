@@ -247,7 +247,7 @@ class _LocalCopyOp(_ProgressOp):
         self, progress: _KVCRProgress, state: Literal["uncertain", "quiesced"]
     ) -> None:
         if self.compact is not None:
-            src_descriptors, dst_descriptors = self.compact.pair_refs()
+            src_descriptors, dst_descriptors = self.compact.expand_refs()
         else:
             src_descriptors = self.src_descriptors
             dst_descriptors = self.dst_descriptors
@@ -458,18 +458,11 @@ class _LocalDram:
                 )
                 self._pools._mark_source_pending(key)
                 record.local_dram = residency
-            if full_deposit and compact_sources is not None:
-                residency.claim_count += 1
-                residency.pending_deposits += 1
-                op.active_keys.add(key)
-                compact_keys.append(key)
-                compact_fw_indices.append(compact_sources.rows[key])
-                compact_slot_rows.append(residency.slots)
-                continue
             if full_deposit:
-                selected_slots = residency.slots
-                selected_indices = tuple(range(len(selected_slots)))
-                src_descriptors.extend(sources)
+                if compact_sources is None:
+                    selected_slots = residency.slots
+                    selected_indices = tuple(range(len(selected_slots)))
+                    src_descriptors.extend(sources)
             else:
                 match = residency.layout, layout
                 if match != previous:
@@ -518,9 +511,14 @@ class _LocalDram:
             residency.claim_count += 1
             residency.pending_deposits += 1
             op.active_keys.add(key)
-            copy_keys.append(key)
-            copy_indices.append(selected_indices)
-            dst_descriptors.extend(self._pools._descriptors(selected_slots))
+            if full_deposit and compact_sources is not None:
+                compact_keys.append(key)
+                compact_fw_indices.append(compact_sources.rows[key])
+                compact_slot_rows.append(residency.slots)
+            else:
+                copy_keys.append(key)
+                copy_indices.append(selected_indices)
+                dst_descriptors.extend(self._pools._descriptors(selected_slots))
 
         self._pools._update_capacity_pressure()
         self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
@@ -528,11 +526,10 @@ class _LocalDram:
         if compact_keys:
             assert compact_sources is not None
             full_indices = tuple(range(len(compact_sources.labels)))
-            self._submit_local_copy(
+            self._enqueue_local_copy(
+                op,
                 compact_keys,
-                deadline=op.deadline,
                 local_indices=(full_indices,) * len(compact_keys),
-                deposit_op=op,
                 compact=_CompactCopy(
                     compact_sources.endpoint,
                     compact_sources.labels,
@@ -542,41 +539,39 @@ class _LocalDram:
                 ),
             )
         if copy_keys:
-            self._submit_local_copy(
+            self._enqueue_local_copy(
+                op,
                 copy_keys,
-                deadline=op.deadline,
                 local_indices=tuple(copy_indices),
                 src_descriptors=tuple(src_descriptors),
                 dst_descriptors=tuple(dst_descriptors),
-                deposit_op=op,
             )
 
-    def _submit_local_copy(
+    def _enqueue_local_copy(
         self,
+        op: _PendingResidencyOp | _PendingDeliverOp,
         keys: list[BlockKey],
         *,
-        deadline: float,
         local_indices: tuple[tuple[int, ...], ...] = (),
         src_descriptors: tuple[_TransferRef, ...] = (),
         dst_descriptors: tuple[_TransferRef, ...] = (),
-        deliver_op_id: _OpId | None = None,
-        deposit_op: _PendingResidencyOp | None = None,
         compact: _CompactCopy | None = None,
     ) -> None:
+        is_deposit = isinstance(op, _PendingResidencyOp)
         self._kvcr._progress.submit(
             _LocalCopyOp(
                 op_id=("local_copy", self._kvcr._next_fill_handle),
                 keys=frozenset(keys),
-                deliver_op_id=deliver_op_id,
+                deliver_op_id=None if is_deposit else op.op_id,
                 ordered_keys=tuple(keys),
                 local_indices=local_indices,
                 src_descriptors=src_descriptors,
                 dst_descriptors=dst_descriptors,
-                deadline=deadline,
-                abandon_deadline=deadline + self._abandon_grace,
+                deadline=op.deadline,
+                abandon_deadline=op.deadline + self._abandon_grace,
                 clock=self._kvcr._clock,
                 started_at=self._kvcr._timer(),
-                deposit_op=deposit_op,
+                deposit_op=op if is_deposit else None,
                 compact=compact,
             )
         )
@@ -1239,12 +1234,11 @@ class _LocalDram:
                     tuple(compact_slot_rows),
                     deliver=True,
                 )
-            self._submit_local_copy(
+            self._enqueue_local_copy(
+                op,
                 copy_keys,
-                deadline=op.deadline,
                 src_descriptors=tuple(src_descriptors),
                 dst_descriptors=tuple(dst_descriptors),
-                deliver_op_id=op.op_id,
                 compact=compact,
             )
         self._finish_deliver_if_ready(op)
