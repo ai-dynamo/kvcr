@@ -264,10 +264,10 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
 
 
 class _SourceState:
-    """Reader state shared with progress; completions return work to the caller."""
+    """Reader state shared with progress; completions wait for the core lock."""
 
     def __init__(self) -> None:
-        # Owner paths take _state_lock before this lock; progress takes only this.
+        # Writers take _state_lock first; the source fast path takes only this.
         self.lock = threading.Lock()
         # None keeps allocated, unpublished keys on the caller's preparation path.
         self.index: dict[BlockKey, _LocalDramResidency | None] = {}
@@ -343,6 +343,8 @@ class _LocalDramPools:
             raise ValueError("local DRAM pools must not overlap")
         self._evictable = _EvictionQueue()
         self._evictable_slots: Counter[str] = Counter()
+        self._capacity_may_have_recovered = False
+        self._new_readers = False
         self._unscored: set[BlockKey] = set()
         self._capacity_eviction_key: BlockKey | None = None
         # Handle -> (key, residency, retention); retention marks a no_evict claim.
@@ -502,6 +504,9 @@ class _LocalDramPools:
                     state.add_partial_readers(op_id, partials)
             if result:
                 state.operations += 1
+                # This fast path can bypass the normal completion batch.
+                if self._kvcr._capacity_needed_callback is not None:
+                    self._new_readers = self._kvcr._schedule_poll_callback is not None
             return result
         finally:
             state.lock.release()
@@ -613,6 +618,8 @@ class _LocalDramPools:
                             state.active.pop(key)
                             if key in state.read_grace:
                                 grace_protected.append((key, residency))
+                            else:
+                                self._capacity_may_have_recovered = True
                 # Update the whole batch's eviction accounting before release callbacks.
                 for key, residency in grace_protected:
                     self._remove_evictable(key, residency)
@@ -639,10 +646,11 @@ class _LocalDramPools:
         }
         state = self._source_state
         with state.lock:
-            for key, residency in state.active.items():
-                if self._evictable.score(key) is not None:
-                    for pool, count in residency.pool_counts:
-                        slots[pool] -= count
+            active = state.active.copy()
+        for key, residency in active.items():
+            if self._evictable.score(key) is not None:
+                for pool, count in residency.pool_counts:
+                    slots[pool] -= count
         return slots
 
     def observe_residency(
@@ -855,7 +863,7 @@ class _LocalDramPools:
         self._acquire_claim(key, residency)
         handle = ReleaseHandle(self._next_release_handle)
         self._next_release_handle += 1
-        # Fetch passes readable slots; a protected deposit claims only retention.
+        # Only a protected deposit (None) claims retention. A hint passes ().
         retention = slots is None
         self._public_claims[handle] = (key, residency, retention)
         if retention:
@@ -870,7 +878,7 @@ class _LocalDramPools:
                 )
                 for pool_name, slot in slots
             ]
-            if slots is not None
+            if slots
             else None,
             handle,
         )
@@ -918,6 +926,7 @@ class _LocalDramPools:
         if residency.state is _LocalDramState.READY:
             self._reclaim_withdrawn(key, record, residency, "retire_on_release")
         else:
+            self._capacity_may_have_recovered = True
             self._free(residency.slots)
             self._kvcr._prune_block_record(key)
         return True
@@ -953,6 +962,7 @@ class _LocalDramPools:
         if core._key_history_enabled:
             core._log_key_history("remove", (key,), CacheTier.LOCAL_G2, reason)
         self._residency_observer(key, record)
+        self._capacity_may_have_recovered = True
         self._free(residency.slots)
         self.abandon_capacity_eviction(key)
         core._prune_block_record(key)
@@ -988,6 +998,27 @@ class _LocalDramPools:
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()
+        local = self._kvcr._local_dram
+        waiters = local._capacity_waiters
+        if (
+            waiters
+            and not local._resuming_capacity_waiters
+            and (waiters[0].op.op_id[1], waiters[0].key)
+            in self._kvcr._independent_hint_handler._deferred
+        ):
+            # A caller freed slots for the deferred FIFO head: leave them to it
+            # and let progress examine this allocation after it. A head that
+            # still lacks capacity holds nobody back.
+            head = self.slot_layout(waiters[0].op.requested_layout)
+            spare = {
+                name: len(self._free_slots[name]) - count
+                for name, count in head.pool_counts
+            }
+            if all(left >= 0 for left in spare.values()) and any(
+                name in spare and spare[name] < count
+                for name, count in layout.pool_counts
+            ):
+                return None, [], True
         if all(
             len(self._free_slots[name]) >= count for name, count in layout.pool_counts
         ):
@@ -1108,6 +1139,7 @@ class _LocalDramPools:
             self._residency_observer(key, record)
             self._kvcr._on_remove(self._kvcr._block_meta(key, record, size_bytes))
             self._kvcr._prune_block_record(key)
+            # Evictable slots already count as reclaimable in every pool.
             self._free(residency.slots)
         return self._take_slots(layout), [victim[0] for victim in victims], False
 
@@ -1151,6 +1183,7 @@ class _LocalDramPools:
         self._unscored.discard(key)
         pools = frozenset(pool for pool, _ in residency.pool_counts)
         if self._evictable.insert(key, score, pools):
+            self._capacity_may_have_recovered = True
             evictable_slots = self._evictable_slots
             for pool, count in residency.pool_counts:
                 evictable_slots[pool] += count
@@ -1183,7 +1216,37 @@ class _LocalDramPools:
         for label, slot in locations:
             self._free_slots[label.partition(":")[0]].append(slot)
 
+    def needs_capacity_poll(self) -> bool:
+        """Check reader claims only if free slots alone cannot cover a watermark."""
+        kvcr = self._kvcr
+        slots = None
+        for name, mark in kvcr._capacity_low_watermarks.items():
+            free = len(self._free_slots[name])
+            if free >= mark or name in kvcr._capacity_pressure_pools:
+                continue
+            if free + self._evictable_slots[name] < mark:
+                return True
+            if self._source_state.active:
+                if slots is None:
+                    slots = self._reclaimable_slots()
+                if slots[name] < mark:
+                    return True
+        return False
+
     def _update_capacity_pressure(self) -> None:
-        if self._kvcr._capacity_needed_callback is None:
+        kvcr = self._kvcr
+        if kvcr._capacity_needed_callback is None:
             return
-        self._kvcr._update_capacity_pressure(self._reclaimable_slots())
+        if not kvcr._progress.on_thread():
+            self._capacity_may_have_recovered = False
+            kvcr._update_capacity_pressure(self._reclaimable_slots())
+        elif self._capacity_may_have_recovered and (
+            pressured := kvcr._capacity_pressure_pools
+        ):
+            self._capacity_may_have_recovered = False
+            # The caller raises the callback. Progress only records relief, so
+            # the caller reports pressure that returns as a new episode.
+            slots, marks = self._reclaimable_slots(), kvcr._capacity_low_watermarks
+            kvcr._capacity_pressure_pools = {
+                name for name in pressured if slots[name] < marks[name]
+            }

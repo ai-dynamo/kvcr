@@ -22,17 +22,21 @@ from .parser import reject_hint
 from .results import HintResult, HintStatus
 
 if TYPE_CHECKING:
+    from ..backends.local_dram import _PendingResidencyOp
     from ..backends.remote_ops import _KeysToFetch
     from ..runtime.core import _KVCRCore
     from ..types import BlockKey, OpEntryResult, OpHandle
     from .dispatcher import HintDispatcher
 
+# Keys progress finalizes per hold of the state lock; an operation is never split.
+_HOLD_KEYS = 256
+
 
 class _HintHandler(ABC):
     """Base for handlers of one or more action types.
 
-    ``submit`` runs on the caller's thread without the state lock and reports
-    admission once. Handlers acquire the lock as needed for cache operations.
+    Fetch advice runs on the caller. Independent actions run on progress;
+    cache mutations, destination admission, and cleanup take the state lock.
     """
 
     @abstractmethod
@@ -123,6 +127,8 @@ class _PendingHint:
     remaining: int
     # Move keys for which the owner has queued the source handoff.
     handed_off: set[BlockKey] | None
+    # A retry must exclude the whole hint, even after sibling claims end.
+    protected: frozenset[BlockKey]
 
 
 @dataclass
@@ -138,7 +144,8 @@ class _IndependentHintHandler(_HintHandler):
 
     def __init__(self, core: _KVCRCore) -> None:
         self._core = core
-        self._received: deque[_KeysToFetch] = deque()
+        self._completed: deque[tuple[OpHandle, dict[BlockKey, OpEntryResult]]] = deque()
+        self._deferred: dict[tuple[OpHandle, BlockKey], _PendingResidencyOp] = {}
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[OpHandle, _HintFetch] = {}
 
@@ -192,9 +199,8 @@ class _IndependentHintHandler(_HintHandler):
                     if key not in handed_off and (result is None or result.success):
                         failures[h] = "protected"
                         by_hash.pop(h, None)
-            with core._state_lock:
-                queued = set(core._invalidation_handler.submit(by_hash.values()))
-                core._drain_invalidation()
+            queued = set(core._invalidation_handler.submit(by_hash.values()))
+            core._drain_invalidation()
             for h, key in by_hash.items():
                 if key not in queued:
                     failures[h] = "protected"
@@ -230,13 +236,33 @@ class _IndependentHintHandler(_HintHandler):
 
     # Destination: the request's recipient.
 
-    def receive(self, request: _KeysToFetch) -> None:
-        """Queue a source's request; ``poll`` starts it outside the state lock."""
-        self._received.append(request)
+    def defer(self, key: BlockKey, op: _PendingResidencyOp) -> bool:
+        """Hand off an independent waiter woken by a caller-side release/fill."""
+        handle = op.op_id[1]
+        if handle not in self._pending_operations or self._core._progress.on_thread():
+            return False
+        self._deferred[handle, key] = op
+        return True
 
-    def poll(self) -> None:
-        while self._received:
-            self.requested(self._received.popleft())
+    def poll_locked(self) -> None:
+        """On progress, under the state lock: continue the waiters a caller
+        handed over, then complete hints whose fetch ended."""
+        local = self._core._local_dram
+        deferred, self._deferred = self._deferred, {}
+        for (_, key), op in deferred.items():
+            if (
+                local._pending_residency_ops.get(op.op_id) is op
+                and key not in op.results
+                and key not in op.capacity_waiters
+            ):
+                local._prepare_fetch(op, key, retry=True)
+                local._finish_residency_if_ready(op)
+        if deferred:
+            # A deferred capacity waiter paused the caller's pass; continue it.
+            local._resume_capacity_waiters()
+        while self._completed:
+            handle, entries = self._completed.popleft()
+            self._complete(self._pending_operations.pop(handle), entries)
 
     def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
         # Admission can publish evictions before core.fetch returns.
@@ -273,7 +299,7 @@ class _IndependentHintHandler(_HintHandler):
                 not group.keys or len(group.keys) != len(group.block_hashes)
                 for group in groups
             )
-            or len({key for g in groups for key in g.keys}) != key_count
+            or len(keys := frozenset(k for g in groups for k in g.keys)) != key_count
             or len({h for g in groups for h in g.block_hashes if h >= 0}) != key_count
         ):
             reason = "invalid_request"
@@ -291,9 +317,8 @@ class _IndependentHintHandler(_HintHandler):
             )
             return
 
-        pending = _PendingHint(receipt, len(groups), set() if request.move else None)
-        # Move protection starts with each layout group's fetch. An inventory
-        # callback that calls submit_hint() can still invalidate a key in a later group.
+        handed_off: set[BlockKey] | None = set() if request.move else None
+        pending = _PendingHint(receipt, len(groups), handed_off, keys)
         for group in groups:
             operation = _HintFetch(pending, dict(zip(group.block_hashes, group.keys)))
             if self._layout_sizes(group.key_layout) != group.sizes:
@@ -313,7 +338,7 @@ class _IndependentHintHandler(_HintHandler):
                     self._pending_operations.pop(operation.handle, None)
                 # Fatal progress failures retain their ordinary API behavior.
                 core._progress.raise_if_failed()
-                # Fail this group without escaping the owner's poll. Layout
+                # Fail this group without escaping progress. Layout
                 # conflicts are expected; anything else warns once.
                 if not isinstance(error, ValueError):
                     core._hints_dispatcher.warn_handler_error(
@@ -330,17 +355,6 @@ class _IndependentHintHandler(_HintHandler):
             return None
         return tuple(core._block_sizes[label.partition(":")[0]] for label in local)
 
-    def finish(self, completed):
-        """Consume independent completions and return framework operations."""
-        framework = []
-        for handle, entries in completed:
-            operation = self._pending_operations.pop(handle, None)
-            if operation is None:
-                framework.append((handle, entries))
-                continue
-            self._complete(operation, entries)
-        return framework
-
     def _complete(
         self,
         fetch: _HintFetch,
@@ -348,15 +362,14 @@ class _IndependentHintHandler(_HintHandler):
         *,
         reason: str = "operation_failed",
     ) -> None:
-        """Release this group's claims; report once all groups have settled."""
-        handles = tuple(
+        """Settle the group and report once the entire hint has finished."""
+        core = self._core
+        pending = fetch.hint
+        claims = [
             result.release_handle
             for result in results.values()
             if result.release_handle is not None
-        )
-        if handles:
-            self._core.release(handles)
-        pending = fetch.hint
+        ]
         receipt = pending.receipt
         failures = receipt.failures
         assert failures is not None
@@ -369,6 +382,8 @@ class _IndependentHintHandler(_HintHandler):
             ):
                 failures[block_hash] = reason
         pending.remaining -= 1
+        if claims:
+            core.release(claims)
         if pending.remaining:
             return
         self._core._hints_dispatcher.report(
@@ -380,5 +395,6 @@ class _IndependentHintHandler(_HintHandler):
         )
 
     def close(self) -> None:
-        self._received.clear()
+        self._completed.clear()
+        self._deferred.clear()
         self._pending_operations.clear()

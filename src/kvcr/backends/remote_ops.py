@@ -26,7 +26,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram, _RequestHint
+    from .remote_fw_dram import _HintState, _RemoteFWDram
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -276,7 +276,7 @@ class _TargetPullOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     request_id: str | None = None
-    fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
+    hint_state: "_HintState | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
@@ -579,7 +579,6 @@ class _TargetPullOp(_RemoteOp):
                 else Reason.DEADLINE.value
             )
             self.state = _TargetPullState.WAITING_TERMINAL
-            self.fetch_hint = None
             if trace is not None:
                 trace.cancel_requested("target.cancel_requested", cancelled)
             config = backend._kvcr.config
@@ -654,6 +653,7 @@ class _SourceWriteOp(_RemoteOp):
     src_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     # Retain the source restriction across progress retries and owner admission.
     g2_only: bool = False
+    uncertain: bool = False
     transfer_id: int | None = None
     success: bool = False
     completed_indices: tuple[int, ...] = ()
@@ -663,7 +663,7 @@ class _SourceWriteOp(_RemoteOp):
     moving: tuple[BlockKey, ...] = ()
     # None means copy; else the keys to evict by layout, set at source preparation.
     evictions: dict[tuple[str, ...], list[BlockKey]] | None = None
-    # None uses caller cleanup; a tuple (even empty) is owned by progress.
+    # None uses caller cleanup; tuples use progress until uncertainty is reported.
     local_sources: tuple["_LocalDramResidency", ...] | None = None
     # Reported to the target: why the operation failed, or why requested
     # indices were left out of completed_indices.

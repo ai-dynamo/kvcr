@@ -3,6 +3,7 @@
 """Hint dispatch tests."""
 
 import logging
+from threading import Lock
 from typing import ClassVar
 from unittest.mock import Mock
 
@@ -19,7 +20,7 @@ from _kvcr_test_utils import (
 
 from kvcr import STATE_METRIC
 from kvcr.config import KVCRConfig
-from kvcr.hints.dispatcher import _HINT_TYPES, _LOGGED_HANDLER_ERRORS
+from kvcr.hints.dispatcher import _HINT_TYPES, _LOGGED_HANDLER_ERRORS, HintDispatcher
 from kvcr.hints.hint_handler import _HintHandler
 from kvcr.hints.hint_types import HintType, _Hint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
@@ -118,6 +119,29 @@ def test_submit_routes_to_handler_and_rejects_unregistered_types(monkeypatch):
         ("a", "kv.test", HintStatus.ACCEPTED, None),
     ]
     assert all((r.request_id, r.message_id) == ("req", "m1") for r in results)
+
+
+def test_blocked_invalidation_reuses_batch_and_resumes_in_hash_budget(monkeypatch):
+    monkeypatch.setattr("kvcr.hints.dispatcher._POLL_HASH_BUDGET", 2)
+    core = Mock(_state_lock=Lock())
+    dispatcher = HintDispatcher(core)
+    actions = [
+        _HintAction(name, "kv.invalidate", "1.0", {"block_hashes": hashes})
+        for name, hashes in (("a", [0, 1]), ("b", [2]), ("c", [3]))
+    ]
+    dispatcher.submit(_HintEnvelope("0.1", "m1", actions), None)
+    batch = dispatcher._inbox[0][0]
+    with core._state_lock:
+        dispatcher.poll()
+        dispatcher.poll()
+        assert dispatcher._pending[0] is batch
+        core._independent_hint_handler.submit.assert_not_called()
+    submitted = core._independent_hint_handler.submit.call_args_list
+    dispatcher.poll()
+    assert dispatcher._pending[0] is batch
+    assert [call.args[0].action_id for call in submitted] == ["a"]
+    dispatcher.poll()
+    assert [call.args[0].action_id for call in submitted] == ["a", "b", "c"]
 
 
 def test_handlers_close_only_once_the_loop_is_quiescent(monkeypatch):

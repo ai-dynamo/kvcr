@@ -17,6 +17,7 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     FakeTelemetryStats,
     PendingPrimaryPinning,
+    _await_control_turn,
     _buffer_region,
     _decode_control_message,
     _decode_notif,
@@ -79,8 +80,11 @@ def test_resolve_hashes_after_deposit_and_invalidation(second):
     assert kvcr._core.resolve_hashes((123,)) == (shared if second == 123 else unique)
     _invalidate(kvcr, (b"b",))
     kvcr.poll_completed()
-    _invalidate(kvcr, (b"a",))
-    assert kvcr._core.resolve_hashes((123,)) == ({}, {123: "source_not_transferable"})
+    # Observe withdrawal before background progress can drain the invalidation.
+    with kvcr._core._state_lock:
+        _invalidate(kvcr, (b"a",))
+        unavailable = {123: "source_not_transferable"}
+        assert kvcr._core.resolve_hashes((123,)) == ({}, unavailable)
     kvcr.poll_completed()
     assert at_remove == [unique, ({}, {123: "not_found"})]
 
@@ -1509,14 +1513,21 @@ def test_source_lifecycles_distinguish_targets_reusing_the_same_handle(local_sou
         source.close()
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
+@pytest.mark.parametrize("case", ["copy", "mixed", "g2_only", "g2_only_shutdown"])
+def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(case):
+    mixed, shutdown = case == "mixed", case == "g2_only_shutdown"
     now = 0.0
     descriptor = _mem_descriptor(end_point_name="source")
     errors = []
+
+    def on_resilience_event(error):
+        residency = source._core._block_record_map[key].local_dram
+        assert residency.claim_count + residency.source_readers == 1
+        errors.append(error)
+
     source, agent, control, _memory = _dram_source(
         pinning=FakePrimaryPinning(missing_indices=(0,)),
-        on_resilience_event=errors.append,
+        on_resilience_event=on_resilience_event,
     )
     source._core._clock = lambda: now
     key, replacement = BlockKey(b"k0"), BlockKey(b"k1")
@@ -1532,7 +1543,10 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
         agent.state = "PROC"
         keys = (key, missing, framework_hit) if mixed else (key,)
-        control.incoming.append(_start_write_message(12, *keys, target_agent="target"))
+        message = _start_write_message(12, *keys, target_agent="target")
+        payload = _decode_control_message(message)
+        payload["g2_only"] = case.startswith("g2_only")
+        control.incoming.append(msgspec.msgpack.encode(payload))
         _poll_until(source, lambda _: len(agent.xfers) == 2)
         now = 5.0
         assert _poll_until(source, lambda _: bool(errors)) == []
@@ -1544,14 +1558,25 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         ]
         residency = source._core._block_record_map[key].local_dram
         assert residency.claim_count + residency.source_readers == 1
+        if shutdown:
+            source._core._progress._submissions.put(_STOP)
+            _wait_until(lambda: source._core._progress._startup_stage == "cleanup")
         agent.state = "DONE"
-        assert _poll_until(source, lambda _: len(errors) == 2) == []
+        if shutdown:
+            source.close()
+        else:
+            _wait_until(lambda: not source._core._progress._in_flight_ops)
+            _await_control_turn(source, control)
+            assert _poll_until(source, lambda _: len(errors) == 2) == []
         assert [error.state for error in errors] == ["uncertain", "quiesced"]
         assert residency.claim_count + residency.source_readers == 0
+        assert not _has_outstanding_operations(source)
         assert errors[1].source_blocks == expected_sources
         for error in errors:
             assert error.source_owners == expected_owners
             assert error.destination_regions is error.destination_owner is None
+        if shutdown:
+            return
         deposit = source.deposit({replacement: [descriptor]})
         assert _poll_until(source, bool) == [
             (deposit, _op_entries({replacement: True}))
