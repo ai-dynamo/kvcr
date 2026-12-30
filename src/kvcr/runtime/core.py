@@ -615,6 +615,8 @@ class _KVCRCore:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best available local or remote path for each key.
 
@@ -628,12 +630,26 @@ class _KVCRCore:
         ready = _LocalDramState.READY
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
+        layout, requested = self._validate_expected_layout(expected_layout)
+        if layout != requested:
+            raise ValueError("A whole-block query cannot exclude pieces")
         for key in keys:
             record = records.get(key)
             if record is not None and record.pending_invalidation:
                 statuses.append(_QUERY_MISS)
                 continue
             residency = record.local_dram if record is not None else None
+            if (
+                residency is not None
+                and layout is not None
+                and not residency.matches_layout(layout)
+                and residency.state is ready
+            ):
+                if key not in remote_keys:
+                    statuses.append(_QUERY_MISS)
+                    continue
+                # Keep a selected peer eligible, but exclude this local fallback.
+                residency = None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None

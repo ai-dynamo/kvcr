@@ -469,6 +469,11 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     assert result.success and result.descriptors == [target.ref(0, ":b")]
     assert target.local.raw[:16] == source.pieces.raw[16:]
     assert target.kvcr.query([key], "req") == remote
+    whole_layout = [":a", ":b", ":c"]
+    assert target.kvcr.query([key], expected_layout=whole_layout) == [
+        (QueryStatus.MISS, None)
+    ]
+    assert target.kvcr.query([key], "req", expected_layout=whole_layout) == remote
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
         retry = target.kvcr.fetch([key], "req", expected_layout=layout)
