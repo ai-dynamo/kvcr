@@ -849,7 +849,8 @@ class _KVCRProgress:
             self._failure = error
         finally:
             self._prepare_ready.set()
-            self._log_startup_stage("cleanup")
+            with suppress(Exception):
+                self._log_startup_stage("cleanup")
             failure = self._failure
             for cleanup in (
                 self._close_progress_ops,

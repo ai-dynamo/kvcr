@@ -387,6 +387,8 @@ def test_cuda_failed_close_retains_resources(runtime, gpu, stage, monkeypatch, c
     handle = kvcr.deposit({A: [_mem_descriptor(label="full")]})
     if stage == "query":
         _expect(kvcr, handle, {A: False})
+        caplog.set_level(logging.DEBUG, logger=progress_module.__name__)
+        monkeypatch.setattr(progress_module.logger, "debug", Mock(side_effect=OSError))
         error = "active transfers"
     elif stage == "unregister":
         _expect(kvcr, handle, {A: True})

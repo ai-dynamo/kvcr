@@ -424,10 +424,7 @@ def test_progress_retries_release_while_operation_is_active(
     agent.state = "ERR"
     assert progress.poll_transfer(transfer_id) is None
     assert progress.poll_transfer(transfer_id) is None
-    result = progress.poll_transfer(transfer_id)
-    assert result is not None
-    success, _ = result
-    assert not success
+    assert progress.poll_transfer(transfer_id) == (False, None)
     assert release.call_args_list == [call(1)] * 3
 
 
