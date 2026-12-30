@@ -109,6 +109,8 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    # Deposit keys that joined another deposit's copy (tracing only).
+    attached_keys: set[BlockKey] = field(default_factory=set)
 
 
 @dataclass
@@ -333,6 +335,8 @@ class _LocalDram:
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
+        tracer = self._kvcr._nvtx
+        skipped: dict[str, list[BlockKey]] = {"resident": [], "inflight": []}
         for key in keys:
             if key in op.results or key in op.capacity_waiters or key in op.active_keys:
                 continue
@@ -444,10 +448,19 @@ class _LocalDram:
                         if op.claim_on_ready
                         else _SUCCESS_RESULT
                     )
+                    # An attached key returns here once the other copy commits:
+                    # count it as in flight only now that the copy was avoided.
+                    if tracer is not None:
+                        kind = "inflight" if key in op.attached_keys else "resident"
+                        skipped[kind].append(key)
                     continue
                 # Pending pieces imply writer counts (see _LocalDramResidency.settle).
                 writers = cast(list[int], residency.writers)
                 if all(writers[index] for index in selected_indices):
+                    if tracer is not None:
+                        # Not counted yet: if that copy fails, this deposit
+                        # copies the block itself.
+                        op.attached_keys.add(key)
                     continue  # Attach duplicates; new pieces can still proceed.
                 self._pools._remove_evictable(key, residency)
                 selected_slots = []
@@ -466,6 +479,8 @@ class _LocalDram:
 
         self._pools._update_capacity_pressure()
         self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
+        if tracer is not None:
+            self._trace_skipped_deposits(tracer, op, skipped)
         self._finish_residency_if_ready(op)
         if copy_keys:
             self._submit_copy(
@@ -1150,6 +1165,25 @@ class _LocalDram:
         self._pools._update_capacity_pressure()
         if op is not None:
             self._finish_deliver_if_ready(op)
+
+    def _trace_skipped_deposits(
+        self,
+        tracer: "_nvtx._PinTracer",
+        op: _PendingResidencyOp,
+        skipped: Mapping[str, list[BlockKey]],
+    ) -> None:
+        # One mark per kind and call, not per block. Bytes are the deposit's
+        # source size, as local.copy.fill counts them for copied blocks.
+        sources = cast(Mapping[BlockKey, list[_TransferRef]], op.sources)
+        for kind, keys in skipped.items():
+            if keys:
+                tracer.event(
+                    f"op.deposit.skipped.{kind}",
+                    completed_blocks=len(keys),
+                    completed_bytes=self._kvcr._descriptor_bytes(
+                        ref for key in keys for ref in sources[key]
+                    ),
+                )
 
     def _finish_residency_if_ready(self, op: _PendingResidencyOp) -> None:
         if op.named_source is not None:
