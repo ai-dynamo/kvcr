@@ -159,7 +159,11 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
-        """Return the best currently known status and tier for each key."""
+        """Return the best currently known status and tier for each key.
+
+        With ``expected_layout``, a local DRAM hit requires the complete layout
+        in the specified order.
+        """
         return self._core.query(keys, request_id, expected_layout)
 
     def align_sequence(
@@ -181,6 +185,7 @@ class KVCR:
         blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         no_evict: bool = False,
         hints: object | None = None,
+        *,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         """Asynchronously copy blocks into KVCR-managed storage."""

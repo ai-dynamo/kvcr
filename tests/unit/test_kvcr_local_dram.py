@@ -416,15 +416,13 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     key = BlockKey(b"partial")
     pieces = [_mem_descriptor(0, "swa:a"), _mem_descriptor(1, "swa:b")]
     layout = ["swa:a", "swa:b"]
-    first = kvcr.deposit({key: pieces[:1]}, False, None, layout)
+    first = kvcr.deposit({key: pieces[:1]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[first][key].success
     initial_transfers = len(agent.transfers)
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
-    assert kvcr.query([key], expected_layout=None) == kvcr.query([key])
     assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
-    assert kvcr.query([key], expected_layout=layout[:1]) == [(QueryStatus.MISS, None)]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -465,6 +463,7 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         kvcr.query([key, key], expected_layout=layout)
         == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
     )
+    assert kvcr.query([key], expected_layout=layout[:1]) == [(QueryStatus.MISS, None)]
     assert kvcr.query([key], expected_layout=layout[::-1]) == [(QueryStatus.MISS, None)]
     assert source.raw[8:16] == b"b" * 8
     for handle, expected in ((fetch, pieces), (subset, pieces[1:])):

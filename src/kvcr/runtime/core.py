@@ -640,22 +640,6 @@ class _KVCRCore:
                 statuses.append(_QUERY_MISS)
                 continue
             residency = record.local_dram if record is not None else None
-            if (
-                layout is not None
-                and residency is not None
-                and residency.state is ready
-                and (
-                    residency.retire_on_release
-                    or residency.pending_labels
-                    or residency.key_layout != layout
-                    or residency.layout != layout
-                )
-            ):
-                if key not in remote_keys:
-                    statuses.append(_QUERY_MISS)
-                    continue
-                # Keep a selected peer eligible, but exclude this local fallback.
-                residency = None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
@@ -677,7 +661,14 @@ class _KVCRCore:
                         statuses.append(_QUERY_MISS)
                         continue
             if residency is not None and residency.state is ready:
-                statuses.append(_QUERY_HIT)
+                if layout is not None and (
+                    residency.retire_on_release
+                    or residency.pending_labels
+                    or residency.key_layout != layout
+                ):
+                    statuses.append(_QUERY_MISS)
+                else:
+                    statuses.append(_QUERY_HIT)
             elif residency is not None and residency.state is filling:
                 statuses.append(_QUERY_FETCHING)
             elif record is not None and record.g3 is not None:
