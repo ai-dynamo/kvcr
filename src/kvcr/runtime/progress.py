@@ -9,9 +9,11 @@ import select
 import sys
 import threading
 import time
+import traceback
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing.connection import Connection
@@ -43,9 +45,11 @@ _LAYOUT_MISMATCH_RESULT = OpEntryResult(
 )
 _IDLE_WAIT_SECONDS = 0.001
 _CUDA_POLL_SECONDS = 0.00005
+_CUDA_PROGRESS_SECONDS = 0.004
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
+_NIXL_NUM_THREADS = 4
 _JOIN_TIMEOUT_SECONDS = 10.0
 _STARTUP_TIMEOUT_SECONDS = 60.0
 _PREPARE_LOG_INTERVAL_SECONDS = 10.0
@@ -97,20 +101,33 @@ class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
     index: int
     labels: tuple[str, ...]
 
-    def ref(self, label: str) -> _TransferRef:
-        return _TransferRef(self.endpoint, self.index, label)
-
     def __iter__(self):
-        return (self.ref(label) for label in self.labels)
+        return (_TransferRef(self.endpoint, self.index, label) for label in self.labels)
 
 
-class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
-    """Ordered delivery destinations sharing one endpoint and layout."""
+class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
+    """Uniform local DRAM <-> VRAM batch sharing one endpoint and label order."""
 
-    rows: tuple[_DeliveryRow, ...]
+    endpoint: str
+    labels: tuple[str, ...]
+    fw_indices: tuple[int, ...]
+    slot_rows: tuple[Sequence[tuple[str, int]], ...]
+    deliver: bool
 
-    def __iter__(self):
-        return chain.from_iterable(self.rows)
+    def expand_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
+        endpoint = self.endpoint
+        labels = self.labels
+        fw = tuple(
+            _TransferRef(endpoint, index, label)
+            for index in self.fw_indices
+            for label in labels
+        )
+        dram = tuple(
+            _TransferRef(endpoint, slot, label, framework=False)
+            for row in self.slot_rows
+            for label, slot in row
+        )
+        return (dram, fw) if self.deliver else (fw, dram)
 
 
 def _resolve_region(
@@ -189,11 +206,13 @@ class _KVCRProgress:
         flush: _Flush,
         close: _Close,
         *,
-        dram_backends: list[str] = [],
+        dram_backends: Mapping[str, Mapping[str, str]] | None = None,
         batch_size: int = 64,
         nixl_agent_name: str | None = None,
         nixl_listen_port: int | None = None,
         memory_regions: _RegionMaps | None = None,
+        local_dram_backend: str | None = None,
+        register_dram_for_gpu: bool = False,
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
@@ -210,15 +229,21 @@ class _KVCRProgress:
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
         self._logged_local_cuda = False
-        self._poll_cuda_soon = False
+        self._healthy_cuda_pending = False
+        self._cuda_poll_until = 0.0
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
         self._nixl_listen_port = nixl_listen_port
-        self._dram_backends = dram_backends
+        self._dram_backend_options: Mapping[str, Mapping[str, str]] = (
+            dram_backends or {}
+        )
+        self._dram_backends = list(self._dram_backend_options)
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
+        self._local_dram_backend = local_dram_backend
+        self._register_dram_for_gpu = register_dram_for_gpu
         self._memory_registrations: list[Any] = []
         self._prepared: dict[
             str, dict[str, tuple[Any, tuple[dict[str, int], dict[str, int]]]]
@@ -285,23 +310,28 @@ class _KVCRProgress:
                 # An error can be from earlier asynchronous work. Only a
                 # successful query proves these buffers can be returned.
                 if state.outcome is not False:
-                    logger.warning("CUDA copy progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("CUDA copy progress failed", exc_info=True)
                 state.outcome = False
                 return None
             if not done:
-                if state.outcome is None and time.monotonic() < stream.fast_poll_until:
-                    self._poll_cuda_soon = True
+                if state.outcome is None:
+                    self._healthy_cuda_pending = True
                 return None
             del self._active_transfers[transfer_id]
             if state.outcome is False:
                 return False, None
+            # A completed copy frees bandwidth for remaining streams.
+            if self._active_transfers:
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
             if not self._logged_local_cuda:
                 self._logged_local_cuda = True
-                logger.info(
-                    "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
-                    state.remote_side_agent,
-                    stream.device,
-                )
+                with suppress(Exception):
+                    logger.info(
+                        "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        state.remote_side_agent,
+                        stream.device,
+                    )
             return True, None
         agent = self.nixl_agent
         outcome = state.outcome
@@ -315,24 +345,15 @@ class _KVCRProgress:
                     # cancels any request still queued on the failed endpoint.
                     require_completion = False
                 if state.outcome is not False:
-                    logger.warning("NIXL transfer progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("NIXL transfer progress failed", exc_info=True)
                 xfer_state = "ERR"
-            if state.trace is not None:
-                if xfer_state == "DONE":
-                    state.trace.mark(
-                        "nixl.done_observed",
-                        once=True,
-                        transfer_id=transfer_id,
-                        status=_nvtx.Status.SUCCESS,
-                    )
-                elif xfer_state not in ("PROC", "PEND"):
-                    state.trace.mark(
-                        "nixl.write.error",
-                        once=True,
-                        transfer_id=transfer_id,
-                        status=_nvtx.Status.FAILED,
-                        reason=Reason.PROGRESS_ERROR,
-                    )
+            if (
+                state.trace is not None
+                and xfer_state not in ("DONE", "PROC", "PEND")
+                and state.trace.failure_reason is Reason.UNKNOWN
+            ):
+                state.trace.failure_reason = Reason.PROGRESS_ERROR
             # Releasing a pending NIXL/UCX handle can leave DMA running and lose
             # its completion signal. Retain it until native access has stopped.
             # TODO: Enable timeout cancellation for NIXL backends that guarantee
@@ -352,46 +373,48 @@ class _KVCRProgress:
                 try:
                     state.telemetry = get_telemetry(state.handle)
                 except Exception:
-                    logger.debug("NIXL telemetry failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.debug("NIXL telemetry failed", exc_info=True)
             state.capture_telemetry = False
         if not self._release_transfer(transfer_id, state):
             return None
         return bool(outcome), state.telemetry
 
-    def cuda_copier_for(self, backend: str) -> _CudaCopier | None:
-        return self._cuda if backend == "UCX" else None
+    @property
+    def supports_compact_copy(self) -> bool:
+        return self._cuda is not None
 
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef] | _DeliveryBatch,
-        backend: str,
+        dst: Sequence[_TransferRef],
         *,
         clock: Callable[[], float],
         deadline: float,
+        compact: _CompactCopy | None = None,
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
-        cuda = self.cuda_copier_for(backend)
+        cuda = self._cuda
         if cuda is not None:
-            if isinstance(dst, _DeliveryBatch):
-                batch = cuda.prepare_delivery_batch(dst.rows, src)
+            if compact is not None:
+                batch = cuda.prepare_compact_batch(compact)
             else:
                 batch = cuda.prepare_batch(src, dst)
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
-            compact = isinstance(dst, _DeliveryBatch)
-            destinations = tuple(dst) if compact else dst
+            if compact is not None:
+                src, dst = compact.expand_refs()
             # Both CUDA preparation and rebuilding the references take time.
-            if (cuda is not None or compact) and clock() >= deadline:
+            if (cuda is not None or compact is not None) and clock() >= deadline:
                 return None
             return self.submit_transfer(
                 "WRITE",
                 src,
-                destinations,
+                dst,
                 remote_side_agent=self.nixl_agent_name,
-                backend=backend,
+                backend=self._local_dram_backend,
             )
 
         assert cuda is not None
@@ -404,14 +427,17 @@ class _KVCRProgress:
             if cuda.submit(
                 stream, sources, destinations, sizes, clock=clock, deadline=deadline
             ):
-                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
                 return transfer_id, True
         except _CudaContextUnavailable:
-            logger.warning("CUDA context activation failed", exc_info=True)
+            with suppress(Exception):
+                logger.warning("CUDA context activation failed", exc_info=True)
         except Exception:
             # A copy may have launched. Drain the stream before releasing buffers.
-            logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
+            # A user log handler must not prevent returning the drain handle.
+            with suppress(Exception):
+                logger.warning("CUDA copy submission failed", exc_info=True)
             return transfer_id, False
 
         del self._active_transfers[transfer_id]
@@ -431,103 +457,82 @@ class _KVCRProgress:
         trace: _nvtx._LifecycleTrace | None = None,
     ) -> tuple[int, bool]:
         """Submit aligned descriptors validated at ingress or constructed internally."""
-        pushed = trace.push("nixl.write.submit") if trace is not None else False
-        try:
-            if not local_descriptors or not remote_descriptors:
-                raise ValueError("NIXL transfer descriptors must be non-empty")
-            if not isinstance(remote_side_agent, str) or not remote_side_agent:
-                raise ValueError("NIXL remote-side agent must be non-empty")
-            agent = self.nixl_agent
-            if any(
-                isinstance(descriptors[0], _MemDescriptor)
-                and descriptors[0].mem_type == "FILE"
-                for descriptors in (local_descriptors, remote_descriptors)
-            ):
-                handle = agent.initialize_xfer(
-                    operation,
-                    self._make_transfer_descriptors(local_descriptors),
-                    self._make_transfer_descriptors(remote_descriptors),
-                    remote_side_agent,
-                    notif_msg=notif_msg,
-                    backends=[backend] if backend else [],
-                )
-            else:
-                local, local_indices = self._prepared_indices("", local_descriptors)
-                remote, remote_indices = self._prepared_indices(
-                    remote_side_agent, remote_descriptors
-                )
-                handle = agent.make_prepped_xfer(
-                    operation,
-                    local,
-                    local_indices,
-                    remote,
-                    remote_indices,
-                    notif_msg=notif_msg,
-                    backends=[backend] if backend else [],
-                )
-            if handle is None:
-                raise RuntimeError("NIXL transfer creation returned None")
-            self._next_transfer_id += 1
-            transfer_id = self._next_transfer_id
-            state = _TransferState(
-                handle, remote_side_agent, capture_telemetry, trace=trace
+        if not local_descriptors or not remote_descriptors:
+            raise ValueError("NIXL transfer descriptors must be non-empty")
+        if not isinstance(remote_side_agent, str) or not remote_side_agent:
+            raise ValueError("NIXL remote-side agent must be non-empty")
+        agent = self.nixl_agent
+        if any(
+            isinstance(descriptors[0], _MemDescriptor)
+            and descriptors[0].mem_type == "FILE"
+            for descriptors in (local_descriptors, remote_descriptors)
+        ):
+            handle = agent.initialize_xfer(
+                operation,
+                self._make_transfer_descriptors(local_descriptors),
+                self._make_transfer_descriptors(remote_descriptors),
+                remote_side_agent,
+                notif_msg=notif_msg,
+                backends=[backend] if backend else [],
             )
-            self._active_transfers[transfer_id] = state
-            if trace is not None:
-                trace.start("nixl.write", transfer_id=transfer_id)
-            submitted = True
-            try:
-                post_state = agent.transfer(handle)
-                if post_state == "DONE":
-                    state.outcome = True
-                elif post_state == "ERR":
-                    state.outcome = False
-                    submitted = False
-                elif post_state not in ("PROC", "PEND"):
-                    submitted = False
+        else:
+            local, local_indices = self._prepared_indices("", local_descriptors)
+            remote, remote_indices = self._prepared_indices(
+                remote_side_agent, remote_descriptors
+            )
+            handle = agent.make_prepped_xfer(
+                operation,
+                local,
+                local_indices,
+                remote,
+                remote_indices,
+                notif_msg=notif_msg,
+                backends=[backend] if backend else [],
+            )
+        if handle is None:
+            raise RuntimeError("NIXL transfer creation returned None")
+        self._next_transfer_id += 1
+        transfer_id = self._next_transfer_id
+        state = _TransferState(
+            handle, remote_side_agent, capture_telemetry, trace=trace
+        )
+        self._active_transfers[transfer_id] = state
+        try:
+            post_state = agent.transfer(handle)
+            submitted = post_state in ("DONE", "PROC", "PEND")
+            if post_state in ("DONE", "ERR"):
+                state.outcome = post_state == "DONE"
+            elif not submitted:
+                with suppress(Exception):
                     logger.warning(
                         "NIXL transfer returned unexpected state %r", post_state
                     )
-            except Exception as error:
-                if isinstance(error, nixlRemoteDisconnectError):
-                    self._disconnected_remote_agents.add(state.remote_side_agent)
-                submitted = False
+        except Exception as error:
+            if isinstance(error, nixlRemoteDisconnectError):
+                self._disconnected_remote_agents.add(state.remote_side_agent)
+            submitted = False
+            with suppress(Exception):
                 logger.warning("NIXL transfer submission was ambiguous", exc_info=True)
-            if trace is not None:
-                if submitted:
-                    post_status, post_reason = _nvtx.Status.PENDING, Reason.NONE
-                elif state.outcome is False:
-                    post_status, post_reason = (
-                        _nvtx.Status.REJECTED,
-                        Reason.SUBMIT_REJECTED,
-                    )
-                else:
-                    post_status, post_reason = (
-                        _nvtx.Status.AMBIGUOUS,
-                        Reason.SUBMIT_AMBIGUOUS,
-                    )
-                trace.mark(
-                    "nixl.write.posted",
-                    once=True,
-                    transfer_id=transfer_id,
-                    status=post_status,
-                    reason=post_reason,
+        if trace is not None:
+            if not submitted:
+                trace.failure_reason = (
+                    Reason.SUBMIT_REJECTED
+                    if state.outcome is False
+                    else Reason.SUBMIT_AMBIGUOUS
                 )
-                if state.outcome is True:
+            try:
+                get_trace_info = getattr(agent, "get_xfer_trace_info", None)
+                info = get_trace_info(handle) if get_trace_info is not None else None
+                if info is not None:
                     trace.mark(
-                        "nixl.done_observed",
-                        once=True,
+                        "nixl.write.correlated",
                         transfer_id=transfer_id,
-                        status=_nvtx.Status.SUCCESS,
+                        nixl_request_id=info.requestId,
+                        nixl_execution=info.execution,
                     )
-            return transfer_id, submitted
-        except Exception:
-            if trace is not None:
-                trace.reject("nixl.write.rejected", Reason.CREATE_ERROR)
-            raise
-        finally:
-            if trace is not None:
-                trace.tracer.pop(pushed)
+            except Exception:
+                pass  # Native diagnostics cannot affect transfer ownership.
+        return transfer_id, submitted
 
     def _make_transfer_descriptors(self, descriptors: Sequence[_MemDescriptor]) -> Any:
         mem_type = descriptors[0].mem_type
@@ -654,11 +659,12 @@ class _KVCRProgress:
             released = False
             now = time.monotonic()
             if now >= state.next_release_log_at:
-                logger.warning(
-                    "NIXL transfer release failed for %r",
-                    state.handle,
-                    exc_info=True,
-                )
+                with suppress(Exception):
+                    logger.warning(
+                        "NIXL transfer release failed for %r",
+                        state.handle,
+                        exc_info=True,
+                    )
                 state.next_release_log_at = now + _RELEASE_LOG_INTERVAL_SECONDS
         if not released:
             if state.trace is not None:
@@ -671,15 +677,6 @@ class _KVCRProgress:
                 )
             return False
         self._active_transfers.pop(transfer_id, None)
-        if state.trace is not None:
-            state.trace.mark(
-                "nixl.write.released",
-                once=True,
-                transfer_id=transfer_id,
-                status=_nvtx.Status.SUCCESS if state.outcome else _nvtx.Status.FAILED,
-                reason=Reason.NONE if state.outcome else Reason.UNKNOWN,
-            )
-            state.trace.end("nixl.write")
         return True
 
     def start(self) -> None:
@@ -759,6 +756,7 @@ class _KVCRProgress:
         return not (
             self._active_transfers
             or self._in_flight_ops
+            or self._cuda is not None
             or self._prepared
             or self._memory_registrations
         )
@@ -824,15 +822,18 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
-                self._poll_cuda_soon = False
+                self._healthy_cuda_pending = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
-                if self._poll_cuda_soon:
+                if (
+                    self._healthy_cuda_pending
+                    and time.monotonic() < self._cuda_poll_until
+                ):
                     # CUDA cannot wake the input pollers, which use whole
-                    # milliseconds. Yield briefly during the first poll interval.
+                    # milliseconds. Yield briefly while copies make progress.
                     time.sleep(_CUDA_POLL_SECONDS)
                     continue
                 if (
@@ -851,7 +852,8 @@ class _KVCRProgress:
             self._failure = error
         finally:
             self._prepare_ready.set()
-            self._log_startup_stage("cleanup")
+            with suppress(Exception):
+                self._log_startup_stage("cleanup")
             failure = self._failure
             for cleanup in (
                 self._close_progress_ops,
@@ -870,7 +872,8 @@ class _KVCRProgress:
             lost_context = isinstance(failure, _CudaContextLost)
             if self._failure is None or lost_context:
                 self._failure = failure
-            if lost_context or self._active_transfers:
+            # A failed CUDA teardown can still own host registrations.
+            if lost_context or self._active_transfers or self._cuda is not None:
                 _NONQUIESCENT_PROGRESS.append(self)
             if (
                 self._ready.is_set()
@@ -973,16 +976,37 @@ class _KVCRProgress:
         if self._nixl_agent is None and self._nixl_agent_name is not None:
             if self._nixl_listen_port is None:
                 raise RuntimeError("KVCR NIXL listen port is not configured")
-            self._nixl_agent = nixl_agent(
-                self._nixl_agent_name,
-                nixl_agent_config(
-                    num_threads=4,
-                    capture_telemetry=True,
-                    enable_listen_thread=True,
-                    listen_port=self._nixl_listen_port,
-                    backends=self._dram_backends,
-                ),
-            )
+            default_backends = [
+                backend
+                for backend, options in self._dram_backend_options.items()
+                if not options
+            ]
+            agent = None
+            try:
+                agent = nixl_agent(
+                    self._nixl_agent_name,
+                    nixl_agent_config(
+                        num_threads=_NIXL_NUM_THREADS,
+                        capture_telemetry=True,
+                        enable_listen_thread=True,
+                        listen_port=self._nixl_listen_port,
+                        backends=default_backends,
+                    ),
+                )
+                for backend, options in self._dram_backend_options.items():
+                    if not options:
+                        continue
+                    # TODO: pass backend options via nixl_agent_config once supported.
+                    init = dict(options)
+                    if backend in ("UCX", "LIBFABRIC"):
+                        init.setdefault("num_threads", str(_NIXL_NUM_THREADS))
+                    agent.create_backend(backend, init)
+            except BaseException as error:
+                # The stored traceback can retain the failed agent and its listener.
+                traceback.clear_frames(error.__traceback__)
+                del agent
+                raise
+            self._nixl_agent = agent
 
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):
@@ -1005,6 +1029,8 @@ class _KVCRProgress:
         self._cuda = _CudaCopier.create(
             regions, lambda ref: _resolve_region(ref, regions, owner)
         )
+        if self._cuda is not None and self._register_dram_for_gpu:
+            self._cuda.register_pools(regions)
 
     def _capture_agent_metadata(self) -> None:
         get_agent_metadata = getattr(self._nixl_agent, "get_agent_metadata", None)

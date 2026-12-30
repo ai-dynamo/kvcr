@@ -18,16 +18,19 @@ import msgspec
 import numpy as np
 
 from ..backends.local_disk import _G3, _G3Residency
-from ..backends.local_dram import _LocalDram, _NamedSource
+from ..backends.local_dram import _CompactDepositSources, _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
+    _label_index,
     _layout_indices,
     _LocalDramResidency,
     _LocalDramState,
+    _validate_key_layout,
 )
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
     TelemetryStats,
+    _normalize_backend_options,
     _validate_pool_layouts,
 )
 from ..hints.dispatcher import HintDispatcher
@@ -76,6 +79,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_QUERY_HIT = QueryStatus.HIT, CacheTier.LOCAL_G2
+_QUERY_FETCHING = QueryStatus.FETCHING, CacheTier.LOCAL_G2
+_QUERY_REMOTE = QueryStatus.FETCHABLE, CacheTier.REMOTE_G2
+_QUERY_G3 = QueryStatus.FETCHABLE, CacheTier.G3
+_QUERY_MISS = QueryStatus.MISS, None
+
 DURATION_METRIC = "kvcr_duration_seconds"
 TRANSFER_BYTES_METRIC = "kvcr_transfer_bytes"
 TRANSFER_BLOCKS_METRIC = "kvcr_transfer_blocks"
@@ -86,6 +95,7 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+_NIXL_MEMORY_ALIASES = {"cpu": "DRAM", "cuda": "VRAM"}
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -127,6 +137,7 @@ def _batch_indices(
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
     maximum = (1 << 64) - 1
     counts: dict[str, int] = {}
+    ranges = defaultdict(list)
     for region in regions:
         if not isinstance(region, RegionDescriptor):
             raise ValueError("registration requires RegionDescriptor entries")
@@ -155,6 +166,27 @@ def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
         counts[region.mem_type] = counts.get(region.mem_type, 0) + region.count
         if counts[region.mem_type] > 2**31:
             raise ValueError("registration indices exceed int32 range")
+        mem_type = _NIXL_MEMORY_ALIASES.get(region.mem_type, region.mem_type)
+        device = 0 if mem_type == "DRAM" else region.device_Id
+        ranges[mem_type, device].append((region, region.addr + extent))
+
+    for spans in ranges.values():
+        spans.sort(key=lambda span: span[0].addr)
+        for i, (left, end) in enumerate(spans):
+            for j in range(i + 1, len(spans)):
+                right, _ = spans[j]
+                if right.addr >= end:
+                    break
+                # With a common stride every right element has the same
+                # offset in a left row. It must fit entirely in the gap.
+                if left.stride and left.stride == right.stride:
+                    offset = (right.addr - left.addr) % left.stride
+                    if left.size <= offset and offset + right.size <= left.stride:
+                        continue
+                raise ValueError(
+                    "memory registrations must not overlap: "
+                    f"{left.label!r} and {right.label!r}"
+                )
 
 
 def _noop_timer() -> None:
@@ -223,16 +255,8 @@ class _KVCRCore:
         self.pool_layouts = list(config.pool_layouts)
         _validate_pool_layouts(self.pool_layouts)
         self._block_sizes = dict(self.pool_layouts)
-        memory_regions = list(backend_configs.framework_regions)
-        _validate_memory_regions(memory_regions)
-        framework_regions = {region.label: region for region in memory_regions}
-        if len(framework_regions) != len(memory_regions):
-            raise ValueError("framework registration names must be unique")
-        if any(
-            region.size != self._block_sizes.get(region.label.partition(":")[0])
-            for region in memory_regions
-        ):
-            raise ValueError("registration elements must match configured pool sizes")
+        sizes = set(self._block_sizes.values())
+        self._uniform_block_size = sizes.pop() if len(sizes) == 1 else None
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
         grace_ms = self.config.partial_delivery_grace_ms
@@ -251,6 +275,8 @@ class _KVCRCore:
             )
         if not 0 <= self.config.capacity_low_watermark_percent <= 100:
             raise ValueError("capacity_low_watermark_percent must be between 0 and 100")
+        if type(self.config.register_dram_for_gpu) is not bool:
+            raise ValueError("register_dram_for_gpu must be a boolean")
 
         self.nixl_agent_name = self.config.nixl_agent_name
         self._key_history_enabled = os.getenv(
@@ -301,8 +327,8 @@ class _KVCRCore:
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
-        self._retained_g3_keys: Collection[BlockKey] = ()
-        # Preserve remote selections until a successful fetch or discard_hint().
+        self._retained_g3: Mapping[BlockKey, _G3Residency] = {}
+        # Preserve remote selections across fetches that leave a partial copy.
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
         self._capacity_pressure_pools: set[str] = set()
@@ -362,6 +388,19 @@ class _KVCRCore:
             if local_dram_config is not None
             else None
         )
+        # Validate both owners together before opening files or registering memory.
+        framework = list(backend_configs.framework_regions)
+        pools = self._local_dram._pools.memory_regions if self._local_dram else ()
+        _validate_memory_regions([*framework, *pools])
+        framework_regions = {region.label: region for region in framework}
+        if len(framework_regions) != len(framework):
+            raise ValueError("framework registration names must be unique")
+        if any(
+            region.size != self._block_sizes.get(region.label.partition(":")[0])
+            for region in framework
+        ):
+            raise ValueError("registration elements must match configured pool sizes")
+        self._memory_regions = (framework_regions, {r.label: r for r in pools})
         self._capacity_low_watermarks = {
             name: ceil(
                 length // block_size * self.config.capacity_low_watermark_percent / 100
@@ -377,6 +416,29 @@ class _KVCRCore:
         self._remote_fw_dram = _RemoteFWDram(self, backend_configs.remote_fw_dram)
         self._nvtx = self._remote_fw_dram._nvtx
         self._nvtx_operations = {}
+        dram_backends: dict[str, dict[str, str]] = {}
+        if self.framework_control is not None:
+            remote_backend = backend_configs.remote_fw_dram.backend
+            dram_backends[remote_backend] = _normalize_backend_options(
+                backend_configs.remote_fw_dram.backend_options
+            )
+        local_backend = None
+        if self._local_dram is not None:
+            local_backend = local_dram_config.backend
+            local_options = _normalize_backend_options(
+                local_dram_config.backend_options
+            )
+            if local_backend in dram_backends:
+                if local_options and local_options != dram_backends[local_backend]:
+                    raise ValueError(
+                        f"conflicting backend_options for shared DRAM backend "
+                        f"{local_backend!r}: local_dram.backend_options must be "
+                        "empty or identical to remote_fw_dram.backend_options"
+                    )
+            else:
+                dram_backends[local_backend] = local_options
+        if not dram_backends:
+            raise ValueError("at least one DRAM backend must be configured")
         self._g3 = (
             _G3(
                 self,
@@ -389,20 +451,6 @@ class _KVCRCore:
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
-        kvcr_regions = (
-            {region.label: region for region in self._local_dram._pools.memory_regions}
-            if self._local_dram is not None
-            else {}
-        )
-        self._memory_regions = (framework_regions, kvcr_regions)
-        _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
-        dram_backends: set[str] = set()
-        if self._local_dram is not None:
-            dram_backends.add(local_dram_config.backend)
-        if self.framework_control is not None:
-            dram_backends.add(backend_configs.remote_fw_dram.backend)
-        if not dram_backends:
-            raise ValueError("at least one DRAM backend must be configured")
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)
@@ -429,8 +477,10 @@ class _KVCRCore:
             close_progress,
             nixl_agent_name=self.nixl_agent_name,
             nixl_listen_port=self.config.nixl_listen_port,
-            dram_backends=list(dram_backends),
+            dram_backends=dram_backends,
             memory_regions=self._memory_regions,
+            local_dram_backend=local_backend,
+            register_dram_for_gpu=config.register_dram_for_gpu,
             startup_timeout_seconds=startup_timeout_seconds,
             wait_for_input=wait_for_input,
             needs_poll=self._remote_fw_dram.needs_progress_poll,
@@ -472,7 +522,7 @@ class _KVCRCore:
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
-            if record.local_dram is None and key in self._retained_g3_keys:
+            if record.local_dram is None and key in self._retained_g3:
                 self._update_block_hash_index(key, record)
                 continue
             if (
@@ -486,7 +536,7 @@ class _KVCRCore:
                 self._update_block_hash_index(key, record)
             if record.local_dram is not None or g3 is None:
                 source = CacheTier.LOCAL_G2
-                slot_size = local_dram._pools._size_bytes(record.local_dram)
+                slot_size = record.local_dram.size_bytes
             else:
                 source, slot_size = CacheTier.G3, g3._size_bytes(record.g3)
             self._policy.on_ingest(self._block_meta(key, record, slot_size), source)
@@ -536,14 +586,16 @@ class _KVCRCore:
                 continue
             else:
                 matches, reason = (key,), "source_not_transferable"
-            if self._retained_g3_keys and all(
+            if self._retained_g3 and all(
                 self._block_record_map[k].local_dram is None for k in matches
             ):
                 reason = "not_found"
             failures[block_hash] = reason
         for layout, keys in ready.items():
             sizes = tuple(
-                self._block_sizes[label.partition(":")[0]] for label in layout
+                self._block_sizes[label.partition(":")[0]]
+                for label in layout
+                if not label.startswith("!")
             )
             groups[layout, sizes] = keys
         return groups, failures
@@ -568,20 +620,24 @@ class _KVCRCore:
 
         Remote availability follows the hint's membership rules; ``kv.fetch``
         may also use opportunistic querying when enabled.
-        Usable remote selections persist until successful fetch or discard_hint.
+        A remote selection persists until a fetch leaves the full key locally
+        ready or the caller discards the hint.
         """
+        records = self._block_record_map
+        filling = _LocalDramState.FILLING
+        ready = _LocalDramState.READY
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         for key in keys:
-            record = self._block_record_map.get(key)
+            record = records.get(key)
             if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
                 continue
             residency = record.local_dram if record is not None else None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
-                    and residency.state is _LocalDramState.FILLING
+                    and residency.state is filling
                     and any(
                         op_id[0] == "fetch"
                         and (op := self._local_dram._pending_residency_ops.get(op_id))
@@ -593,27 +649,27 @@ class _KVCRCore:
                 )
                 if not fetching_locally:
                     if self._remote_fw_dram.query(key, request_id):
-                        statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                        statuses.append(_QUERY_REMOTE)
                         continue
                     if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
+                        statuses.append(_QUERY_MISS)
                         continue
-            if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
-            elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+            if residency is not None and residency.state is ready:
+                statuses.append(_QUERY_HIT)
+            elif residency is not None and residency.state is filling:
+                statuses.append(_QUERY_FETCHING)
             elif record is not None and record.g3 is not None:
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+                statuses.append(_QUERY_G3)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                statuses.append(_QUERY_REMOTE)
                 if not remote_keys:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
                 remote_keys.add(key)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
@@ -663,7 +719,7 @@ class _KVCRCore:
                         tier = local_dram._pools if residency is not None else g3
                         tier._residency_observer(key, record)
                 size_bytes = (
-                    local_dram._pools._size_bytes(record.local_dram)
+                    record.local_dram.size_bytes
                     if record.local_dram is not None
                     else g3._size_bytes(record.g3)
                 )
@@ -712,11 +768,7 @@ class _KVCRCore:
         deadline = self._operation_deadline()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
-        if (
-            isinstance(blocks, MemoryRefBatch)
-            and local_dram is not None
-            and self._progress.cuda_copier_for(local_dram._backend) is not None
-        ):
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {
                 key: _DeliveryRow(blocks.end_point_name, index, labels)
@@ -807,7 +859,7 @@ class _KVCRCore:
         *,
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
-        declaration = self._validate_expected_layout(expected_layout)
+        declaration, local_layout = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -821,38 +873,46 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        normalized = self._normalize_blocks(blocks)
-        if declaration is not None:
-            indices = {}
-            for index, label in enumerate(declaration):
-                indices[label] = None if label in indices else index
-            rows: Iterable[list[_TransferRef]] = normalized.values()
-            if isinstance(blocks, MemoryRefBatch):
-                # Every batch row has the same ordered labels.
-                rows = islice(rows, 1)
+        normalized: Mapping[BlockKey, list[_TransferRef]]
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
+            batch_rows, batch_labels = self._validated_batch_rows(blocks)
+            normalized = _CompactDepositSources(
+                blocks.end_point_name, batch_labels, batch_rows
+            )
+        else:
+            normalized = self._normalize_blocks(blocks)
+        if local_layout is not None:
+            label_rows: Iterable[Collection[str]]
+            if isinstance(normalized, _CompactDepositSources):
+                label_rows = (normalized.labels,) if normalized.labels else ()
+            else:
+                rows: Iterable[list[_TransferRef]] = normalized.values()
+                if isinstance(blocks, MemoryRefBatch):
+                    # Every batch row has the same ordered labels.
+                    rows = islice(rows, 1)
+                label_rows = ([ref.label for ref in refs] for refs in rows)
+            indices = _label_index(local_layout)
             if any(
-                _layout_indices(
-                    declaration,
-                    [ref.label for ref in refs],
-                    indices_by_label=indices,
-                )
+                _layout_indices(local_layout, row_labels, indices_by_label=indices)
                 is None
-                for refs in rows
+                for row_labels in label_rows
             ):
                 raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
             local_dram._pools._drain_source_completions()
             self._drain_invalidation()
             if self._g3 is not None:
-                for key, refs in normalized.items():
+                for key in normalized:
                     if self._g3.is_ready(key):
                         record = self._block_record_map[key]
                         if declaration is not None:
                             layout = declaration
                         elif record.local_dram is not None:
                             layout = record.local_dram.key_layout
+                        elif isinstance(normalized, _CompactDepositSources):
+                            layout = normalized.labels
                         else:
-                            layout = tuple(ref.label for ref in refs)
+                            layout = tuple(ref.label for ref in normalized[key])
                         if not self._g3.is_ready(key, layout):
                             raise ValueError(
                                 "deposit layout must match existing G3 key layout"
@@ -863,6 +923,7 @@ class _KVCRCore:
                 no_evict=no_evict,
                 hints=hints,
                 key_layout=declaration,
+                local_layout=local_layout,
             )
         return op_handle
 
@@ -874,7 +935,7 @@ class _KVCRCore:
     ) -> OpHandle:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
-        declaration = self._validate_expected_layout(expected_layout)
+        _, requested = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
@@ -890,16 +951,19 @@ class _KVCRCore:
                 elif tier is CacheTier.LOCAL_G2:
                     assert record is not None and record.local_dram is not None
                     initial_results[key] = self._classify_local_probe_key(
-                        record.local_dram, declaration
+                        record.local_dram, requested
                     )
                 elif tier is CacheTier.G3:
                     assert record is not None and record.g3 is not None
                     layout = record.g3.layout
+                    if requested is None and record.g3.key_layout is not None:
+                        initial_results[key] = _NOT_RESIDENT_RESULT
+                        continue
                     initial_results[key] = (
                         _SUCCESS_RESULT
-                        if declaration is None
-                        or declaration == layout
-                        or _layout_indices(layout, declaration) is not None
+                        if requested is None
+                        or requested == layout
+                        or _layout_indices(layout, requested) is not None
                         else _LAYOUT_MISMATCH_RESULT
                     )
                 elif request_id is not None:
@@ -912,7 +976,7 @@ class _KVCRCore:
                 immediate_results = self._remote_fw_dram.probe(
                     op_handle,
                     tuple(probe_keys),
-                    declaration or (),
+                    requested or (),
                     initial_results,
                     request_id,
                     deadline=deadline,
@@ -926,7 +990,7 @@ class _KVCRCore:
         residency: _LocalDramResidency,
         declaration: tuple[str, ...] | None,
     ) -> OpEntryResult:
-        if declaration is None or declaration == residency.layout:
+        if declaration is None or declaration == residency.key_layout:
             return (
                 _SUCCESS_RESULT
                 if self._is_complete_local_residency(residency)
@@ -958,10 +1022,10 @@ class _KVCRCore:
                 raise ValueError("move source endpoint must be a non-empty string")
             if source_endpoint == getattr(self.framework_control, "endpoint", None):
                 raise ValueError("move source must not be this node")
-        declaration = self._validate_expected_layout(
-            [""] if expected_layout is None else expected_layout
+        declaration, requested = self._validate_expected_layout(
+            ("",) if expected_layout is None else expected_layout
         )
-        requested = list(declaration)
+        whole_key = len(requested) == len(declaration)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
@@ -999,7 +1063,13 @@ class _KVCRCore:
                 if named_source is not None:
                     sources[key] = CacheTier.REMOTE_G2
                 elif self._g3 is not None and self._g3.is_ready(key):
-                    if not self._g3.is_ready(key, declaration):
+                    # A fetch can request fewer pieces than the DRAM reservation.
+                    layout = (
+                        declaration
+                        if whole_key or residency is None
+                        else residency.key_layout
+                    )
+                    if not self._g3.is_ready(key, layout):
                         raise ValueError(
                             "fetch layout must match existing G3 key layout"
                         )
@@ -1008,7 +1078,10 @@ class _KVCRCore:
                     key, request_id
                 ):
                     sources[key] = CacheTier.REMOTE_G2
-            evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
+            # A subset fetch must not evict pieces left behind at the source.
+            evict = (
+                named_source is not None or whole_key
+            ) and self._remote_fw_dram.evicts_on_finish(request_id, named_source)
             deadline = self._operation_deadline()
             if hint_fetch is not None:
                 self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
@@ -1026,18 +1099,25 @@ class _KVCRCore:
                 results=hint_fetch.results if hint_fetch else None,
             )
             for source in (CacheTier.G3, CacheTier.REMOTE_G2):
-                self._start_local_fill(
+                blocks = {
+                    key: destination
+                    for key, destination in destinations.items()
+                    if sources[key] is source
+                }
+                if not blocks:
+                    continue
+                failure = self._start_local_fill(
                     source,
-                    {
-                        key: destination
-                        for key, destination in destinations.items()
-                        if sources[key] is source
-                    },
+                    blocks,
                     request_id,
                     deadline,
                     evict_on_finish=evict,
                     named_source=named_source,
                 )
+                if failure is not None:
+                    self._complete_local_dram_fill(
+                        blocks, success=False, failures=dict.fromkeys(blocks, failure)
+                    )
         return op_handle
 
     def release(self, handles: Collection[ReleaseHandle]) -> list[ReleaseResult]:
@@ -1282,11 +1362,11 @@ class _KVCRCore:
                     self.nixl_agent_name,
                     len(statuses),
                     ordinal,
-                    statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
-                    statuses.count((QueryStatus.MISS, None)),
+                    statuses.count(_QUERY_HIT),
+                    statuses.count(_QUERY_FETCHING),
+                    statuses.count(_QUERY_G3),
+                    statuses.count(_QUERY_REMOTE),
+                    statuses.count(_QUERY_MISS),
                     remote._options.opportunistic_query,
                     hint is not None,
                     hint.failed if hint is not None else None,
@@ -1304,7 +1384,7 @@ class _KVCRCore:
             local and local.state is _LocalDramState.READY and not local.pending_labels
         )
         entry = self._block_hash_map.get(block_hash)
-        if resident or key in self._retained_g3_keys:
+        if resident or key in self._retained_g3:
             if entry is None:
                 self._block_hash_map[block_hash] = key
             elif isinstance(entry, set):
@@ -1438,22 +1518,21 @@ class _KVCRCore:
         *,
         evict_on_finish: bool,
         named_source: _NamedSource | None = None,
-    ) -> None:
-        if not blocks:
-            return
+    ) -> OpEntryResult | None:
+        """Return a synchronous rejection, or None if completion is pending."""
         fill_handle = self._next_fill_handle
         self._next_fill_handle -= 1
-        failure: OpEntryResult | None = _FAILED_RESULT
         if source is CacheTier.G3:
             if self._g3 is not None and self._g3.start_fill(
                 fill_handle,
                 blocks,
                 deadline,
             ):
-                failure = None
-        elif source is CacheTier.REMOTE_G2:
+                return None
+            return _FAILED_RESULT
+        if source is CacheTier.REMOTE_G2:
             # Independent operations retain their named source across deferral.
-            failure = self._remote_fw_dram.fetch(
+            return self._remote_fw_dram.fetch(
                 blocks,
                 request_id,
                 deadline,
@@ -1461,12 +1540,7 @@ class _KVCRCore:
                 evict_on_finish=evict_on_finish,
                 named_source=named_source,
             )
-        else:
-            raise ValueError(f"unsupported local fill source {source.value}")
-        if failure is not None:
-            self._complete_local_dram_fill(
-                blocks, success=False, failures=dict.fromkeys(blocks, failure)
-            )
+        raise ValueError(f"unsupported local fill source {source.value}")
 
     def _claim_local_dram_sources(
         self,
@@ -1506,6 +1580,8 @@ class _KVCRCore:
         )
 
     def _descriptor_bytes(self, refs: Iterable[_TransferRef]) -> int:
+        if self._uniform_block_size is not None and isinstance(refs, (tuple, list)):
+            return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
     @staticmethod
@@ -1597,26 +1673,13 @@ class _KVCRCore:
                 labels.add(ref.label)
 
     def _validate_expected_layout(
-        self, layout: list[str] | None
-    ) -> tuple[str, ...] | None:
+        self, layout: Sequence[str] | None
+    ) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+        """Return the complete declaration and the pieces requested locally."""
         if layout is None:
-            return None
-        if any(not isinstance(label, str) for label in layout):
-            raise ValueError("expected layout labels must be strings")
-        invalid_message = "expected layout must include configured local pools"
-        if not layout:
-            raise ValueError(invalid_message)
-        labels = set()
-        for label in layout:
-            pool, separator, part = label.partition(":")
-            if pool not in self._block_sizes or (separator and part in ("", "*")):
-                raise ValueError(invalid_message)
-            if separator:
-                if label in labels:
-                    raise ValueError("block part labels must be unique")
-                labels.add(label)
-
-        return tuple(layout)
+            return None, None
+        declaration = tuple(layout)
+        return declaration, _validate_key_layout(declaration, self._block_sizes)
 
     def _release_local_dram_sources(
         self,
@@ -1726,7 +1789,7 @@ class _KVCRCore:
             and record.g3 is None
             and not record.in_flight_ops
             and not record.pending_invalidation
-            and key not in self._retained_g3_keys
+            and key not in self._retained_g3
         ):
             self._block_record_map.pop(key)
 

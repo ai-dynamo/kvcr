@@ -117,6 +117,7 @@ _FULLY_LOADED_RECORD = _BlockRecord(
                 local_dram=_LocalDramResidency(
                     [(":pending", 0), (":ready", 1)],
                     _LocalDramState.READY,
+                    key_layout=(":pending", ":ready", "!other:piece"),
                     pending_labels={":pending"},
                     pending_deposits=1,
                 )
@@ -139,16 +140,21 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     # The outer record stays positional; G2 locations carry their pool names.
     # A journal frame is encoded as before last access was carried: it would be
     # stale by promotion, and an extra field would grow every frame.
-    assert msgspec.msgpack.decode(journal) == [*legacy_wire, recovered.block_hash]
+    assert msgspec.msgpack.decode(journal) == [
+        *legacy_wire,
+        recovered.block_hash,
+        None,
+    ]
     assert _decode_recovery_record(journal, pool_names) == replace(
         recovered, last_access=None
     )
-    # A handback frame appends last access when the block has one.
+    # A handback frame appends last access after the key layout when the block has one.
     handback = _handback_payload(b"key", record)
     timed = [] if recovered.last_access is None else [recovered.last_access]
     assert msgspec.msgpack.decode(handback) == [
         *legacy_wire,
         recovered.block_hash,
+        None,
         *timed,
     ]
     assert _decode_recovery_record(handback, pool_names) == recovered
@@ -173,6 +179,22 @@ def test_handback_frame_drops_last_access_where_it_would_overflow() -> None:
     payload = _handback_payload(shorter, record)
     assert _FRAME_HEADER.size + len(shorter) + len(payload) == _MAX_FRAME_SIZE
     assert _decode_recovery_record(payload, _ONE_POOL).last_access == 9.0
+
+
+def test_recovery_preserves_exclusions_across_spill() -> None:
+    layout = (":ready", "!other:piece")
+    dram = _LocalDramResidency(
+        [(":ready", 1)], _LocalDramState.READY, key_layout=layout
+    )
+    disk = _G3Residency((":ready",), (5,), key_layout=layout)
+    for g2, g3 in ((dram, None), (dram, disk), (None, disk)):
+        record = _BlockRecord(local_dram=g2, g3=g3, block_hash=42)
+        assert _decode_recovery_record(_payload(record), _ONE_POOL) == record
+        timed_record = replace(record, last_access=9.0)
+        assert (
+            _decode_recovery_record(_handback_payload(b"key", timed_record), _ONE_POOL)
+            == timed_record
+        )
 
 
 def test_recovery_encoding_accepts_a_field_appended_later() -> None:
@@ -216,6 +238,9 @@ def test_recovery_encoding_accepts_a_field_appended_later() -> None:
         msgspec.msgpack.encode([None, [[], [0]], -1]),
         msgspec.msgpack.encode([None, [["missing"], [0]], -1]),
         msgspec.msgpack.encode([None, [[":a", ":a"], [0, 1]], -1]),
+        msgspec.msgpack.encode([[[":a", 0]], None, -1, None, [":b"]]),
+        msgspec.msgpack.encode([None, [[":a"], [0]], -1, None, [":b"]]),
+        msgspec.msgpack.encode([[[":a", 0]], None, -1, None, ["!:a"]]),
     ],
 )
 def test_mirror_rejects_malformed_or_unknown_wire_state(payload: bytes) -> None:

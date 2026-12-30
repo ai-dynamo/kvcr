@@ -84,14 +84,14 @@ def test_framework_pinning_requires_callbacks(provided):
 
 
 @pytest.mark.parametrize(
-    "option,budget",
+    "option,value",
     [("startup_timeout_seconds", v) for v in (0, True, 1.5)]
-    + [("partial_delivery_grace_ms", -1)],
+    + [("partial_delivery_grace_ms", -1), ("register_dram_for_gpu", "False")],
 )
-def test_invalid_time_budget_is_rejected(option, budget):
+def test_invalid_config_option_is_rejected(option, value):
     with pytest.raises(ValueError, match=option):
         KVCR(
-            KVCRConfig("startup-test", [("", 16)], **{option: budget}),
+            KVCRConfig("startup-test", [("", 16)], **{option: value}),
             KVCRBindings(key_adapter=_PrefixAdapter()),
             KVCRBackendConfigs(),
         )
@@ -476,7 +476,9 @@ def test_service_journal_is_attached_before_primary_start(
     )
     backend_configs = KVCRBackendConfigs(
         g3=g3_config,
-        remote_fw_dram=RemoteFWDramOptions(backend="REMOTE"),
+        remote_fw_dram=RemoteFWDramOptions(
+            backend="REMOTE", backend_options={"num_threads": "8"}
+        ),
     )
     controller = KVCR(
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
@@ -496,6 +498,7 @@ def test_service_journal_is_attached_before_primary_start(
         ("127.0.0.1", 5555),
         g3_config,
         "REMOTE",
+        {"num_threads": "8"},
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
@@ -548,12 +551,51 @@ def test_kvcr_rejects_no_dram_backends() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("local_opts", "remote_opts", "match"),
+    [
+        pytest.param({}, "not-a-mapping", "mapping", id="non-mapping"),
+        pytest.param({}, {"": "1"}, "non-empty strings", id="empty-key"),
+        pytest.param({}, {"num_threads": 2}, "must be a string", id="non-string-value"),
+        pytest.param({"num_threads": "2"}, {}, "conflicting", id="local-only-conflict"),
+        pytest.param(
+            {"num_threads": "2"},
+            {"num_threads": "4"},
+            "conflicting",
+            id="differing-conflict",
+        ),
+    ],
+)
+def test_dram_backend_options_validation_and_conflicts(
+    tmp_path, local_opts, remote_opts, match: str
+) -> None:
+    g3_path = tmp_path / "g3.data"
+    with pytest.raises(ValueError, match=match):
+        KVCR(
+            KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
+            KVCRBindings(
+                key_adapter=_PrefixAdapter(), framework_control=FakeBytesControl()
+            ),
+            KVCRBackendConfigs(
+                local_dram=LocalDramOptions(
+                    [("", 0x1000, mmap.PAGESIZE)], "UCX", local_opts
+                ),
+                remote_fw_dram=RemoteFWDramOptions(
+                    backend="UCX", backend_options=remote_opts
+                ),
+                g3=G3Options(paths=(g3_path,), capacity_bytes_per_file=mmap.PAGESIZE),
+            ),
+        )
+    assert not g3_path.exists()
+
+
 def test_kvcr_rejects_ambiguous_pool_names() -> None:
     bindings = KVCRBindings(key_adapter=_PrefixAdapter())
     for pool_layouts, message in (
         ([("", 8), ("swa", 8)], "empty"),
         ([("swa", 8), ("swa", 8)], "unique"),
         ([("swa:part", 8)], "colon"),
+        ([("!swa", 8)], "cannot start with '!'"),
     ):
         config = KVCRConfig(nixl_agent_name="target", pool_layouts=pool_layouts)
         with pytest.raises(ValueError, match=message):
@@ -580,12 +622,18 @@ def test_fetch_requires_layout_for_a_named_single_pool() -> None:
     ]
     kvcr.fetch((key,), expected_layout=["named"])
     kvcr.fetch((key,), expected_layout=["named:part", "named:other:part:"])
+    kvcr.fetch((key,), expected_layout=["named:part", "!missing:part"])
     for layout in (
         ["named:"],
         ["named:*"],
         ["named:part", "named:part"],
         ["missing:part"],
         [],
+        ["!missing:part"],
+        ["named:part", "!named:part"],
+        ["named", "!named"],
+        ["!named", "named"],
+        ["named:part", "!missing:*"],
     ):
         with pytest.raises(ValueError):
             kvcr.fetch((key,), expected_layout=layout)
@@ -689,17 +737,53 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("remote_enabled", "expected_backends"),
-    [(False, {"LOCAL"}), (True, {"LOCAL", "REMOTE"})],
+    ("local", "remote", "expected_default", "expected_created"),
+    [
+        (("LOCAL", {}), None, {"LOCAL"}, []),
+        (("LOCAL", {}), ("REMOTE", {}), {"LOCAL", "REMOTE"}, []),
+        (
+            ("UCCL", {"custom": "1"}),
+            ("LIBFABRIC", {"split_batch_size": "16"}),
+            set(),
+            [
+                ("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"}),
+                ("UCCL", {"custom": "1"}),
+            ],
+        ),
+        (
+            ("LIBFABRIC", {}),
+            ("LIBFABRIC", {"split_batch_size": "16"}),
+            set(),
+            [("LIBFABRIC", {"split_batch_size": "16", "num_threads": "4"})],
+        ),
+        (
+            ("UCX", {"num_threads": "2"}),
+            ("UCX", {"num_threads": "2"}),
+            set(),
+            [("UCX", {"num_threads": "2"})],
+        ),
+    ],
+    ids=[
+        "local-only",
+        "defaults",
+        "distinct-options",
+        "shared-inherits-remote",
+        "shared-explicit-threads",
+    ],
 )
 def test_nixl_lifecycle_stays_on_progress_thread(
-    monkeypatch, remote_enabled, expected_backends
+    monkeypatch,
+    local: tuple[str, dict[str, str]],
+    remote: tuple[str, dict[str, str]] | None,
+    expected_default: set[str],
+    expected_created: list[tuple[str, dict[str, str]]],
 ) -> None:
     from kvcr.types import RegionDescriptor
 
     main_thread = threading.get_ident()
     lifecycle_threads: list[int] = []
     preparations: list[tuple[str, str, int]] = []
+    prep_backends: list[set[str]] = []
     agents: list[Any] = []
 
     class LifecycleAgent(FakeNixlAgent):
@@ -708,7 +792,12 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             super().__init__()
             self.name = name
             self.config = config
+            self.created_backends: list[tuple[str, dict[str, str]]] = []
             agents.append(self)
+
+        def create_backend(self, backend, options):
+            lifecycle_threads.append(threading.get_ident())
+            self.created_backends.append((backend, dict(options)))
 
         def register_memory(self, descs, mem_type="DRAM"):
             lifecycle_threads.append(threading.get_ident())
@@ -722,6 +811,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             lifecycle_threads.append(threading.get_ident())
             assert len(self.registrations) == 6
             preparations.append((agent_name, mem_type, len(descs)))
+            prep_backends.append(set(backends))
             return super().prep_xfer_dlist(
                 agent_name, descs, mem_type=mem_type, backends=backends
             )
@@ -735,6 +825,8 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     monkeypatch.setattr(kvcr_progress, "nixl_agent", LifecycleAgent)
     monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
 
+    local_backend, local_opts = local
+    remote_backend, remote_opts = remote or ("REMOTE", {})
     kvcr = KVCR(
         KVCRConfig(
             nixl_agent_name="target",
@@ -746,7 +838,7 @@ def test_nixl_lifecycle_stays_on_progress_thread(
             pinning.poll_pin_results,
             pinning.release_pin,
             key_adapter=_PrefixAdapter(),
-            framework_control=FakeBytesControl() if remote_enabled else None,
+            framework_control=FakeBytesControl() if remote is not None else None,
         ),
         KVCRBackendConfigs(
             framework_regions=[
@@ -780,9 +872,11 @@ def test_nixl_lifecycle_stays_on_progress_thread(
                 ),
             ],
             local_dram=LocalDramOptions(
-                [("full", 384, 128), ("swa", 512, 64)], "LOCAL"
+                [("full", 384, 128), ("swa", 512, 64)], local_backend, local_opts
             ),
-            remote_fw_dram=RemoteFWDramOptions(backend="REMOTE"),
+            remote_fw_dram=RemoteFWDramOptions(
+                backend=remote_backend, backend_options=remote_opts
+            ),
         ),
     )
     kvcr.close()
@@ -792,7 +886,10 @@ def test_nixl_lifecycle_stays_on_progress_thread(
     assert agent.name == "target"
     assert agent.config["listen_port"] == 1234
     assert agent.config["enable_listen_thread"] is True
-    assert set(agent.config["backends"]) == expected_backends
+    assert set(agent.config["backends"]) == expected_default
+    assert agent.created_backends == expected_created
+    expected_all = expected_default | {backend for backend, _ in expected_created}
+    assert prep_backends == [expected_all] * 4
     assert len(set(lifecycle_threads)) == 1
     assert lifecycle_threads[0] != main_thread
     assert agent.registrations == [
@@ -1059,7 +1156,8 @@ def test_named_reference_validation_and_address_reporting():
         "VRAM",
         3,
     )
-    assert core._descriptor_bytes([internal, internal]) == 32
+    refs = [internal, internal]
+    assert core._descriptor_bytes(refs) == core._descriptor_bytes(iter(refs)) == 32
     with pytest.raises(ValueError, match="element_index"):
         kvcr.deliver(
             {
@@ -1093,7 +1191,10 @@ def test_named_reference_validation_and_address_reporting():
             FakePrimaryPinning(),
             FakeBytesControl(),
             config,
-            framework_regions=[regions[0], regions[0]],
+            framework_regions=[
+                regions[0],
+                RegionDescriptor(addr=3000, size=16, label="pool:*"),
+            ],
         )
 
 

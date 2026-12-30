@@ -22,6 +22,7 @@ from ..backends.local_dram_pools import (
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
+    _validate_key_layout,
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..runtime.core import _BlockRecord, _KVCRCore
@@ -101,6 +102,7 @@ class _RecoveryBlock(msgspec.Struct, frozen=True, array_like=True):
     ) = None
     position: Annotated[int, msgspec.Meta(ge=-1)] = -1
     block_hash: int | bytes | None = None
+    key_layout: tuple[str, ...] | None = None
 
 
 # A handback frame may append the block's last access. Journal frames keep the
@@ -145,11 +147,16 @@ def _project_recovery_record(record: _BlockRecord) -> _RecoveryBlock:
         and local_dram.state is _LocalDramState.READY
         and not local_dram.pending_labels
     )
+    # Slots already encode the whole declaration unless some pieces were excluded.
+    key_layout = disk.key_layout if disk is not None else None
+    if complete and len(local_dram.key_layout) != len(local_dram.slots):
+        key_layout = local_dram.key_layout
     return _RecoveryBlock(
         g2=local_dram.slots if complete else None,
         g3=(disk.layout, disk.slots) if disk is not None else None,
         position=record.position,
         block_hash=record.block_hash if complete or disk is not None else None,
+        key_layout=key_layout,
     )
 
 
@@ -171,27 +178,47 @@ def _decode_recovery_record(
     payload: bytes, pool_names: tuple[str, ...]
 ) -> _BlockRecord:
     recovered = _RECOVERY_DECODER.decode(payload)
-    disk = _G3Residency(*recovered.g3) if recovered.g3 is not None else None
-    if disk is not None:
-        labels = set()
-        for label in disk.layout:
+    key_layout = recovered.key_layout
+    disk = (
+        _G3Residency(*recovered.g3, key_layout=key_layout)
+        if recovered.g3 is not None
+        else None
+    )
+    if key_layout is None:
+        if disk is not None:
+            labels = set()
+            for label in disk.layout:
+                pool, separator, part = label.partition(":")
+                if pool not in pool_names or (
+                    separator and (part in ("", "*") or label in labels)
+                ):
+                    raise ValueError("G3 recovery layout does not match the pool group")
+                labels.add(label)
+        labels: set[str] = set()
+        for label, _ in recovered.g2 or ():
             pool, separator, part = label.partition(":")
             if pool not in pool_names or (
                 separator and (part in ("", "*") or label in labels)
             ):
-                raise ValueError("G3 recovery layout does not match the pool group")
+                raise ValueError("G2 recovery location does not match the pool group")
             labels.add(label)
-    labels: set[str] = set()
-    for label, _ in recovered.g2 or ():
-        pool, separator, part = label.partition(":")
-        if pool not in pool_names or (
-            separator and (part in ("", "*") or label in labels)
+    else:
+        # Matching the validated local pieces also validates both tiers' labels.
+        local = _validate_key_layout(key_layout, pool_names)
+        if (
+            (recovered.g2 is None and disk is None)
+            or (disk is not None and local != disk.layout)
+            or (
+                recovered.g2 is not None
+                and local != tuple(label for label, _ in recovered.g2)
+            )
         ):
-            raise ValueError("G2 recovery location does not match the pool group")
-        labels.add(label)
+            raise ValueError("recovery reservation does not match key layout")
     return _BlockRecord(
         local_dram=(
-            _LocalDramResidency(recovered.g2, _LocalDramState.READY)
+            _LocalDramResidency(
+                recovered.g2, _LocalDramState.READY, key_layout=key_layout
+            )
             if recovered.g2 is not None
             else None
         ),
@@ -542,6 +569,7 @@ def claim_guarded_pool(
         bind_address(),
         backend_configs.g3,
         backend_configs.remote_fw_dram.backend,
+        backend_configs.remote_fw_dram.backend_options,
     )
     # The lease is live from here, and the caller cannot release what it has not
     # been handed yet: anything that fails before this returns has to give the pool

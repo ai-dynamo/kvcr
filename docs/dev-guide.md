@@ -159,15 +159,17 @@ The callback names above represent services implemented by the framework adapter
 
 Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds on the source to protect a key in KVCR-owned DRAM during a partial peer delivery and for that interval after each successful partial delivery. The default is `0`, which disables this protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
 
-Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to NIXL before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL.
+Same-process copies between DRAM and GPU memory use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to the configured NIXL backend before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL and skip CUDA host registration.
 
-To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
+By default, KVCR tries to register GPU-facing local DRAM pools with CUDA at startup. This can speed up copies but may pin entire pools until shutdown. Set `KVCRConfig.register_dram_for_gpu` to `False` to skip registration while keeping CUDA batching. At `INFO` level, KVCR logs a summary of CUDA pool registration and each agent's first successful CUDA batch.
+
+When CUDA copies are pending and the progress thread has no other work, it sleeps for 50 µs between checks. Each successful CUDA submission or completion renews a shared 4 ms polling window. After 4 ms without progress, the thread resumes interruptible waits. The short sleeps can reduce completion latency, but they cost CPU time and cannot be interrupted by new submissions or peer messages.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).
 
 See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api) and [operating flow](design_overview.md#operating-flow) for query, transfer, completion, and release semantics, and the [Router-KVCR API](design_overview.md#router-kvcr-api) for request-scoped hints. `abort()` is currently unimplemented as it cannot be used by the frameworks.
 
-For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed. When using `schedule_poll`, integrations still need periodic fallback polling—even without framework pinning—until owner-side deadline, pin-readiness, and source-release wakeups are implemented.
+For [`kv.prefetch` and `kv.move`](design_overview.md#independent-hints) to complete, the source and destination must each keep calling `poll_completed()` on their main thread. If `kv.invalidate` reports `protected` for a hash, the router must retry after protection ends if it still needs the copy removed. When using `schedule_poll`, integrations still need periodic fallback polling, even without framework pinning, until owner-side deadline, pin-readiness, and source-release wakeups are implemented.
 
 ### Development loop
 
@@ -264,7 +266,7 @@ Pool backing is chosen automatically and best-effort, with no configuration, and
 
 A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest, control_bind)` with its Guard's control address and each ordered pool's name and block size. The returned `KVCRPoolHold` owns the exclusive lease and exposes the mapped pools through `local_dram.pools` as `(name, address, size_bytes)`. Pool block sizes may differ. The pre-release wire protocol remains version 1.
 
-`KVCRConfig.pool_layouts` supplies the same ordered layouts to direct and `KVCRGuardConfig`-driven construction. Remote peers must match pool names, block sizes, and order. G3 supports multiple pools and pieces per key; each pool block size must be page aligned. All pools share the configured G3 files.
+`KVCRConfig.pool_layouts` supplies the same ordered layouts to direct and `KVCRGuardConfig`-driven construction. Pool names cannot contain `:` or begin with `!`. Remote peers must match pool names, block sizes, and order. G3 supports multiple pools and pieces per key. Each pool block size must be page aligned. G3 capacity is shared across all pools within a KVCR instance.
 
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.
 
@@ -531,11 +533,12 @@ The status describes the operation, not the reporting worker, and it only answer
 | `deadline` | `TIMEOUT` | `timeout` | Drop the route for this request |
 | `cancelled`, `stopping`, `shutdown`, `route_changed` | `ABORTED` | `aborted` | Drop the route |
 | `refused`, `source_restarted`, `metadata_required` | `ABORTED` | `aborted` | Re-exchange metadata |
-| `pin_failed`, `layout_mismatch` | `FAILED` | `failed` | Remember the miss; keep the route |
+| `pin_failed` | `FAILED` | `failed` | Remember the miss and keep the route |
+| `layout_mismatch` | `FAILED` | `failed` | Keep the route. For this request, remember the last rejected layout and pieces per key for `fetch`, or the whole key for `deliver`. |
 | `create_error`, `transfer_failed`, `setup_failed`, `invalid_result`, `malformed`, `remote_failure` | `FAILED` | `failed` | Drop the route |
 | `control_error`, `invalid_notification` | `FAILED` | `failed` | Drop the route; WARNING log |
 
-Each block keeps its own result. When nothing was delivered, the operation's duration label comes from the most common reason the source gave; when some blocks were delivered it is `partial`. For example, 8 blocks all reported `pin_failed` give `failed` and 8 × `FAILED`/`pin_failed`; 5 written and 3 `not_resident` give `partial`, 5 × `SUCCESS` and 3 × `UNAVAILABLE`/`not_resident`. The target is the only side that counts undelivered blocks (`kvcr_unserved_blocks{scope, reason}`), because it requested every block exactly once and sees early rejections the source never hears about; the source reports its own `source_write{result}` label and logs its own faults. NVTX adds status `10 MISS` for a source that answered but held none of the blocks, never for a missing route.
+Each block keeps its own result. When nothing was delivered, the operation's duration label comes from the most common reason the source gave; when some blocks were delivered it is `partial`. For example, 8 blocks all reported `pin_failed` give `failed` and 8 x `FAILED`/`pin_failed`; 5 written and 3 `not_resident` give `partial`, 5 x `SUCCESS` and 3 x `UNAVAILABLE`/`not_resident`. The target is the only side that counts undelivered blocks (`kvcr_unserved_blocks{scope, reason}`), because it requested every block exactly once and sees early rejections the source never hears about; the source reports its own `source_write{result}` label and logs its own faults. NVTX adds status `10 MISS` for a source that answered but held none of the blocks, never for a missing route.
 
 ### Availability probe limitations
 

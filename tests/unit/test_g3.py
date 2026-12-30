@@ -292,9 +292,12 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert local["swa"].raw == b"a" * page + b"b" * page
     kvcr.release((result.release_handle,))
 
-    # Replace the disk entry and verify that all of its units can be reused.
+    # Replace the disk entry with a local share that excludes a peer's piece.
+    share = [*layout, "!peer:c"]
     for index in (1, 2):
-        handle = kvcr.deposit({keys[index]: _hybrid_refs(index, layout)})
+        handle = kvcr.deposit(
+            {keys[index]: _hybrid_refs(index, layout)}, expected_layout=share
+        )
         assert dict(_poll_until(kvcr, bool))[handle][keys[index]].success
     assert kvcr.query(keys[:2]) == [
         (QueryStatus.MISS, None),
@@ -306,6 +309,14 @@ def test_g3_multi_pool_round_trip_and_eviction(tmp_path, layout, file_count):
     assert primary["swa"].raw[4 * page :] == b"A" * page + b"B" * page
     g3 = kvcr._core._g3
     assert len(g3._free_slots) == g3._total_slots - 4
+    probe = kvcr.probe([keys[1]])
+    assert (
+        dict(kvcr.poll_completed())[probe][keys[1]].status is OpEntryStatus.UNAVAILABLE
+    )
+    handle = kvcr.fetch([keys[1]], expected_layout=share)
+    result = dict(_poll_until(kvcr, bool))[handle][keys[1]]
+    assert result.success and [ref.label for ref in result.descriptors] == list(layout)
+    kvcr.release([result.release_handle])
 
 
 def test_delivery_combines_local_and_g3_pieces(tmp_path, make_blocks):
@@ -369,6 +380,13 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     with pytest.raises(ValueError, match="existing G3 key layout"):
         kvcr.deposit({first: [_mem_descriptor(0, "swa:b")]})
 
+    # A peer cannot reserve a different local share alongside the disk copy.
+    subset = ["!full", "!swa:a", "swa:b"]
+    prefetch = kvcr._core.fetch(
+        (first,), expected_layout=subset, source_endpoint="tcp://source:1"
+    )
+    assert dict(kvcr.poll_completed())[prefetch] == _op_entries({first: False})
+
     # Probe the selected G3 layout without reading disk or contacting a peer.
     layout = ["full", "swa:a", "swa:b"]
     with (
@@ -391,6 +409,8 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
     # G3 fills the missing pieces of an incrementally deposited key.
     handle = kvcr.deposit({first: [_mem_descriptor(0, "full")]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[handle][first].success
+    with pytest.raises(ValueError, match="existing G3 key layout"):
+        kvcr.fetch((first,), expected_layout=["swa:b"])
     for probe_layout, expected in (
         (["full"], True),
         (layout, (OpEntryStatus.UNAVAILABLE, "not_resident")),
@@ -400,6 +420,11 @@ def test_g3_multi_pool_partial_read_and_layout_mismatch(tmp_path):
         assert dict(_poll_until(kvcr, bool))[probe] == _op_entries({first: expected})
     handle = kvcr.deposit({first: [_mem_descriptor(0, "swa:a")]})
     assert dict(_poll_until(kvcr, bool))[handle][first].success
+    # The same subset can fill an existing reservation without changing it.
+    handle = kvcr.fetch((first,), expected_layout=subset)
+    piece = dict(_poll_until(kvcr, bool))[handle][first]
+    assert piece.success and [ref.label for ref in piece.descriptors] == ["swa:b"]
+    kvcr.release((piece.release_handle,))
     handle = kvcr.fetch((first,), expected_layout=layout)
     result = dict(_poll_until(kvcr, bool))[handle][first]
     assert result.success and result.release_handle is not None
@@ -863,6 +888,22 @@ def test_g3_recovery_accepts_multi_block_local_residency(tmp_path, slots) -> Non
     install_recovery_records(kvcr._core, {key: _recovered_record(g2=slots)})
     assert kvcr.query((key,)) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
     assert kvcr._core._block_record_map[key].local_dram.slots == tuple(slots)
+
+
+@pytest.mark.parametrize("mem_type, device_id", [("DRAM", 0), ("DRAM", 1), ("cpu", 1)])
+def test_overlapping_framework_and_pool_memory_rejected_before_g3_open(
+    tmp_path, mem_type, device_id
+):
+    local = ctypes.create_string_buffer(os.sysconf("SC_PAGE_SIZE"))
+    region = RegionDescriptor(
+        addr=ctypes.addressof(local),
+        size=len(local),
+        mem_type=mem_type,
+        device_Id=device_id,
+    )
+    with pytest.raises(ValueError, match="registrations must not overlap"):
+        _new_g3_kvcr(tmp_path, local, framework_regions=[region])
+    assert not (tmp_path / "g3.data").exists()
 
 
 def test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path) -> None:

@@ -172,7 +172,7 @@ class KVCR:
         blocks: Mapping[BlockKey, list[MemoryRef]] | MemoryRefBatch,
         request_id: str | None = None,
     ) -> OpHandle:
-        """Asynchronously deliver whole blocks or named parts to caller destinations."""
+        """Asynchronously deliver blocks or named parts to disjoint destinations."""
         return self._core.deliver(blocks, request_id)
 
     def deposit(

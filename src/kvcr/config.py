@@ -28,6 +28,8 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
             raise ValueError("pool_layouts pool name must be a string")
         if ":" in pool_name:
             raise ValueError("pool_layouts pool names cannot contain a colon")
+        if pool_name.startswith("!"):
+            raise ValueError("pool_layouts pool names cannot start with '!'")
         if type(block_size_bytes) is not int or block_size_bytes <= 0:
             raise ValueError("pool_layouts block size must be a positive integer")
         names.append(pool_name)
@@ -37,9 +39,23 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
         raise ValueError("pool_layouts cannot use an empty name with multiple pools")
 
 
+def _normalize_backend_options(options: Mapping[str, str]) -> dict[str, str]:
+    if not isinstance(options, Mapping):
+        raise ValueError("backend_options must be a mapping of string keys to strings")
+    normalized: dict[str, str] = {}
+    for key, value in options.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("backend_options keys must be non-empty strings")
+        if not isinstance(value, str):
+            raise ValueError(f"backend_options value for {key!r} must be a string")
+        normalized[key] = value
+    return normalized
+
+
 class LocalDramOptions(msgspec.Struct, frozen=True):
     pools: LocalDramRegions
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 # Early pinning optimization was considered, but its complexity outweighed the benefit.
@@ -48,6 +64,7 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 class G3Options(msgspec.Struct, frozen=True, kw_only=True):
@@ -146,6 +163,7 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
     partial_delivery_grace_ms: int = 0
+    register_dram_for_gpu: bool = True
 
 
 class KVCRGuardConfig(msgspec.Struct, frozen=True):

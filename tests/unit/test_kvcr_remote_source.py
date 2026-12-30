@@ -160,6 +160,7 @@ def test_framework_pinning_disabled(
         release_pin=None,
     )
     memory = ctypes.create_string_buffer(b"a" * 16, 16)
+    local = ctypes.create_string_buffer(16)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     source = _new_kvcr(
         agent,
@@ -173,7 +174,7 @@ def test_framework_pinning_disabled(
         local_dram=(
             None
             if source_case == "no_local"
-            else LocalDramOptions([("", ctypes.addressof(memory), 16)])
+            else LocalDramOptions([("", ctypes.addressof(local), 16)])
         ),
     )
     agent.state = "DONE"
@@ -226,6 +227,7 @@ def test_framework_pinning_disabled(
 def _dram_source(size=16, *, pinning=None, **kwargs):
     """Source with one local DRAM buffer and optional framework pinning."""
     memory = ctypes.create_string_buffer(size)
+    local = ctypes.create_string_buffer(size)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     source = _new_kvcr(
         agent,
@@ -234,10 +236,10 @@ def _dram_source(size=16, *, pinning=None, **kwargs):
         control,
         name="source",
         framework_regions=[_buffer_region(memory, 16)],
-        local_dram=LocalDramOptions([("", ctypes.addressof(memory), size)]),
+        local_dram=LocalDramOptions([("", ctypes.addressof(local), size)]),
         **kwargs,
     )
-    return source, agent, control, memory
+    return source, agent, control, (memory, local)
 
 
 @pytest.mark.parametrize(
@@ -367,10 +369,12 @@ def test_pending_pinless_source_validates_before_native_submission():
 
 @pytest.mark.parametrize("transfer_state,recovered", [("PROC", False), ("DONE", True)])
 def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered):
-    memory = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16 + b"c" * 16, 48)
+    primary = ctypes.create_string_buffer(b"a" * 16, 16)
+    parts = ctypes.create_string_buffer(b"b" * 16 + b"c" * 16, 32)
+    memory = ctypes.create_string_buffer(48)
     descriptors = [
         _mem_descriptor(i, label=label, end_point_name="source")
-        for i, label in enumerate(("", ":b", ":c"))
+        for i, label in ((0, ""), (0, ":b"), (1, ":c"))
     ]
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
     callbacks = []
@@ -385,10 +389,8 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
         ),
         name="source",
         framework_regions=[
-            RegionDescriptor(
-                addr=ctypes.addressof(memory), size=16, count=3, label=label
-            )
-            for label in ("", ":*")
+            _buffer_region(primary, 16),
+            _buffer_region(parts, 16, ":*"),
         ],
         local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
         capacity_needed_callback=lambda request: callbacks.append(
@@ -399,6 +401,7 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
     try:
         agent.state = "DONE"
         if recovered:
+            memory.raw = primary.raw + parts.raw
             install_recovery_records(
                 source._core,
                 {
@@ -428,19 +431,18 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             target_regions=(
                 {
                     label: RegionDescriptor(
-                        addr=4096,
+                        addr=4096 + i * 16,
                         size=16,
                         mem_type="VRAM",
                         device_Id=7,
-                        count=2,
                         label=label,
                     )
-                    for label in ("", ":*")
+                    for i, label in enumerate((":*", ""))
                 },
                 {},
             ),
             dst_descriptors=[
-                [_TransferRef("target", i, label) for i, label in enumerate((":c", ""))]
+                [_TransferRef("target", 0, label) for label in (":c", "")]
             ],
         )
         if not recovered:
@@ -525,6 +527,7 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
 
 def test_pending_invalidation_allows_other_evictions_and_framework_fallback():
     primary, local = ctypes.create_string_buffer(32), ctypes.create_string_buffer(48)
+    parts = ctypes.create_string_buffer(32)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     pinning = PendingPrimaryPinning()
     source = _new_kvcr(
@@ -532,7 +535,10 @@ def test_pending_invalidation_allows_other_evictions_and_framework_fallback():
         pinning,
         control,
         KVCRConfig("target", [("", 16)], partial_delivery_grace_ms=10),
-        framework_regions=[_buffer_region(primary, 16, label) for label in ("", ":*")],
+        framework_regions=[
+            _buffer_region(primary, 16),
+            _buffer_region(parts, 16, ":*"),
+        ],
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
     )
     agent.state = "DONE"
@@ -628,6 +634,7 @@ def test_local_source_waits_for_declared_pieces(
     first_piece_ready, timeout, mixed, framework_pinning, caplog, request
 ) -> None:
     primary = ctypes.create_string_buffer(b"a" * 16 + b"b" * 16, 32)
+    pinned = ctypes.create_string_buffer(16)
     local = ctypes.create_string_buffer(32)
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
     if not framework_pinning:
@@ -640,7 +647,7 @@ def test_local_source_waits_for_declared_pieces(
         control,
         name="source",
         framework_regions=[
-            _buffer_region(primary, 16),
+            _buffer_region(pinned, 16),
             _buffer_region(primary, 16, ":*"),
         ],
         local_dram=LocalDramOptions([("", ctypes.addressof(local), 32)]),
@@ -652,7 +659,7 @@ def test_local_source_waits_for_declared_pieces(
     layout = [":a", ":b"]
     first = source.deposit(
         {key: [_mem_descriptor(0, label=":a", end_point_name="source")]},
-        expected_layout=layout,
+        expected_layout=layout + ["!peer:c"],
     )
     _wait_until(lambda: len(agent.xfers) == 1)
     if first_piece_ready:
@@ -663,13 +670,17 @@ def test_local_source_waits_for_declared_pieces(
     message = msgspec.msgpack.decode(_start_write_message(12, key))
     rejected = (BlockKey(b"wrong-before"), BlockKey(b"wrong-after")) if mixed else ()
     keys = [rejected[0], key, rejected[1]] if mixed else [key]
+    target = ctypes.create_string_buffer(32 * len(keys))
     message.update(
         keys=keys,
-        key_layout=layout,
-        target_regions=({":*": _buffer_region(primary, 16, ":*")}, {}),
+        key_layout=layout + ["peer:c"],
+        target_regions=({":*": _buffer_region(target, 16, ":*")}, {}),
         dst_descriptors=[
-            [_TransferRef("target", i, label) for i, label in enumerate(layout)]
-            for _ in keys
+            [
+                _TransferRef("target", i, label)
+                for i, label in enumerate(layout, 2 * row)
+            ]
+            for row in range(len(keys))
         ],
     )
     control.incoming.append(msgspec.msgpack.encode(message))
@@ -732,6 +743,7 @@ def test_local_source_waits_for_declared_pieces(
 )
 def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
     memory = ctypes.create_string_buffer(16)
+    primary = ctypes.create_string_buffer(16)
     descriptor = _mem_descriptor(end_point_name="source")
     agent, pinning, control = FakeNixlAgent(), FakePrimaryPinning(), FakeBytesControl()
     # Lets the idle progress thread back off, as it does with a real channel.
@@ -745,7 +757,7 @@ def test_local_source_retries_after_reader_contention(monkeypatch, outcome):
         control,
         name="source",
         local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
-        framework_regions=[RegionDescriptor(addr=ctypes.addressof(memory), size=16)],
+        framework_regions=[_buffer_region(primary, 16)],
     )
     now = 0.0
     source._core._clock = lambda: now
@@ -1225,8 +1237,16 @@ def test_kvcr_notification_send_failure_is_logged(kvcr_caplog):
 def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     failure: str,
     local_source: bool,
+    monkeypatch,
 ) -> None:
     """Every source-transfer failure reports failure and releases its state."""
+
+    if failure == "exception":
+        # A failed warning must not turn an ambiguous write into a creation error.
+        monkeypatch.setattr(
+            "kvcr.backends.remote_ops.logger.warning",
+            Mock(side_effect=[OSError("log full"), None]),
+        )
 
     class FailingTransferAgent(FakeNixlAgent):
         def initialize_xfer(self, *args, **kwargs):
@@ -1429,13 +1449,14 @@ def test_source_lifecycles_distinguish_targets_reusing_the_same_handle(local_sou
     agent, control, errors, done = FakeNixlAgent(), FakeBytesControl(), [], set()
     agent.check_xfer_state = lambda handle: "DONE" if handle in done else "PROC"
     memory = ctypes.create_string_buffer(16)
+    primary = ctypes.create_string_buffer(16)
     source = _new_kvcr(
         agent,
         FakePrimaryPinning(),
         control,
         name="source",
         on_resilience_event=errors.append,
-        framework_regions=[_buffer_region(memory, 16)],
+        framework_regions=[_buffer_region(primary, 16)],
         local_dram=(
             LocalDramOptions([("", ctypes.addressof(memory), len(memory))])
             if local_source
@@ -1499,17 +1520,11 @@ def test_source_lifecycles_distinguish_targets_reusing_the_same_handle(local_sou
 @pytest.mark.parametrize("mixed", [False, True])
 def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
     now = 0.0
-    memory = ctypes.create_string_buffer(16)
     descriptor = _mem_descriptor(end_point_name="source")
-    agent, control, errors = FakeNixlAgent(), FakeBytesControl(), []
-    source = _new_kvcr(
-        agent,
-        FakePrimaryPinning(missing_indices=(0,)),
-        control,
-        name="source",
+    errors = []
+    source, agent, control, _memory = _dram_source(
+        pinning=FakePrimaryPinning(missing_indices=(0,)),
         on_resilience_event=errors.append,
-        local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
-        framework_regions=[RegionDescriptor(addr=ctypes.addressof(memory), size=16)],
     )
     source._core._clock = lambda: now
     key, replacement = BlockKey(b"k0"), BlockKey(b"k1")
@@ -1981,10 +1996,29 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
             assert validate.call_count == 1
         assert agent.remote_agents == [b"gen-1"]
 
+        def interleaved(v_addr):
+            return {
+                label: RegionDescriptor(
+                    addr=addr, size=16, stride=48, count=2, label=label
+                )
+                for label, addr in (("", 128), (":k", 144), (":v", v_addr))
+            }
+
         # Reject malformed replacement geometry or names before changing the route.
         for catalog in (
             {"": RegionDescriptor(addr=128, size=0)},
             {"wrong-name": RegionDescriptor(addr=128, size=16)},
+            interleaved(161),  # :v overlaps the next row by one byte.
+            interleaved(176),  # :v starts at the next row's first element.
+            # Different strides put both second elements at address 160.
+            {
+                "": RegionDescriptor(
+                    addr=128, size=16, stride=32, count=2, mem_type="VRAM"
+                ),
+                ":v": RegionDescriptor(
+                    addr=144, size=16, stride=16, count=2, mem_type="cuda", label=":v"
+                ),
+            },
         ):
             with pytest.raises(ValueError):
                 tier._remote_agent(
@@ -2056,13 +2090,10 @@ def test_a_replacement_reusing_its_predecessors_name_refreshes_the_route() -> No
         assert tier._route_generation == {"worker-a": 1}
 
         # Geometry can change without changing the allocation metadata.
-        payload.target_regions = (
-            {"": RegionDescriptor(addr=128, size=16, count=2)},
-            {},
-        )
+        payload.target_regions = (interleaved(160), {})
         replaced = tier._remote_agent(progress, payload)
         assert tier._route_generation == {"worker-a": 2}
-        assert progress._catalogs[replaced[1]][1][0][""].count == 2
+        assert progress._catalogs[replaced[1]][1] == payload.target_regions
         # A payload carrying no metadata still reuses whatever route is cached.
         assert (
             tier._remote_agent(progress, _TargetMetadata(target_agent="worker-a"))

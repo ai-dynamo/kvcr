@@ -6,7 +6,7 @@ import fcntl
 import logging
 import os
 from collections import deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -34,7 +34,7 @@ from ..types import (
     PlacementFailure,
     TransferError,
 )
-from .local_dram_pools import _layout_indices
+from .local_dram_pools import _layout_indices, _validate_key_layout
 
 if TYPE_CHECKING:
     from ..runtime.core import _BlockRecord, _KVCRCore
@@ -56,6 +56,7 @@ class _G3Residency:
     layout: tuple[str, ...]
     slots: tuple[int, ...]
     claim_count: int = 0
+    key_layout: tuple[str, ...] | None = None
 
 
 _RecoveryPreflight = Callable[[BlockKey, "_BlockRecord", _G3Residency], bool]
@@ -250,8 +251,10 @@ class _G3:
             residency = record.g3
             if residency is None:
                 continue
-            layout = list(residency.layout)
-            self._kvcr._validate_expected_layout(layout)
+            layout = residency.layout
+            declaration = residency.key_layout or layout
+            if _validate_key_layout(declaration, self._kvcr._block_sizes) != layout:
+                raise ValueError("invalid G3 recovery layout")
             if self._size_bytes(residency) != sum(
                 self._kvcr._block_sizes[label.partition(":")[0]] for label in layout
             ):
@@ -266,7 +269,7 @@ class _G3:
                 occupied.add(slot)
             if (
                 record.local_dram is not None
-                and residency.layout != record.local_dram.key_layout
+                and declaration != record.local_dram.key_layout
             ):
                 raise ValueError("G3 recovery layout does not match local DRAM")
         self._free_slots = deque(
@@ -368,7 +371,7 @@ class _G3:
         return (
             record is not None
             and record.g3 is not None
-            and (layout is None or record.g3.layout == layout)
+            and (layout is None or (record.g3.key_layout or record.g3.layout) == layout)
         )
 
     def telemetry_state(self) -> dict[str, int]:
@@ -409,10 +412,8 @@ class _G3:
         pools = self._kvcr._local_dram._pools
         pools._update_capacity_pressure()
         try:
-            source = list(
-                pools.source_refs(sources[key], range(len(sources[key].slots)))
-            )
-            if not self._start_store(op_id, {key: source}, deadline):
+            refs = pools.source_refs(sources[key], slice(None))
+            if not self._start_store(op_id, {key: refs}, deadline):
                 self._recover_store_failure(key, "G3 destination unavailable")
                 return (PlacementAction.KEEP, None), False
         except Exception:
@@ -465,7 +466,7 @@ class _G3:
     def _start_store(
         self,
         op_id: _OpId,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
         deadline: float,
     ) -> bool:
         keys = frozenset(blocks)
@@ -661,11 +662,7 @@ class _G3:
     ) -> None:
         record = self._kvcr._block_record_map[key]
         self._kvcr._policy.decide_recovery(
-            self._kvcr._block_meta(
-                key,
-                record,
-                self._kvcr._local_dram._pools._size_bytes(record.local_dram),
-            ),
+            self._kvcr._block_meta(key, record, record.local_dram.size_bytes),
             PlacementFailure(
                 attempted=(PlacementAction.MOVE_TO, CacheTier.G3),
                 source=CacheTier.LOCAL_G2,
@@ -687,7 +684,7 @@ class _G3:
 
     def _reserve(
         self,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
         protected: frozenset[BlockKey],
     ) -> tuple[_Reservation, ...]:
         reservations = []
@@ -709,8 +706,12 @@ class _G3:
                 self._free_slots.extend(slots)
                 continue
             layout = tuple(ref.label for ref in refs)
+            disk = _G3Residency(layout, tuple(slots))
+            local = record.local_dram
+            if local is not None and len(local.key_layout) != len(layout):
+                disk.key_layout = local.key_layout
             self._pending_keys.add(key)
-            reservations.append(_Reservation(key, _G3Residency(layout, tuple(slots))))
+            reservations.append(_Reservation(key, disk))
         return tuple(reservations)
 
     def _allocate_slot(self, protected: frozenset[BlockKey]) -> int | None:

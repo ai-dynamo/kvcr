@@ -5,6 +5,7 @@
 import logging
 from collections import Counter
 from collections.abc import Collection, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
@@ -26,7 +27,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram
+    from .remote_fw_dram import _RemoteFWDram, _RequestHint
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -276,6 +277,7 @@ class _TargetPullOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     request_id: str | None = None
+    fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
@@ -578,6 +580,7 @@ class _TargetPullOp(_RemoteOp):
                 else Reason.DEADLINE.value
             )
             self.state = _TargetPullState.WAITING_TERMINAL
+            self.fetch_hint = None
             if trace is not None:
                 trace.cancel_requested("target.cancel_requested", cancelled)
             config = backend._kvcr.config
@@ -799,10 +802,12 @@ class _SourceWriteOp(_RemoteOp):
                     "transfer_submit", submit_started_at, result
                 )
                 if not submitted:
-                    logger.warning(
-                        "KVCR start_write submission failed for op=%d",
-                        self.op_handle,
-                    )
+                    # Keep draining the write even if its warning fails.
+                    with suppress(Exception):
+                        logger.warning(
+                            "KVCR start_write submission failed for op=%d",
+                            self.op_handle,
+                        )
                 observed_work = True
             except Exception:
                 logger.warning(

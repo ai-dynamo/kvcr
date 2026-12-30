@@ -186,6 +186,8 @@ Frameworks register named buffers through `framework_regions` using `RegionDescr
 
 `deposit` and `deliver` accept a mapping from keys to `MemoryRef` lists or a `MemoryRefBatch`. Use the mapping when layouts or per-label indices differ. When all keys share an endpoint and ordered labels, `MemoryRefBatch` lets the caller supply one element index per key without constructing a `MemoryRef` for every piece.
 
+Callers must ensure that `deliver()` destinations do not overlap within a request or across concurrent operations, including when labels share a `pool:*` registration. `deposit()` permits repeated sources.
+
 For valid inputs describing the same ordered references, both forms use the same routing, admission, claims, and per-key completion rules.
 
 ### Operating flow
@@ -194,7 +196,7 @@ For valid inputs describing the same ordered references, both forms use the same
 
 `deposit`/`deliver` - the framework initiates both; `deposit` pushes a block into the KVCR-owned pool and may retain an evictable copy, while `deliver` places a block into a framework-provided GPU or host-memory destination. `poll_completed` drives owner-thread KVCR work and reports outcomes, optionally paired with `schedule_poll` to arrange a poll turn when work is ready. A successful deposit means the source memory is safe to reuse; a successful delivery means the destination is ready.
 
-Partial deposits use `expected_layout` to declare the full, fixed key layout. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete keys remain non-evictable; only complete keys are recovered and advertised to the router.
+Partial deposits use `expected_layout` to declare the full, fixed key layout. A leading `!` excludes a piece from local storage; a fetch can exclude additional pieces without changing an existing reservation. Concrete `MemoryRef` labels carry no marker, and excluding repeated pools requires named pieces. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete local shares remain non-evictable; only complete local shares are recovered and advertised to the router.
 
 `fetch`/`release` - the framework asks KVCR to make a block resident in its DRAM pool and keep it pinned. After successful completion, the framework can use `deliver` to copy it into a framework-provided destination and call `release` when the pool claim is no longer needed.
 
@@ -207,7 +209,7 @@ The tradeoff is backpressure: when policy cannot free enough capacity - for exam
 **Block availability query**
 
 When the framework asks the KVCR whether a block is available, the KVCR responds with one of:
-- `HIT(tier)` - locally available at the reported tier at the time of the query (with partial deposits, some pieces may still be pending)
+- `HIT(tier)` - locally available at the reported tier at the time of the query (some pieces may be pending or excluded)
 - `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - not found in any tier the KVCR currently knows about

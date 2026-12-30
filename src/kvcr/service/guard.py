@@ -942,11 +942,15 @@ class _Guard:
             self._control = None
 
     def _refuse_incompatible(self, tier_config: _TierConfig) -> None:
-        """Refuse tiers other than the ones this pool group was claimed with.
-        The first claim fixes configuration for the service's lifetime: the
-        bytes stay, and a changed block size or G3 path order misnames every slot.
+        """Require matching pool layouts, G3 configuration and DRAM backend,
+        while allowing transport tuning between claims.
         """
-        if self._configured is not None and self._configured != tier_config:
+        if self._configured is not None and (
+            self._configured.pool_layouts != tier_config.pool_layouts
+            or self._configured.g3 != tier_config.g3
+            or self._configured.remote_fw_dram_backend
+            != tier_config.remote_fw_dram_backend
+        ):
             raise RecoveryMirrorError(
                 "KVCR pool was claimed with another tier configuration"
             )
@@ -1024,7 +1028,7 @@ class _Guard:
         agent_name = core.nixl_agent_name
         # Shared, not copied: a later confirmed death must reach a serving core.
         core._remote_fw_dram._dangling_ops.dead_incarnations = self._dead_incarnations
-        core._retained_g3_keys = self._recovery._g3_records.keys()
+        core._retained_g3 = self._recovery._g3_records
         core.adopt_recovery_records(records)
         # A previous handover describes slots this Guard is about to move, and it is
         # already in the mirror. Leaving it would map keys to overwritten bytes.
@@ -1067,6 +1071,7 @@ class _Guard:
                 for pool in self._recovery.pools
             ],
             self._configured.remote_fw_dram_backend,
+            self._configured.remote_fw_dram_backend_options,
         )
         self._log_promotion_stage("core_init_start")
         core = _KVCRCore(
@@ -1081,7 +1086,8 @@ class _Guard:
                 local_dram=dram,
                 g3=None,
                 remote_fw_dram=RemoteFWDramOptions(
-                    backend=self._configured.remote_fw_dram_backend
+                    backend=self._configured.remote_fw_dram_backend,
+                    backend_options=self._configured.remote_fw_dram_backend_options,
                 ),
             ),
         )

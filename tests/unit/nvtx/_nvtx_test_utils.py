@@ -95,7 +95,7 @@ def payloads(domain, name):
         if message != name:
             continue
         event = {f: payload[f] for f in payload.dtype.names}
-        if int(event["schema_version"]) == 4 and "trace_id" in event:
+        if int(event["schema_version"]) == 5 and "trace_id" in event:
             key = tuple(
                 int(event[f]) for f in ("instance_hi", "instance_lo", "trace_id")
             )
