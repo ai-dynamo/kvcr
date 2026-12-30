@@ -4,7 +4,7 @@
 
 import logging
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import islice
@@ -104,9 +104,11 @@ class _CompactDepositSources:
     rows: dict[BlockKey, int]
 
     def __getitem__(self, key: BlockKey) -> list[_TransferRef]:
-        return [
-            _TransferRef(self.endpoint, self.rows[key], label) for label in self.labels
-        ]
+        index = self.rows[key]
+        return [_TransferRef(self.endpoint, index, label) for label in self.labels]
+
+    def __iter__(self) -> Iterable[BlockKey]:
+        return iter(self.rows)
 
 
 @dataclass
@@ -316,10 +318,7 @@ class _LocalDram:
         key_layout: tuple[str, ...] | None,
         local_layout: tuple[str, ...] | None,
     ) -> None:
-        block_keys = (
-            blocks.rows if isinstance(blocks, _CompactDepositSources) else blocks
-        )
-        keys = frozenset(block_keys)
+        keys = frozenset(blocks)
         if not keys:
             self._kvcr._complete(op_handle, {})
             return
@@ -337,7 +336,7 @@ class _LocalDram:
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
-        self._start_deposits(op, block_keys)
+        self._start_deposits(op, blocks)
 
     def _admit(self, op: _PendingResidencyOp) -> None:
         """Decide admission once: keys pending removal fail now and never hold a
@@ -363,7 +362,7 @@ class _LocalDram:
         )
         compact_keys: list[BlockKey] = []
         compact_fw_indices: list[int] = []
-        compact_dram_slots: list[int] = []
+        compact_slot_rows: list[Sequence[tuple[str, int]]] = []
         copy_keys: list[BlockKey] = []
         copy_indices: list[tuple[int, ...]] = []
         src_descriptors: list[_TransferRef] = []
@@ -431,11 +430,7 @@ class _LocalDram:
                 op.results[key] = _DROPPED_RESULT
                 continue
             if residency is None:
-                supplied = (
-                    compact_sources.labels
-                    if compact_sources is not None
-                    else tuple(layout)
-                )
+                supplied = tuple(layout)
                 local_layout = self._pools.slot_layout(op.requested_layout or supplied)
                 decision = self._kvcr._policy.decide_ingest(
                     self._kvcr._block_meta(key, record, local_layout.size_bytes),
@@ -468,7 +463,7 @@ class _LocalDram:
                 op.active_keys.add(key)
                 compact_keys.append(key)
                 compact_fw_indices.append(compact_sources.rows[key])
-                compact_dram_slots.extend(slot for _, slot in residency.slots)
+                compact_slot_rows.append(residency.slots)
                 continue
             if full_deposit:
                 selected_slots = residency.slots
@@ -487,8 +482,14 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                     continue
                 pending = residency.pending_labels or ()
-                selected_indices = tuple(
-                    index for index in indices if residency.slots[index][0] in pending
+                selected_indices = (
+                    tuple(
+                        index
+                        for index in indices
+                        if residency.slots[index][0] in pending
+                    )
+                    if pending
+                    else ()
                 )
                 if not selected_indices:
                     if pending:
@@ -535,7 +536,7 @@ class _LocalDram:
                     compact_sources.endpoint,
                     compact_sources.labels,
                     tuple(compact_fw_indices),
-                    tuple(compact_dram_slots),
+                    tuple(compact_slot_rows),
                     deliver=False,
                 ),
             )
@@ -926,9 +927,7 @@ class _LocalDram:
             CacheTier.FW_G2,
             writer=copy.deposit_op,
             dst_descriptors=(
-                copy.dst_descriptors
-                if self._kvcr.framework_control is not None and copy.compact is None
-                else ()
+                copy.dst_descriptors if self._kvcr.framework_control is not None else ()
             ),
         )
 
@@ -1174,9 +1173,8 @@ class _LocalDram:
     ) -> None:
         copy_keys: list[BlockKey] = []
         compact_fw_indices: list[int] = []
-        compact_dram_slots: list[int] = []
-        compact_endpoint: str | None = None
-        compact_labels: tuple[str, ...] | None = None
+        compact_slot_rows: list[Sequence[tuple[str, int]]] = []
+        compact_row: _DeliveryRow | None = None
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         now = self._kvcr._clock()
@@ -1217,16 +1215,14 @@ class _LocalDram:
                 op.active_keys.add(key)
                 copy_keys.append(key)
                 if isinstance(destination, _DeliveryRow):
-                    if compact_labels is None:
-                        compact_endpoint = destination.endpoint
-                        compact_labels = destination.labels
+                    if compact_row is None:
+                        compact_row = destination
                     compact_fw_indices.append(destination.index)
-                    selected_slots = (
-                        residency.slots[indices]
-                        if isinstance(indices, slice)
-                        else (residency.slots[index] for index in indices)
-                    )
-                    compact_dram_slots.extend(slot for _, slot in selected_slots)
+                    if isinstance(indices, slice):
+                        compact_slot_rows.append(residency.slots[indices])
+                    else:
+                        slots = residency.slots
+                        compact_slot_rows.append([slots[index] for index in indices])
                 else:
                     src_descriptors.extend(self._pools.source_refs(residency, indices))
                     dst_descriptors.extend(destination)
@@ -1234,13 +1230,12 @@ class _LocalDram:
         self._pools._update_capacity_pressure()
         if copy_keys:
             compact = None
-            if compact_labels is not None:
-                assert compact_endpoint is not None
+            if compact_row is not None:
                 compact = _CompactCopy(
-                    compact_endpoint,
-                    compact_labels,
+                    compact_row.endpoint,
+                    compact_row.labels,
                     tuple(compact_fw_indices),
-                    tuple(compact_dram_slots),
+                    tuple(compact_slot_rows),
                     deliver=True,
                 )
             self._submit_local_copy(

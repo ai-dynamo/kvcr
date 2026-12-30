@@ -9,6 +9,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 _MAX_GEOMETRY_CACHE = 256
+_SLOT_INDEX = itemgetter(1)
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +33,11 @@ class _CompactGeometry:
 
     device: int
     vram_addrs: tuple[int, ...]
-    gpu_bases: Any
-    gpu_strides: Any
-    dram_bases: Any
-    dram_sizes: Any
-    dram_counts: Any
+    gpu_bases: np.ndarray
+    gpu_strides: np.ndarray
+    dram_bases: np.ndarray
+    dram_sizes: np.ndarray
+    dram_counts: np.ndarray
     gpu_min_count: int
     dram_min_count: int
     sizes_list: list[int]
@@ -162,7 +165,7 @@ class _CudaCopier:
         gpu, host = (dst, src) if deliver else (src, dst)
         device = None
         resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
-        gpu_addrs, host_addrs, sizes = [], [], []
+        gpu_addrs, host_addrs, sizes, vram_addrs = [], [], [], []
         for gpu_ref, host_ref in zip(gpu, host):
             label = gpu_ref.label
             if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
@@ -177,6 +180,7 @@ class _CudaCopier:
                     return None
                 vram, dram = resolved[label] = pair
                 device = vram.device_Id
+                vram_addrs.append(vram.addr)
             else:
                 vram, dram = pair
                 if (
@@ -197,7 +201,7 @@ class _CudaCopier:
             host_addrs,
             sizes,
             deliver,
-            tuple(vram.addr for vram, _ in resolved.values()),
+            vram_addrs,
         )
 
     def _build_compact_geometry(
@@ -249,7 +253,7 @@ class _CudaCopier:
         k = len(compact.fw_indices)
         p = len(compact.labels)
         total = k * p
-        if not total or len(compact.dram_slots) != total:
+        if not total or len(compact.slot_rows) != k:
             return None
         cache_key = (compact.endpoint, compact.labels)
         if cache_key in self._geometry_cache:
@@ -262,13 +266,12 @@ class _CudaCopier:
             self._geometry_cache[cache_key] = geom
         if geom is None:
             return None
-        # NumPy wins from ~N >= 64 (3.8x-5.5x faster at N=4096); if smaller
-        # deposits/deliveries (N < 64) need lower overhead, add a scalar Python
-        # loop branch here.
         fw_idx = np.fromiter(compact.fw_indices, dtype=np.int64, count=k)
-        dram_2d = np.fromiter(compact.dram_slots, dtype=np.int64, count=total).reshape(
-            k, p
-        )
+        dram_2d = np.fromiter(
+            map(_SLOT_INDEX, chain.from_iterable(compact.slot_rows)),
+            dtype=np.int64,
+            count=total,
+        ).reshape(k, p)
         if int(fw_idx.min()) < 0 or int(fw_idx.max()) >= geom.gpu_min_count:
             raise ValueError("memory reference element_index is outside its region")
         if int(dram_2d.min()) < 0 or (

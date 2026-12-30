@@ -112,23 +112,21 @@ class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
     endpoint: str
     labels: tuple[str, ...]
     fw_indices: tuple[int, ...]
-    dram_slots: tuple[int, ...]
+    slot_rows: tuple[Sequence[tuple[str, int]], ...]
     deliver: bool
 
     def pair_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
         endpoint = self.endpoint
         labels = self.labels
-        width = len(labels)
-        slots = self.dram_slots
         fw = tuple(
             _TransferRef(endpoint, index, label)
             for index in self.fw_indices
             for label in labels
         )
         dram = tuple(
-            _TransferRef(endpoint, slots[row * width + col], label, framework=False)
-            for row in range(len(self.fw_indices))
-            for col, label in enumerate(labels)
+            _TransferRef(endpoint, slot, label, framework=False)
+            for row in self.slot_rows
+            for label, slot in row
         )
         return (dram, fw) if self.deliver else (fw, dram)
 
@@ -376,7 +374,7 @@ class _KVCRProgress:
         return bool(outcome), state.telemetry
 
     @property
-    def supports_delivery_batch(self) -> bool:
+    def supports_compact_copy(self) -> bool:
         return self._cuda is not None
 
     def submit_local_copy(

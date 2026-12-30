@@ -759,10 +759,7 @@ class _KVCRCore:
         deadline = self._operation_deadline()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
-        if (
-            isinstance(blocks, MemoryRefBatch)
-            and self._progress.supports_delivery_batch
-        ):
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {
                 key: _DeliveryRow(blocks.end_point_name, index, labels)
@@ -869,25 +866,24 @@ class _KVCRCore:
 
         compact_sources: _CompactDepositSources | None = None
         normalized: Mapping[BlockKey, list[_TransferRef]] | _CompactDepositSources
-        label_rows: Iterable[Collection[str]]
-        if (
-            isinstance(blocks, MemoryRefBatch)
-            and self._progress.supports_delivery_batch
-        ):
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
             batch_rows, batch_labels = self._validated_batch_rows(blocks)
             compact_sources = _CompactDepositSources(
                 blocks.end_point_name, batch_labels, batch_rows
             )
             normalized = compact_sources
-            label_rows = (batch_labels,) if batch_labels else ()
         else:
             normalized = self._normalize_blocks(blocks)
-            rows: Iterable[list[_TransferRef]] = normalized.values()
-            if isinstance(blocks, MemoryRefBatch):
-                # Every batch row has the same ordered labels.
-                rows = islice(rows, 1)
-            label_rows = ([ref.label for ref in refs] for refs in rows)
         if local_layout is not None:
+            label_rows: Iterable[Collection[str]]
+            if compact_sources is not None:
+                label_rows = (compact_sources.labels,) if compact_sources.labels else ()
+            else:
+                rows: Iterable[list[_TransferRef]] = normalized.values()
+                if isinstance(blocks, MemoryRefBatch):
+                    # Every batch row has the same ordered labels.
+                    rows = islice(rows, 1)
+                label_rows = ([ref.label for ref in refs] for refs in rows)
             indices = _label_index(local_layout)
             if any(
                 _layout_indices(local_layout, row_labels, indices_by_label=indices)
@@ -899,10 +895,7 @@ class _KVCRCore:
             local_dram._pools._drain_source_completions()
             self._drain_invalidation()
             if self._g3 is not None:
-                deposit_keys = (
-                    compact_sources.rows if compact_sources is not None else normalized
-                )
-                for key in deposit_keys:
+                for key in normalized:
                     if self._g3.is_ready(key):
                         record = self._block_record_map[key]
                         if declaration is not None:

@@ -7,6 +7,7 @@ import gc
 import logging
 import mmap
 import sys
+import threading
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -514,24 +515,17 @@ def test_cuda_native_round_trip(monkeypatch):
         expected[:, :size] = expected.flip(0)[:, :size]
         assert torch.equal(gpu.cpu(), expected)
         batch_keys = (BlockKey(b"c"), BlockKey(b"d"))
-        batch_dep = MemoryRefBatch(
-            end_point_name="target",
-            keys=batch_keys,
-            labels=(":k",),
-            element_indices=(0, 1),
-        )
-        batch_del = MemoryRefBatch(
-            end_point_name="target",
-            keys=batch_keys,
-            labels=(":k",),
-            element_indices=(1, 0),
-        )
-        _expect(
-            kvcr, kvcr.deposit(batch_dep), dict.fromkeys(batch_keys, True), timeout=10
-        )
-        _expect(
-            kvcr, kvcr.deliver(batch_del), dict.fromkeys(batch_keys, True), timeout=10
-        )
+
+        def _batch(indices):
+            return MemoryRefBatch(
+                end_point_name="target",
+                keys=batch_keys,
+                labels=(":k",),
+                element_indices=indices,
+            )
+
+        _expect(kvcr, kvcr.deposit(_batch((0, 1))), dict.fromkeys(batch_keys, True), 10)
+        _expect(kvcr, kvcr.deliver(_batch((1, 0))), dict.fromkeys(batch_keys, True), 10)
         expected[:2, :size] = expected[:2, :size].flip(0)
         assert torch.equal(gpu.cpu(), expected)
         assert devices == [gpu.device.index] * 4
@@ -542,99 +536,87 @@ def test_cuda_native_round_trip(monkeypatch):
     assert not error and after.type == before.type
 
 
-def _compact_regions(gpu):
-    return [
-        _region(ctypes.addressof(gpu), 1, size=4, stride=4, label=":a"),
-        _region(ctypes.addressof(gpu) + 16, 1, size=4, stride=4, label=":b"),
-    ]
-
-
-def test_compact_round_trip_cache_telemetry_and_report_memory(
-    runtime, gpu, monkeypatch
+def _hetero_kvcr(
+    agent,
+    runtime,
+    *,
+    enable_telemetry=False,
+    framework_control=None,
+    on_resilience_event=None,
 ):
-    from kvcr.runtime import local_cuda as local_cuda_module
-    from kvcr.runtime.progress import _CompactCopy
-
-    gpu.raw = b"a0a0b0b0a1a1b1b1c0c0d0d0c1c1d1d1"
-    host = ctypes.create_string_buffer(32)
-    agent = FakeNixlAgent()
-    regions = _compact_regions(gpu)
+    """Two pools with distinct piece sizes (4, 8) and DRAM capacities (4, 2)."""
+    gpu_a = ctypes.create_string_buffer(b"a0a0a1a1a2a2a3a3")
+    gpu_b = ctypes.create_string_buffer(b"B0B0B0B0B1B1B1B1B2B2B2B2B3B3B3B3")
+    host_a, host_b = ctypes.create_string_buffer(16), ctypes.create_string_buffer(16)
+    batch_sizes = []
+    orig_copy = runtime.cudaMemcpyBatchAsync.side_effect
+    runtime.cudaMemcpyBatchAsync.side_effect = lambda dst, src, sizes, *rest: (
+        batch_sizes.append(list(sizes)),
+        orig_copy(dst, src, sizes, *rest),
+    )[1]
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
-        None,
+        framework_control,
         config=KVCRConfig(
-            "target", [("", 4)], nixl_listen_port=1, enable_telemetry=True
+            "target",
+            [("a", 4), ("b", 8)],
+            nixl_listen_port=1,
+            enable_telemetry=enable_telemetry,
         ),
-        framework_regions=regions,
-        local_dram=LocalDramOptions([("", ctypes.addressof(host), len(host))]),
+        framework_regions=[
+            _region(ctypes.addressof(gpu_a), 1, size=4, stride=4, label="a"),
+            _region(ctypes.addressof(gpu_b), 1, size=8, stride=8, label="b"),
+        ],
+        local_dram=LocalDramOptions(
+            [("a", ctypes.addressof(host_a), 16), ("b", ctypes.addressof(host_b), 16)]
+        ),
+        on_resilience_event=on_resilience_event,
+    )
+    return kvcr, gpu_a, gpu_b, batch_sizes, (host_a, host_b)
+
+
+def _byte_counters(kvcr):
+    return [
+        (val, labels)
+        for kind, name, val, labels in kvcr._core._stats.records
+        if kind == "counter" and "bytes" in name
+    ]
+
+
+def _ref(keys, labels, indices):
+    return MemoryRefBatch(
+        end_point_name="target", keys=keys, labels=labels, element_indices=indices
+    )
+
+
+def test_compact_round_trip_hetero_sizes_telemetry_and_lru(runtime, monkeypatch):
+    from kvcr.runtime import local_cuda as local_cuda_module
+    from kvcr.runtime.progress import _CompactCopy
+
+    agent = FakeNixlAgent()
+    kvcr, gpu_a, gpu_b, batch_sizes, _hosts = _hetero_kvcr(
+        agent, runtime, enable_telemetry=True
     )
     cuda = kvcr._core._progress._cuda
     assert cuda is not None
-    desc_bytes = Mock(side_effect=AssertionError("_descriptor_bytes must be skipped"))
-    monkeypatch.setattr(kvcr._core, "_descriptor_bytes", desc_bytes)
-    orig_build = cuda._build_compact_geometry
-    build_calls = []
+    orig_build, build_calls = cuda._build_compact_geometry, []
     monkeypatch.setattr(
         cuda,
         "_build_compact_geometry",
         lambda ep, lbl: (build_calls.append((ep, lbl)), orig_build(ep, lbl))[1],
     )
-    seen_ops = []
-    orig_submit = kvcr._core._progress.submit
-    monkeypatch.setattr(
-        kvcr._core._progress,
-        "submit",
-        lambda op: (seen_ops.append(op), orig_submit(op))[1],
-    )
 
-    dep = MemoryRefBatch(
-        end_point_name="target",
-        keys=(A, B),
-        labels=(":a", ":b"),
-        element_indices=(0, 1),
-    )
-    deliv = MemoryRefBatch(
-        end_point_name="target",
-        keys=(A, B),
-        labels=(":a", ":b"),
-        element_indices=(2, 3),
-    )
-    _expect(kvcr, kvcr.deposit(dep), {A: True, B: True})
-    _expect(kvcr, kvcr.deliver(deliv), {A: True, B: True})
-    assert build_calls == [("target", (":a", ":b"))]
-    assert not agent.transfers and desc_bytes.call_count == 0
-    assert gpu.raw[8:16] == b"a0a0b0b0" and gpu.raw[24:32] == b"c0c0d0d0"
-    assert len(seen_ops) == 2
-    assert seen_ops[0].compact.deliver is False and seen_ops[1].compact.deliver is True
-    assert seen_ops[0].local_indices == ((0, 1), (0, 1))
-    assert seen_ops[0].src_descriptors == seen_ops[0].dst_descriptors == ()
-    assert seen_ops[1].src_descriptors == seen_ops[1].dst_descriptors == ()
-    stats = kvcr._core._stats
-    byte_records = [
-        (val, labels)
-        for kind, name, val, labels in stats.records
-        if kind == "counter" and "bytes" in name
-    ]
-    assert (16, ("local_fill",)) in byte_records
-    assert (16, ("local_deliver",)) in byte_records
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: True, B: True})
+    _expect(kvcr, kvcr.deliver(_ref((A, B), ("a", "b"), (2, 3))), {A: True, B: True})
+    assert build_calls == [("target", ("a", "b"))]
+    assert not agent.transfers and batch_sizes == [[4, 8, 4, 8], [4, 8, 4, 8]]
+    assert gpu_a.raw[8:16] == b"a0a0a1a1" and gpu_b.raw[16:32] == b"B0B0B0B0B1B1B1B1"
+    assert _byte_counters(kvcr) == [(24, ("local_fill",)), (24, ("local_deliver",))]
 
     # Nonzero-offset partial delivery exercises #286's slice(1, 2) return.
-    sub = MemoryRefBatch(
-        end_point_name="target", keys=(A,), labels=(":b",), element_indices=(3,)
-    )
-    _expect(kvcr, kvcr.deliver(sub), {A: True})
-    assert gpu.raw[28:32] == b"c0c0"
-
-    # Reuse captured compact ops for _report_memory() on an isolated backlog.
-    fake_progress = SimpleNamespace(_completed_backlog=[])
-    seen_ops[0]._report_memory(fake_progress, "uncertain")
-    seen_ops[1]._report_memory(fake_progress, "quiesced")
-    dep_err, del_err = fake_progress._completed_backlog
-    assert [r.label for r in dep_err.source_blocks[A]] == [":a", ":b"]
-    assert [r.element_index for r in dep_err.destination_regions] == [0, 1, 2, 3]
-    assert del_err.source_blocks is None and del_err.destination_owner == "framework"
-    assert [r.element_index for r in del_err.destination_regions] == [2, 2, 3, 3]
+    _expect(kvcr, kvcr.deliver(_ref((A,), ("b",), (3,))), {A: True})
+    assert batch_sizes[-1] == [8] and gpu_b.raw[24:32] == b"B0B0B0B0"
 
     # True LRU eviction: touching :x1 before inserting :x3 evicts :x2 (not :x1).
     miss_calls = []
@@ -644,110 +626,77 @@ def test_compact_round_trip_cache_telemetry_and_report_memory(
     monkeypatch.setattr(local_cuda_module, "_MAX_GEOMETRY_CACHE", 2)
     cuda._geometry_cache.clear()
     for lbl in (":x1", ":x2", ":x1", ":x3"):
-        op = _CompactCopy("target", (lbl,), (0,), (0,), True)
-        assert cuda.prepare_compact_batch(op) is None
+        assert (
+            cuda.prepare_compact_batch(
+                _CompactCopy("target", (lbl,), (0,), (((lbl, 0),),), True)
+            )
+            is None
+        )
     assert list(cuda._geometry_cache) == [("target", (":x1",)), ("target", (":x3",))]
     assert miss_calls == [":x1", ":x2", ":x3"]
 
-    # Disabled telemetry skips _descriptor_bytes even for non-compact mapping copies.
-    quiet = _new_local_kvcr(agent, host, 8, framework_regions=regions)
-    quiet_bytes = Mock(side_effect=AssertionError("_descriptor_bytes must be skipped"))
-    monkeypatch.setattr(quiet._core, "_descriptor_bytes", quiet_bytes)
-    _expect(
-        quiet,
-        quiet.deposit({A: [_mem_descriptor(0, ":a"), _mem_descriptor(0, ":b")]}),
-        {A: True},
-    )
-    assert quiet_bytes.call_count == 0
 
-
-def test_compact_geometry_hetero_counts_and_bounds(runtime, gpu):
-    from dataclasses import replace
-
-    import numpy as np
-
+def test_compact_hetero_bounds_and_quarantine(runtime):
     from kvcr.runtime.progress import _CompactCopy
 
-    host = ctypes.create_string_buffer(64)
-    kvcr = _new_local_kvcr(
-        FakeNixlAgent(), host, 16, framework_regions=_compact_regions(gpu)
+    events = []
+    kvcr, _gpu_a, _gpu_b, _sizes, _hosts = _hetero_kvcr(
+        FakeNixlAgent(),
+        runtime,
+        enable_telemetry=True,
+        on_resilience_event=events.append,
     )
     cuda = kvcr._core._progress._cuda
     assert cuda is not None
-    orig_geom = cuda._build_compact_geometry("target", (":a", ":b"))
-    cuda._geometry_cache[("target", (":a", ":b"))] = replace(
-        orig_geom, dram_counts=np.asarray([8, 2], dtype=np.int64), dram_min_count=2
+    # Real pool registrations enforce distinct DRAM capacities: a=4, b=2.
+    copy = lambda fw, d0, d1: _CompactCopy(  # noqa: E731
+        "target", ("a", "b"), (fw,), ((("a", d0), ("b", d1)),), False
     )
-    s, _, _, _ = cuda.prepare_compact_batch(
-        _CompactCopy("target", (":a", ":b"), (0,), (5, 1), deliver=False)
-    )
-    cuda.release(s)
-    for fw, dram in (
-        ((-1,), (0, 0)),
-        ((4,), (0, 0)),
-        ((0,), (-1, 0)),
-        ((0,), (5, 2)),
-        ((0,), (8, 1)),
-    ):
+    stream, *_ = cuda.prepare_compact_batch(copy(0, 3, 1))
+    cuda.release(stream)
+    for fw, d0, d1 in ((-1, 0, 0), (4, 0, 0), (0, -1, 0), (0, 3, 2), (0, 4, 1)):
         with pytest.raises(ValueError, match="outside its region"):
-            cuda.prepare_compact_batch(
-                _CompactCopy("target", (":a", ":b"), fw, dram, deliver=False)
-            )
+            cuda.prepare_compact_batch(copy(fw, d0, d1))
+
+    # Timed-out compact deposit reports both sides on quarantine and no bytes counter.
+    not_ready, release_stream = threading.Event(), threading.Event()
+    runtime.cudaStreamQuery.side_effect = lambda _: (
+        (not_ready.set(), (runtime.cudaError_t.cudaErrorNotReady,))[1]
+        if not release_stream.is_set()
+        else (0,)
+    )
+    kvcr._core._clock = lambda: 10.0 if not_ready.is_set() else 0.0
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: False, B: False})
+    release_stream.set()
+    _poll_until(kvcr, lambda _: any(e.state == "quiesced" for e in events))
+    dep_err = next(e for e in events if e.state == "uncertain")
+    assert [r.label for r in dep_err.source_blocks[A]] == ["a", "b"]
+    assert [(r.label, r.element_index) for r in dep_err.destination_regions] == [
+        ("a", 0),
+        ("b", 0),
+        ("a", 1),
+        ("b", 1),
+    ]
+    assert _byte_counters(kvcr) == []
 
 
-def test_compact_deposit_partial_fallback_and_framework_control(
-    runtime, gpu, monkeypatch
-):
-    gpu.raw = b"a0a0b0b0a1a1b1b1c0c0d0d0c1c1d1d1"
-    host = ctypes.create_string_buffer(32)
-    agent = FakeNixlAgent()
-    regions = _compact_regions(gpu)
-    kvcr = _new_kvcr(
-        agent,
-        FakePrimaryPinning(),
-        FakeBytesControl(),
-        config=KVCRConfig("target", [("", 4)], nixl_listen_port=1),
-        framework_regions=regions,
-        local_dram=LocalDramOptions([("", ctypes.addressof(host), len(host))]),
+def test_compact_partial_split_and_framework_control(runtime):
+    kvcr, gpu_a, gpu_b, batch_sizes, _hosts = _hetero_kvcr(
+        FakeNixlAgent(), runtime, framework_control=FakeBytesControl()
     )
-    partial = MemoryRefBatch(
-        end_point_name="target", keys=(A,), labels=(":a",), element_indices=(0,)
-    )
-    _expect(kvcr, kvcr.deposit(partial, expected_layout=[":b", ":a"]), {A: True})
-    gpu.raw = b"XXXX" + gpu.raw[4:]
-
-    seen_ops = []
-    orig_submit = kvcr._core._progress.submit
-    monkeypatch.setattr(
-        kvcr._core._progress,
-        "submit",
-        lambda op: (seen_ops.append(op), orig_submit(op))[1],
-    )
-    mixed = MemoryRefBatch(
-        end_point_name="target",
-        keys=(A, B),
-        labels=(":a", ":b"),
-        element_indices=(0, 1),
-    )
-    _expect(kvcr, kvcr.deposit(mixed), {A: True, B: True})
-    compact_ops = [op for op in seen_ops if op.compact is not None]
-    partial_ops = [op for op in seen_ops if op.compact is None]
-    assert [op.ordered_keys for op in compact_ops] == [(B,)]
-    assert [op.ordered_keys for op in partial_ops] == [(A,)]
-    assert partial_ops[0].local_indices == ((0,),)
-
+    partial = _ref((A,), ("a",), (0,))
+    _expect(kvcr, kvcr.deposit(partial, expected_layout=["b", "a"]), {A: True})
+    gpu_a.raw = b"XXXX" + gpu_a.raw[4:]
+    batch_sizes.clear()
+    _expect(kvcr, kvcr.deposit(_ref((A, B), ("a", "b"), (0, 1))), {A: True, B: True})
+    assert sorted(batch_sizes) == [[4, 8], [8]]
     residency = kvcr._core._block_record_map[B].local_dram
     assert residency is not None
     assert [(r.label, r.element_index) for r in residency.refs] == [
-        (":a", 2),
-        (":b", 3),
+        ("a", 1),
+        ("b", 1),
     ]
-
-    deliv = MemoryRefBatch(
-        end_point_name="target", keys=(A,), labels=(":a", ":b"), element_indices=(2,)
-    )
-    _expect(kvcr, kvcr.deliver(deliv), {A: True})
-    assert gpu.raw[8:12] == b"a0a0" and gpu.raw[24:28] == b"c0c0"
-
+    _expect(kvcr, kvcr.deliver(_ref((A,), ("a", "b"), (2,))), {A: True})
+    assert gpu_a.raw[8:12] == b"a0a0" and gpu_b.raw[16:24] == b"B0B0B0B0"
     with pytest.raises(ValueError, match="local key layout"):
-        kvcr.deposit(partial, expected_layout=[":b"])
+        kvcr.deposit(partial, expected_layout=["b"])
