@@ -226,14 +226,11 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
     progress = kvcr._core._progress
-    interval = progress_module._IDLE_WAIT_SECONDS
     normal_wait = progress._wait_for_work
 
-    # Advance half an interval per sleep, independent of OS timer precision.
+    # Advance 0.5 ms per sleep, independent of OS timer precision.
     sleeps = []
-    clock = SimpleNamespace(
-        monotonic=lambda: len(sleeps) * interval / 2, sleep=sleeps.append
-    )
+    clock = SimpleNamespace(monotonic=lambda: len(sleeps) * 0.0005, sleep=sleeps.append)
     monkeypatch.setattr(progress_module, "time", clock)
 
     def wait(seconds):
@@ -244,11 +241,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     monkeypatch.setattr(progress, "_wait_for_work", wait)
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-    assert (
-        sleeps
-        == [progress_module._CUDA_POLL_SECONDS] * 2
-        + [progress_module._CUDA_TAIL_POLL_SECONDS] * 14
-    )
+    assert sleeps == [50e-6] * 2 + [150e-6] * 14
 
 
 @pytest.mark.parametrize("case", ["disabled", "cuda12", "inactive", "mixed"])
