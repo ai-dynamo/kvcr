@@ -159,7 +159,7 @@ class KVCR:
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
-        """Return the best currently known status and tier for each key."""
+        """Return each key's status and tier, optionally checking local DRAM layout."""
         return self._core.query(keys, request_id, expected_layout)
 
     def align_sequence(
