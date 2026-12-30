@@ -25,6 +25,7 @@ from _kvcr_test_utils import (
     _op_entries,
     _poll_until,
     _PrefixAdapter,
+    _router_hint,
 )
 
 from kvcr import KVCR, KVCRBindings
@@ -48,6 +49,8 @@ from kvcr.service.memory import KVCRPoolSpec
 from kvcr.service.protocol import KVCRPoolHold
 from kvcr.types import (
     BlockKey,
+    CacheTier,
+    InventoryEvent,
     KVCRStartupError,
     MemoryRef,
     OpEntryStatus,
@@ -721,6 +724,8 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
 
     def set_gauge(*args):
         _assert_state_lock_available(core)
+        # Updates during gauge emission belong to the next snapshot.
+        core._stats.increase_counter("background-transfer")
         original_gauge(*args)
 
     def factory():
@@ -734,6 +739,7 @@ def test_get_stats_emits_public_state_metric_name(monkeypatch) -> None:
     assert isinstance(stats, FakeTelemetryStats)
     assert {record[1] for record in stats.records} == {"kvcr_state"}
     assert core._stats is not stats
+    assert ("counter", "background-transfer", 1, ()) in kvcr.get_stats().records
 
 
 @pytest.mark.parametrize(
@@ -994,6 +1000,9 @@ class _StubProgress:
     def is_quiescent(self) -> bool:
         return self._quiescent
 
+    def on_thread(self) -> bool:
+        return False
+
     def take_completed(self) -> list[object]:
         return []
 
@@ -1036,12 +1045,21 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
         core._remote_fw_dram, "close_main", lambda: cleaned.append("remote")
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
+    removal = InventoryEvent((BlockKey(b"last"),), CacheTier.LOCAL_G2, True)
+    delivered = []
+    monkeypatch.setattr(core, "_inventory_sink_callback", delivered.append)
+    core._inventory_events.append(removal)
 
     expected = str(error) if error is not None else "not quiescent"
     for _ in range(2):
         with pytest.raises(RuntimeError, match=expected):
             kvcr.close()
     assert cleaned == []
+    assert delivered == []
+
+    monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
+    kvcr.close()
+    assert delivered == [removal]
 
 
 def test_block_record_holds_no_set_while_no_operation_is_in_flight() -> None:
@@ -1201,6 +1219,7 @@ def test_named_reference_validation_and_address_reporting():
 def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> None:
     schedule_poll = Mock(side_effect=[RuntimeError("schedule boom"), None])
     on_event = Mock()
+    inventory = []
     agent = FakeNixlAgent()
     local = (ctypes.c_ubyte * 16)()
     framework = (ctypes.c_ubyte * 16)()
@@ -1210,6 +1229,7 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
         slot_count=1,
         framework_regions=[RegionDescriptor(addr=ctypes.addressof(framework), size=16)],
         on_resilience_event=on_event,
+        inventory_sink=inventory.append,
         schedule_poll=schedule_poll,
     )
     schedule_poll.assert_not_called()
@@ -1225,24 +1245,35 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     assert list(kvcr.poll_completed()) == [(h1, {}), (h2, {}), (h3, {})]
     assert schedule_poll.call_count == 2
 
-    # 2. Async completion behind a full batch wakes once; the first bounded
-    # poll returns [] and rearms once, and the second returns the deposit.
-    progress = kvcr._core._progress
-    batch_size = progress._batch_size
-    key = BlockKey(b"notify-key")
-    dep = kvcr.deposit({key: [_mem_descriptor()]})
-    for i in range(batch_size):
-        progress._completed.put(RuntimeError(f"err-{i}"))
+    # 2. Progress finalizes deposits so independent hints can join them.
+    # Public results still wake the owner exactly once.
+    key = BlockKey((123).to_bytes(8, "big"))
     notified = threading.Event()
     schedule_poll.reset_mock()
     schedule_poll.side_effect = notified.set
+    dep = kvcr.deposit({key: [_mem_descriptor()]})
+    agent.state = "DONE"
+    assert notified.wait(5)
+    assert list(kvcr.poll_completed()) == [(dep, _op_entries({key: True}))]
+    schedule_poll.assert_called_once()
+
+    # A delivery requires caller finalization. Behind a full batch the first
+    # bounded poll must rearm and the second must return the delivery.
+    progress = kvcr._core._progress
+    batch_size = progress._batch_size
+    agent.state = "PROC"
+    notified.clear()
+    schedule_poll.reset_mock()
+    delivery = kvcr.deliver({key: [_mem_descriptor()]})
+    for i in range(batch_size):
+        progress._completed.put(RuntimeError(f"err-{i}"))
     agent.state = "DONE"
     assert notified.wait(5)
     assert schedule_poll.call_count == 1
     assert list(kvcr.poll_completed()) == []
     assert on_event.call_count == batch_size
     assert schedule_poll.call_count == 2
-    assert list(kvcr.poll_completed()) == [(dep, _op_entries({key: True}))]
+    assert list(kvcr.poll_completed()) == [(delivery, _op_entries({key: True}))]
     assert schedule_poll.call_count == 2
 
     # 3. Work arriving during poll_completed() is suppressed and rearms in finally.
@@ -1261,4 +1292,15 @@ def test_schedule_poll_wakes_on_async_immediate_and_bounded_polls(caplog) -> Non
     schedule_poll.assert_called_once()
     assert list(kvcr.poll_completed()) == []
     assert on_event.call_args.args == (mid_poll_error,)
+    schedule_poll.assert_called_once()
+
+    # A standalone removal has no public operation to wake the inventory sink.
+    inventory.clear()
+    notified.clear()
+    schedule_poll.reset_mock()
+    kvcr.submit_hint(_router_hint(None, action_type="kv.invalidate"))
+    assert notified.wait(2)
+    assert inventory == []
+    assert list(kvcr.poll_completed()) == []
+    assert inventory == [InventoryEvent((key,), CacheTier.LOCAL_G2, True)]
     schedule_poll.assert_called_once()

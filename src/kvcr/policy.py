@@ -19,8 +19,9 @@ logger = logging.getLogger(__name__)
 class KVCachePolicy:
     """Policy decisions and lifecycle hooks invoked synchronously by KVCR.
 
-    Methods may update the policy's own state. They must return promptly and
-    must not call back into the invoking KVCR instance (for example, via fetch).
+    The caller and the progress thread may both invoke these methods.
+    Implementations must be thread-safe and nonblocking. They may update
+    their own state and must avoid calling back into the invoking KVCR.
     """
 
     required_tiers: frozenset[CacheTier] = frozenset()
