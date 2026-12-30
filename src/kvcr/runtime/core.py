@@ -79,6 +79,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_QUERY_HIT = QueryStatus.HIT, CacheTier.LOCAL_G2
+_QUERY_FETCHING = QueryStatus.FETCHING, CacheTier.LOCAL_G2
+_QUERY_REMOTE = QueryStatus.FETCHABLE, CacheTier.REMOTE_G2
+_QUERY_G3 = QueryStatus.FETCHABLE, CacheTier.G3
+_QUERY_MISS = QueryStatus.MISS, None
+
 DURATION_METRIC = "kvcr_duration_seconds"
 TRANSFER_BYTES_METRIC = "kvcr_transfer_bytes"
 TRANSFER_BLOCKS_METRIC = "kvcr_transfer_blocks"
@@ -617,18 +623,21 @@ class _KVCRCore:
         A remote selection persists until a fetch leaves the full key locally
         ready or the caller discards the hint.
         """
+        records = self._block_record_map
+        filling = _LocalDramState.FILLING
+        ready = _LocalDramState.READY
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         for key in keys:
-            record = self._block_record_map.get(key)
+            record = records.get(key)
             if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
                 continue
             residency = record.local_dram if record is not None else None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
-                    and residency.state is _LocalDramState.FILLING
+                    and residency.state is filling
                     and any(
                         op_id[0] == "fetch"
                         and (op := self._local_dram._pending_residency_ops.get(op_id))
@@ -640,27 +649,27 @@ class _KVCRCore:
                 )
                 if not fetching_locally:
                     if self._remote_fw_dram.query(key, request_id):
-                        statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                        statuses.append(_QUERY_REMOTE)
                         continue
                     if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
+                        statuses.append(_QUERY_MISS)
                         continue
-            if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
-            elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+            if residency is not None and residency.state is ready:
+                statuses.append(_QUERY_HIT)
+            elif residency is not None and residency.state is filling:
+                statuses.append(_QUERY_FETCHING)
             elif record is not None and record.g3 is not None:
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+                statuses.append(_QUERY_G3)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                statuses.append(_QUERY_REMOTE)
                 if not remote_keys:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
                 remote_keys.add(key)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
@@ -1353,11 +1362,11 @@ class _KVCRCore:
                     self.nixl_agent_name,
                     len(statuses),
                     ordinal,
-                    statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
-                    statuses.count((QueryStatus.MISS, None)),
+                    statuses.count(_QUERY_HIT),
+                    statuses.count(_QUERY_FETCHING),
+                    statuses.count(_QUERY_G3),
+                    statuses.count(_QUERY_REMOTE),
+                    statuses.count(_QUERY_MISS),
                     remote._options.opportunistic_query,
                     hint is not None,
                     hint.failed if hint is not None else None,

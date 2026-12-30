@@ -342,7 +342,7 @@ class _LocalDramPools:
         ):
             raise ValueError("local DRAM pools must not overlap")
         self._evictable = _EvictionQueue()
-        self._evictable_slots: Counter[str] = Counter()
+        self._evictable_slots = dict.fromkeys(self._free_slots, 0)
         self._unscored: set[BlockKey] = set()
         self._capacity_eviction_key: BlockKey | None = None
         # Handle -> (key, residency, retention); retention marks a no_evict claim.
@@ -1000,25 +1000,23 @@ class _LocalDramPools:
         # scan does not offer a key twice, so if a later callback takes that room
         # back, they are taken, oldest first, before any newer candidate.
         approved: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
-        freed: Counter[str] = Counter()
+        freed: dict[str, int] = {}
         deficient: set[str] = set()
 
         def refresh_deficient() -> None:
             # In place: the scan below reads this set at every step, so a pool a
             # policy callback leaves short mid-scan joins the scan.
             deficient.clear()
-            deficient.update(
-                name
-                for name, count in layout.pool_counts
-                if len(self._free_slots[name]) + freed[name] < count
-            )
+            for name, count in layout.pool_counts:
+                if len(self._free_slots[name]) + freed.get(name, 0) < count:
+                    deficient.add(name)
 
         def take(
             victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
         ) -> None:
             victims.append(victim)
             for pool, count in victim[2].pool_counts:
-                freed[pool] += count
+                freed[pool] = freed.get(pool, 0) + count
             refresh_deficient()
 
         def take_approved() -> None:
