@@ -4,7 +4,7 @@
 
 import logging
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import islice
@@ -96,7 +96,7 @@ class _NamedSource:
 
 
 @dataclass(slots=True)
-class _CompactDepositSources:
+class _CompactDepositSources(Mapping[BlockKey, list[_TransferRef]]):
     """Lazy row view for MemoryRefBatch deposits without eager _TransferRef creation."""
 
     endpoint: str
@@ -107,8 +107,11 @@ class _CompactDepositSources:
         index = self.rows[key]
         return [_TransferRef(self.endpoint, index, label) for label in self.labels]
 
-    def __iter__(self) -> Iterable[BlockKey]:
+    def __iter__(self) -> Iterator[BlockKey]:
         return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
 
 
 @dataclass
@@ -120,9 +123,7 @@ class _PendingResidencyOp(_Op):
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     remote_fill_keys: set[BlockKey] = field(default_factory=set)
     capacity_waiters: set[BlockKey] = field(default_factory=set)
-    sources: Mapping[BlockKey, list[_TransferRef]] | _CompactDepositSources | None = (
-        None
-    )
+    sources: Mapping[BlockKey, list[_TransferRef]] | None = None
     hints: object | None = None
     active_keys: set[BlockKey] = field(default_factory=set)
     requested_layout: tuple[str, ...] | None = None
@@ -311,7 +312,7 @@ class _LocalDram:
     def deposit(
         self,
         op_handle: OpHandle,
-        blocks: Mapping[BlockKey, list[_TransferRef]] | _CompactDepositSources,
+        blocks: Mapping[BlockKey, list[_TransferRef]],
         *,
         no_evict: bool,
         hints: object | None,
@@ -353,7 +354,7 @@ class _LocalDram:
         )
 
     def _start_deposits(
-        self, op: _PendingResidencyOp, keys: Collection[BlockKey]
+        self, op: _PendingResidencyOp, keys: Iterable[BlockKey]
     ) -> None:
         if op.sources is None:
             raise RuntimeError("deposit has no source descriptors")

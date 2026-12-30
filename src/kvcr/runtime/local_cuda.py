@@ -5,10 +5,11 @@
 import logging
 import os
 import time
-from collections import OrderedDict
+import weakref
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
@@ -74,9 +75,20 @@ class _CudaCopier:
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
-        self._geometry_cache: OrderedDict[
-            tuple[str, tuple[str, ...]], _CompactGeometry | None
-        ] = OrderedDict()
+        self_ref = weakref.ref(self)
+
+        @lru_cache(maxsize=_MAX_GEOMETRY_CACHE)
+        def _compact_geometry(
+            endpoint: str, labels: tuple[str, ...]
+        ) -> _CompactGeometry | None:
+            copier = self_ref()
+            return (
+                None
+                if copier is None
+                else copier._build_compact_geometry(endpoint, labels)
+            )
+
+        self._compact_geometry = _compact_geometry
         self._registered_pools: list[int] = []
         self._pool_context: Any = None
         self._attrs = runtime.cudaMemcpyAttributes()
@@ -255,15 +267,7 @@ class _CudaCopier:
         total = k * p
         if not total or len(compact.slot_rows) != k:
             return None
-        cache_key = (compact.endpoint, compact.labels)
-        if cache_key in self._geometry_cache:
-            geom = self._geometry_cache[cache_key]
-            self._geometry_cache.move_to_end(cache_key)
-        else:
-            geom = self._build_compact_geometry(compact.endpoint, compact.labels)
-            if len(self._geometry_cache) >= _MAX_GEOMETRY_CACHE:
-                self._geometry_cache.popitem(last=False)
-            self._geometry_cache[cache_key] = geom
+        geom = self._compact_geometry(compact.endpoint, compact.labels)
         if geom is None:
             return None
         fw_idx = np.fromiter(compact.fw_indices, dtype=np.int64, count=k)
@@ -454,6 +458,7 @@ class _CudaCopier:
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:
+        self._compact_geometry.cache_clear()
         for streams in self._idle:
             while streams:
                 stream = streams.pop()

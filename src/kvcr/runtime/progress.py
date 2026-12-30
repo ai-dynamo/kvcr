@@ -99,11 +99,8 @@ class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
     index: int
     labels: tuple[str, ...]
 
-    def ref(self, label: str) -> _TransferRef:
-        return _TransferRef(self.endpoint, self.index, label)
-
     def __iter__(self):
-        return (self.ref(label) for label in self.labels)
+        return (_TransferRef(self.endpoint, self.index, label) for label in self.labels)
 
 
 class _CompactCopy(msgspec.Struct, frozen=True, gc=False):

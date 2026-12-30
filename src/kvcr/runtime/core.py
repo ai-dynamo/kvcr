@@ -864,20 +864,18 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        compact_sources: _CompactDepositSources | None = None
-        normalized: Mapping[BlockKey, list[_TransferRef]] | _CompactDepositSources
+        normalized: Mapping[BlockKey, list[_TransferRef]]
         if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
             batch_rows, batch_labels = self._validated_batch_rows(blocks)
-            compact_sources = _CompactDepositSources(
+            normalized = _CompactDepositSources(
                 blocks.end_point_name, batch_labels, batch_rows
             )
-            normalized = compact_sources
         else:
             normalized = self._normalize_blocks(blocks)
         if local_layout is not None:
             label_rows: Iterable[Collection[str]]
-            if compact_sources is not None:
-                label_rows = (compact_sources.labels,) if compact_sources.labels else ()
+            if isinstance(normalized, _CompactDepositSources):
+                label_rows = (normalized.labels,) if normalized.labels else ()
             else:
                 rows: Iterable[list[_TransferRef]] = normalized.values()
                 if isinstance(blocks, MemoryRefBatch):
@@ -902,8 +900,8 @@ class _KVCRCore:
                             layout = declaration
                         elif record.local_dram is not None:
                             layout = record.local_dram.key_layout
-                        elif compact_sources is not None:
-                            layout = compact_sources.labels
+                        elif isinstance(normalized, _CompactDepositSources):
+                            layout = normalized.labels
                         else:
                             layout = tuple(ref.label for ref in normalized[key])
                         if not self._g3.is_ready(key, layout):
