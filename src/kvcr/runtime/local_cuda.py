@@ -5,6 +5,8 @@
 import ctypes
 import logging
 import os
+import select
+import socket
 import time
 import uuid
 import weakref
@@ -23,9 +25,10 @@ import msgspec
 import numpy as np
 
 from ..types import RegionDescriptor
+from .cuda_ipc import _connect_lease, _ExportLeases
 
 if TYPE_CHECKING:
-    from .progress import _CompactCopy, _RegionMaps, _TransferRef
+    from .progress import _CompactCopy, _RegionMaps, _TransferRef, _TransferState
 
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 _Vector = list[int] | np.ndarray
@@ -93,6 +96,8 @@ def _nvlink_devices(
         candidates = []
         complete = True
         for device_uuid, ordinal in visible.items():
+            if device_uuid == target:
+                continue
             src = handle(device_uuid)
             if not src:
                 complete = False
@@ -127,6 +132,7 @@ class _IpcAllocation(msgspec.Struct, frozen=True, array_like=True):
 class _IpcWrite(msgspec.Struct, frozen=True):
     identity: _IpcIdentity
     allocations: tuple[_IpcAllocation, ...]
+    lease: bytes = b""
 
 
 class _IpcImports:
@@ -142,6 +148,7 @@ class _IpcImports:
         self.clock = clock
         self.deadline = deadline
         self.allocations = ipc.allocations
+        self.cached: dict[_IpcAllocation, int] = {}
         self.bases: list[int] = []
         self.wildcards: dict[str, RegionDescriptor] = {}
         end = 0
@@ -179,7 +186,22 @@ class _CudaStream:
     device: int
     handle: Any
     context: Any
-    imports: dict[bytes, int] = field(default_factory=dict)
+    imports: dict[_IpcAllocation, int] = field(default_factory=dict)
+    lease: bytes = b""
+
+
+@dataclass(slots=True)
+class _CachedImports:
+    token: bytes
+    peer: socket.socket
+    mappings: dict[int, tuple[Any, dict[_IpcAllocation, int]]] = field(
+        default_factory=dict
+    )
+
+    def for_stream(self, stream: _CudaStream) -> dict[_IpcAllocation, int]:
+        if stream.device not in self.mappings:
+            self.mappings[stream.device] = stream.context, {}
+        return self.mappings[stream.device][1]
 
 
 # VRAM, DRAM and their effective strides, resolved once per label.
@@ -240,6 +262,10 @@ class _CudaCopier:
         )
         self._exports: dict[str, _IpcAllocation] = {}
         self._allocations: dict[int, _IpcAllocation] = {}
+        self._leases: _ExportLeases | None = None
+        self._imports: dict[str, _CachedImports] = {}
+        self._lease_poll = select.poll()
+        self._next_lease_poll = 0.0
         self._devices: dict[bytes, int] = {}
         self._nvlink_peers: OrderedDict[bytes, tuple[int, ...]] = OrderedDict()
         self._attrs = runtime.cudaMemcpyAttributes()
@@ -680,7 +706,14 @@ class _CudaCopier:
         if not exports:
             return None
         allocations = sorted(exports.values(), key=lambda allocation: allocation.base)
-        return _IpcWrite(self.ipc_identity, tuple(allocations))
+        if self._leases is None:
+            with suppress(OSError):
+                self._leases = _ExportLeases()
+        return _IpcWrite(
+            self.ipc_identity,
+            tuple(allocations),
+            self._leases.token if self._leases else b"",
+        )
 
     def _export_allocation(self, region: RegionDescriptor) -> _IpcAllocation | None:
         """A registered view may start partway through a CUDA allocation."""
@@ -713,6 +746,7 @@ class _CudaCopier:
         ipc: _IpcWrite,
         resolve_peer: _ResolveRegion,
         *,
+        agent: str,
         clock: Callable[[], float],
         deadline: float,
     ) -> _CudaBatch | None:
@@ -734,9 +768,13 @@ class _CudaCopier:
             stream = self._acquire_ipc(imports.device_uuid)
             if stream is None:
                 return None
+            cache = self._imports.get(agent)
+            if cache is not None and cache.token == ipc.lease:
+                imports.cached = cache.for_stream(stream)
             with self._activate(stream.context):
                 batch = self.prepare_batch(src, dst, (resolve_peer, imports, stream))
             if batch is not None:
+                stream.lease = ipc.lease
                 return batch
         except Exception:
             with suppress(Exception):
@@ -752,16 +790,15 @@ class _CudaCopier:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.
         if len(device_uuid) != 16:
             return None
-        if device_uuid in self._devices:
-            return self._acquire(self._devices[device_uuid])
-        if len(self._devices) < len(self._idle):
+        if device_uuid not in self._devices and len(self._devices) < len(self._idle):
             for ordinal in range(len(self._idle)):
                 error, device = self._driver.cuDeviceGetUuid(ordinal)
                 if not error:
                     self._devices[device.bytes] = ordinal
-            # Only a complete scan can establish that the target is hidden.
-            if device_uuid in self._devices or len(self._devices) < len(self._idle):
-                return self._acquire(self._devices.get(device_uuid))
+        # A visible GPU may have no active primary context in this worker.
+        direct = self._acquire(self._devices.get(device_uuid))
+        if direct is not None or len(self._devices) < len(self._idle):
+            return direct
         # Probe again after transient NVML failures. Active contexts can change
         # independently of the topology, so only cache the candidate ordinals.
         devices = self._nvlink_peers.get(device_uuid)
@@ -790,7 +827,8 @@ class _CudaCopier:
         if allocation.device_uuid != ipc.device_uuid:
             raise ValueError("CUDA IPC batch spans multiple devices")
         raw = allocation.handle
-        if raw not in stream.imports:
+        ptr = ipc.cached.get(allocation) or stream.imports.get(allocation)
+        if ptr is None:
             rt = self._rt
             if len(raw) != rt.CUDA_IPC_HANDLE_SIZE:
                 raise ValueError("invalid CUDA IPC handle length")
@@ -805,11 +843,11 @@ class _CudaCopier:
             if error:
                 raise RuntimeError(f"cudaIpcOpenMemHandle failed: {error}")
             # Retain even a failed validation until the import closes.
-            stream.imports[raw] = int(ptr)
+            stream.imports[allocation] = int(ptr)
             error, base, size = self._driver.cuMemGetAddressRange(ptr)
             if error or int(base) != int(ptr) or size != allocation.size:
                 raise ValueError("CUDA IPC mapping does not match exported extent")
-        addr = stream.imports[raw] + (region.addr - allocation.base)
+        addr = int(ptr) + (region.addr - allocation.base)
         view = msgspec.structs.replace(region, addr=addr)
         if label != region.label:
             ipc.wildcards[region.label] = view
@@ -878,7 +916,7 @@ class _CudaCopier:
             raise RuntimeError(f"{api} failed: {error}")
         return True
 
-    def poll(self, stream: _CudaStream) -> bool:
+    def poll(self, stream: _CudaStream, agent: str | None = None) -> bool:
         with self._activate(stream.context):
             (error,) = self._rt.cudaStreamQuery(stream.handle)
             if error == self._rt.cudaError_t.cudaErrorNotReady:
@@ -886,18 +924,64 @@ class _CudaCopier:
             if error:
                 raise RuntimeError(f"cudaStreamQuery failed: {error}")
             if stream.imports:
-                self._close_imports(stream)
+                if agent and stream.lease:
+                    self._cache_imports(agent, stream)
+                self._close_imports(stream.imports)
+        stream.lease = b""
         self._idle[stream.device].append(stream)
         return True
 
     def release(self, stream: _CudaStream) -> None:
         if stream.imports:
             with self._activate(stream.context):
-                self._close_imports(stream)
+                self._close_imports(stream.imports)
+        stream.lease = b""
         self._idle[stream.device].append(stream)
 
-    def _close_imports(self, stream: _CudaStream) -> None:
-        imports = stream.imports
+    def _cache_imports(self, agent: str, stream: _CudaStream) -> None:
+        # Subscribe before write_done so the exporter can revoke at close.
+        cache = self._imports.get(agent)
+        if cache is None:
+            peer = _connect_lease(stream.lease)
+            if peer is None:
+                return
+            self._lease_poll.register(peer, select.POLLIN)
+            cache = self._imports[agent] = _CachedImports(stream.lease, peer)
+        if cache.token == stream.lease:
+            cached = cache.for_stream(stream)
+            # Overlapping first writes may each have opened the same handle.
+            for allocation in tuple(stream.imports):
+                if allocation not in cached:
+                    cached[allocation] = stream.imports.pop(allocation)
+
+    def poll_leases(self, transfers: dict[int, "_TransferState"]) -> None:
+        if not self._imports or time.monotonic() < self._next_lease_poll:
+            return
+        self._next_lease_poll = time.monotonic() + 0.02
+        expired = self._lease_poll.poll(0)
+        if expired:
+            fds = {fd for fd, _ in expired}
+            for agent, cache in list(self._imports.items()):
+                if cache.peer.fileno() in fds and not any(
+                    t.remote_side_agent == agent for t in transfers.values()
+                ):
+                    # Failed closes retain ownership and retry on the next poll.
+                    with suppress(Exception):
+                        self.release_imports(agent)
+
+    def release_imports(self, agent: str) -> None:
+        cache = self._imports.get(agent)
+        if cache is None:
+            return
+        for context, mappings in cache.mappings.values():
+            with self._activate(context):
+                self._close_imports(mappings)
+        self._lease_poll.unregister(cache.peer)
+        with cache.peer, suppress(OSError):
+            cache.peer.sendall(b"+")
+        del self._imports[agent]
+
+    def _close_imports(self, imports: dict[_IpcAllocation, int]) -> None:
         # Keep each mapping until its close succeeds so progress can retry.
         while imports:
             ptr = next(reversed(imports.values()))
@@ -907,6 +991,11 @@ class _CudaCopier:
             imports.popitem()
 
     def close(self) -> None:
+        # Release our imports first, including when both peers close together.
+        for agent in list(self._imports):
+            self.release_imports(agent)
+        if self._leases is not None:
+            self._leases.close()
         self._compact_geometry.cache_clear()
         for streams in self._idle:
             while streams:

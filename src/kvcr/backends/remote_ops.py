@@ -958,8 +958,8 @@ class _SourceWriteOp(_RemoteOp):
         if self.success:
             backend._record_transfer_telemetry(telemetry)
             if self.ipc_notification is not None:
-                # NIXL normally sends this as part of the WRITE. An IPC write
-                # is terminal only after its stream drains and all imports close.
+                # NIXL normally sends this as part of the WRITE. For CUDA,
+                # notify only after the stream drains and ownership is settled.
                 backend._send_notification(
                     progress, self.remote_agent, self.op_handle, self.ipc_notification
                 )
