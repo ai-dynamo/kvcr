@@ -627,13 +627,14 @@ class _KVCRCore:
         records = self._block_record_map
         filling = _LocalDramState.FILLING
         ready = _LocalDramState.READY
+        discarding = _LocalDramState.DISCARDING
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
-        layout = None
+        requested = None
         if expected_layout is not None:
-            layout, requested = self._validate_expected_layout(expected_layout)
-            if layout != requested:
-                raise ValueError("A whole-block query cannot exclude pieces")
+            _, requested = self._validate_expected_layout(expected_layout)
+            # Keys can share a layout, but their pending writes are independent.
+            checked_layout, matches = requested, True
         for key in keys:
             record = records.get(key)
             if record is not None and record.pending_invalidation:
@@ -660,15 +661,28 @@ class _KVCRCore:
                     if not self._is_complete_local_residency(residency):
                         statuses.append(_QUERY_MISS)
                         continue
-            if residency is not None and residency.state is ready:
-                if layout is not None and (
-                    residency.retire_on_release
-                    or residency.pending_labels
-                    or residency.key_layout != layout
-                ):
+            if (
+                requested is not None
+                and residency is not None
+                and residency.state is not discarding
+            ):
+                if residency.key_layout != checked_layout:
+                    checked_layout = residency.key_layout
+                    matches = residency.can_wait_for_pieces(requested)
+                if residency.retire_on_release or not matches:
                     statuses.append(_QUERY_MISS)
+                elif residency.pending_labels and (
+                    missing := residency.pending_labels.intersection(requested)
+                ):
+                    # A reservation alone does not mean a write has started.
+                    active = self._local_dram._active_fill_labels(key)
+                    statuses.append(
+                        _QUERY_FETCHING if missing <= active else _QUERY_MISS
+                    )
                 else:
                     statuses.append(_QUERY_HIT)
+            elif residency is not None and residency.state is ready:
+                statuses.append(_QUERY_HIT)
             elif residency is not None and residency.state is filling:
                 statuses.append(_QUERY_FETCHING)
             elif record is not None and record.g3 is not None:

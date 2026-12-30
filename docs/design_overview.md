@@ -210,7 +210,7 @@ The tradeoff is backpressure: when policy cannot free enough capacity - for exam
 
 When the framework asks the KVCR whether a block is available, the KVCR responds with one of:
 - `HIT(tier)` - locally available at the reported tier at the time of the query (some pieces may be pending or excluded)
-- `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
+- `FETCHING(destination_tier)` - a fill into the reported tier is in progress
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - no known source or the local DRAM block does not satisfy `expected_layout`
 
@@ -218,7 +218,9 @@ These statuses describe current KVCR knowledge, not a reservation or guarantee. 
 
 `query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
-`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default. With `expected_layout`, `probe` checks the requested pieces and `query` requires a complete, ordered match for a local DRAM `HIT`. `probe` returns a handle, and `poll_completed` reports a result per key.
+`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default. `probe` returns a handle, and `poll_completed` reports a result per key.
+
+With `expected_layout`, both `probe` and local DRAM `query` check only the requested pieces, skipping labels marked with `!`. For a local copy, `query` reports `HIT` when all requested pieces are ready, `FETCHING` when every missing piece is being written, and `MISS` otherwise. A retiring copy reports `MISS`.
 
 Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
 

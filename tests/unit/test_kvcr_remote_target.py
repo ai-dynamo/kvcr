@@ -474,6 +474,10 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         (QueryStatus.MISS, None)
     ]
     assert target.kvcr.query([key], "req", whole_layout) == remote
+    for requested in ([":b"], subset):
+        assert target.kvcr.query([key], expected_layout=requested) == [
+            (QueryStatus.HIT, CacheTier.LOCAL_G2)
+        ]
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
         retry = target.kvcr.fetch([key], "req", expected_layout=layout)
@@ -520,19 +524,21 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
     target, agent = peer.kvcr, peer.agent
     agent.state = "DONE"
     key = BlockKey(b"partial")
-    first = target.deposit(
-        {key: [peer.ref(0, ":a")]}, expected_layout=[":a", ":b", ":c"]
-    )
+    layout = [":a", ":b", ":c"]
+    first = target.deposit({key: [peer.ref(0, ":a")]}, expected_layout=layout)
     assert dict(_poll_until(target, bool))[first][key].success
     target.submit_hint(_router_hint(_SOURCE_ENDPOINT), "req")
     remote = target.fetch([key], "req", expected_layout=["!:a", ":b", "!:c"])
     handle = _start_write_sent(peer.control)["op_handle"]
+    assert target.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
 
     peer.now = 0.75
     agent.state = "PROC"
     peer.pieces[:16] = b"c" * 16
     deposit = target.deposit({key: [peer.ref(0, ":c")]})
     _wait_until(lambda: len(agent.transfers) == 2)
+    fetching = [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    assert target.query([key], expected_layout=layout) == fetching
     local = target.fetch([key], "req", expected_layout=["!:a", "!:b", ":c"])
     success = outcome is OpEntryStatus.SUCCESS
     reply = _write_done_notification(handle, success=success)
@@ -543,6 +549,9 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
         _wait_until(lambda: not target._core._progress._completed.empty())
     peer.now = 1.25
     results = dict(_poll_until(target, bool))
+    assert target.query([key], expected_layout=layout) == (
+        fetching if success else [(QueryStatus.MISS, None)]
+    )
     cached = target.fetch([key], expected_layout=[":a", "!:b", "!:c"])
     ready = dict(target.poll_completed())
     agent.state = "DONE"
@@ -2192,7 +2201,7 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
         assert kvcr.query([key], "req-b", expected_layout=[":a", ":b"]) == [
             (QueryStatus.HIT, CacheTier.LOCAL_G2)
         ]
-        assert kvcr.query([key], "req-b", expected_layout=[":b", ":a"]) == [
+        assert kvcr.query([key], "req-b", expected_layout=[":c"]) == [
             (QueryStatus.MISS, None)
         ]
         fallback_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
@@ -2936,6 +2945,10 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     pair.until(lambda: delivery in target.results)
     assert target.results[delivery] == _op_entries({partial_key: True})
     assert target.pieces.raw[:16] == tail_bytes
+    hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    assert target.kvcr.query(
+        (partial_key, local_only, partial_key), expected_layout=[":tail"]
+    ) == [hit, (QueryStatus.MISS, None), hit]
     assert len(source.agent.xfers) == xfers_before
 
 
