@@ -504,7 +504,6 @@ class _LocalDram:
                     continue  # Attach duplicates; new pieces can still proceed.
                 if sources is None:
                     sources = op.sources[key]
-                self._pools._remove_evictable(key, residency)
                 selected_slots = []
                 # Mixed deposits may copy an active slot too; bytes must be identical.
                 for ref, index in zip(sources, indices):
@@ -685,7 +684,7 @@ class _LocalDram:
             layout
         ):
             ready = [residency.slots[index] for index in indices]
-            self._kvcr._record_access((key,))
+            record.note_access(self._kvcr._clock())
             op.results[key] = self._pools._new_public_claim(key, residency, slots=ready)
             if record.block_hash is None and source_hash is not None:
                 # Normal deposits and peer fills already record the hash.
@@ -1031,7 +1030,7 @@ class _LocalDram:
                         if not key_success and key not in op.results:
                             op.results[key] = failure
                             affected_residency_ops[op_id] = op
-            self._pools._release_claim(key, residency)
+            self._pools._release_claim(key, record, residency)
             if record.local_dram is None:
                 failed.append(key)
 
@@ -1255,14 +1254,15 @@ class _LocalDram:
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
             if (
-                residency is None
+                record is None
+                or residency is None
                 or (op is not None and key not in op.claimed_keys)
                 or residency.state is not _LocalDramState.READY
             ):
                 raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
             if copy.success:
-                self._kvcr._record_access((key,))
-            self._pools._release_claim(key, residency)
+                record.note_access(self._kvcr._clock())
+            self._pools._release_claim(key, record, residency)
             if op is not None:
                 op.claimed_keys.remove(key)
                 op.active_keys.discard(key)

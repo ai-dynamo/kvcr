@@ -110,6 +110,7 @@ class _SlotLayout(msgspec.Struct, frozen=True):
 
     labels: tuple[str, ...]
     pool_names: tuple[str, ...]
+    pool_set: frozenset[str]
     pool_counts: tuple[tuple[str, int], ...]
     size_bytes: int
     indices_by_label: dict[str, int | None]
@@ -150,6 +151,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     # Reservation or recovery adoption supplies the receiving pool's metadata.
     indices_by_label: dict[str, int | None] | None = None
     _layout: tuple[str, ...] | None = None
+    pool_set: frozenset[str] = frozenset()
     pool_counts: tuple[tuple[str, int], ...] = ()
     size_bytes: int = 0
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
@@ -179,6 +181,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             writers=[1 if full_deposit else 0] * len(slots),
             indices_by_label=layout.indices_by_label,
             _layout=layout.labels,
+            pool_set=layout.pool_set,
             pool_counts=layout.pool_counts,
             size_bytes=layout.size_bytes,
         )
@@ -588,9 +591,11 @@ class _LocalDramPools:
         freed = False
         for key in expired:
             record = self._kvcr._block_record_map.get(key)
-            residency = record.local_dram if record is not None else None
+            if record is None:
+                continue
+            residency = record.local_dram
             if residency is not None and not residency.claim_count:
-                freed |= self._after_last_claim(key, residency)
+                freed |= self._after_last_claim(key, record, residency)
         return freed
 
     def _drain_source_completions(self) -> None:
@@ -632,7 +637,7 @@ class _LocalDramPools:
                         and record.local_dram is residency
                         and not residency.claim_count
                     ):
-                        freed |= self._after_last_claim(key, residency)
+                        freed |= self._after_last_claim(key, record, residency)
         finally:
             self._draining_source_completions = False
         if freed and not self._kvcr._closed:
@@ -698,6 +703,7 @@ class _LocalDramPools:
             local = self.slot_layout(layout)
             residency._layout = local.labels
             residency.indices_by_label = local.indices_by_label
+            residency.pool_set = local.pool_set
             residency.pool_counts = local.pool_counts
             residency.size_bytes = local.size_bytes
             residency.refs = {}
@@ -746,7 +752,8 @@ class _LocalDramPools:
             key, residency, retention = claim
             if retention:
                 residency.retention_claims -= 1
-            self._release_claim(key, residency)
+            record = self._kvcr._block_record_map.get(key)
+            self._release_claim(key, record, residency)
             results.append((handle, True))
         self._update_capacity_pressure()
         return results
@@ -808,7 +815,7 @@ class _LocalDramPools:
             residency = record.local_dram if record is not None else None
             if residency is None:
                 raise RuntimeError(f"local DRAM source state lost for {key!r}")
-            self._release_claim(key, residency)
+            self._release_claim(key, record, residency)
         self._update_capacity_pressure()
 
     def retire_sources(self, keys: Collection[BlockKey]) -> None:
@@ -885,11 +892,16 @@ class _LocalDramPools:
     def _acquire_claim(self, key: BlockKey, residency: _LocalDramResidency) -> None:
         if residency.state is _LocalDramState.DISCARDING:
             raise RuntimeError(f"cannot claim discarded local DRAM entry {key!r}")
-        self._remove_evictable(key, residency)
+        if not residency.claim_count:
+            self._remove_evictable(key, residency)
         residency.claim_count += 1
 
-    def _release_claim(self, key: BlockKey, residency: _LocalDramResidency) -> None:
-        record = self._kvcr._block_record_map.get(key)
+    def _release_claim(
+        self,
+        key: BlockKey,
+        record: "_BlockRecord | None",
+        residency: _LocalDramResidency,
+    ) -> None:
         if (
             record is None
             or record.local_dram is not residency
@@ -899,18 +911,19 @@ class _LocalDramPools:
         residency.claim_count -= 1
         if record.pending_invalidation:
             self._kvcr._invalidation_handler.notify(key)
-        if not residency.claim_count and self._after_last_claim(key, residency):
+        if not residency.claim_count and self._after_last_claim(key, record, residency):
             if not self._kvcr._closed and not self._draining_source_completions:
                 self._resume_capacity_waiters()
 
-    def _after_last_claim(self, key: BlockKey, residency: _LocalDramResidency) -> bool:
+    def _after_last_claim(
+        self, key: BlockKey, record: "_BlockRecord", residency: _LocalDramResidency
+    ) -> bool:
         state = self._source_state
-        record = self._kvcr._block_record_map[key]
         if residency.state is _LocalDramState.READY and not residency.retire_on_release:
             if key in state.read_grace:
                 return False
             if not residency.pending_labels:
-                self._make_evictable(key)
+                self._make_evictable(key, record)
                 return False
             # A narrower fetch may succeed after the original fill failed.
             # Only a deposit promises to supply the remaining pieces.
@@ -976,12 +989,19 @@ class _LocalDramPools:
 
     def slot_layout(self, labels: tuple[str, ...]) -> _SlotLayout:
         layout = self._last_layout
-        if layout is None or layout.labels != labels:
-            pools = tuple(label.partition(":")[0] for label in labels)
+        if layout is not None and layout.labels == labels:
+            return layout
+        pools = tuple(label.partition(":")[0] for label in labels)
+        indices = _label_index(labels)
+        if layout is not None and layout.pool_names == pools:
+            layout = msgspec.structs.replace(
+                layout, labels=labels, indices_by_label=indices
+            )
+        else:
             counts = tuple(Counter(pools).items())
             size = sum(self._regions[pool][2] * count for pool, count in counts)
-            layout = _SlotLayout(labels, pools, counts, size, _label_index(labels))
-            self._last_layout = layout
+            layout = _SlotLayout(labels, pools, frozenset(pools), counts, size, indices)
+        self._last_layout = layout
         return layout
 
     def _take_slots(self, layout: _SlotLayout) -> list[tuple[str, int]]:
@@ -1035,9 +1055,7 @@ class _LocalDramPools:
                     and record.local_dram is residency
                     and self._queueable(key, record)
                     and self._evictable.score(key) is not None
-                    and not deficient.isdisjoint(
-                        pool for pool, _ in residency.pool_counts
-                    )
+                    and not deficient.isdisjoint(residency.pool_set)
                 ):
                     take(victim)
                 else:
@@ -1088,7 +1106,7 @@ class _LocalDramPools:
                     continue
                 # The scan offered this block for a short pool, but the policy
                 # callback may have given that pool room since.
-                if deficient.isdisjoint(pool for pool, _ in residency.pool_counts):
+                if deficient.isdisjoint(residency.pool_set):
                     approved.append((key, record, residency, size_bytes))
                     continue
                 take((key, record, residency, size_bytes))
@@ -1130,10 +1148,13 @@ class _LocalDramPools:
             or key in self._source_state.read_grace
         )
 
-    def _make_evictable(self, key: BlockKey) -> None:
-        record = self._kvcr._block_record_map.get(key)
+    def _make_evictable(
+        self, key: BlockKey, record: "_BlockRecord | None" = None
+    ) -> None:
         if record is None:
-            raise RuntimeError(f"missing block record for {key!r}")
+            record = self._kvcr._block_record_map.get(key)
+            if record is None:
+                raise RuntimeError(f"missing block record for {key!r}")
         if not self._queueable(key, record):
             return
         residency = record.local_dram
@@ -1154,8 +1175,7 @@ class _LocalDramPools:
             self._unscored.add(key)
             return
         self._unscored.discard(key)
-        pools = frozenset(pool for pool, _ in residency.pool_counts)
-        if self._evictable.insert(key, score, pools):
+        if self._evictable.insert(key, score, residency.pool_set):
             evictable_slots = self._evictable_slots
             for pool, count in residency.pool_counts:
                 evictable_slots[pool] += count

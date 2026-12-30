@@ -961,10 +961,14 @@ def test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path) -> None:
     record = kvcr._core._block_record_map[first]
     assert record.local_dram is not None and record.g3 is not None
     assert [
-        (meta.access_count, meta.last_access)
+        (meta.access_count, meta.last_access, meta.resident_tiers)
         for meta, source in policy.scored
         if meta.block_key == first and source is CacheTier.G3
-    ] == [(0, 0.0), (1, 1.0), (2, 2.0)]
+    ] == [
+        (0, 0.0, {CacheTier.LOCAL_G2, CacheTier.G3}),
+        (1, 1.0, {CacheTier.G3}),
+        (2, 2.0, {CacheTier.LOCAL_G2, CacheTier.G3}),
+    ]
 
     stats = kvcr.get_stats()
     assert isinstance(stats, FakeTelemetryStats)

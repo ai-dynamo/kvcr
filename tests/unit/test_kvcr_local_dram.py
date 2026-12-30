@@ -193,11 +193,13 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared)
     local = ctypes.create_string_buffer(len(payload))
     agent = FakeNixlAgent()
     agent.state = "DONE"
+    policy = _RecordingFIFOPolicy()
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
         FakeBytesControl(),
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 8)]),
+        policy=policy,
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
         framework_regions=[_buffer_region(primary, 8, ":*")],
     )
@@ -234,6 +236,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared)
     if not declared:
         # Same request order, different stored orders.
         blocks[keys[0]].reverse()
+    policy.scored.clear()
     delivery = kvcr.deliver(blocks)
     assert dict(_poll_until(kvcr, bool))[delivery] == expected
     assert primary.raw == payload
@@ -242,6 +245,11 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared)
     partial = kvcr.deliver({keys[1]: blocks[keys[1]][1:]})
     assert dict(_poll_until(kvcr, bool))[partial][keys[1]].success
     assert primary.raw == b"\0" * 32 + b"e" * 8 + b"f" * 8
+    assert [(meta.block_key, meta.access_count) for meta, _ in policy.scored] == [
+        (keys[0], 1),
+        (keys[1], 1),
+        (keys[1], 2),
+    ]
 
 
 def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> None:
@@ -940,7 +948,7 @@ def test_eviction_queue_merges_pool_heaps_in_score_order() -> None:
         (b"g_a", 0.0, full | swa),
         (b"f_b", 1.0, full),
     ):
-        # A fresh set per call, as _make_evictable builds one for every insert.
+        # Distinct layouts can use the same pools.
         assert queue.insert(BlockKey(name), score, frozenset(list(pools)))
     # Keys in one heap share its entry rather than each keeping a pool set.
     assert queue._partition[b"f_a"] is queue._partition[b"f_b"]
