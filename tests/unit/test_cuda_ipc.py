@@ -5,6 +5,7 @@
 import ctypes
 import mmap
 import multiprocessing
+import os
 import threading
 from contextlib import closing
 from functools import partial
@@ -31,7 +32,7 @@ from test_kvcr_remote_target import _Pair, _probe_ack
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
-from kvcr.runtime import local_cuda, progress
+from kvcr.runtime import cuda_vmm, local_cuda, progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import DURATION_METRIC, TRANSFER_BYTES_METRIC
 from kvcr.runtime.cuda_ipc import _connect_lease, _ExportLeases
@@ -82,6 +83,7 @@ def _ipc_pair(
 
     # The importing process sees the same allocation at a different address.
     mapped = ctypes.create_string_buffer(b"?" * 128, 128)
+    rt.cuMemAddressReserve = Mock(return_value=(0, ctypes.addressof(mapped)))
 
     def device_uuid(ordinal):
         # Each peer can have a different CUDA_VISIBLE_DEVICES order.
@@ -225,6 +227,54 @@ def test_cuda_ipc_partial_delivery_from_pinned_framework_memory(
     assert source.agent.transfers == [1]
     source.kvcr.close()
     rt.cudaIpcCloseMemHandle.assert_called_once()
+
+
+@pytest.mark.parametrize("fail_map", [False, True])
+def test_cuda_ipc_expandable_views(monkeypatch, fail_map):
+    pair, rt = _ipc_pair(monkeypatch)
+    target = pair.target
+    base = ctypes.addressof(target.primary)
+    # The two strided views share physical chunks. Force two FD messages.
+    monkeypatch.setattr(cuda_vmm, "_MAX_FDS", 2)
+    rt.cuPointerGetAttribute.return_value = (0, 0)
+    rt.cudaPointerGetAttributes.return_value = (0, SimpleNamespace(device=1, type=2))
+    rt.cuMemGetAddressRange = lambda p: (0, base + (p - base) // 32 * 32, 32)
+    rt.CUmemAllocationHandleType = SimpleNamespace(
+        CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR=1
+    )
+    rt.cuMemRetainAllocationHandle = lambda addr: (0, addr)
+    props = SimpleNamespace(location=SimpleNamespace(id=1), requestedHandleTypes=1)
+    rt.cuMemGetAllocationPropertiesFromHandle = lambda _: (0, props)
+    rt.cuMemExportToShareableHandle = lambda *_: (0, os.memfd_create("chunk"))
+    rt.cuMemImportFromShareableHandle = lambda fd, _: (0, os.fstat(fd).st_ino)
+    rt.cuMemRelease = Mock(return_value=(0,))
+    rt.cuMemMap = Mock(return_value=(0,))
+    if fail_map:
+        rt.cuMemMap.side_effect = [(0,), (0,), (1,)]
+    rt.CUmemAccessDesc = lambda: SimpleNamespace(location=SimpleNamespace())
+    rt.CUmemLocationType = SimpleNamespace(CU_MEM_LOCATION_TYPE_DEVICE=1)
+    rt.CUmemAccess_flags = SimpleNamespace(CU_MEM_ACCESS_FLAGS_PROT_READWRITE=3)
+    rt.cuMemSetAccess = Mock(return_value=(0,))
+    rt.cuMemUnmap = Mock(return_value=(0,))
+    rt.cuMemAddressFree = Mock(return_value=(0,))
+
+    refs = [target.ref(0, ":v"), target.ref(1, ":k")]
+    assert _deliver_and_wait(pair, refs).success
+    assert target.primary.raw == b"x" * 16 + b"?" * 96 + b"y" * 16
+    rt.cudaIpcGetMemHandle.assert_not_called()
+    addr = rt.cuMemAddressReserve.return_value[1]
+    if fail_map:
+        rt.cudaMemcpyBatchAsync.assert_not_called()
+        assert pair.source.agent.transfers == [1, 2]
+    else:
+        assert _deliver_and_wait(pair, refs).success
+        assert rt.cudaMemcpyBatchAsync.call_count == 2
+        assert [call.args[0] for call in rt.cuMemMap.call_args_list] == [
+            addr + offset for offset in range(0, 128, 32)
+        ]
+    target.kvcr.close()
+    rt.cuMemUnmap.assert_called_once_with(addr, 64 if fail_map else 128)
+    rt.cuMemAddressFree.assert_called_once_with(addr, 128)
 
 
 def _check_discovery(pair, rt, *, fallbacks):

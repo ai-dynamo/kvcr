@@ -104,6 +104,8 @@ class FramedConnection:
         self,
         decoder: msgspec.msgpack.Decoder[_T],
         expected_counts: Callable[[_T], Collection[int]],
+        *,
+        max_fds: int = _MAX_FDS,
     ) -> tuple[_T, list[int]]:
         """Receive one frame and its descriptors; a count the message does not
         expect is refused and every descriptor closed."""
@@ -111,7 +113,7 @@ class FramedConnection:
         # would never reach recvmsg.
         header, ancillary, flags, _ = self._connection.recvmsg(
             _FRAME_HEADER.size,
-            socket.CMSG_SPACE(array("i").itemsize * _MAX_FDS),
+            socket.CMSG_SPACE(array("i").itemsize * max_fds),
             socket.MSG_CMSG_CLOEXEC,
         )
         if not header:

@@ -26,6 +26,7 @@ import numpy as np
 
 from ..types import RegionDescriptor
 from .cuda_ipc import _connect_lease, _ExportLeases
+from .cuda_vmm import _VmmExports, _VmmMapping
 
 if TYPE_CHECKING:
     from .progress import _CompactCopy, _RegionMaps, _TransferRef, _TransferState
@@ -122,6 +123,7 @@ class _IpcAllocation(msgspec.Struct, frozen=True, array_like=True):
     base: int
     size: int
     device_uuid: bytes
+    vmm: bool = False
 
     def contains(self, region: RegionDescriptor) -> bool:
         extent = region.size + (region.count - 1) * (region.stride or region.size)
@@ -132,6 +134,9 @@ class _IpcWrite(msgspec.Struct, frozen=True):
     identity: _IpcIdentity
     allocations: tuple[_IpcAllocation, ...]
     lease: bytes = b""
+
+
+_Mappings = dict[_IpcAllocation, int | _VmmMapping]
 
 
 class _IpcImports:
@@ -147,7 +152,7 @@ class _IpcImports:
         self.clock = clock
         self.deadline = deadline
         self.allocations = ipc.allocations
-        self.cached: dict[_IpcAllocation, int] = {}
+        self.cached: _Mappings = {}
         self.bases: list[int] = []
         self.wildcards: dict[str, RegionDescriptor] = {}
         end = 0
@@ -185,7 +190,7 @@ class _CudaStream:
     device: int
     handle: Any
     context: Any
-    imports: dict[_IpcAllocation, int] = field(default_factory=dict)
+    imports: _Mappings = field(default_factory=dict)
     lease: bytes = b""
 
 
@@ -193,11 +198,9 @@ class _CudaStream:
 class _CachedImports:
     token: bytes
     peer: socket.socket
-    mappings: dict[int, tuple[Any, dict[_IpcAllocation, int]]] = field(
-        default_factory=dict
-    )
+    mappings: dict[int, tuple[Any, _Mappings]] = field(default_factory=dict)
 
-    def for_stream(self, stream: _CudaStream) -> dict[_IpcAllocation, int]:
+    def for_stream(self, stream: _CudaStream) -> _Mappings:
         if stream.device not in self.mappings:
             self.mappings[stream.device] = stream.context, {}
         return self.mappings[stream.device][1]
@@ -260,6 +263,8 @@ class _CudaCopier:
         )
         self._exports: dict[str, _IpcAllocation] = {}
         self._allocations: dict[int, _IpcAllocation] = {}
+        self._vmm_addrs: set[int] = set()
+        self._vmm: _VmmExports | None = None
         self._leases: _ExportLeases | None = None
         self._imports: dict[str, _CachedImports] = {}
         self._lease_poll = select.poll()
@@ -536,6 +541,8 @@ class _CudaCopier:
                     or attrs.device != device
                 ):
                     return False
+                if self.ipc_identity:
+                    self._vmm_addrs.add(addr)
                 owner = context
             self._allocation_contexts[addr] = owner
         return owner == context
@@ -646,7 +653,12 @@ class _CudaCopier:
                     return None
                 self._exports[region.label] = allocation
                 self._allocations[allocation.base] = allocation
-            exports[allocation.base] = allocation
+            # Two VMM views can start in the same chunk but end in different ones.
+            if (
+                allocation.base not in exports
+                or exports[allocation.base].size < allocation.size
+            ):
+                exports[allocation.base] = allocation
             # deliver() validated the full request. Once all registrations
             # are covered, later blocks cannot add another allocation.
             remaining -= 1
@@ -655,6 +667,8 @@ class _CudaCopier:
         if not exports:
             return None
         allocations = sorted(exports.values(), key=lambda allocation: allocation.base)
+        if self._vmm is not None and len(allocations) > 1:
+            allocations = self._merge_vmm_views(allocations)
         if self._leases is None:
             with suppress(OSError):
                 self._leases = _ExportLeases()
@@ -663,6 +677,31 @@ class _CudaCopier:
             tuple(allocations),
             self._leases.token if self._leases else b"",
         )
+
+    def _merge_vmm_views(
+        self, allocations: list[_IpcAllocation]
+    ) -> list[_IpcAllocation]:
+        # Adjacent views may share the physical chunk at their boundary.
+        merged = []
+        i = 0
+        while i < len(allocations):
+            first = allocations[i]
+            i += 1
+            end = first.base + first.size
+            while first.vmm and i < len(allocations) and allocations[i].base < end:
+                item = allocations[i]
+                if not item.vmm or item.device_uuid != first.device_uuid:
+                    break
+                end = max(end, item.base + item.size)
+                i += 1
+            if end > first.base + first.size:
+                first = msgspec.structs.replace(
+                    first,
+                    handle=self._vmm.offer(first.base, end),
+                    size=end - first.base,
+                )
+            merged.append(first)
+        return merged
 
     def _export_allocation(self, region: RegionDescriptor) -> _IpcAllocation | None:
         """A registered view may start partway through a CUDA allocation."""
@@ -677,11 +716,22 @@ class _CudaCopier:
             if error:
                 return None
             base = int(base)
-            if base in self._allocations:
-                return self._allocations[base]
+            cached = self._allocations.get(base)
+            if cached is not None and cached.contains(region):
+                return cached
             error, device = self._driver.cuDeviceGetUuid(region.device_Id)
             if error:
                 return None
+            if region.addr in self._vmm_addrs:
+                if self._vmm is None:
+                    self._vmm = _VmmExports(self._driver)
+                end = (
+                    region.addr
+                    + region.size
+                    + (region.count - 1) * (region.stride or region.size)
+                )
+                token, size = self._vmm.export(region.device_Id, base, end)
+                return _IpcAllocation(token, base, size, device.bytes, True)
             error, handle = self._rt.cudaIpcGetMemHandle(base)
             if error:
                 return None
@@ -777,7 +827,11 @@ class _CudaCopier:
             raise ValueError("CUDA IPC batch spans multiple devices")
         raw = allocation.handle
         ptr = ipc.cached.get(allocation) or stream.imports.get(allocation)
-        if ptr is None:
+        if ptr is None and allocation.vmm:
+            ptr = _VmmMapping(self._driver, allocation.size)
+            stream.imports[allocation] = ptr
+            ptr.open(raw, stream.device, ipc.deadline - ipc.clock())
+        elif ptr is None:
             rt = self._rt
             if len(raw) != rt.CUDA_IPC_HANDLE_SIZE:
                 raise ValueError("invalid CUDA IPC handle length")
@@ -796,7 +850,8 @@ class _CudaCopier:
             error, base, size = self._driver.cuMemGetAddressRange(ptr)
             if error or int(base) != int(ptr) or size != allocation.size:
                 raise ValueError("CUDA IPC mapping does not match exported extent")
-        addr = int(ptr) + (region.addr - allocation.base)
+        base = ptr.addr if isinstance(ptr, _VmmMapping) else int(ptr)
+        addr = base + (region.addr - allocation.base)
         view = msgspec.structs.replace(region, addr=addr)
         if label != region.label:
             ipc.wildcards[region.label] = view
@@ -909,13 +964,16 @@ class _CudaCopier:
             cache.peer.sendall(b"+")
         del self._imports[agent]
 
-    def _close_imports(self, imports: dict[_IpcAllocation, int]) -> None:
+    def _close_imports(self, imports: _Mappings) -> None:
         # Keep each mapping until its close succeeds so progress can retry.
         while imports:
             ptr = next(reversed(imports.values()))
-            (error,) = self._rt.cudaIpcCloseMemHandle(ptr)
-            if error:
-                raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
+            if isinstance(ptr, _VmmMapping):
+                ptr.close()
+            else:
+                (error,) = self._rt.cudaIpcCloseMemHandle(ptr)
+                if error:
+                    raise RuntimeError(f"cudaIpcCloseMemHandle failed: {error}")
             imports.popitem()
 
     def close(self) -> None:
@@ -924,6 +982,8 @@ class _CudaCopier:
             self.release_imports(agent)
         if self._leases is not None:
             self._leases.close()
+        if self._vmm is not None:
+            self._vmm.close()
         self._compact_geometry.cache_clear()
         for streams in self._idle:
             while streams:
