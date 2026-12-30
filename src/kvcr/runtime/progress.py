@@ -345,7 +345,8 @@ class _KVCRProgress:
                     # cancels any request still queued on the failed endpoint.
                     require_completion = False
                 if state.outcome is not False:
-                    logger.warning("NIXL transfer progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("NIXL transfer progress failed", exc_info=True)
                 xfer_state = "ERR"
             if (
                 state.trace is not None
@@ -372,7 +373,8 @@ class _KVCRProgress:
                 try:
                     state.telemetry = get_telemetry(state.handle)
                 except Exception:
-                    logger.debug("NIXL telemetry failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.debug("NIXL telemetry failed", exc_info=True)
             state.capture_telemetry = False
         if not self._release_transfer(transfer_id, state):
             return None
@@ -657,11 +659,12 @@ class _KVCRProgress:
             released = False
             now = time.monotonic()
             if now >= state.next_release_log_at:
-                logger.warning(
-                    "NIXL transfer release failed for %r",
-                    state.handle,
-                    exc_info=True,
-                )
+                with suppress(Exception):
+                    logger.warning(
+                        "NIXL transfer release failed for %r",
+                        state.handle,
+                        exc_info=True,
+                    )
                 state.next_release_log_at = now + _RELEASE_LOG_INTERVAL_SECONDS
         if not released:
             if state.trace is not None:

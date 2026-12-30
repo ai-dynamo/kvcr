@@ -9,7 +9,7 @@ import socket
 import threading
 import weakref
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -407,7 +407,8 @@ def test_progress_retries_release_while_operation_is_active(
     agent.state = "PROC"
     agent.submit_exception = submit_exception
     agent.transfer_result = "UNKNOWN"
-    agent.release_failures = 2
+    release = Mock(side_effect=[RuntimeError("release failed"), False, True])
+    monkeypatch.setattr(agent, "release_xfer_handle", release)
     progress = _transfer_progress(agent)
     transfer_id, submitted = progress.submit_transfer(
         "READ",
@@ -419,7 +420,7 @@ def test_progress_retries_release_while_operation_is_active(
     assert not submitted
     warning.assert_called_once()
     assert progress.poll_transfer(transfer_id) is None
-    assert "release-transfer:1" not in agent.events
+    release.assert_not_called()
     agent.state = "ERR"
     assert progress.poll_transfer(transfer_id) is None
     assert progress.poll_transfer(transfer_id) is None
@@ -427,7 +428,7 @@ def test_progress_retries_release_while_operation_is_active(
     assert result is not None
     success, _ = result
     assert not success
-    assert agent.events.count("release-transfer:1") == 3
+    assert release.call_args_list == [call(1)] * 3
 
 
 def test_progress_reports_rejected_transfer_submission() -> None:
@@ -448,7 +449,10 @@ def test_progress_reports_rejected_transfer_submission() -> None:
     assert not success
 
 
-def test_progress_treats_poll_exception_as_terminal_failure() -> None:
+def test_progress_treats_poll_exception_as_terminal_failure(monkeypatch) -> None:
+    monkeypatch.setattr(
+        progress_module.logger, "warning", Mock(side_effect=OSError("log full"))
+    )
     agent = _TransferAgent()
     agent.check_exception = True
     progress = _transfer_progress(agent)
