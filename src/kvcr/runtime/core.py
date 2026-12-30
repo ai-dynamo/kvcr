@@ -79,6 +79,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_NO_TIERS: frozenset[CacheTier] = frozenset()
+_LOCAL_TIERS = frozenset((CacheTier.LOCAL_G2,))
+_FW_TIERS = frozenset((CacheTier.FW_G2,))
+_G3_TIERS = frozenset((CacheTier.G3,))
 _QUERY_HIT = QueryStatus.HIT, CacheTier.LOCAL_G2
 _QUERY_FETCHING = QueryStatus.FETCHING, CacheTier.LOCAL_G2
 _QUERY_REMOTE = QueryStatus.FETCHABLE, CacheTier.REMOTE_G2
@@ -221,6 +225,10 @@ class _BlockRecord(msgspec.Struct, gc=False):
     # Close G2 to new reads; retain the record until existing users drain.
     pending_invalidation: bool = False
     block_hash: int | bytes | None = None
+
+    def note_access(self, now: float) -> None:
+        self.access_count += 1
+        self.last_access = now
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
@@ -1536,7 +1544,8 @@ class _KVCRCore:
             record = self._block_record_map.get(key)
             if record is not None:
                 record.discard_in_flight_op(op.op_id)
-                self._prune_block_record(key)
+                if record.local_dram is None or record.pending_invalidation:
+                    self._prune_block_record(key)
 
     # Cross-backend DRAM coordination.
 
@@ -1785,28 +1794,24 @@ class _KVCRCore:
         record: _BlockRecord,
         size_bytes: int,
     ) -> BlockMeta:
-        resident_tiers = set()
+        tiers = _LOCAL_TIERS if record.local_dram is not None else _NO_TIERS
         if record.fw_mem is not None:
-            resident_tiers.add(CacheTier.FW_G2)
-        if record.local_dram is not None:
-            resident_tiers.add(CacheTier.LOCAL_G2)
+            tiers = tiers | _FW_TIERS if tiers else _FW_TIERS
         if record.g3 is not None:
-            resident_tiers.add(CacheTier.G3)
+            tiers = tiers | _G3_TIERS if tiers else _G3_TIERS
         return BlockMeta(
             block_key=key,
             size_bytes=size_bytes,
             access_count=record.access_count,
             last_access=record.last_access,
-            resident_tiers=frozenset(resident_tiers),
+            resident_tiers=tiers,
             position=record.position,
         )
 
     def _record_access(self, keys: Collection[BlockKey]) -> None:
         now = self._clock()
         for key in keys:
-            record = self._block_record_map[key]
-            record.access_count += 1
-            record.last_access = now
+            self._block_record_map[key].note_access(now)
 
     def _prune_block_record(self, key: BlockKey) -> None:
         record = self._block_record_map.get(key)
