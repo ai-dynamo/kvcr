@@ -229,7 +229,7 @@ class _KVCRProgress:
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
         self._logged_local_cuda = False
-        self._poll_cuda_soon = False
+        self._healthy_cuda_pending = False
         self._cuda_poll_until = 0.0
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
@@ -315,8 +315,8 @@ class _KVCRProgress:
                 state.outcome = False
                 return None
             if not done:
-                if state.outcome is None and time.monotonic() < self._cuda_poll_until:
-                    self._poll_cuda_soon = True
+                if state.outcome is None:
+                    self._healthy_cuda_pending = True
                 return None
             del self._active_transfers[transfer_id]
             if state.outcome is False:
@@ -822,13 +822,16 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
-                self._poll_cuda_soon = False
+                self._healthy_cuda_pending = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
-                if self._poll_cuda_soon:
+                if (
+                    self._healthy_cuda_pending
+                    and time.monotonic() < self._cuda_poll_until
+                ):
                     # CUDA cannot wake the input pollers, which use whole
                     # milliseconds. Yield briefly while copies make progress.
                     time.sleep(_CUDA_POLL_SECONDS)

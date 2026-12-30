@@ -1168,18 +1168,32 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
 def test_cuda_completion_keeps_other_copies_polling_briefly(monkeypatch, failed):
     progress = _transfer_progress(_TransferAgent(), prepare=False)
     now = 1.0
-    monkeypatch.setattr(progress_module, "time", SimpleNamespace(monotonic=lambda: now))
-    progress._cuda = SimpleNamespace(poll=lambda stream: stream.handle == "done")
-    for i, name in enumerate(("done", "pending")):
-        stream = progress_module._CudaStream(0, name, None)
+    waits = []
+    clock = Mock(wraps=progress_module.time, monotonic=lambda: now, sleep=waits.append)
+    monkeypatch.setattr(progress_module, "time", clock)
+    progress._cuda = Mock()
+    progress._cuda.poll.side_effect = [True, False, False, False, True]
+    for i in range(2):
+        stream = progress_module._CudaStream(0, i, None)
         progress._active_transfers[i] = progress_module._TransferState(stream, "gpu")
     if failed:
         progress._active_transfers[0].outcome = False
     assert progress.poll_transfer(0) == (not failed, None)
-    assert progress.poll_transfer(1) is None
-    assert progress._poll_cuda_soon is not failed
 
-    now += 0.0041
-    progress._poll_cuda_soon = False
-    assert progress.poll_transfer(1) is None
-    assert not progress._poll_cuda_soon
+    # Check the wait immediately, then at 3.9 and 4.1 ms after completion.
+    elapsed = iter((0, 0.0039, 0.0041))
+
+    def poll(p, _):
+        nonlocal now
+        if p.poll_transfer(1) is not None:
+            p._stop_requested = True
+        else:
+            now = 1.0 + next(elapsed)
+        return {}, False
+
+    progress._poll = poll
+    progress._wait_for_work = waits.append
+    progress._activate.set()
+    progress._run()
+    progress.raise_if_failed()
+    assert waits == ([0.001] * 3 if failed else [50e-6, 50e-6, 0.001])
