@@ -1237,8 +1237,16 @@ def test_kvcr_notification_send_failure_is_logged(kvcr_caplog):
 def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     failure: str,
     local_source: bool,
+    monkeypatch,
 ) -> None:
     """Every source-transfer failure reports failure and releases its state."""
+
+    if failure == "exception":
+        # A failed warning must not turn an ambiguous write into a creation error.
+        monkeypatch.setattr(
+            "kvcr.backends.remote_ops.logger.warning",
+            Mock(side_effect=[OSError("log full"), None]),
+        )
 
     class FailingTransferAgent(FakeNixlAgent):
         def initialize_xfer(self, *args, **kwargs):

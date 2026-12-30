@@ -397,10 +397,16 @@ def test_progress_submits_and_completes_transfer(
     assert telemetry < release
 
 
-def test_progress_retries_release_while_operation_is_active() -> None:
+@pytest.mark.parametrize("submit_exception", [False, True])
+def test_progress_retries_release_while_operation_is_active(
+    monkeypatch, submit_exception: bool
+) -> None:
+    warning = Mock(side_effect=OSError("log full"))
+    monkeypatch.setattr(progress_module.logger, "warning", warning)
     agent = _TransferAgent()
-    agent.state = "ERR"
-    agent.submit_exception = True
+    agent.state = "PROC"
+    agent.submit_exception = submit_exception
+    agent.transfer_result = "UNKNOWN"
     agent.release_failures = 2
     progress = _transfer_progress(agent)
     transfer_id, submitted = progress.submit_transfer(
@@ -411,6 +417,10 @@ def test_progress_retries_release_while_operation_is_active() -> None:
     )
 
     assert not submitted
+    warning.assert_called_once()
+    assert progress.poll_transfer(transfer_id) is None
+    assert "release-transfer:1" not in agent.events
+    agent.state = "ERR"
     assert progress.poll_transfer(transfer_id) is None
     assert progress.poll_transfer(transfer_id) is None
     result = progress.poll_transfer(transfer_id)

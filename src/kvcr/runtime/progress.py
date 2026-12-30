@@ -505,12 +505,16 @@ class _KVCRProgress:
             if post_state in ("DONE", "ERR"):
                 state.outcome = post_state == "DONE"
             elif not submitted:
-                logger.warning("NIXL transfer returned unexpected state %r", post_state)
+                with suppress(Exception):
+                    logger.warning(
+                        "NIXL transfer returned unexpected state %r", post_state
+                    )
         except Exception as error:
             if isinstance(error, nixlRemoteDisconnectError):
                 self._disconnected_remote_agents.add(state.remote_side_agent)
             submitted = False
-            logger.warning("NIXL transfer submission was ambiguous", exc_info=True)
+            with suppress(Exception):
+                logger.warning("NIXL transfer submission was ambiguous", exc_info=True)
         if trace is not None:
             if not submitted:
                 trace.failure_reason = (
