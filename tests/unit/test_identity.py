@@ -5,6 +5,7 @@
 import hashlib
 from pathlib import PurePosixPath
 
+import msgspec
 import pytest
 
 from kvcr.identity import (
@@ -48,6 +49,46 @@ def test_storage_names(tmp_path) -> None:
     )
     assert same_id.file_path(tmp_path).read_bytes() == b"payload"
     assert {same_id: "block"}[_BLOCK_ID] == "block"
+
+
+def test_optional_piece_fields_name_a_later_slot(tmp_path) -> None:
+    piece = SharedBlockId(
+        version=KV_VERSION,
+        block_key=_KEY,
+        block_size_bytes=16,
+        prefix="tenant-a",
+        piece_index=1,
+        pool_name="kv_1",
+    )
+    suffix = ".piece-1-" + hashlib.sha256(b"kv_1").hexdigest()
+    assert piece.object_key((1,)) == _BLOCK_ID.object_key((1,)) + suffix
+    assert piece.file_path(tmp_path, (1,)) == tmp_path / piece.object_key((1,))
+    assert (
+        msgspec.msgpack.decode(msgspec.msgpack.encode(piece), type=SharedBlockId)
+        == piece
+    )
+
+
+def test_block_id_decodes_with_or_without_optional_fields() -> None:
+    fields = [KV_VERSION, _KEY, 16, "tenant-a"]
+    assert (
+        msgspec.msgpack.decode(msgspec.msgpack.encode(fields), type=SharedBlockId)
+        == _BLOCK_ID
+    )
+    assert msgspec.msgpack.decode(msgspec.msgpack.encode(_BLOCK_ID)) == [
+        *fields,
+        None,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    "piece_index,pool_name,error",
+    [(None, "kv_1", "piece index"), (0, "kv_1", "piece index"), (1, None, "pool name")],
+)
+def test_piece_fields_must_be_set_together(piece_index, pool_name, error) -> None:
+    with pytest.raises(RecordError, match=error):
+        msgspec.structs.replace(_BLOCK_ID, piece_index=piece_index, pool_name=pool_name)
 
 
 @pytest.mark.parametrize(

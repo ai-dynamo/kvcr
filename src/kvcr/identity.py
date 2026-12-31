@@ -133,18 +133,37 @@ class SharedBlockId(
 
     The prefix, version, block size and block key together identify the block
     in storage. Every one of them appears in the stored name.
+
+    A single ``BlockKey`` can represent a block spread across several G2
+    slots. G4 stores each slot as a separate file or object so it can
+    transfer bytes directly between storage and the slot.
+
+    Suppose a block spans two 16-byte slots, ``kv_0`` and ``kv_1``. Both
+    have the same block key, size, and prefix. Those fields alone give the
+    slots the same storage name. Setting ``piece_index`` and ``pool_name``
+    gives ``kv_1`` its own name so a read can find the right bytes for that
+    slot. Leave both fields unset for the first slot. It uses the ordinary
+    block name and is published last so presence checks can look for it.
     """
 
     version: int
     block_key: bytes
     block_size_bytes: int
     prefix: str
+    piece_index: int | None = None
+    pool_name: str | None = None
 
     def __post_init__(self) -> None:
         _version(self.version)
         _block_key(self.block_key)
         _block_size(self.block_size_bytes)
         _prefix(self.prefix)
+        if self.piece_index is None and self.pool_name is None:
+            return
+        if type(self.piece_index) is not int or self.piece_index < 1:
+            raise RecordError("piece index must be a positive integer")
+        if type(self.pool_name) is not str:
+            raise RecordError("pool name must be a string")
 
     def _digest(self) -> bytes:
         return hashlib.sha256(self.block_key).digest()
@@ -170,7 +189,13 @@ class SharedBlockId(
         for width in dir_widths:
             parts.append(digest[offset : offset + width].hex())
             offset += width
-        parts.append(digest[offset:].hex())
+        digest_tail = digest[offset:].hex()
+        if self.pool_name is not None:
+            # Ordinary names end in hex. The suffix reserves separate piece
+            # names within the same fan-out directories.
+            pool_digest = hashlib.sha256(self.pool_name.encode()).hexdigest()
+            digest_tail += f".piece-{self.piece_index}-{pool_digest}"
+        parts.append(digest_tail)
         return tuple(parts)
 
     def object_key(self, dir_widths: tuple[int, ...] = DEFAULT_DIR_WIDTH) -> str:
