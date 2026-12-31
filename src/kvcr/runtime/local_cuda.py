@@ -76,7 +76,7 @@ class _CudaCopier:
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
-        self._ct_copy = self._load_cu_memcpy_batch()
+        self._driver_copy = self._load_cu_memcpy_batch()
         self_ref = weakref.ref(self)
 
         @lru_cache(maxsize=_MAX_GEOMETRY_CACHE)
@@ -100,6 +100,7 @@ class _CudaCopier:
 
     def _load_cu_memcpy_batch(self) -> Any | None:
         """Bind driver cuMemcpyBatchAsync_v2 (CUDA 13 8-arg ABI, no failIdx)."""
+        # TODO: replace ctypes once cuda-bindings 13.5+ NumPy buffer support stabilizes.
         ptr, size = ctypes.c_void_p, ctypes.c_size_t
         if ctypes.sizeof(ptr) != 8 or ctypes.sizeof(size) != 8:
             return None
@@ -127,7 +128,8 @@ class _CudaCopier:
             fn.restype = ctypes.c_int
         except Exception:
             return None
-        self._dr_attrs = dr_attrs
+        # Keep the wrapper alive so _ct_attrs_ptr (from getPtr()) stays valid.
+        self._driver_attrs = dr_attrs
         self._ct_attrs_ptr = attrs_ptr
         self._ct_attr_idx = size(0)
         return fn
@@ -325,14 +327,13 @@ class _CudaCopier:
         dram_u = dram_2d.view(np.uint64)
         gpu_arr = (geom.gpu_bases + fw_u * geom.gpu_strides).ravel()
         host_arr = (geom.dram_bases + dram_u * geom.dram_sizes).ravel()
-        if self._ct_copy is None:
+        if self._driver_copy is None:
             gpu_arr, host_arr = gpu_arr.tolist(), host_arr.tolist()
             sizes: _Vector = geom.sizes_list * k
         elif k == 1:
             sizes = geom.dram_sizes
         else:
-            sizes = np.empty(total, dtype=np.uint64)
-            sizes.reshape(k, p)[:] = geom.dram_sizes
+            sizes = np.full((k, p), geom.dram_sizes, dtype=np.uint64).ravel()
         return self._finish_batch(
             geom.device,
             gpu_arr,
@@ -484,14 +485,14 @@ class _CudaCopier:
         deadline: float,
     ) -> bool:
         """Return False if the deadline passed before launch."""
-        native = self._ct_copy is not None and isinstance(src, np.ndarray)
+        native = self._driver_copy is not None and isinstance(src, np.ndarray)
         if native and not (src.size == dst.size == sizes.size):
             raise ValueError("mismatched batch descriptor array lengths")
         with self._activate(stream.context):
             if clock() >= deadline:
                 return False
             if native:
-                error = self._ct_copy(
+                error = self._driver_copy(
                     dst.ctypes.data,
                     src.ctypes.data,
                     sizes.ctypes.data,
@@ -510,7 +511,8 @@ class _CudaCopier:
             if native:
                 api = "cuMemcpyBatchAsync_v2"
                 with suppress(Exception):
-                    error = self._driver.CUresult(error)
+                    res = self._driver.CUresult(error)
+                    error = getattr(res, "name", res)
             raise RuntimeError(f"{api} failed: {error}")
         return True
 
