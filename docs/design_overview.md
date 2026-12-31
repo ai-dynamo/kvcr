@@ -35,9 +35,9 @@ The framework's orchestration role extends across both caching and disaggregated
 
 Each KVCR manages only its own local DRAM and SSD and has no knowledge of peer block inventories. The KV router holds the cross-node mapping - kept as minimal as possible, keyed by `BlockKey` and optional prefix-path metadata - and provides request-scoped source hints. KVCR instances execute transfers directly via NIXL.
 
-The router treats each inference replica as one logical source, regardless of how many KVCR instances serve it. The framework integration coordinates block placement and aggregates inventory across workers, keeping the internal parallelism of the replica transparent to the router.
+The router treats each inference replica as one logical source, regardless of how many KVCR instances serve it. The framework integration determines which workers hold each block or shard and aggregates inventory across workers. Each KVCR instance independently manages placement across its local tiers.
 
-This design uses the same router-directed source model for same-node and cross-node reuse. A shared node-level pool would add another ownership, coherence, isolation, and recovery boundary. Instead, the router identifies the source and NIXL selects the appropriate transport - for example, directly from one process's host memory into another process's GPU. Colocation changes the transport, not the ownership or coordination model.
+This design uses the same router-directed source model for same-node and cross-node reuse. Sharing a cache pool across independent inference replicas would introduce additional ownership, coherence, isolation, and recovery requirements. Instead, the router identifies the source and NIXL selects the appropriate transport - for example, directly from one process's host memory into another process's GPU. Colocation changes the transport, not the ownership or coordination model.
 
 ### Extensibility and Adoptability
 
@@ -97,7 +97,7 @@ A single inference replica may use one or more KVCR instances, depending on how 
 **Optional KVCR-Guard**
 - Owns the KVCR-owned DRAM allocation when engine-failure resilience is enabled
 - Exposes one socket endpoint through which the active KVCR attaches and recovers the full committed state
-- Makes the pool available for direct access after attachment, so normal cache operations do not require an IPC round trip
+- Makes the pool available for direct access after attachment
 - Hosts a backup KVCR with its own NIXL agent; after fencing the failed active owner, the backup may serve already committed KVCR-owned KV data
 - Preserves committed state for hot start and transfers ownership back to a restarted in-process KVCR through a fenced handoff
 - Does not preserve framework-owned memory
@@ -281,7 +281,7 @@ KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_
 
 For data shared among engines on the same node, the router can use one replica as the source in hints sent to the other local KVCRs. A destination may retain a local copy when replication is worthwhile. Otherwise, the router includes `no_retain` in `submit_hint`. The destination still satisfies any committed framework request; `no_retain` marks the advertised hashes so later deposits of those blocks are dropped, except when filling an existing partial copy.
 
-The router selects a source replica based on availability and its internal cost model. When KV data is distributed across tensor-parallel workers, a single source endpoint can identify the replica, and each participating KVCR instance can transfer data directly from its corresponding source rank. This requires compatible block placement and layouts across replicas. A TP-independent representation can support transfers across different parallel configurations.
+The router uses block availability and its internal cost model to select a source replica or omit the hint. When KV data is distributed across tensor-parallel workers, a single source endpoint can identify the replica, and each participating KVCR instance can transfer data directly from its corresponding source rank. This requires compatible block placement and layouts across replicas. A TP-independent representation can support transfers across different parallel configurations.
 
 #### Request-scoped hints
 
