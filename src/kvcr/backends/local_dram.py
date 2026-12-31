@@ -1250,6 +1250,7 @@ class _LocalDram:
         if copy.deliver_op_id is None:
             raise RuntimeError("local delivery has no owning operation")
         op = self._pending_deliver_ops.get(copy.deliver_op_id)
+        now = self._kvcr._clock() if copy.success else None
         for key in copy.ordered_keys:
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
@@ -1260,8 +1261,8 @@ class _LocalDram:
                 or residency.state is not _LocalDramState.READY
             ):
                 raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
-            if copy.success:
-                record.note_access(self._kvcr._clock())
+            if now is not None:
+                record.note_access(now)
             self._pools._release_claim(key, record, residency)
             if op is not None:
                 op.claimed_keys.remove(key)

@@ -138,7 +138,8 @@ class LRUPolicy(FIFOPolicy):
         timestamp = meta.last_access if meta.last_access is not None else -1.0
         # Small tail-first bias at monotonic-clock scale; epoch times amplify it.
         # Very close access times can also reorder.
-        return timestamp - max(meta.position, 0) * ulp(timestamp)
+        position = meta.position
+        return timestamp if position <= 0 else timestamp - position * ulp(timestamp)
 
 
 class G3LRUPolicy(LRUPolicy):

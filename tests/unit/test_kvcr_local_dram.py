@@ -8,6 +8,7 @@ import hashlib
 import heapq
 import logging
 from contextlib import closing, suppress
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1007,16 +1008,16 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
 
 
 @pytest.mark.parametrize(
-    ("policy", "use_current_time", "keep_claim", "evicted_index"),
-    # use_current_time: None skips alignment; False uses newest access; True uses now.
+    ("policy", "alignment", "keep_claim", "evicted_index"),
     [
         (FIFOPolicy(), None, False, 1),
         (LRUPolicy(), None, False, 0),
         (None, None, False, 0),
-        (None, False, False, 1),
-        (None, True, False, 2),
-        (None, False, True, 0),
-        (FIFOPolicy(), False, False, 1),
+        (None, "latest", False, 1),
+        (None, "now", False, 2),
+        (None, "deliver", False, 1),
+        (None, "latest", True, 0),
+        (FIFOPolicy(), "latest", False, 1),
     ],
     ids=[
         "fifo",
@@ -1024,13 +1025,14 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
         "default-lru",
         "aligned",
         "current-time",
+        "aligned-delivery",
         "claimed",
         "aligned-fifo",
     ],
 )
 def test_builtin_policy_eviction_order(
     policy: FIFOPolicy | None,
-    use_current_time: bool | None,
+    alignment: str | None,
     keep_claim: bool,
     evicted_index: int,
 ) -> None:
@@ -1066,8 +1068,15 @@ def test_builtin_policy_eviction_order(
     kvcr.deposit({keys[2]: [_mem_descriptor(2)]})
     _poll_until(kvcr, bool)
     now = 4.0
-    if use_current_time is not None:
-        kvcr.align_sequence(keys[:2], use_current_time=use_current_time)
+    if alignment is not None:
+        kvcr.align_sequence(keys[:2], use_current_time=alignment == "now")
+    if alignment == "deliver":
+        # One copy gives all three keys equal recency, so the aligned tail goes first.
+        kvcr._core._clock = count(now, 1e-6).__next__
+        blocks = {key: [_mem_descriptor(i)] for i, key in enumerate(keys[:3])}
+        delivery = kvcr.deliver(blocks)
+        expected = _op_entries(dict.fromkeys(blocks, True))
+        assert _poll_until(kvcr, bool) == [(delivery, expected)]
     kvcr.deposit({keys[3]: [_mem_descriptor(3)]})
     _poll_until(kvcr, bool)
 
