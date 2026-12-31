@@ -251,6 +251,14 @@ class _EvictionQueue:
         self._partition[key] = partition
         return partition[1].insert(key, score)
 
+    def refresh(self, key: BlockKey, score: float) -> bool:
+        """Update an existing score and return whether the key was queued."""
+        partition = self._partition.get(key)
+        if partition is None:
+            return False
+        partition[1].insert(key, score)
+        return True
+
     def remove(self, key: BlockKey) -> bool:
         partition = self._partition.pop(key, None)
         if partition is None:

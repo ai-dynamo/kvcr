@@ -770,7 +770,7 @@ class _KVCRCore:
             )
             self._policy.on_align_sequence(blocks, use_current_time)
             for key, (_, record) in records.items():
-                pools._make_evictable(key, record)
+                pools._make_evictable(key, record, refresh=True)
                 if record.g3 is not None:
                     g3._make_evictable(key)
             pools._update_capacity_pressure()

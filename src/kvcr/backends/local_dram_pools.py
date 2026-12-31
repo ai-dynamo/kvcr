@@ -1149,7 +1149,10 @@ class _LocalDramPools:
         )
 
     def _make_evictable(
-        self, key: BlockKey, record: "_BlockRecord | None" = None
+        self,
+        key: BlockKey,
+        record: "_BlockRecord | None" = None,
+        refresh: bool = False,
     ) -> None:
         if record is None:
             record = self._kvcr._block_record_map.get(key)
@@ -1162,13 +1165,16 @@ class _LocalDramPools:
             self._kvcr._block_meta(key, record, residency.size_bytes),
             CacheTier.LOCAL_G2,
         )
-        # The progress thread can acquire a reader while the policy scores this copy.
         current = self._kvcr._block_record_map.get(key)
-        if (
-            current is None
-            or current.local_dram is not residency
-            or not self._queueable(key, current)
-        ):
+        if current is None or current.local_dram is not residency:
+            return
+        if refresh and score is not None:
+            # The progress thread can protect a queued copy during scoring.
+            if residency.source_readers or key in self._source_state.read_grace:
+                return
+            if self._evictable.refresh(key, score):
+                return
+        if not self._queueable(key, current):
             return
         if score is None:
             if self._evictable.score(key) is None:
