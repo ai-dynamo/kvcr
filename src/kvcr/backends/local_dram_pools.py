@@ -1161,7 +1161,6 @@ class _LocalDramPools:
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, residency.size_bytes),
             CacheTier.LOCAL_G2,
-            previous_score=self._evictable.score(key),
         )
         # The progress thread can acquire a reader while the policy scores this copy.
         current = self._kvcr._block_record_map.get(key)
@@ -1172,7 +1171,8 @@ class _LocalDramPools:
         ):
             return
         if score is None:
-            self._unscored.add(key)
+            if self._evictable.score(key) is None:
+                self._unscored.add(key)
             return
         self._unscored.discard(key)
         if self._evictable.insert(key, score, residency.pool_set):

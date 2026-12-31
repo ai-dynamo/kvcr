@@ -897,7 +897,7 @@ def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
     queue = kvcr._core._local_dram._pools._evictable
     with monkeypatch.context() as patch:
 
-        def score_during_read(meta, source, previous_score=None):
+        def score_during_read(meta, source):
             patch.setattr(agent, "state", "PROC")
             control.incoming.append(_start_write_message(1, key, target_agent="peer"))
             _wait_until(lambda: len(agent.transfers) == 2)
@@ -1349,6 +1349,7 @@ def test_policy_lifecycle_hook_failures_are_logged(caplog) -> None:
     policy.on_ingest = Mock(side_effect=RuntimeError("ingest hook failed"))
     policy.on_remove = Mock(side_effect=RuntimeError("remove hook failed"))
     policy.on_align_sequence = Mock(side_effect=RuntimeError("alignment hook failed"))
+    policy.eviction_score = Mock(side_effect=[0.0, float("nan")] * 2)
     kvcr = _new_local_kvcr(
         agent,
         local,
@@ -1367,6 +1368,7 @@ def test_policy_lifecycle_hook_failures_are_logged(caplog) -> None:
             kvcr.align_sequence([key])
 
     assert policy.on_ingest.call_count == 2
+    assert policy.eviction_score.call_count == 4  # No retry after a failed refresh.
     policy.on_remove.assert_called_once()
     warnings = [record.getMessage() for record in caplog.records]
     assert warnings.count("KVCR on_ingest failed") == 2
