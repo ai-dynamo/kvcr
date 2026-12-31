@@ -353,7 +353,7 @@ class _KVCRProgress:
                 self._logged_local_cuda = True
                 with suppress(Exception):
                     logger.info(
-                        "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        "KVCR local CUDA batch completed agent=%s device=%d",
                         state.remote_side_agent,
                         stream.device,
                     )
