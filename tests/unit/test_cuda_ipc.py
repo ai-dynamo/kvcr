@@ -198,7 +198,17 @@ def test_cuda_ipc_delivery_waits_for_stream_and_reuses_route(monkeypatch):
     pair.until(metrics_received)
     assert sizes == [16, 32]
     assert len(durations) == 2 and min(durations) > 0
-    target.kvcr.close()
+
+    # A NIXL fallback can notify the target while its handle still awaits release.
+    with monkeypatch.context() as patch:
+        _edit_ipc_offer(patch, target, list.clear)
+        patch.setattr(source.agent, "release_xfer_handle", lambda _: False)
+        handle = target.kvcr.deliver({_IPC_KEY: refs}, "req")
+        pair.until(lambda: len(source.agent.transfers) == 2)
+        target.agent.notifs.setdefault("peer", []).append(source.agent.xfers[-1][-1])
+        pair.until(lambda: handle in target.results)
+        assert target.results[handle][_IPC_KEY].success
+        target.kvcr.close()
     rt.cudaIpcCloseMemHandle.assert_called_once()
 
 

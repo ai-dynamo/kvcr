@@ -1035,7 +1035,8 @@ class _CudaCopier:
             fds = {fd for fd, _ in expired}
             for agent, cache in list(self._imports.items()):
                 if cache.peer.fileno() in fds and not any(
-                    t.remote_side_agent == agent for t in transfers.values()
+                    isinstance(t.handle, _CudaStream) and t.remote_side_agent == agent
+                    for t in transfers.values()
                 ):
                     # Failed closes retain ownership and retry on the next poll.
                     with suppress(Exception):
