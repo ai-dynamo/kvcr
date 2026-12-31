@@ -90,7 +90,10 @@ def test_target_terminal_reason_preserves_cause(
     trace.start("target.remote")
     trace.failure_reason = prior
     backend = SimpleNamespace(
-        _kvcr=SimpleNamespace(_clock=lambda: 10.0, _descriptor_bytes=lambda refs: 0),
+        _kvcr=SimpleNamespace(
+            _clock=lambda: 10.0, _batch_descriptor_bytes=lambda groups, indices: 16
+        ),
+        _telemetry_enabled=True,
         _record_progress_duration=lambda *args: None,
         _record_progress_counter=lambda *args: None,
     )
@@ -119,6 +122,7 @@ def test_target_terminal_reason_preserves_cause(
     assert op.success is (reason is _nvtx.Reason.NONE)
     [received] = payloads(recording, "target.write_done.received")
     assert reason_of(received) == reason
+    assert int(received["completed_bytes"]) == (-1 if op.success else 0)
     assert int(received["status"]) == (
         _nvtx.Status.SUCCESS if op.success else _nvtx.Status.FAILED
     )

@@ -1839,11 +1839,14 @@ def test_pending_pin_waiters_share_partial_results_and_request_uncovered_keys(
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
 
 
-@pytest.mark.parametrize("evict_on_finish", [False, True])
+@pytest.mark.parametrize(
+    "evict_on_finish,stats_factory",
+    [(False, FakeTelemetryStats), (True, FakeTelemetryStats), (False, None)],
+)
 def test_source_telemetry_precedes_release_and_is_not_duplicated(
-    evict_on_finish,
+    evict_on_finish, stats_factory
 ) -> None:
-    """Telemetry is captured once before a transfer handle is released."""
+    """Only capture telemetry when a recorder exists, once before release."""
 
     class LifecycleAgent(FakeNixlAgent):
         def __init__(self):
@@ -1879,10 +1882,15 @@ def test_source_telemetry_precedes_release_and_is_not_duplicated(
             enable_telemetry=True,
         ),
         name="source",
+        stats_factory=stats_factory,
     )
 
     assert _poll_until(source, lambda _: pinning.unpins == ["pin"]) == []
     assert not _has_outstanding_operations(source)  # Framework-only writes need no ACK.
+    if stats_factory is None:
+        assert agent.lifecycle == [("release", 1), ("release", 1)]
+        assert source.get_stats() is None
+        return
     assert agent.lifecycle == [
         ("telemetry", 1),
         ("release", 1),

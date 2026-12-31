@@ -16,7 +16,6 @@ import math
 import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -180,7 +179,7 @@ class _RemoteFWDram:
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
-        self._telemetry_enabled = kvcr.config.enable_telemetry
+        self._telemetry_enabled = kvcr._stats is not None
         self._remote_agents_by_target: dict[str, tuple[bytes, str, _RegionMaps]] = {}
         # Bumped whenever a name's route is replaced: NIXL hands the same
         # handle back for a reused name, so queued operations from the dead
@@ -485,7 +484,7 @@ class _RemoteFWDram:
                 op_handle,
                 source,
                 len(keys),
-                kvcr._descriptor_bytes(chain.from_iterable(op.dst_descriptors)),
+                kvcr._batch_descriptor_bytes(op.dst_descriptors),
             )
         try:
             if local_fill:
@@ -1268,7 +1267,7 @@ class _RemoteFWDram:
                 len(keys),
                 # Pinless destinations are validated later; don't inspect them.
                 (
-                    self._kvcr._descriptor_bytes(chain.from_iterable(dst_descriptors))
+                    self._kvcr._batch_descriptor_bytes(dst_descriptors)
                     if self._framework_pinning
                     else "unvalidated"
                 ),

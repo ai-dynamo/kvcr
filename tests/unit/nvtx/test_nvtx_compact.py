@@ -2,13 +2,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Compact annotations retain identity without doing optional work at low."""
 
+import logging
 import threading
 from types import SimpleNamespace
 
 import pytest
-from _nvtx_test_utils import payloads, reason_of
+from _kvcr_test_utils import (
+    _mem_descriptor,
+    _poll_until,
+    _router_hint,
+    _start_write_sent,
+    _write_done_notification,
+)
+from _nvtx_test_utils import make_target, payloads, reason_of
 
 from kvcr import _nvtx
+from kvcr.types import BlockKey
 
 
 def test_compact_fields_preserve_types_and_values(recording):
@@ -229,36 +238,39 @@ def test_context_recovers_after_partial_assignment_failure(recording):
     assert payload["value_utf8"].tobytes() == bytes(256)
 
 
-@pytest.mark.parametrize("level", ["low", "medium"])
-def test_target_low_avoids_descriptor_scans_but_preserves_result(
-    recording, monkeypatch, level
+@pytest.mark.parametrize("level", ["off", "low", "medium"])
+def test_target_only_scans_descriptors_at_medium_without_telemetry(
+    recording, monkeypatch, caplog, level
 ):
+    caplog.set_level(logging.INFO, logger="kvcr.runtime.core")
     monkeypatch.setenv("KVCR_NVTX_LEVEL", level)
     calls = []
     monkeypatch.setattr(_nvtx, "tier", lambda refs: calls.append("tier") or 1)
     monkeypatch.setattr(
         _nvtx, "memory_kind", lambda refs, regions: calls.append("memory") or 1
     )
-    kvcr = SimpleNamespace(
-        nixl_agent_name="target",
-        _memory_regions=({}, {}),
-        _remote_fw_dram=SimpleNamespace(
-            _dangling_ops=SimpleNamespace(incarnation="inc")
-        ),
-        _descriptor_bytes=lambda refs: calls.append("bytes") or 16,
+    kvcr, agent, control = make_target()
+    batch_bytes = kvcr._core._batch_descriptor_bytes
+    monkeypatch.setattr(
+        kvcr._core,
+        "_batch_descriptor_bytes",
+        lambda *args: calls.append("bytes") or batch_bytes(*args),
     )
-    trace = _nvtx.create_tracer().operation(kvcr, 41, {b"key": (object(),)}, "request")
-    assert trace is not None
-    op = SimpleNamespace(
-        completed_keys={b"key"},
-        keys={b"key"},
-        success=True,
-        ordered_keys=(b"key",),
-        dst_descriptors=((object(),),),
-        _backend=SimpleNamespace(_kvcr=kvcr),
-    )
-    trace.target_result(op, _nvtx.Reason.NONE)
+    kvcr.submit_hint(_router_hint("tcp://source:1"), "request")
+    blocks = {
+        BlockKey(b"a"): [_mem_descriptor(0)],
+        BlockKey(b"b"): [_mem_descriptor(1), _mem_descriptor(2)],
+    }
+    handle = kvcr.deliver(blocks, "request")
+    _start_write_sent(control)
     assert bool(calls) == (level == "medium")
-    event = payloads(recording, "target.write_done.received")[0]
+    calls.clear()
+    agent.notifs["source"] = [_write_done_notification(handle, completed_indices=(1,))]
+    assert handle in dict(_poll_until(kvcr, bool))
+    assert calls == (["bytes"] if level == "medium" else [])
+    if level == "off":
+        assert not recording.events
+        return
+    [event] = payloads(recording, "target.write_done.received")
     assert int(event["completed_blocks"]) == 1
-    assert int(event["completed_bytes"]) == (16 if level == "medium" else -1)
+    assert int(event["completed_bytes"]) == (32 if level == "medium" else -1)

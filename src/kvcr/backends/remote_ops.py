@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from .. import _nvtx
-from ..runtime.core import TRANSFER_BLOCKS_METRIC, UNSERVED_BLOCKS_METRIC, logger
+from ..runtime.core import (
+    TRANSFER_BLOCKS_METRIC,
+    TRANSFER_BYTES_METRIC,
+    UNSERVED_BLOCKS_METRIC,
+    logger,
+)
 from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
@@ -479,6 +484,7 @@ class _TargetPullOp(_RemoteOp):
                         ):
                             reason = Reason.DEADLINE
             invalid = type(event.get("success")) is not bool
+            completed_indices: Sequence[int] = ()
             try:
                 if invalid:
                     raise TypeError("invalid success flag")
@@ -486,17 +492,12 @@ class _TargetPullOp(_RemoteOp):
                     completed_indices = _notification_completed_indices(
                         event, len(self.ordered_keys)
                     )
-                    completed_keys = {
-                        self.ordered_keys[index] for index in completed_indices
-                    }
-                else:
-                    completed_keys = set()
             except TypeError:
                 success = False
                 invalid = True
-                completed_keys = set()
                 if trace is not None:
                     reason = Reason.INVALID_NOTIFICATION
+            completed_keys = {self.ordered_keys[i] for i in completed_indices}
             all_completed = success and completed_keys == self.keys
             self.success = success
             self.completed_keys = completed_keys
@@ -528,6 +529,16 @@ class _TargetPullOp(_RemoteOp):
                 if success and unserved_counts
                 else None
             )
+            debug = logger.isEnabledFor(logging.DEBUG)
+            completed_bytes = 0
+            if completed_indices and (
+                backend._telemetry_enabled
+                or debug
+                or (trace is not None and trace.tracer.level == "medium")
+            ):
+                completed_bytes = backend._kvcr._batch_descriptor_bytes(
+                    self.dst_descriptors, completed_indices
+                )
             if trace is not None:
                 if not success and reason is Reason.REMOTE_FAILURE:
                     reason = _nvtx.reason_from_name(self.failure_reason)
@@ -535,13 +546,14 @@ class _TargetPullOp(_RemoteOp):
                         reason = Reason.REMOTE_FAILURE
                 elif success and not all_completed:
                     reason = _nvtx.reason_from_name(dominant)
-                trace.target_result(self, reason)
+                trace.target_result(self, reason, completed_bytes)
             self.state = _TargetPullState.FINISHED
-            if completed_keys:
+            if completed_keys and backend._telemetry_enabled:
                 backend._record_progress_counter(
-                    TRANSFER_BLOCKS_METRIC,
-                    len(completed_keys),
-                    (scope,),
+                    TRANSFER_BLOCKS_METRIC, len(completed_keys), (scope,)
+                )
+                backend._record_progress_counter(
+                    TRANSFER_BYTES_METRIC, completed_bytes, (scope,)
                 )
             result = (
                 "success"
@@ -553,7 +565,7 @@ class _TargetPullOp(_RemoteOp):
                 else _outcome(self.failure_reason)
             )
             backend._record_progress_duration(scope, self.started_at, result)
-            if logger.isEnabledFor(logging.DEBUG):
+            if debug:
                 logger.debug(
                     "KVCR_EVENT target_transfer_completed scope=%s request_id=%s "
                     "op=%d source=%s requested=%d blocks=%d bytes=%d result=%s "
@@ -564,14 +576,7 @@ class _TargetPullOp(_RemoteOp):
                     self.remote_ctrl_ep,
                     len(self.keys),
                     len(completed_keys),
-                    backend._kvcr._descriptor_bytes(
-                        descriptor
-                        for key, descriptors in zip(
-                            self.ordered_keys, self.dst_descriptors
-                        )
-                        if key in completed_keys
-                        for descriptor in descriptors
-                    ),
+                    completed_bytes,
                     result,
                     _format_counts(unserved_counts),
                 )
@@ -953,9 +958,7 @@ class _SourceWriteOp(_RemoteOp):
             self.op_id[1],
             self.route[0],
             len(self.source_keys) if self.success else 0,
-            self._backend._kvcr._descriptor_bytes(
-                chain.from_iterable(self.src_descriptors)
-            )
+            self._backend._kvcr._batch_descriptor_bytes(self.src_descriptors)
             if self.success
             else 0,
             result,

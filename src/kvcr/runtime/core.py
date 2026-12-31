@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from itertools import islice
+from itertools import chain, islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
 
@@ -62,7 +62,9 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _DeliveryBatch,
     _DeliveryRow,
+    _Destinations,
     _KVCRProgress,
     _MemDescriptor,
     _Op,
@@ -1624,6 +1626,25 @@ class _KVCRCore:
         if self._uniform_block_size is not None and isinstance(refs, (tuple, list)):
             return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
+
+    def _batch_descriptor_bytes(
+        self, groups: _Destinations, indices: Sequence[int] | None = None
+    ) -> int:
+        if isinstance(groups, _DeliveryBatch):
+            row_count = len(groups) if indices is None else len(indices)
+            if self._uniform_block_size is not None:
+                return self._uniform_block_size * len(groups.labels) * row_count
+            return row_count * sum(
+                self._block_sizes[label.partition(":")[0]] for label in groups.labels
+            )
+        rows = (
+            groups
+            if indices is None or len(indices) == len(groups)
+            else (groups[i] for i in indices)
+        )
+        if self._uniform_block_size is not None:
+            return self._uniform_block_size * sum(map(len, rows))
+        return self._descriptor_bytes(chain.from_iterable(rows))
 
     @staticmethod
     def _batch_rows(batch: MemoryRefBatch) -> dict[BlockKey, int]:
