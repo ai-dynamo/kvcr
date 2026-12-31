@@ -26,6 +26,7 @@ from ..backends.local_dram_pools import (
     _LocalDramState,
     _validate_key_layout,
 )
+from ..backends.unmanaged_storage import _G4
 from ..config import (
     KVCRBackendConfigs,
     KVCRConfig,
@@ -35,7 +36,7 @@ from ..config import (
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
-from ..policy import G3LRUPolicy, LRUPolicy
+from ..policy import G3LRUPolicy, G4LRUPolicy, LRUPolicy
 from ..types import (
     BlockKey,
     BlockMeta,
@@ -47,6 +48,7 @@ from ..types import (
     OpHandle,
     OpResult,
     PinHandle,
+    PlacementAction,
     PlacementDecision,
     QueryStatus,
     Reason,
@@ -62,6 +64,7 @@ from .progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _TIMEOUT_RESULT,
     _DeliveryBatch,
     _DeliveryRow,
     _Destinations,
@@ -92,6 +95,7 @@ _QUERY_G3 = QueryStatus.FETCHABLE, CacheTier.G3
 _QUERY_MISS = QueryStatus.MISS, None
 
 DURATION_METRIC = "kvcr_duration_seconds"
+G4_EVENTS_METRIC = "kvcr_g4_events"
 TRANSFER_BYTES_METRIC = "kvcr_transfer_bytes"
 TRANSFER_BLOCKS_METRIC = "kvcr_transfer_blocks"
 UNSERVED_BLOCKS_METRIC = "kvcr_unserved_blocks"
@@ -102,6 +106,7 @@ _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
 _NIXL_MEMORY_ALIASES = {"cpu": "DRAM", "cuda": "VRAM"}
+_RecordInterval = Callable[[str, float | None, float | None, str], None]
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -200,6 +205,12 @@ def _noop_timer() -> None:
 
 
 def _noop_record_duration(scope: str, started_at: float | None, result: str) -> None:
+    return None
+
+
+def _noop_record_interval(
+    scope: str, started_at: float | None, ended_at: float | None, result: str
+) -> None:
     return None
 
 
@@ -314,22 +325,30 @@ class _KVCRCore:
         self._stats_factory = bindings.stats_factory
         local_dram_config = backend_configs.local_dram
         g3_config = backend_configs.g3
+        g4_config = backend_configs.g4
         policy = bindings.policy
         if policy is None:
-            policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
+            if g3_config is not None:
+                policy = G3LRUPolicy()
+            elif g4_config is not None and local_dram_config is not None:
+                policy = G4LRUPolicy()
+            else:
+                policy = LRUPolicy()
         configured_tiers = set()
+        eviction_moves = []
         if local_dram_config is not None:
             configured_tiers.add(CacheTier.LOCAL_G2)
         if g3_config is not None:
             configured_tiers.add(CacheTier.G3)
+            eviction_moves.append((CacheTier.LOCAL_G2, CacheTier.G3))
+        if g4_config is not None:
+            configured_tiers.add(CacheTier.G4)
+            eviction_moves.append((CacheTier.LOCAL_G2, CacheTier.G4))
         missing_tiers = policy.required_tiers - configured_tiers
         if missing_tiers:
             names = ", ".join(sorted(tier.value for tier in missing_tiers))
             raise ValueError(f"{type(policy).__name__} requires configured {names}")
-        self._policy = _PolicyInvoker(
-            policy,
-            (((CacheTier.LOCAL_G2, CacheTier.G3),) if g3_config is not None else ()),
-        )
+        self._policy = _PolicyInvoker(policy, eviction_moves)
 
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
@@ -377,6 +396,11 @@ class _KVCRCore:
             self._record_transfer_enabled
             if telemetry_enabled
             else _noop_record_transfer
+        )
+        self._record_interval: _RecordInterval = (
+            self._record_interval_enabled
+            if telemetry_enabled
+            else _noop_record_interval
         )
 
         # Import lazily to keep the concrete backend private to KVCR setup.
@@ -459,6 +483,12 @@ class _KVCRCore:
             if g3_config is not None and local_dram_config is not None
             else None
         )
+        self._g4 = (
+            _G4(g4_config, f"{self.nixl_agent_name}-g4", self)
+            if g4_config is not None
+            else None
+        )
+
         # Built after the backends so hint handlers can bind to them.
         self._independent_hint_handler = _IndependentHintHandler(self)
         self._hints_dispatcher = HintDispatcher(self)
@@ -467,13 +497,38 @@ class _KVCRCore:
             self._remote_fw_dram.initialize_progress(progress)
             if self._g3 is not None:
                 self._g3.initialize_progress(progress)
+            if self._g4 is not None:
+                self._g4.initialize_progress(progress)
 
         def close_progress() -> None:
-            try:
-                if self._g3 is not None:
+            error_message = ""
+            first_error: Exception | None = None
+
+            if self._g4 is not None:
+                try:
+                    self._g4.close_progress()
+                except Exception as e:
+                    logger.exception("Failed to close G4 progress", exc_info=e)
+                    error_message += f"Failed to close G4 progress: {e}\n"
+                    first_error = first_error or e
+
+            if self._g3 is not None:
+                try:
                     self._g3.close_progress()
-            finally:
+                except Exception as e:
+                    logger.exception("Failed to close G3 progress", exc_info=e)
+                    error_message += f"Failed to close G3 progress: {e}\n"
+                    first_error = first_error or e
+
+            try:
                 self._remote_fw_dram.close_progress()
+            except Exception as e:
+                logger.exception("Failed to close remote FW DRAM progress", exc_info=e)
+                error_message += f"Failed to close remote FW DRAM progress: {e}\n"
+                first_error = first_error or e
+
+            if first_error is not None:
+                raise RuntimeError(error_message) from first_error
 
         wait_for_input = (
             _wait_for_wake
@@ -498,6 +553,13 @@ class _KVCRCore:
             schedule_poll=(
                 self._request_poll if self._schedule_poll_callback is not None else None
             ),
+            owner_poll_delay=(
+                self._g4.probe_poll_delay
+                if self._g4 is not None and self._schedule_poll_callback is not None
+                else None
+            ),
+            has_g4=self._g4 is not None,
+            g3_backend=g3_config.backend if g3_config is not None else None,
         )
 
     def start(self) -> None:
@@ -505,7 +567,9 @@ class _KVCRCore:
 
     def is_quiescent(self) -> bool:
         """Report whether native progress can still access backend resources."""
-        return self._progress.is_quiescent()
+        return self._progress.is_quiescent() and (
+            self._g4 is None or self._g4.is_quiescent()
+        )
 
     def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
         """Seed a core that has not started with recovered residencies.
@@ -611,6 +675,28 @@ class _KVCRCore:
             groups[layout, sizes] = keys
         return groups, failures
 
+    def _has_complete_local(self, key: BlockKey) -> bool:
+        record = self._block_record_map.get(key)
+        return (
+            record is not None
+            and not record.pending_invalidation
+            and self._is_complete_local_residency(record.local_dram)
+        )
+
+    def _is_local_resident(self, key: BlockKey) -> bool:
+        """Report local DRAM residency a new operation can still be served from.
+
+        A discarded fill still owns its slot, but its contents are gone, so the
+        block has to be sourced again from a lower tier.
+        """
+        record = self._block_record_map.get(key)
+        return (
+            record is not None
+            and not record.pending_invalidation
+            and record.local_dram is not None
+            and record.local_dram.state is not _LocalDramState.DISCARDING
+        )
+
     @staticmethod
     def _is_complete_local_residency(residency: _LocalDramResidency | None) -> bool:
         return (
@@ -639,6 +725,18 @@ class _KVCRCore:
         filling = _LocalDramState.FILLING
         ready = _LocalDramState.READY
         discarding = _LocalDramState.DISCARDING
+        keys = tuple(keys)
+        g4_keys: set[BlockKey] = set()
+        if self._g4 is not None:
+            # Read only what a probe or a write saved. Query never calls storage.
+            g4_keys = self._g4.query(
+                tuple(
+                    key
+                    for key in keys
+                    if not self._is_local_resident(key)
+                    and not (self._g3 is not None and self._g3.is_ready(key))
+                )
+            )
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         requested = None
@@ -713,6 +811,8 @@ class _KVCRCore:
                         request_id, set()
                     )
                 remote_keys.add(key)
+            elif key in g4_keys:
+                statuses.append((QueryStatus.FETCHABLE, CacheTier.G4))
             else:
                 statuses.append(_QUERY_MISS)
         if self._query_diagnostics is not None:
@@ -832,6 +932,7 @@ class _KVCRCore:
             with self._state_lock:
                 local_blocks: dict[BlockKey, list[_TransferRef] | _DeliveryRow] = {}
                 g3_blocks: dict[BlockKey, list[_TransferRef]] = {}
+                g4_blocks: dict[BlockKey, list[_TransferRef]] = {}
                 remote_blocks: dict[BlockKey, list[_TransferRef] | _DeliveryRow] = {}
                 # Record pending-removal failures while other keys proceed.
                 rejected: dict[BlockKey, OpEntryResult] = {}
@@ -844,6 +945,20 @@ class _KVCRCore:
                         rejected[key] = _FAILED_RESULT
                     elif tier is CacheTier.LOCAL_G2:
                         local_blocks[key] = destination
+                    elif (
+                        tier is CacheTier.REMOTE_G2
+                        and self._g4 is not None
+                        and self._g4.accepts(key)
+                        and not (
+                            request_id is not None
+                            and self._remote_fw_dram.query(key, request_id)
+                        )
+                    ):
+                        g4_blocks[key] = (
+                            list(destination)
+                            if isinstance(destination, _DeliveryRow)
+                            else destination
+                        )
                     elif tier is CacheTier.REMOTE_G2:
                         remote_blocks[key] = destination
                     else:
@@ -860,10 +975,8 @@ class _KVCRCore:
                         remote_blocks=len(remote_blocks),
                         g3_blocks=len(g3_blocks),
                     )
-                if (
-                    sum(map(bool, (local_blocks, g3_blocks, remote_blocks, rejected)))
-                    > 1
-                ):
+                groups = (local_blocks, g3_blocks, g4_blocks, remote_blocks, rejected)
+                if sum(bool(group) for group in groups) > 1:
                     self._joined_completions[op_handle] = (set(normalized), {})
                 if rejected:
                     self._complete(op_handle, rejected)
@@ -881,7 +994,9 @@ class _KVCRCore:
                     self._remote_fw_dram.deliver(
                         op_handle, remote_blocks, request_id, deadline=deadline
                     )
-                elif not normalized:
+                if g4_blocks:
+                    self._deliver_g4(op_handle, g4_blocks, request_id, deadline)
+                if not normalized:
                     self._complete(op_handle, {})
         except Exception:
             self._nvtx_operations.pop(op_handle, None)
@@ -892,6 +1007,61 @@ class _KVCRCore:
             if trace is not None:
                 trace.tracer.pop(pushed)
         return op_handle
+
+    def _deliver_g4(
+        self,
+        op_handle: OpHandle,
+        blocks: dict[BlockKey, list[_TransferRef]],
+        request_id: str | None,
+        deadline: float,
+    ) -> None:
+        """Read G4 blocks into framework memory, directly or through G2."""
+        assert self._g4 is not None
+        direct = self._g4.start_deliver(op_handle, blocks, deadline)
+        if direct is False or (direct is None and self._local_dram is None):
+            self._complete(op_handle, dict.fromkeys(blocks, _FAILED_RESULT))
+        elif direct is None:
+            local_dram = self._local_dram
+            assert local_dram is not None
+            by_layout: dict[tuple[str, ...], dict[BlockKey, list[_TransferRef]]] = {}
+            for key, refs in blocks.items():
+                layout = tuple(
+                    dict.fromkeys(ref.label.partition(":")[0] for ref in refs)
+                )
+                by_layout.setdefault(layout, {})[key] = refs
+            for layout in by_layout:
+                self._validate_expected_layout(list(layout))
+
+            local_dram._pools._drain_source_completions()
+            self._drain_invalidation()
+            # Each layout gets a local operation and reports to the same delivery.
+            self._joined_completions.setdefault(op_handle, (set(blocks), {}))
+            complete = functools.partial(self._complete, op_handle)
+            evict = self._remote_fw_dram.evicts_on_finish(request_id, None)
+            for layout, group in by_layout.items():
+                local_op_handle = self._next_op_handle
+                self._next_op_handle += 1
+                slots = local_dram.fetch(
+                    local_op_handle,
+                    tuple(group),
+                    dict.fromkeys(group, CacheTier.G4),
+                    request_id,
+                    deadline,
+                    hints=None,
+                    layout=list(layout),
+                    key_layout=layout,
+                    evict_on_finish=evict,
+                    on_complete=functools.partial(
+                        self._finish_g4_staging,
+                        local_op_handle,
+                        group,
+                        deadline,
+                        complete,
+                    ),
+                )
+                self._start_local_fill(
+                    CacheTier.G4, slots, request_id, deadline, evict_on_finish=evict
+                )
 
     def deposit(
         self,
@@ -905,7 +1075,7 @@ class _KVCRCore:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
         local_dram = self._local_dram
-        if local_dram is None:
+        if local_dram is None and self._g4 is None:
             keys = (
                 self._batch_rows(blocks)
                 if isinstance(blocks, MemoryRefBatch)
@@ -916,13 +1086,23 @@ class _KVCRCore:
             return op_handle
 
         normalized: Mapping[BlockKey, list[_TransferRef]]
-        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
+        if (
+            local_dram is not None
+            and isinstance(blocks, MemoryRefBatch)
+            and self._progress.supports_compact_copy
+        ):
             batch_rows, batch_labels = self._validated_batch_rows(blocks)
             normalized = _CompactDepositSources(
                 blocks.end_point_name, batch_labels, batch_rows
             )
         else:
             normalized = self._normalize_blocks(blocks)
+        if local_dram is None:
+            g4 = self._g4
+            assert g4 is not None
+            with self._state_lock:
+                g4.deposit_direct(op_handle, normalized, declaration)
+            return op_handle
         if local_layout is not None:
             label_rows: Iterable[Collection[str]]
             if isinstance(normalized, _CompactDepositSources):
@@ -984,6 +1164,7 @@ class _KVCRCore:
         with self._state_lock:
             initial_results: dict[BlockKey, OpEntryResult] = {}
             probe_keys: list[BlockKey] = []
+            g4_keys: list[BlockKey] = []
             remote_keys = self._remote_delivery_keys.get(request_id, ())
             for key in dict.fromkeys(keys):
                 record = self._block_record_map.get(key)
@@ -1008,12 +1189,30 @@ class _KVCRCore:
                         or _layout_indices(layout, requested) is not None
                         else _LAYOUT_MISMATCH_RESULT
                     )
+                elif (
+                    self._g4 is not None
+                    and self._g4.accepts(key)
+                    and not (
+                        request_id is not None
+                        and self._remote_fw_dram.query(key, request_id)
+                    )
+                ):
+                    # G4 holds whole blocks, so a layout only matters at fetch.
+                    g4_keys.append(key)
                 elif request_id is not None:
                     probe_keys.append(key)
                 else:
                     initial_results[key] = _NOT_RESIDENT_RESULT
+            if g4_keys and (initial_results or probe_keys):
+                # G4 and any other sources complete the public handle together.
+                self._joined_completions[op_handle] = (
+                    {*initial_results, *probe_keys, *g4_keys},
+                    {},
+                )
             if not probe_keys:
-                immediate_results = initial_results
+                immediate_results = (
+                    initial_results if initial_results or not g4_keys else None
+                )
             else:
                 immediate_results = self._remote_fw_dram.probe(
                     op_handle,
@@ -1023,6 +1222,9 @@ class _KVCRCore:
                     request_id,
                     deadline=deadline,
                 )
+            if g4_keys:
+                assert self._g4 is not None
+                self._g4.probe(op_handle, tuple(g4_keys), deadline, request_id)
         if immediate_results is not None:
             self._complete(op_handle, immediate_results)
         return op_handle
@@ -1120,6 +1322,12 @@ class _KVCRCore:
                     key, request_id
                 ):
                     sources[key] = CacheTier.REMOTE_G2
+                elif self._g4 is not None and self._g4.accepts(key):
+                    if any(label not in self._block_sizes for label in declaration):
+                        raise ValueError(
+                            "G4 fetch requires whole pool slots in the stored layout"
+                        )
+                    sources[key] = CacheTier.G4
             # A subset fetch must not evict pieces left behind at the source.
             evict = (
                 named_source is not None or whole_key
@@ -1140,7 +1348,7 @@ class _KVCRCore:
                 named_source=named_source,
                 results=hint_fetch.results if hint_fetch else None,
             )
-            for source in (CacheTier.G3, CacheTier.REMOTE_G2):
+            for source in (CacheTier.G3, CacheTier.REMOTE_G2, CacheTier.G4):
                 blocks = {
                     key: destination
                     for key, destination in destinations.items()
@@ -1192,6 +1400,8 @@ class _KVCRCore:
         self._pending_progress_items = []
         with self._state_lock:
             if not self._closed:
+                if self._g4 is not None:
+                    self._g4.poll_main()
                 if self._g3 is not None:
                     progress_items = self._g3.poll_main(progress_items)
                 if self._local_dram is not None:
@@ -1226,6 +1436,8 @@ class _KVCRCore:
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
             or bool(self._completion_queue)
+            # A G4 worker can finish while the owner is already in a poll.
+            or (self._g4 is not None and self._g4.has_poll_work())
         )
 
     # TODO: Wake the owner at the earliest actionable deadline for work waiting
@@ -1292,6 +1504,8 @@ class _KVCRCore:
                 resources.update(self._local_dram._pools.telemetry_state())
             if self._g3 is not None:
                 resources.update(self._g3.telemetry_state())
+            if self._g4 is not None:
+                resources.update(self._g4.telemetry_state())
         for resource, value in resources.items():
             stats.set_gauge(STATE_METRIC, value, (resource,))
         self._stats = self._stats_factory() if self._stats_factory else None
@@ -1308,6 +1522,16 @@ class _KVCRCore:
             self._progress.close()
         except BaseException as error:  # noqa: BLE001 - re-raised below
             progress_error = error
+
+        if (
+            self._g4 is not None
+            and self._progress.is_quiescent()
+            and not self._g4.is_quiescent()
+        ):
+            try:
+                self._g4.close_progress()
+            except Exception as error:
+                progress_error = progress_error or error
 
         # Shutdown can observe native completion after the last public poll.
         # Deliver those lifecycle notifications before returning any memory.
@@ -1370,6 +1594,8 @@ class _KVCRCore:
         run(self._invalidation_handler.close)
         if self._g3 is not None:
             run(self._g3.close_main)
+        if self._g4 is not None:
+            run(self._g4.close_main)
         if self._local_dram is not None:
             run(self._local_dram._pools.close)
         run(self._remote_fw_dram.close_main)
@@ -1583,6 +1809,10 @@ class _KVCRCore:
                 evict_on_finish=evict_on_finish,
                 named_source=named_source,
             )
+        if source is CacheTier.G4:
+            if self._g4 is not None and self._g4.start_fill(dict(blocks), deadline):
+                return None
+            return _FAILED_RESULT
         raise ValueError(f"unsupported local fill source {source.value}")
 
     def _claim_local_dram_sources(
@@ -1795,6 +2025,9 @@ class _KVCRCore:
     ) -> tuple[PlacementDecision, bool]:
         """Return the resolved decision and whether capacity is pending."""
         decision = self._policy.decide_eviction(meta, source)
+        if self._g4 is not None and decision == (PlacementAction.MOVE_TO, CacheTier.G4):
+            resolved = self._g4.resolve_eviction(meta)
+            return resolved, resolved == decision
         if self._g3 is not None:
             return self._g3.resolve_eviction(meta, source, decision, deadline)
         return decision, False
@@ -1875,6 +2108,44 @@ class _KVCRCore:
         ):
             self._request_poll()
 
+    def _finish_g4_staging(
+        self,
+        local_op_handle: OpHandle,
+        destinations: dict[BlockKey, list[_TransferRef]],
+        deadline: float,
+        complete: Callable[[Mapping[BlockKey, OpEntryResult]], None],
+        entries: Mapping[BlockKey, OpEntryResult],
+    ) -> None:
+        """Hand a completed G2 fill to the local copy while its slots are claimed."""
+        local_dram = self._local_dram
+        assert local_dram is not None
+        ready: dict[BlockKey, list[_TransferRef]] = {}
+        failed: dict[BlockKey, OpEntryResult] = {}
+        expired = self._clock() >= deadline
+        for key, result in entries.items():
+            if not result.success:
+                failed[key] = result
+            elif expired:
+                failed[key] = _TIMEOUT_RESULT
+            else:
+                ready[key] = destinations[key]
+        try:
+            if failed:
+                complete(failed)
+            if ready:
+                # The copy takes its own claim before we release the fill's claim.
+                local_dram.deliver(
+                    local_op_handle, ready, deadline=deadline, on_complete=complete
+                )
+        finally:
+            self.release(
+                [
+                    result.release_handle
+                    for result in entries.values()
+                    if result.release_handle is not None
+                ]
+            )
+
     # Timing and telemetry helpers.
 
     def _operation_deadline(self) -> float:
@@ -1888,6 +2159,19 @@ class _KVCRCore:
                 DURATION_METRIC,
                 time.monotonic() - started_at,
                 (scope, result),
+            )
+
+    def _record_interval_enabled(
+        self,
+        scope: str,
+        started_at: float | None,
+        ended_at: float | None,
+        result: str,
+    ) -> None:
+        """Record a duration whose end was stamped earlier than now."""
+        if self._stats is not None and started_at is not None and ended_at is not None:
+            self._stats.observe_histogram(
+                DURATION_METRIC, ended_at - started_at, (scope, result)
             )
 
     def _record_transfer_enabled(

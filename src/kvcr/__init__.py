@@ -5,6 +5,7 @@
 
 from .api import (
     DURATION_METRIC,
+    G4_EVENTS_METRIC,
     KVCR,
     STATE_METRIC,
     TRANSFER_BLOCKS_METRIC,
@@ -27,6 +28,7 @@ from .service.protocol import (
 
 __all__ = [
     "DURATION_METRIC",
+    "G4_EVENTS_METRIC",
     "KVCR",
     "STATE_METRIC",
     "TRANSFER_BLOCKS_METRIC",

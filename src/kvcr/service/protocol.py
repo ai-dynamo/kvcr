@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from math import gcd
+from pathlib import Path
 from typing import Annotated, Literal
 
 import msgspec
@@ -21,6 +22,7 @@ import msgspec
 from ..backends.local_disk import _normalize_g3_backend_options
 from ..config import (
     G3Options,
+    G4Options,
     LocalDramOptions,
     _normalize_backend_options,
     _validate_pool_layouts,
@@ -84,9 +86,17 @@ class _TierConfig(
     remote_fw_dram_backend_options: dict[
         Annotated[str, msgspec.Meta(min_length=1)], str
     ] = msgspec.field(default_factory=dict)
+    g4: G4Options | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
+        if self.g4 is not None:
+            if len(self.pool_layouts) != 1:
+                raise ValueError(
+                    "G4 requires one pool matching its contiguous block size"
+                )
+            if self.g4.file is not None and not self.g4.file.root.is_absolute():
+                raise ValueError("G4 file root must be absolute")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -158,9 +168,18 @@ def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
     return (0,) if isinstance(response, _Error) else (2,)
 
 
-_CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
+def _decode_path(field: type, value: object) -> Path:
+    """Decode a wire path for validation by the Guard's tier config."""
+    if field is Path and isinstance(value, str):
+        return Path(value)
+    raise TypeError("G4 file root must be a path string")
+
+
+_CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim, dec_hook=_decode_path)
 _HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
-_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(
+    _Granted | _Error, dec_hook=_decode_path
+)
 _RELEASE_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Released | _Error)
 
 
@@ -325,6 +344,7 @@ class KVCRClient:
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
         remote_fw_dram_backend_options: Mapping[str, str] | None = None,
+        g4: G4Options | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -338,6 +358,16 @@ class KVCRClient:
             if remote_fw_dram_backend_options is None
             else _normalize_backend_options(remote_fw_dram_backend_options)
         )
+        # Resolve the root in the claimant's working directory before handoff.
+        if g4 is not None and g4.file is not None:
+            g4 = msgspec.structs.replace(
+                g4,
+                file=msgspec.structs.replace(
+                    g4.file,
+                    root=g4.file.root.expanduser().resolve(),
+                    backend_options=dict(g4.file.backend_options),
+                ),
+            )
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
         request = msgspec.convert(
@@ -349,6 +379,7 @@ class KVCRClient:
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
                     "remote_fw_dram_backend_options": dram_backend_options,
+                    "g4": g4,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

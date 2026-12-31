@@ -6,6 +6,7 @@ import mmap
 import os
 import select
 import socket
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, Mock
 
@@ -13,8 +14,16 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, LocalDramOptions
+from kvcr.config import (
+    G3Options,
+    G4DocaMemosOptions,
+    G4FileOptions,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+)
 from kvcr.runtime.control_channels import (
+    _ENCODER,
     KVCRGuardProtocolError,
     KVCRServiceError,
     KVCRSocketError,
@@ -38,6 +47,8 @@ from kvcr.service.protocol import (
 
 _GUARD_INDEX = 3
 _POOL_LAYOUTS = [("pool0", 1024), ("pool1", 3072)]
+# G4 spills one contiguous block per key, so its claims carry a single pool.
+_G4_POOL_LAYOUTS = [("", 4096)]
 _POOL_SIZES = (mmap.PAGESIZE, 2 * mmap.PAGESIZE)
 _GENERATION = "a" * 32
 _DEVICE = 2049
@@ -602,3 +613,100 @@ def test_pool_hold_starts_heartbeat_only_when_granted(monkeypatch) -> None:
     thread.start.assert_not_called()
     KVCRPoolHold(**kwargs, _heartbeat_enabled=True)
     thread.start.assert_called_once_with()
+
+
+def _round_trip_g4(options: G4Options) -> G4Options:
+    tier = _TierConfig(_G4_POOL_LAYOUTS, None, g4=options)
+    claim = _Claim(
+        _GUARD_INDEX,
+        _DIGEST,
+        tier,
+        "127.0.0.1",
+        9000,
+        1,
+        _GENERATION,
+    )
+    received = protocol_module._CLAIM_DECODER.decode(_ENCODER.encode(claim))
+    response = _grant(tier_config=received.tier_config)
+    grant = protocol_module._CLAIM_RESPONSE_DECODER.decode(_ENCODER.encode(response))
+    assert isinstance(grant, _Granted)
+    assert grant.tier_config.g4 is not None
+    return grant.tier_config.g4
+
+
+def test_g4_file_options_round_trip_to_a_replacement_guard(tmp_path) -> None:
+    options = G4Options(
+        file=G4FileOptions(
+            root=tmp_path, backend_options={"use_uring": "true"}, use_direct_io=True
+        ),
+        prefix="tenant-a",
+        max_write_batch=8,
+        max_inflight_writes=4,
+        write_workers=2,
+        spill_ahead_blocks=3,
+        max_query_keys=7,
+        max_read_batch=2,
+        max_inflight_reads=1,
+        read_workers=3,
+        max_cached_keys=8,
+        max_persisted_keys=9,
+        max_pending_queries=2,
+        query_batch_keys=17,
+        parallel_size_queries=False,
+        max_pending_query_keys=10,
+        max_pending_fills=3,
+        max_pending_read_bytes=4096,
+        direct_delivery=False,
+        poll_interval_seconds=0.25,
+        breaker_failures=0,
+        breaker_min_backoff_seconds=0.5,
+        breaker_max_backoff_seconds=4.0,
+        slow_query_log_seconds=0.25,
+    )
+    assert _round_trip_g4(options) == options
+    with pytest.raises(ValueError, match="absolute"):
+        _TierConfig(
+            _G4_POOL_LAYOUTS,
+            None,
+            g4=G4Options(file=G4FileOptions(root=Path("relative/root"))),
+        )
+    with pytest.raises(ValueError, match="one pool"):
+        _TierConfig(_POOL_LAYOUTS, None, g4=options)
+
+
+def test_tier_config_without_g4_stays_backward_compatible() -> None:
+    tier = _TierConfig(_POOL_LAYOUTS, None)
+    assert tier.g4 is None
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+    assert decoded == tier
+
+
+@pytest.mark.parametrize(
+    "object_storage,memos_storage", [(True, False), (False, True), (True, True)]
+)
+def test_g4_remote_targets_round_trip_to_a_replacement_guard(
+    object_storage, memos_storage
+) -> None:
+    options = G4Options(
+        obj=G4ObjectOptions(
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+            prefix="tenant-a",
+            region="us-east-1",
+            accelerated=True,
+            backend_options={"num_threads": "4"},
+        )
+        if object_storage
+        else None,
+        memos=G4DocaMemosOptions(
+            device_name="/dev/nvme0n1",
+            prefix="tenant-a",
+            num_tasks=8,
+            nguid="abcd",
+        )
+        if memos_storage
+        else None,
+    )
+    assert _round_trip_g4(options) == options

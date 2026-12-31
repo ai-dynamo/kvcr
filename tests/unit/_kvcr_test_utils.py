@@ -20,6 +20,7 @@ from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
+    G4Options,
     KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
@@ -590,11 +591,13 @@ def _new_kvcr(
     framework_regions: list[RegionDescriptor] | None = None,
     local_dram: LocalDramOptions | None = None,
     g3: G3Options | None = None,
+    g4: G4Options | None = None,
     inventory_sink=None,
     capacity_needed_callback=None,
     policy=None,
     on_resilience_event=None,
     stats_factory=FakeTelemetryStats,
+    schedule_poll=None,
 ) -> KVCR:
     config = msgspec.structs.replace(
         config
@@ -620,6 +623,7 @@ def _new_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
+                schedule_poll=schedule_poll,
                 stats_factory=stats_factory if config.enable_telemetry else None,
             ),
             KVCRBackendConfigs(
@@ -633,6 +637,7 @@ def _new_kvcr(
                 ),
                 local_dram=local_dram,
                 g3=g3,
+                g4=g4,
                 remote_fw_dram=remote_options or RemoteFWDramOptions(),
             ),
         )

@@ -3,6 +3,7 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
+import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -115,6 +116,9 @@ class _CompactDepositSources(Mapping[BlockKey, list[_TransferRef]]):
         return len(self.rows)
 
 
+_CompleteEntries = Callable[[Mapping[BlockKey, OpEntryResult]], None]
+
+
 @dataclass
 class _PendingResidencyOp(_Op):
     deadline: float
@@ -133,6 +137,8 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
+    on_complete: _CompleteEntries | None = None
 
     @cached_property
     def full_layout(self) -> tuple[str, ...]:
@@ -147,6 +153,7 @@ class _PendingDeliverOp(_Op):
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
+    on_complete: _CompleteEntries | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +179,8 @@ class _LocalCopyOp(_ProgressOp):
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
     compact: _CompactCopy | None = None
+    requested_at: float | None = field(default=None, repr=False, compare=False)
+    transfer_done_at: float | None = field(default=None, repr=False, compare=False)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -237,6 +246,8 @@ class _LocalCopyOp(_ProgressOp):
                 progress._completed_backlog.append(replace(self))
             return False, observed_work
         self.transfer_id = None
+        if self.started_at is not None:
+            self.transfer_done_at = time.monotonic()
         self.success = result[0] and not self.failure_latched
         if self.uncertain:
             self._report_memory(progress, "quiesced")
@@ -338,6 +349,7 @@ class _LocalDram:
             hints=hints,
             key_layout=key_layout,
             requested_layout=local_layout,
+            requested_at=self._kvcr._timer(),
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -435,6 +447,12 @@ class _LocalDram:
                 op.results[key] = _DROPPED_RESULT
                 continue
             if residency is None:
+                g4 = self._kvcr._g4
+                if not op.claim_on_ready and g4 is not None and g4.holds_deposit(key):
+                    # Like a deposit of a block already complete in G2: it is
+                    # stored, so the caller's source is free at once.
+                    op.results[key] = _SUCCESS_RESULT
+                    continue
                 supplied = tuple(layout)
                 local_layout = self._pools.slot_layout(op.requested_layout or supplied)
                 decision = self._kvcr._policy.decide_ingest(
@@ -575,6 +593,7 @@ class _LocalDram:
                 clock=self._kvcr._clock,
                 started_at=self._kvcr._timer(),
                 deposit_op=op if is_deposit else None,
+                requested_at=op.requested_at if is_deposit else None,
                 compact=compact,
             )
         )
@@ -594,10 +613,14 @@ class _LocalDram:
         key_layout: tuple[str, ...],
         named_source: "_NamedSource | None" = None,
         results: dict[BlockKey, OpEntryResult] | None = None,
+        on_complete: _CompleteEntries | None = None,
     ) -> dict[BlockKey, list[_TransferRef]]:
         ordered_keys = tuple(dict.fromkeys(keys))
         if not ordered_keys:
-            self._kvcr._complete(op_handle, {})
+            if on_complete is not None:
+                on_complete({})
+            else:
+                self._kvcr._complete(op_handle, {})
             return {}
         op = _PendingResidencyOp(
             op_id=("fetch", op_handle),
@@ -612,6 +635,7 @@ class _LocalDram:
             hints=hints,
             named_source=named_source,
             results=results if results is not None else {},
+            on_complete=on_complete,
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -782,12 +806,14 @@ class _LocalDram:
         blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         *,
         deadline: float,
+        on_complete: _CompleteEntries | None = None,
     ) -> None:
         op = _PendingDeliverOp(
             op_id=("local_deliver", op_handle),
             keys=frozenset(blocks),
             deadline=deadline,
             destinations=blocks,
+            on_complete=on_complete,
         )
         self._pending_deliver_ops[op.op_id] = op
         self._kvcr._add_block_dependencies(op, new_operation=True)
@@ -897,6 +923,7 @@ class _LocalDram:
                     op.results[key] = _FAILED_RESULT
                 self._finish_deliver_if_ready(op)
             return
+        handled_at = self._kvcr._timer()
         if copy.started_at is not None:
             if copy.success:
                 if copy.compact is not None:
@@ -919,6 +946,11 @@ class _LocalDram:
         if copy.deliver_op_id is not None:
             self._finish_delivery_copy(copy)
             return
+        result = "success" if copy.success else "failed"
+        record = self._kvcr._record_interval
+        record("local_fill_wait", copy.requested_at, copy.started_at, result)
+        record("local_fill_copy", copy.started_at, copy.transfer_done_at, result)
+        record("local_fill_handoff", copy.transfer_done_at, handled_at, result)
 
         self._apply_fill_result(
             copy.ordered_keys,
@@ -1301,7 +1333,10 @@ class _LocalDram:
         if claimed:
             self._pools.release_sources(claimed)
         self._kvcr._remove_block_dependencies(op)
-        self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
+        if op.on_complete is not None:
+            op.on_complete(op.results)
+        else:
+            self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
     def _finish_deliver_if_ready(self, op: _PendingDeliverOp) -> None:
         # Releasing claims can synchronously wake more waiters.
@@ -1314,7 +1349,10 @@ class _LocalDram:
         self._pools.release_sources(op.claimed_keys - op.active_keys)
         op.claimed_keys.clear()
         self._kvcr._remove_block_dependencies(op)
-        self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
+        if op.on_complete is not None:
+            op.on_complete(op.results)
+        else:
+            self._kvcr._complete(cast(OpHandle, op.op_id[1]), op.results)
 
     def _active_fill_labels(self, key: BlockKey) -> set[str]:
         """Only live writers can still satisfy a fetch past its deadline."""
@@ -1354,10 +1392,14 @@ class _LocalDram:
                 continue
             expired.append(residency_op)
             if residency_op.op_id[0] == "deposit":
+                dropped = 0
                 for key in residency_op.keys - residency_op.results.keys():
                     if key not in residency_op.active_keys:
+                        if key in residency_op.capacity_waiters:
+                            dropped += 1
                         residency_op.capacity_waiters.discard(key)
                         residency_op.results[key] = _FAILED_RESULT
+                self._count_capacity_drops(dropped)
                 continue
             if residency_op.op_id[0] != "fetch":
                 continue
@@ -1382,6 +1424,12 @@ class _LocalDram:
             for key in waiting_keys:
                 deliver_op.results[key] = _FAILED_RESULT
             self._finish_deliver_if_ready(deliver_op)
+
+    def _count_capacity_drops(self, count: int) -> None:
+        """Count deposited blocks that expired while waiting for a G2 slot."""
+        g4 = self._kvcr._g4
+        if count and g4 is not None:
+            g4._event("deposit_capacity_expired", count)
 
     def _enqueue_capacity_waiter(self, op: _PendingResidencyOp, key: BlockKey) -> None:
         if key in op.capacity_waiters:
@@ -1414,6 +1462,8 @@ class _LocalDram:
                     self._capacity_waiters.popleft()
                     op.capacity_waiters.remove(waiter.key)
                     op.results[waiter.key] = _FAILED_RESULT
+                    if op.op_id[0] == "deposit":
+                        self._count_capacity_drops(1)
                     self._finish_residency_if_ready(op)
                     continue
 
