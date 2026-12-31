@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Pull-request builds, the release lane and the quick start pin one stack."""
+"""Runtime selection for KVCR GPU builds."""
 
 import re
 from pathlib import Path
@@ -11,8 +11,8 @@ IMAGE = r"\S+@(sha256:[0-9a-f]{64})"
 # (the release lane has no tag), so the digest is what must agree.
 COPIES = {
     ".github/workflows/docker-build.yml": (
-        rf"^ +PR_VLLM_IMAGE: {IMAGE}$",
-        r"^ +PR_DYNAMO_VERSION: (\S+)$",
+        rf"^ +MANUAL_DEFAULT_VLLM_IMAGE: {IMAGE}$",
+        r"^ +MANUAL_DEFAULT_DYNAMO_VERSION: (\S+)$",
     ),
     ".github/workflows/release.yml": (
         rf"^ +base_image: {IMAGE}$",
@@ -35,3 +35,12 @@ def pinned(path):
 def test_every_copy_pins_the_same_vllm_image_and_dynamo_wheel():
     pins = {path: pinned(path) for path in COPIES}
     assert len(set(pins.values())) == 1, pins
+
+
+def test_nightly_runtime_defaults():
+    workflow = (ROOT / ".github/workflows/docker-build.yml").read_text()
+    dockerfile = (ROOT / "Dockerfile.ci").read_text()
+    images = re.findall(r"^ +DYNAMO_NIGHTLY_IMAGE: (\S+)$", workflow, re.M)
+    assert len(images) == 1
+    assert re.findall(r"^ARG VLLM_IMAGE=(\S+)$", dockerfile, re.M) == images
+    assert "ARG DYNAMO_VERSION=bundled" in dockerfile.splitlines()

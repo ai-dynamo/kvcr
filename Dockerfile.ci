@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The CI workflow resolves the selected serving image to a digest.
-ARG VLLM_IMAGE=vllm/vllm-openai:nightly
+ARG VLLM_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest
 
 # Empty unless the workflow passes the staged wheel as the kvcr-wheel build context.
 FROM scratch AS kvcr-wheel
@@ -12,7 +12,7 @@ FROM ${VLLM_IMAGE}
 
 USER root
 ARG VLLM_IMAGE
-ARG DYNAMO_VERSION=nightly
+ARG DYNAMO_VERSION=bundled
 ARG KVCR_COMMIT
 ARG KVCR_WHEEL_SHA256=""
 LABEL org.opencontainers.image.source="https://github.com/ai-dynamo/kvcr" \
@@ -51,6 +51,11 @@ for name in (
     except metadata.PackageNotFoundError:
         if name == "vllm":
             raise
+requested_dynamo_version = os.environ["DYNAMO_VERSION"]
+use_bundled_dynamo = requested_dynamo_version == "bundled"
+if use_bundled_dynamo:
+    for name in ("ai-dynamo", "ai-dynamo-runtime"):
+        backend_versions[name] = metadata.version(name)
 constraints = Path("/tmp/kvcr-backend-constraints.txt")
 constraints.write_text("".join(
     f"{name}=={version}\n" for name, version in backend_versions.items()
@@ -68,7 +73,6 @@ for name in ("nvidia-nccl-cu12", "nvidia-nccl-cu13"):
         nccl_versions[name] = metadata.version(name)
     except metadata.PackageNotFoundError:
         pass
-requested_dynamo_version = os.environ["DYNAMO_VERSION"]
 dynamo_version = requested_dynamo_version
 if dynamo_version == "nightly":
     # --pre also admits stable releases. Select the newest compatible dev wheel.
@@ -88,13 +92,14 @@ if dynamo_version == "nightly":
         raise RuntimeError("No ai-dynamo dev wheel is available")
     dynamo_version = str(max(dev_versions))
     print(f"Selected ai-dynamo nightly: {dynamo_version}", flush=True)
-subprocess.check_call([
-    sys.executable, "-m", "pip", "install", "--no-cache-dir", "--upgrade",
-    "--extra-index-url", "https://pypi.nvidia.com/",
-    "--constraint", str(constraints),
-    "--report", "/opt/kvcr-dynamo-install-report.json",
-    f"ai-dynamo=={dynamo_version}",
-])
+if not use_bundled_dynamo:
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "--no-cache-dir", "--upgrade",
+        "--extra-index-url", "https://pypi.nvidia.com/",
+        "--constraint", str(constraints),
+        "--report", "/opt/kvcr-dynamo-install-report.json",
+        f"ai-dynamo=={dynamo_version}",
+    ])
 wheels = sorted(Path("/opt/kvcr-wheel").glob("kvcr-*.whl"))
 expected_sha256 = os.environ.get("KVCR_WHEEL_SHA256", "")
 if expected_sha256:
@@ -136,6 +141,7 @@ Path("/opt/kvcr-build-metadata.json").write_text(json.dumps({
     "kvcr_wheel_sha256": expected_sha256,
     "base_image": os.environ["VLLM_IMAGE"],
     "requested_dynamo_version": requested_dynamo_version,
+    "dynamo_commit": os.environ.get("DYNAMO_COMMIT_SHA", "") if use_bundled_dynamo else "",
     "packages": packages,
     "nccl_versions": nccl_versions,
 }, indent=2) + "\n")
