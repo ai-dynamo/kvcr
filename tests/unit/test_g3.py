@@ -1566,10 +1566,14 @@ def test_waiting_g3_fetch_obeys_original_deadline(tmp_path) -> None:
     kvcr._core._clock = lambda: now[0]
     agent.state = "PROC"
     fetch = kvcr.fetch((first,))
+    spill = kvcr._core._g3._active[("g3_store", second)]
+    _wait_until(lambda: spill.transfer_id is not None)
     now[0] = 2.0
 
     result = dict(kvcr.poll_completed())
-    assert fetch in result and not result[fetch][first].success
+    _wait_until(lambda: spill.failure_latched)
+    agent.state = "DONE"
+    assert result[fetch][first].status is OpEntryStatus.TIMEOUT
     _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
     assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
     assert kvcr.query((second,)) == [(QueryStatus.MISS, None)]

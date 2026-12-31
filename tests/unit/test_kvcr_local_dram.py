@@ -8,6 +8,7 @@ import hashlib
 import heapq
 import logging
 from contextlib import closing, suppress
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1007,16 +1008,17 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
 
 
 @pytest.mark.parametrize(
-    ("policy", "use_current_time", "keep_claim", "evicted_index"),
-    # use_current_time: None skips alignment; False uses newest access; True uses now.
+    ("policy", "alignment", "keep_claim", "evicted_index"),
     [
         (FIFOPolicy(), None, False, 1),
         (LRUPolicy(), None, False, 0),
         (None, None, False, 0),
-        (None, False, False, 1),
-        (None, True, False, 2),
-        (None, False, True, 0),
-        (FIFOPolicy(), False, False, 1),
+        (None, "latest", False, 1),
+        (None, "now", False, 2),
+        (None, "deliver", False, 1),
+        (None, "fetch", False, 1),
+        (None, "latest", True, 0),
+        (FIFOPolicy(), "latest", False, 1),
     ],
     ids=[
         "fifo",
@@ -1024,13 +1026,15 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
         "default-lru",
         "aligned",
         "current-time",
+        "aligned-delivery",
+        "aligned-fetch",
         "claimed",
         "aligned-fifo",
     ],
 )
 def test_builtin_policy_eviction_order(
     policy: FIFOPolicy | None,
-    use_current_time: bool | None,
+    alignment: str | None,
     keep_claim: bool,
     evicted_index: int,
 ) -> None:
@@ -1066,8 +1070,21 @@ def test_builtin_policy_eviction_order(
     kvcr.deposit({keys[2]: [_mem_descriptor(2)]})
     _poll_until(kvcr, bool)
     now = 4.0
-    if use_current_time is not None:
-        kvcr.align_sequence(keys[:2], use_current_time=use_current_time)
+    if alignment is not None:
+        kvcr.align_sequence(keys[:2], use_current_time=alignment != "latest")
+    if alignment in ("deliver", "fetch"):
+        # Equal recency evicts k1. Per-key timestamps evict k0, no refresh evicts k2.
+        kvcr._core._clock = count(now, 1e-6).__next__
+    if alignment == "deliver":
+        blocks = {key: [_mem_descriptor(i)] for i, key in enumerate(keys[:3])}
+        delivery = kvcr.deliver(blocks)
+        expected = _op_entries(dict.fromkeys(blocks, True))
+        assert _poll_until(kvcr, bool) == [(delivery, expected)]
+    elif alignment == "fetch":
+        fetch = kvcr.fetch(keys[:3])
+        results = dict(kvcr.poll_completed())[fetch]
+        claims = [results[key].release_handle for key in keys[:3]]
+        assert kvcr.release(claims) == [(claim, True) for claim in claims]
     kvcr.deposit({keys[3]: [_mem_descriptor(3)]})
     _poll_until(kvcr, bool)
 
@@ -1223,8 +1240,10 @@ def test_align_sequence_updates_policy_and_journal(
     )
     records = _g2_recovered(first=0, last=1)
     first, last = records
-    records[first].last_access = 3.0 if access_first else None
-    records[first].access_count = int(access_first)
+    if access_first:
+        # A newer peer read can be recorded while an older batch releases claims.
+        records[first].note_access(3.0)
+        records[first].note_access(2.0)
     install_recovery_records(kvcr._core, records)
     missing = BlockKey(b"missing")
     filling = BlockKey(b"filling")
@@ -1250,7 +1269,7 @@ def test_align_sequence_updates_policy_and_journal(
         (meta.block_key, meta.position, meta.last_access, meta.access_count)
         for meta in blocks
     ] == [
-        (first, 1, expected_time, int(access_first)),
+        (first, 1, expected_time, 2 if access_first else 0),
         (last, 3, expected_time, 0),
     ]
     assert set(kvcr._core._block_record_map) == {first, last, filling}
