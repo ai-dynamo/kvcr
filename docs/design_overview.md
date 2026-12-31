@@ -35,6 +35,8 @@ The framework's orchestration role extends across both caching and disaggregated
 
 Each KVCR manages only its own local DRAM and SSD and has no knowledge of peer block inventories. The KV router holds the cross-node mapping - kept as minimal as possible, keyed by `BlockKey` and optional prefix-path metadata - and provides request-scoped source hints. KVCR instances execute transfers directly via NIXL.
 
+The router treats each inference replica as one logical source, regardless of how many KVCR instances serve it. The framework integration coordinates block placement and aggregates inventory across workers, keeping the internal parallelism of the replica transparent to the router.
+
 This design uses the same router-directed source model for same-node and cross-node reuse. A shared node-level pool would add another ownership, coherence, isolation, and recovery boundary. Instead, the router identifies the source and NIXL selects the appropriate transport - for example, directly from one process's host memory into another process's GPU. Colocation changes the transport, not the ownership or coordination model.
 
 ### Extensibility and Adoptability
@@ -69,6 +71,8 @@ Figure 1 summarizes the component boundaries.
   <img src="figures/kv-architecture-detailed-light.svg" alt="KV Cache Runner Design Diagram">
 </picture>
 
+A single inference replica may use one or more KVCR instances, depending on how the framework organizes its memory. A framework with a shared host cache may use a single KVCR instance across tensor-parallel workers. When workers manage separate memory regions, each worker may run its own KVCR instance and execute transfers directly against its local memory.
+
 **Framework / Engine**
 - Sole owner of GPU memory: all block allocation, eviction decisions, scheduling
 - Decides which blocks enter or leave framework-owned memory and when; performs transfers directly or delegates to the KVCR for caching and cross-node serving
@@ -100,7 +104,7 @@ Figure 1 summarizes the component boundaries.
 
 ### Memory Ownership and Recovery
 
-A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or owned by KVCR-Guard. This choice changes the pool lifetime and recovery guarantee, but not the cache API or policy semantics. The pool should remain near the GPUs it serves when the NUMA topology permits. When KVCR-Guard owns the pool, the active in-process KVCR attaches through a socket endpoint and then accesses the pool directly through shared memory, so normal cache operations require no IPC round trip.
+A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or owned by KVCR-Guard. This choice changes the pool lifetime and recovery guarantee, but not the cache API or policy semantics. The pool should remain near the GPUs it serves when the NUMA topology permits. When KVCR-Guard owns the pool, the active in-process KVCR attaches through a socket endpoint and then accesses the pool directly through shared memory, so normal pool access requires no IPC round trip through KVCR-Guard.
 
 `compatibility_manifest` identifies the framework, model, KV layout, and host representation needed to interpret cached data. A pool may contain multiple internal pools for different attention-head requirements. When `kvcr_guard_endpoint` is provided, KVCR attaches to the relevant preserved pool and verifies that the supplied manifest is compatible; initialization fails if the pool is unavailable or incompatible.
 
@@ -108,7 +112,7 @@ If the engine or GPU fails, KVCR-Guard verifies that the owning process has died
 
 ### State Model
 
-The memory, routing, and policy flows share a node-local state and operation model. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
+Each KVCR instance maintains its own local state and operation model for memory, routing, and policy. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
 
 Framework-owned memory and KVCR-owned memory use different residency types. Framework residency carries the framework descriptor and pin. KVCR residency carries the KVCR allocation, readiness, claims, and eviction state. Storage tiers likewise use location types suited to their own behavior. Remote endpoints and request-scoped hints belong to operation state rather than the block record.
 
@@ -275,9 +279,9 @@ KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_
 
 ### KV transfer hints
 
-For data shared among engines on the same node, the router can use one KVCR as the source in hints sent to the other local KVCRs. A destination may retain a local copy when replication is worthwhile. Otherwise, the router includes `no_retain` in `submit_hint`. The destination still satisfies any committed framework request; `no_retain` marks the advertised hashes so later deposits of those blocks are dropped, except when filling an existing partial copy.
+For data shared among engines on the same node, the router can use one replica as the source in hints sent to the other local KVCRs. A destination may retain a local copy when replication is worthwhile. Otherwise, the router includes `no_retain` in `submit_hint`. The destination still satisfies any committed framework request; `no_retain` marks the advertised hashes so later deposits of those blocks are dropped, except when filling an existing partial copy.
 
-The router may choose not to send a hint based on its internal cost model. The router also considers sending hints for matching TP layouts, meaning prefill-to-prefill, decode-to-decode, and aggregated deployments, which cover many use cases. A TP-independent host representation further removes that constraint.
+The router selects a source replica based on availability and its internal cost model. When KV data is distributed across tensor-parallel workers, a single source endpoint can identify the replica, and each participating KVCR instance can transfer data directly from its corresponding source rank. This requires compatible block placement and layouts across replicas. A TP-independent representation can support transfers across different parallel configurations.
 
 #### Request-scoped hints
 

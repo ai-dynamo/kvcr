@@ -781,12 +781,11 @@ class _Guard:
         try:
             granted_fd = os.dup(listener.fileno())
             # from_shared_listener detaches its argument; give it a duplicate.
-            duplicate = socket.socket(fileno=os.dup(listener.fileno()))
-            try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
-            except BaseException:
-                duplicate.close()
-                raise
+            with listener.dup() as duplicate:
+                ports = tier_config.rank_ports
+                control = ZmqPeerControlChannel.from_shared_listener(
+                    duplicate, ports=ports, rank=ports.rank_for(bind) if ports else 0
+                )
             self._adopt(control, tier_config)
             with self._phase_lock:
                 if not self._closing and not self._refusing():
@@ -950,6 +949,7 @@ class _Guard:
         if self._configured is not None and (
             self._configured.pool_layouts != tier_config.pool_layouts
             or self._configured.g3 != tier_config.g3
+            or self._configured.rank_ports != tier_config.rank_ports
             or self._configured.remote_fw_dram_backend
             != tier_config.remote_fw_dram_backend
         ):

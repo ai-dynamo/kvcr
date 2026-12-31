@@ -19,13 +19,13 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until, free_port, listening_socket
 
-from kvcr import KVCRClient, KVCRServiceError
+from kvcr import KVCRClient, KVCRServiceError, ZmqPeerControlChannel
 from kvcr.config import G3Options
 from kvcr.runtime.control_channels import FramedConnection
 from kvcr.runtime.progress import _wait_for_wake
@@ -211,15 +211,15 @@ def _channels_are_taken():
     # A promoted Guard's progress loop drains recv() and idles in wait_for_input().
     channel = Mock(recv=Mock(return_value=[]), wait_for_input=_wait_for_wake)
 
-    def _take(duplicate: socket.socket):
+    def _take(duplicate: socket.socket, **kwargs):
         duplicate.close()
         return channel
 
     with patch(
         "kvcr.service.guard.ZmqPeerControlChannel.from_shared_listener",
         side_effect=_take,
-    ):
-        yield
+    ) as factory:
+        yield factory
     _GUARD_BINDS.clear()
 
 
@@ -612,7 +612,7 @@ def test_a_grant_tells_the_pools_guard_and_a_clean_release_stands_it_down(
     control = Mock()
     taken: list[tuple[int, object]] = []
 
-    def _take_and_record(duplicate: socket.socket):
+    def _take_and_record(duplicate: socket.socket, **kwargs):
         # Recorded before it is closed, as the real one closes it too.
         taken.append((duplicate.fileno(), duplicate.getsockname()))
         duplicate.close()
@@ -696,7 +696,9 @@ def test_a_failed_claim_pins_nothing_and_an_unfreeable_endpoint_is_fatal(
             listener, bound_here = real_bind(control_bind)
             bound.append(listener)
             fatal._pool_lease.listener = Mock(
-                fileno=bound[-1].fileno, close=Mock(side_effect=unbind_failure)
+                fileno=listener.fileno,
+                dup=listener.dup,
+                close=Mock(side_effect=unbind_failure),
             )
             return fatal._pool_lease.listener, bound_here
 
@@ -1527,6 +1529,27 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
 
     expected = (2 * _PAGE_BLOCK_SIZE_BYTES, 3 * _PAGE_BLOCK_SIZE_BYTES)
     assert parsed.pool_sizes_bytes == expected
+
+
+def test_guard_keeps_the_claimed_tp_route(tmp_path, _channels_are_taken) -> None:
+    host = "127.0.0.1"
+    with _running_server(tmp_path, guard_count=4) as harness:
+        for index in (1, 3):
+            base = free_port(count=2)
+            channel = ZmqPeerControlChannel(host, base, host, rank=1, group_size=2)
+            claim = (index, _TEST_POOL_LAYOUTS, _TEST_DIGEST)
+            harness.client.claim(*claim, channel).release()
+            _channels_are_taken.assert_called_with(ANY, ports=channel._ports, rank=1)
+            for other in (
+                (host, base + 1),
+                ZmqPeerControlChannel(host, base + 1, host, rank=0, group_size=2),
+                ZmqPeerControlChannel(host, base, host, rank=1, group_size=3),
+            ):
+                with pytest.raises(
+                    KVCRServiceError, match="another tier configuration"
+                ):
+                    harness.client.claim(*claim, other)
+            harness.client.claim(*claim, channel).release(activated=False)
 
 
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:

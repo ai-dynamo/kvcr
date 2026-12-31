@@ -22,6 +22,7 @@ from kvcr.runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
+    _RankPorts,
 )
 
 Pair = tuple[socket.socket, socket.socket]
@@ -333,3 +334,33 @@ def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
                 time.sleep(0.01)
                 received.extend(message for message, _ in guard.recv())
             assert b"guard" in received
+
+
+def test_peer_uses_matching_rank_and_rejects_wrong_route(caplog):
+    host = "127.0.0.1"
+    left, right = free_port(count=2), free_port(count=2)
+    ports = _RankPorts(host, right, 2)
+    with listening_socket(right + 1) as listener:
+        with pytest.raises(ValueError, match="Wrong rank"):
+            ZmqPeerControlChannel.from_shared_listener(listener, ports=ports, rank=0)
+        dst = ZmqPeerControlChannel.from_shared_listener(listener, ports=ports, rank=1)
+    with (
+        closing(dst),
+        closing(ZmqPeerControlChannel(host, left, host, rank=1, group_size=2)) as src,
+        _push_socket() as wire,
+    ):
+        src.initialize()
+        dst.initialize()
+        assert dst.endpoint == f"tcp://{host}:{right}"
+        assert src.send(dst.endpoint, b"probe")
+        assert src.send(dst.endpoint, b"write")
+        assert _recv_until(dst, 2) == [b"probe", b"write"]
+        wire.connect(f"tcp://{host}:{right + 1}")
+        wire.send_multipart([b"x", dst._header + b"fragment"])
+        wire.send(dst._ports.header(0) + b"wrong rank")
+        wrong_width = msgspec.structs.replace(dst._ports, group_size=3).header(1)
+        wire.send(wrong_width + b"wrong width")
+        wire.send(dst._header + b"valid")
+        assert _recv_until(dst, 1) == [b"valid"]
+        assert len(caplog.messages) == 1
+        assert "expected rank 1 of 2, received rank 0 of 2" in caplog.messages[0]

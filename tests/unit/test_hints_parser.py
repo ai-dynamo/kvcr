@@ -3,11 +3,13 @@
 
 import logging
 from typing import ClassVar
+from unittest.mock import Mock
 
 import msgspec
 import pytest
 from _kvcr_test_utils import _HintAction, _HintEnvelope, _router_hint
 
+from kvcr.hints import dispatcher
 from kvcr.hints.dispatcher import KV_FETCH, KV_INVALIDATE, KV_NO_RETAIN
 from kvcr.hints.hint_types import HintType, _Hint, _KVFetchHint, _KVInvalidateHint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES, parse_hints
@@ -29,7 +31,7 @@ def _fetch_hint(action_id, source, hashes, **extra) -> _HintAction:
     return _HintAction(action_id, "kv.fetch", "1.0", {**payload, **extra})
 
 
-def test_parse_hints_returns_every_valid_action_in_order():
+def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
     hint = _HintEnvelope(
         "0.1",
         "m",
@@ -63,6 +65,25 @@ def test_parse_hints_returns_every_valid_action_in_order():
     assert [r.action_type for r in rejected] == [
         "kv.future_action", "kv.fetch", "kv.no_retain",
     ]  # fmt: skip
+
+    # A warning must not discard valid actions in the same receive batch.
+    monkeypatch.setattr("kvcr.hints.parser._LOGGED_HINT_ISSUES", set())
+    monkeypatch.setattr(
+        "kvcr.hints.parser.logger.warning", Mock(side_effect=RuntimeError)
+    )
+    wire = msgspec.to_builtins(hint)
+    wire["protocol_version"] = "2.0"
+    actions = wire["actions"]
+    first, _, _, second, _, clear = actions
+    first["payload"]["block_hashes"] = (1, 2)
+    # Only the fallback for malformed envelopes limits the number of actions.
+    monkeypatch.setattr(dispatcher, "_MAX_ISOLATED_ACTIONS", len(actions) - 1)
+    assert dispatcher.filter_hint_actions(wire)["actions"] == [first, second, clear]
+    actions[1] = None
+    assert not dispatcher.filter_hint_actions(wire)["actions"]
+    actions.pop()
+    assert dispatcher.filter_hint_actions(wire)["actions"] == [first, second]
+    assert wire["actions"] is actions and first["payload"]["block_hashes"] == (1, 2)
 
 
 def test_parse_hints_rejects_invalid_actions_and_payloads():
