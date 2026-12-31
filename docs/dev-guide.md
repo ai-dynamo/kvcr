@@ -266,6 +266,10 @@ Pool backing is chosen automatically and best-effort, with no configuration, and
 
 A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest, control_bind)` with its Guard's control address and each ordered pool's name and block size. The returned `KVCRPoolHold` owns the exclusive lease and exposes the mapped pools through `local_dram.pools` as `(name, address, size_bytes)`. Pool block sizes may differ. The pre-release wire protocol remains version 1.
 
+For a tensor-parallel group on one host, set `KVCRBindings.framework_control` to `ZmqPeerControlChannel(host, base, host, rank=r, group_size=tp)`. Rank `r` listens on `base + r`. Advertise only the base port for each replica. Both replicas must enable rank routing with the same TP width and compatible block placement. Direct callers of `KVCRClient.claim()` pass `control_bind=(host, base + r)`, `rank=r` and `group_size=tp`. Guard records the routing settings on the first successful claim and validates the address, rank and TP width on subsequent claims.
+
+The framework assigns each worker a separate `guard_index`. For example, one service with `--guard-count 8` can serve two TP4 replicas (`DP=2, TP=4`). Guards 0-3 can use ports 17771-17774 and Guards 4-7 can use ports 18200-18203. Both replicas use TP ranks 0-3.
+
 `KVCRConfig.pool_layouts` supplies the same ordered layouts to direct and `KVCRGuardConfig`-driven construction. Pool names cannot contain `:` or begin with `!`. Remote peers must match pool names, block sizes, and order. G3 supports multiple pools and pieces per key. Each pool block size must be page aligned. G3 capacity is shared across all pools within a KVCR instance.
 
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 
 import msgspec
 
@@ -42,7 +43,8 @@ def _warn_version_mismatch(
     if received == supported or issue in _LOGGED_HINT_ISSUES:
         return
     _LOGGED_HINT_ISSUES.add(issue)
-    logger.warning(message, supported, received)
+    with suppress(Exception):
+        logger.warning(message, supported, received)
 
 
 def reject_hint(
@@ -63,9 +65,10 @@ def reject_hint(
     issue = f"rejected:{action_type if supported else 'unknown'}:{reason}"
     if issue not in _LOGGED_HINT_ISSUES:
         _LOGGED_HINT_ISSUES.add(issue)
-        logger.warning(
-            "KV hint rejected; action_type=%s reason=%s", action_type, reason
-        )
+        with suppress(Exception):
+            logger.warning(
+                "KV hint rejected; action_type=%s reason=%s", action_type, reason
+            )
     return HintResult(
         action_id=action_id,
         action_type=action_type,
@@ -137,12 +140,15 @@ def _parse_payload(
 def parse_hints(
     hint: msgspec.Struct,
     types: Mapping[str, HintType],
+    *,
+    accepted_indices: list[int] | None = None,
 ) -> tuple[list[_Hint], list[HintResult]]:
     """Parse every hint of a KV hint envelope with ``types`` (by action type).
 
     Returns the valid hints in envelope order and a ``REJECTED`` result for
     each hint that could not be used. Raises ``ValueError`` only when the
     envelope itself is malformed.
+    With ``accepted_indices``, record valid positions and skip unregistered types.
     """
     if not isinstance(hint, msgspec.Struct):
         raise ValueError("invalid router hint")
@@ -162,7 +168,7 @@ def parse_hints(
 
     hints: list[_Hint] = []
     rejected: list[HintResult] = []
-    for raw in raw_actions:
+    for index, raw in enumerate(raw_actions):
         if not isinstance(raw, msgspec.Struct):
             rejected.append(reject_hint(None, "unknown", "invalid_hint", message_id))
             continue
@@ -179,6 +185,8 @@ def parse_hints(
             continue
         hint_type = types.get(action_type)
         if hint_type is None:
+            if accepted_indices is not None:
+                continue
             rejected.append(
                 reject_hint(
                     action_id,
@@ -215,4 +223,8 @@ def parse_hints(
             rejected.append(
                 reject_hint(action_id, action_type, "invalid_hint", message_id)
             )
+        else:
+            # Forward the original actions in order, even when IDs repeat.
+            if accepted_indices is not None:
+                accepted_indices.append(index)
     return hints, rejected
