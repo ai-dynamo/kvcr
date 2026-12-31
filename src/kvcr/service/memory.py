@@ -6,16 +6,23 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import io
+import logging
 import os
+import random
 import stat
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import POINTER, c_int, c_long, c_uint, c_ulong, c_void_p
 from pathlib import Path
 from typing import Annotated
 
 import msgspec
 
 from . import memmap
+
+logger = logging.getLogger(__name__)
 
 _POOL_MODE = 0o600
 _POOL_PREFIX = "kvcr"
@@ -224,6 +231,7 @@ class _KVCRPoolOwner:
         pool_size_bytes: int,
         journal_bytes: int,
         pool_dir: str | os.PathLike[str],
+        preferred_node: int | None = None,
     ) -> "_KVCRPoolOwner":
         """Create the file and reserve its data space.
 
@@ -234,8 +242,8 @@ class _KVCRPoolOwner:
         return memmap.create_pool(
             pool_dir,
             pool_size_bytes,
-            lambda directory, backing: cls._create(
-                pool_id, pool_size_bytes, journal_bytes, directory, backing
+            lambda path, size: cls._create(
+                pool_id, pool_size_bytes, journal_bytes, path, size, preferred_node
             ),
         )
 
@@ -247,6 +255,7 @@ class _KVCRPoolOwner:
         journal_bytes: int,
         directory: Path,
         backing_bytes: int,
+        preferred_node: int | None = None,
     ) -> "_KVCRPoolOwner":
         generation = uuid.uuid4().hex
         path = directory / _pool_filename(pool_id, generation)
@@ -276,8 +285,30 @@ class _KVCRPoolOwner:
         try:
             os.fchmod(file_descriptor, _POOL_MODE)
             os.ftruncate(file_descriptor, backing_bytes)
-            _populate_pages(file_descriptor, 0, backing_bytes)
-            memmap.map_range(file_descriptor, backing_bytes).close()  # refuse early
+            if preferred_node is None:
+                _populate_pages(file_descriptor, 0, backing_bytes)
+                memmap.map_range(file_descriptor, backing_bytes).close()  # refuse early
+            else:
+                # The thread owns both its placement policy and a separate fd.
+                # Interrupting the join must not let it populate a reused fd.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    file = io.FileIO(os.dup(file_descriptor), "r+")
+                    try:
+                        task = worker.submit(
+                            _populate_on_node, file, backing_bytes, preferred_node
+                        )
+                    except RuntimeError:
+                        file.close()
+                        raise
+                    placement = task.result()
+                logger.info(
+                    "Guard %s requested_bytes=%d backing_bytes=%d preferred_node=%d %s",
+                    pool_id,
+                    pool_size_bytes,
+                    backing_bytes,
+                    preferred_node,
+                    placement,
+                )
         except BaseException:
             os.close(file_descriptor)
             # Identity-guarded: something may have replaced the file since it
@@ -389,6 +420,85 @@ def _unlink_if_identity(path: Path, identity: tuple[int, int]) -> None:
         return
     if (file_stat.st_dev, file_stat.st_ino) == identity:
         path.unlink()
+
+
+def _check_pool_nodes(nodes: tuple[int, ...]) -> tuple[int, ...] | None:
+    """Validate every node before the registry starts purging or allocating."""
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for node in dict.fromkeys(nodes):
+            if worker.submit(_prefer_node, node, "all Guards").result() is None:
+                return None
+    return nodes
+
+
+def _prefer_node(node: int, scope: str = "this pool") -> ctypes.CDLL | None:
+    """Set policy only on a private, short-lived thread."""
+    if type(node) is not int or not 0 <= node < 1024:
+        raise ValueError("Invalid preferred NUMA node")
+    bits = 8 * ctypes.sizeof(c_ulong)
+    mask = (c_ulong * (1024 // bits))()
+    mask[node // bits] = 1 << (node % bits)
+    try:
+        lib = ctypes.CDLL("libnuma.so.1", use_errno=True)
+        policy = lib.set_mempolicy
+    except (OSError, AttributeError):
+        reason = "Guard cannot load set_mempolicy from libnuma.so.1"
+    else:
+        policy.argtypes = [c_int, POINTER(c_ulong), c_ulong]
+        policy.restype = c_long
+        # Linux copies maxnode - 1 bits. Include the last bit (node 1023).
+        if policy(1, mask, 1025) == 0:  # MPOL_PREFERRED
+            return lib
+        err = ctypes.get_errno()
+        if err not in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+            reason = os.strerror(err)
+            if err == errno.EINVAL:
+                reason = "node must be online with memory and in Mems_allowed_list"
+            raise OSError(err, f"set_mempolicy for Guard NUMA node {node}: {reason}")
+        reason = f"set_mempolicy: {os.strerror(err)}"
+    logger.warning("%s. Using inherited memory policy for %s", reason, scope)
+    return None
+
+
+def _populate_on_node(file: io.FileIO, length: int, node: int) -> str:
+    """Run only on a private, short-lived thread. Linux may spill to other nodes."""
+    with file:
+        # Permissions can differ from the earlier preflight thread.
+        lib = _prefer_node(node)
+        fd = file.fileno()
+        _populate_pages(fd, 0, length)
+        with memmap.map_range(fd, length) as mapping:
+            if lib is None:
+                return "placement=inherited"
+            if not logger.isEnabledFor(logging.INFO):
+                return ""
+            try:
+                return _sample_placement(lib, fd, mapping, node)
+            except (AttributeError, OSError) as error:
+                return f"placement=unknown ({error})"
+
+
+def _sample_placement(
+    lib: ctypes.CDLL, fd: int, mapping: memmap.Region, node: int
+) -> str:
+    page = memmap.backing_page_size(fd)
+    if not page:
+        return "placement=unverified"
+    query = lib.get_mempolicy
+    query.argtypes = [POINTER(c_int), POINTER(c_ulong), c_ulong, c_void_p, c_uint]
+    query.restype = c_long
+    base = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+    pages = range(0, len(mapping), page)
+    # A fixed stride can repeatedly select the same node on interleaved memory.
+    offsets = random.Random(0).sample(pages, min(64, len(pages)))
+    actual = c_int()
+    local = 0
+    for offset in offsets:
+        # MPOL_F_NODE | MPOL_F_ADDR can fault in the sampled page.
+        if query(ctypes.byref(actual), None, 0, base + offset, 3):
+            return f"placement=unknown (get_mempolicy errno={ctypes.get_errno()})"
+        local += actual.value == node
+    return f"initial_samples_on_preferred_node={local}/{len(offsets)}"
 
 
 def _populate_pages(file_descriptor: int, offset: int, length: int) -> None:

@@ -1026,6 +1026,41 @@ def test_startup_rollback_gives_back_every_pool_but_a_wedged_one(
     assert [path.name.split("-")[1] for path in tmp_path.iterdir()] == ["pool_0"]
 
 
+@pytest.mark.parametrize("nodes", ["0", "1,-1", "0,1024", "1,"])
+def test_invalid_guard_numa_nodes_rejected_at_parse_time(nodes, capsys):
+    with pytest.raises(SystemExit) as error:
+        _parse_args(_service_args("1") + ["--guard-numa-nodes", nodes])
+    assert error.value.code == 2 and "one node" in capsys.readouterr().err
+
+
+def test_guard_numa_checks_each_requested_node_once():
+    args = _service_args("1")
+    with patch("kvcr.service.memory._prefer_node") as prefer:
+        assert _parse_args(args).guard_numa_nodes is None
+        prefer.assert_not_called()
+        cli = _parse_args(args + ["--guard-numa-nodes", "3,3"])
+        assert cli.guard_numa_nodes == (3, 3)
+        prefer.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "err", [errno.EINVAL, errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOENT]
+)
+def test_guard_numa_preflight(err, capsys, caplog):
+    args = _service_args("1") + ["--guard-numa-nodes", "0,1"]
+    with patch("ctypes.CDLL") as load, patch("ctypes.get_errno", return_value=err):
+        load.return_value.set_mempolicy.side_effect = [0, -1]
+        if err == errno.ENOENT:
+            load.side_effect = OSError(err, "missing library")
+        if err == errno.EINVAL:
+            with pytest.raises(SystemExit):
+                _parse_args(args)
+            assert "node 1" in capsys.readouterr().err
+        else:
+            assert _parse_args(args).guard_numa_nodes is None
+            assert "inherited memory policy for all Guards" in caplog.text
+
+
 def test_startup_allocation_failure_rolls_back_before_listener(
     tmp_path: Path,
 ) -> None:
