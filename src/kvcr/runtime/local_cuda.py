@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 _Vector = list[int] | np.ndarray
 _MAX_GEOMETRY_CACHE = 256
+# For small IPC batches, building NumPy vectors costs more than passing lists.
+_IPC_VECTOR_THRESHOLD = 256
 _SLOT_INDEX = itemgetter(1)
 _PROCESS_TOKEN = uuid.uuid4()
 _IpcIdentity = tuple[bytes, bytes]
@@ -836,7 +838,11 @@ class _CudaCopier:
             columns.append((ref.label, view.addr, gpu_stride, dram, host_stride))
             sizes.append(vram.size)
 
-        gpu_addrs, host_addrs = [], []
+        vectorize = self._driver_copy is not None and len(src) >= _IPC_VECTOR_THRESHOLD
+        if vectorize:
+            slots = []
+        else:
+            gpu_addrs, host_addrs = [], []
         framework = src[0].framework
         hosts = iter(src)
         for index in dst.element_indices:
@@ -849,9 +855,29 @@ class _CudaCopier:
                     raise ValueError(
                         "memory reference element_index is outside its region"
                     )
-                gpu_addrs.append(base + index * stride)
-                host_addrs.append(dram.addr + slot * host_stride)
-        return stream, host_addrs, gpu_addrs, sizes * len(dst)
+                if vectorize:
+                    slots.append(slot)
+                else:
+                    gpu_addrs.append(base + index * stride)
+                    host_addrs.append(dram.addr + slot * host_stride)
+        if not vectorize:
+            return stream, host_addrs, gpu_addrs, sizes * len(dst)
+
+        # Imported addresses can change between leases. Framework DRAM may
+        # have a stride different from the copy size.
+        gpu_bases, gpu_strides, host_bases, host_strides = np.asarray(
+            [(gpu, stride, dram.addr, step) for _, gpu, stride, dram, step in columns],
+            dtype=np.uint64,
+        ).T
+        shape = len(dst), len(columns)
+        rows = np.asarray(dst.element_indices, dtype=np.uint64)[:, None]
+        indices = np.asarray(slots, dtype=np.uint64).reshape(shape)
+        return (
+            stream,
+            (host_bases + indices * host_strides).ravel(),
+            (gpu_bases + rows * gpu_strides).ravel(),
+            np.full(shape, sizes, dtype=np.uint64).ravel(),
+        )
 
     def _acquire_ipc(self, device_uuid: bytes) -> _CudaStream | None:
         # CUDA_VISIBLE_DEVICES can reorder devices independently in each process.

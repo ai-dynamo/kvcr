@@ -483,7 +483,10 @@ class _KVCRProgress:
         transfer_id = self._next_transfer_id
         state = _TransferState(stream, agent)
         if capture_telemetry:
-            state.telemetry = _IpcTelemetry(time.monotonic(), sum(sizes))
+            state.telemetry = _IpcTelemetry(
+                time.monotonic(),
+                int(sizes.sum()) if isinstance(sizes, np.ndarray) else sum(sizes),
+            )
         self._active_transfers[transfer_id] = state
         try:
             if cuda.submit(

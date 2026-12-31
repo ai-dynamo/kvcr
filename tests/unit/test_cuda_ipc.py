@@ -29,6 +29,7 @@ from _kvcr_test_utils import (
     free_port,
 )
 from test_kvcr_remote_target import _Pair, _probe_ack
+from test_local_cuda import _enable_fake_ctypes
 
 from kvcr import KVCR, KVCRBindings
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
@@ -286,7 +287,14 @@ def test_cuda_ipc_retries_failed_discovery(monkeypatch, case):
             wraps=rt.cuDeviceGetUuid,
             side_effect=[DEFAULT, (1, None), DEFAULT, DEFAULT, (1, None)],
         )
+    # The retry delivers four pieces in reversed row order through the driver.
+    monkeypatch.setattr(local_cuda, "_IPC_VECTOR_THRESHOLD", 4)
+    rt.cudaStreamCreateWithFlags.side_effect = lambda flags: (0, 0x5678)
+    calls, _ = _enable_fake_ctypes(rt, monkeypatch)
+    cuda = pair.source.kvcr._core._progress._cuda
+    cuda._driver_copy = cuda._load_cu_memcpy_batch()
     _check_discovery(pair, rt, fallbacks=1)
+    assert calls == [([16] * 4, 0x5678)]
 
 
 @pytest.mark.parametrize(
