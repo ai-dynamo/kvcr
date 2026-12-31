@@ -1037,11 +1037,17 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
 
+    kvcr._pool_hold = hold = Mock()
     expected = str(error) if error is not None else "not quiescent"
     for _ in range(2):
         with pytest.raises(RuntimeError, match=expected):
             kvcr.close()
     assert cleaned == []
+    hold.release.assert_not_called()
+
+    monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
+    kvcr.close()
+    hold.release.assert_called_once_with()
 
 
 def test_block_record_holds_no_set_while_no_operation_is_in_flight() -> None:

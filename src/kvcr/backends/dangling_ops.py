@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from .remote_fw_dram import _RemoteFWDram
     from .remote_ops import _SourceWriteOp, _TargetPullOp
 
+_QUARANTINE_PROBE_INTERVAL_SECONDS = 1.0
+
 
 def _log_resilience_event(error: Exception) -> None:
     log = (
@@ -122,15 +124,24 @@ class _DanglingOps:
             )
         )
 
-    def poll_target(self, progress: "_KVCRProgress", op: "_TargetPullOp") -> bool:
-        first_poll = not op.uncertain
-        if first_poll:
+    def poll_target(
+        self, progress: "_KVCRProgress", op: "_TargetPullOp", now: float
+    ) -> bool:
+        if not op.uncertain:
             op.uncertain = True
             self.report_target(op, "uncertain")
             self._backend._progress_outbound.append(replace(op))
             self._backend._invalidate_control_peer(op.remote_ctrl_ep)
-            return self.probe(progress, op)
-        return False
+        # Probes can be lost during takeover. Retry for one more abandonment
+        # interval, keeping the destination quarantined until we have proof.
+        elif (
+            not op.source_incarnation
+            or now < op.retry_probe_at
+            or now > op.deadline + self._backend._kvcr.config.abandon_timeout_ms / 1000
+        ):
+            return False
+        op.retry_probe_at = now + _QUARANTINE_PROBE_INTERVAL_SECONDS
+        return self.probe(progress, op)
 
     def report_target(
         self, op: "_TargetPullOp", state: Literal["uncertain", "quiesced"]
@@ -209,8 +220,10 @@ class _DanglingOps:
             return
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
-            # Guard verifies death of this process, not just an expired heartbeat.
-            self.sources[endpoint] = incarnation
+            # Guard verifies death or clean shutdown, not just an expired heartbeat.
+            # A delayed reply must not overwrite a newer writer identity.
+            if self.sources.get(endpoint) in (None, expected):
+                self.sources[endpoint] = incarnation
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,

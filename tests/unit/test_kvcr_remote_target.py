@@ -1391,9 +1391,13 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     ]
     assert isinstance(start_write["dst_descriptors"], dict)
 
+    # The malformed reply invalidated the ACK. Reconfirm the legacy peer
+    # before exposing destinations, even when it supplies no writer ID.
+    control.answers = True
     kvcr.submit_hint(_router_hint(source), request_id="next")
     handle = kvcr.deliver(batch, request_id="next")
     next_write = _start_write_sent(control, 1)
+    assert _decode_control_message(control.sent[-2][1])["type"] == "target_metadata"
     agent.notifs["source"] = [_write_done_notification(next_write["op_handle"])]
     assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
     assert isinstance(next_write["dst_descriptors"], list)
@@ -1633,9 +1637,7 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
     assert [error.state for error in errors] == ["uncertain"]
     assert errors[0].op_handle == handle
 
-    # An abandoned operation must not blacklist the endpoint for fresh work. Let the
-    # metadata retry interval that the last probe started run out first.
-    now += 0.2
+    # An abandoned operation must not blacklist the endpoint for fresh work.
     kvcr.submit_hint(_router_hint(source), request_id="retry")
     retry = kvcr.deliver(
         {key: [_mem_descriptor(label="framework")]}, request_id="retry"
@@ -1653,10 +1655,13 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
         _probe_ack(handle, source, sender_incarnation="guard", terminal=True)
     )
     _wait_until(lambda: not control.incoming)
-    now = 100.0
-    received = control.recv.call_count
-    # Two receives ensure a full progress pass has observed the advanced clock.
-    _wait_until(lambda: control.recv.call_count >= received + 2)
+
+    sent = control.send.call_count
+    for now, retries in ((7.5, 0), (8.0, 1), (100.0, 1)):
+        received = control.recv.call_count
+        # Two receives ensure a full progress pass has observed the advanced clock.
+        _wait_until(lambda: control.recv.call_count >= received + 2)
+        assert control.send.call_count == sent + retries
     assert list(kvcr.poll_completed()) == []
     assert kvcr._core._outstanding_operations == 1
     assert len(errors) == 1
@@ -1678,7 +1683,7 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
         message["op_handle"]
         for _, raw in control.sent
         if (message := _decode_control_message(raw))["type"] == "write_probe"
-    ] == [handle, handle]
+    ] == [handle] * 3
 
 
 @pytest.mark.parametrize("source", ["answers", "answers_late", "silent", "unreachable"])
@@ -1704,7 +1709,10 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
     )
     kvcr._core._clock = lambda: now[0]
     endpoint, key = "tcp://source:1", BlockKey(b"k1")
-    if acked_long_ago:
+    if not acked_long_ago:
+        # A recent reply without a writer identity must not bypass the handshake.
+        kvcr._core._remote_fw_dram._source_answered(endpoint)
+    else:
         # A source that just answered gets its start_write without a round trip.
         primed, wire = _acked_deliver(control, kvcr, endpoint, BlockKey(b"k0"))
         agent.notifs["source"] = [_write_done_notification(wire)]
@@ -1933,8 +1941,7 @@ def test_remote_write_cancellation_and_late_completion(
     assert _poll_until(kvcr, bool) == [
         (handle, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
     ]
-    # Let the metadata retry interval that the last probe started run out.
-    now += 0.2
+    # A cleanup probe must leave the next transfer free to start immediately.
     kvcr.submit_hint(_router_hint(source), request_id="retry")
     other_handle = kvcr.deliver({key: [_mem_descriptor()]}, request_id="retry")
     _wait_until(
@@ -2440,24 +2447,32 @@ def test_peer_reasons_are_limited_to_known_names():
         assert _known_reason(reason) is None
 
 
-def test_dead_source_probe_refusal_names_the_restart():
+@pytest.mark.parametrize(
+    "cached, expected",
+    [(None, "guard"), ("old", "guard"), ("replacement", "replacement")],
+)
+def test_dead_source_probe_refusal_names_the_restart(cached, expected):
     backend = Mock(_refused_writes={})
     dangling = _DanglingOps(backend)
-    op = Mock(remote_ctrl_ep="tcp://source:1", source_incarnation="old")
+    endpoint = "tcp://source:1"
+    if cached is not None:
+        dangling.sources[endpoint] = cached
+    op = Mock(remote_ctrl_ep=endpoint, source_incarnation="old")
     progress = Mock(_in_flight_ops={("target", 7): op})
     dangling.handle_probe_ack(
         progress,
         _WriteProbeAck(
             op_handle=7,
             terminal=False,
-            sender_control_endpoint="tcp://source:1",
-            sender_incarnation="new",
+            sender_control_endpoint=endpoint,
+            sender_incarnation="guard",
             dead_incarnation="old",
         ),
     )
     assert backend._refused_writes == {
         ("target", 7): {"success": False, "reason": "source_restarted"}
     }
+    assert dangling.sources[endpoint] == expected
 
 
 def _unserved_counts(records) -> dict[tuple[str, ...], int]:

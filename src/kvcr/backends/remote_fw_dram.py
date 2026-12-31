@@ -920,24 +920,11 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, (_TargetMetadataAck, _LayoutProbeAck)):
             payload.source_control_endpoint = endpoint
+        # Only these messages can acknowledge metadata. Cleanup probes must
+        # never postpone a new read by resetting its metadata retry timer.
         includes_metadata = (
-            not isinstance(
-                payload,
-                (
-                    _TargetMetadataAck,
-                    _WriteRefused,
-                    _Invalidate,
-                    _KeysToFetch,
-                    _WriteAccepted,
-                    _LayoutProbe,
-                    _LayoutProbeAck,
-                ),
-            )
+            isinstance(payload, (_TargetMetadata, _StartWrite))
             and endpoint not in self._metadata_acked_sources
-            and (
-                isinstance(payload, (_TargetMetadata, _StartWrite))
-                or kvcr._clock() >= self._metadata_retry_after.get(endpoint, 0)
-            )
         )
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata
@@ -970,11 +957,17 @@ class _RemoteFWDram:
         if endpoint:
             self._source_answered_at[endpoint] = self._kvcr._clock()
 
-    def _source_quiet(self, endpoint: str, now: float) -> bool:
+    def _source_quiet(
+        self, endpoint: str, now: float, incarnation: str | None = None
+    ) -> bool:
         """Whether ``endpoint`` must answer before a start_write is sent to it."""
         if self._control is None or self._control.endpoint is None:
             # Without a return address of our own, no answer can arrive.
             return False
+        # A refusal may leave a recent reply but no writer identity. Handshake
+        # again before exposing buffers. Legacy peers can ack without an ID.
+        if incarnation is None and endpoint not in self._metadata_acked_sources:
+            return True
         # A metadata exchange counts as current for as long as it would go
         # without a resend.
         return (

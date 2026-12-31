@@ -436,7 +436,7 @@ class _Guard:
 
     @property
     def dead_incarnations(self) -> tuple[str, ...]:
-        """Snapshot confirmed deaths for a replacement primary's claim."""
+        """Snapshot retired writers for a replacement primary's claim."""
         with self._phase_lock:
             return tuple(sorted(self._dead_incarnations))
 
@@ -477,7 +477,7 @@ class _Guard:
             self._last_heartbeat = time.monotonic()
 
     def abort_grant(self, lease: "_Lease") -> None:
-        """Roll back a lease its claimant declared it never served.
+        """Roll back a lease after failed startup.
         Sent only after the claimant stopped local access, so a stood-down
         serving Guard may resume; otherwise an ordinary release.
         """
@@ -630,13 +630,16 @@ class _Guard:
                 self._observe_holder()
                 draining = self._poll()
                 continue
+            retiring = None
             if command.operation in ("release", "abort"):
                 with self._phase_lock:
-                    current = self._pool_lease.current is command.args[0]
+                    lease = command.args[0]
+                    current = self._pool_lease.current is lease
                     if current:
                         # A promotion in flight owns the reservation, so _end_lease
                         # queued this command without taking one.
                         self._reserved = _Phase.RELEASING
+                        retiring = lease.incarnation
                 if not current:
                     command.future.set_result(None)
                     continue
@@ -651,6 +654,10 @@ class _Guard:
                 command.future.set_exception(error)
             else:
                 with self._phase_lock:
+                    # Even a failed startup can serve peers before rollback.
+                    # Publish retirement only after the lease ends successfully.
+                    if retiring:
+                        self._dead_incarnations.add(retiring)
                     self._reserved = None
                 command.future.set_result(result)
             if command.operation == "close":
@@ -832,7 +839,7 @@ class _Guard:
             self._phase = _Phase.IDLE
 
     def _abort(self, lease: "_Lease") -> None:
-        """Undo a grant its claimant declared unserved: resume, or release.
+        """Undo a grant after failed startup by resuming or releasing.
         Resume is safe: the claimant stopped local access for good, the mirror
         holds the handback, the journal is reset -- promotion serves it back.
         """
@@ -1101,6 +1108,9 @@ class _Guard:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
         core.close()
+        # A peer can still probe this Guard's writes after handback.
+        with self._phase_lock:
+            self._dead_incarnations.add(core._remote_fw_dram._dangling_ops.incarnation)
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")
