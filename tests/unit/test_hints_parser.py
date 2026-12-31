@@ -202,7 +202,7 @@ def test_parser_exception_rejects_only_its_hint() -> None:
         {"block_hashes": [1]},
         {"source_control_endpoint": "", "block_hashes": [1]},
         {"source_control_endpoint": "tcp://source:1", "block_hashes": []},
-        {"source_control_endpoint": "tcp://source:1", "block_hashes": [True]},
+        {"source_control_endpoint": "tcp://source:1", "block_hashes": [1, True]},
         {"source_control_endpoint": "tcp://source:1", "block_hashes": [-1]},
         {"source_control_endpoint": "tcp://source:1", "block_hashes": [1 << 64]},
         {

@@ -13,9 +13,11 @@ from unittest.mock import Mock
 import msgspec
 import pytest
 import zmq
-from _kvcr_test_utils import free_port, listening_socket
+from _kvcr_test_utils import _router_hint, free_port, listening_socket
+from msgspec.msgpack import encode
 
 from kvcr import ZmqPeerControlChannel
+from kvcr.hints.hint_types import _KVNoRetainHint
 from kvcr.runtime.control_channels import (
     _FRAME_HEADER,
     _MAX_FRAME_BYTES,
@@ -366,3 +368,75 @@ def test_peer_uses_matching_rank_and_rejects_wrong_route(caplog):
         assert _recv_until(dst, 1) == [b"valid"]
         assert len(caplog.messages) == 1
         assert "expected rank 1 of 2, received rank 0 of 2" in caplog.messages[0]
+
+
+def test_standalone_hint_broadcast(monkeypatch, caplog):
+    host, port = "127.0.0.1", free_port(count=2)
+    fetch = _router_hint("tcp://peer:1234")
+    hint = _router_hint(None, action_type="kv.no_retain")
+    bad = encode(hint)  # Missing the required boolean.
+    hint.actions[0].payload["no_retain"] = False
+    # Repeated action IDs must not merge or reorder a set and a clear.
+    mark = msgspec.structs.replace(
+        hint.actions[0], payload={"block_hashes": [123], "no_retain": True}
+    )
+    hint.actions.insert(0, mark)
+    valid = encode(hint)
+    actions = [mark, *fetch.actions, {"action_type": []}, hint.actions[1]]
+    mixed = encode(msgspec.structs.replace(hint, actions=actions))
+    root, peer = (
+        ZmqPeerControlChannel(host, port, host, rank=r, group_size=2) for r in (0, 1)
+    )
+    with closing(root), closing(peer), _push_socket() as wire:
+        root.initialize()
+        peer.initialize()
+        # A failed sibling socket must not strand the local hint's queue slot.
+        with monkeypatch.context() as mp:
+            mp.setattr(root, "_ctx", Mock(socket=Mock(side_effect=zmq.ZMQError)))
+            root.release_hint(root._hint(valid))
+        wire.connect(root.endpoint)
+        wire.send_multipart([valid, valid])
+        # Peer-tagged frames go to the backend, never to the hint dispatcher.
+        wire.send(root._rank_header + valid)
+        [raw] = _recv_until(root, 1)
+        assert type(raw) is bytes and raw == valid
+        for frame in (b"not-msgpack", encode(fetch), bad, mixed):
+            wire.send(frame)
+        monkeypatch.setattr(
+            "kvcr.runtime.control_channels._MAX_PENDING_HINT_BYTES", len(valid)
+        )
+        for control in (root, peer):
+            [raw] = _recv_until(control, 1)
+            assert raw == valid
+            assert raw.hints == [
+                _KVNoRetainHint("a1", frozenset({123}), flag) for flag in (True, False)
+            ]
+            assert control._hint(valid) is None
+            assert control._hint(valid) is None
+            control.release_hint(raw)
+            assert control._pending_hints == control._pending_bytes == 0
+        assert caplog.text.count(f"{peer._bind_endpoint} (receive backlog full)") == 1
+        assert not peer._siblings
+
+
+def test_full_burst_reaches_both_late_siblings_without_retries(caplog):
+    host, port = "127.0.0.1", free_port(count=3)
+    hint = _router_hint(None, [1, 2], action_type="kv.invalidate")
+    with closing(ZmqPeerControlChannel(host, port, host, rank=0, group_size=3)) as root:
+        root.initialize()
+        # Both queues fill before either sibling connects. Overflow must leave
+        # the two queued batches intact and warn only once.
+        batch = [
+            encode(msgspec.structs.replace(hint, message_id=str(i))) for i in range(128)
+        ]
+        for data in batch:
+            root.release_hint(root._hint(data))
+        assert "broadcast queue full" not in caplog.text
+        root.release_hint(root._hint(batch[0]))
+        assert caplog.text.count("broadcast queue full") == 1
+        for rank in (1, 2):
+            with closing(
+                ZmqPeerControlChannel(host, port, host, rank=rank, group_size=3)
+            ) as peer:
+                peer.initialize()
+                assert _recv_until(peer, len(batch)) == batch

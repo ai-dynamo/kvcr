@@ -27,6 +27,7 @@ from _kvcr_test_utils import (
     _op_entries,
     _poll_until,
     _recovered_record,
+    _router_hint,
     _start_write_message,
     _wait_until,
 )
@@ -1347,6 +1348,9 @@ def test_kvcr_source_ignores_malformed_control_messages():
     control.incoming.append(b"\xff\xff\xff not msgpack")
     control.incoming.append(msgspec.msgpack.encode(b"top-level-not-dict"))
     control.incoming.append(msgspec.msgpack.encode({"type": "unknown"}))
+    control.incoming.append(
+        msgspec.msgpack.encode(_router_hint(None, action_type="kv.no_retain"))
+    )
     control.incoming.append(_write_probe_message(True))
     for op_handle in (float("inf"), True):
         control.incoming.append(_start_write_message(op_handle, b"invalid"))

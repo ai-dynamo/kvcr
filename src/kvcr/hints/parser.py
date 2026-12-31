@@ -89,17 +89,17 @@ def _parse_block_hashes(payload: Mapping[str, object]) -> frozenset[int]:
     block_hashes = payload.get("block_hashes")
     if not isinstance(block_hashes, list):
         raise ValueError("invalid router hint")
-    hashes: set[int] = set()
-    for block_hash in block_hashes:
-        if (
-            isinstance(block_hash, bool)
-            or not isinstance(block_hash, int)
-            or not 0 <= block_hash < 1 << 64
-        ):
-            raise ValueError("invalid router hint")
-        hashes.add(block_hash)
+    # Validate the snapshot before deduplication. True and 1 compare equal.
+    hashes = tuple(block_hashes)
     if not hashes:
         raise ValueError("invalid router hint")
+    for value in hashes:
+        if (
+            type(value) is bool
+            or not isinstance(value, int)
+            or not 0 <= value < 1 << 64
+        ):
+            raise ValueError("invalid router hint")
     return frozenset(hashes)
 
 
