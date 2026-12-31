@@ -1631,10 +1631,12 @@ class _KVCRCore:
         self, groups: _Destinations, indices: Sequence[int] | None = None
     ) -> int:
         if isinstance(groups, _DeliveryBatch):
-            row_bytes = sum(
+            row_count = len(groups) if indices is None else len(indices)
+            if self._uniform_block_size is not None:
+                return self._uniform_block_size * len(groups.labels) * row_count
+            return row_count * sum(
                 self._block_sizes[label.partition(":")[0]] for label in groups.labels
             )
-            return row_bytes * (len(groups) if indices is None else len(indices))
         rows = (
             groups
             if indices is None or len(indices) == len(groups)
