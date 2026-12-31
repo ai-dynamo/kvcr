@@ -13,6 +13,7 @@ import msgspec
 
 from .hint_types import (
     _Hint,
+    _HintFrame,
     _KVFetchHint,
     _KVInvalidateHint,
     _KVNoRetainHint,
@@ -32,7 +33,8 @@ class _HintHandler(ABC):
     """Base for handlers of one or more action types.
 
     ``submit`` runs on the caller's thread without the state lock and reports
-    admission once. Handlers acquire the lock as needed for cache operations.
+    admission once per applicable action. Handlers acquire the lock as needed
+    for cache operations.
     """
 
     @abstractmethod
@@ -138,7 +140,7 @@ class _IndependentHintHandler(_HintHandler):
 
     def __init__(self, core: _KVCRCore) -> None:
         self._core = core
-        self._received: deque[_KeysToFetch] = deque()
+        self._received: deque[_KeysToFetch | _HintFrame] = deque()
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[OpHandle, _HintFetch] = {}
 
@@ -152,9 +154,9 @@ class _IndependentHintHandler(_HintHandler):
     ) -> None:
         """Resolve hashes for local invalidation or a destination fetch.
 
-        Admission reports the hashes that did not resolve; the destination
-        reports one combined outcome for all forwarded groups under the same
-        action and message IDs.
+        Admission reports unresolved hashes. Broadcasts skip unknown hashes
+        on this rank. The destination reports one combined outcome for all
+        forwarded groups under the same action and message IDs.
         """
         from ..backends.remote_ops import _FetchGroup, _KeysToFetch
 
@@ -175,7 +177,9 @@ class _IndependentHintHandler(_HintHandler):
                 )
             )
             return
-        groups, failures = core.resolve_hashes(hint.block_hashes)
+        groups, failures = core.resolve_hashes(
+            hint.block_hashes, skip_unknown=hint.skip_unknown
+        )
         status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
         if isinstance(hint, _KVInvalidateHint):
             by_hash = {h: k for group in groups.values() for k, h in group.items()}
@@ -217,6 +221,8 @@ class _IndependentHintHandler(_HintHandler):
                     source_control_endpoint=hint.destination_endpoint,
                 )
             )
+        if not groups and not failures:
+            return  # No local match to report for this broadcast.
         core._hints_dispatcher.report(
             HintResult(
                 action_id=hint.action_id,
@@ -230,13 +236,19 @@ class _IndependentHintHandler(_HintHandler):
 
     # Destination: the request's recipient.
 
-    def receive(self, request: _KeysToFetch) -> None:
-        """Queue a source's request; ``poll`` starts it outside the state lock."""
+    def receive(self, request: _KeysToFetch | _HintFrame) -> None:
+        """Queue a fetch request or standalone hint for the next poll."""
         self._received.append(request)
 
     def poll(self) -> None:
         while self._received:
-            self.requested(self._received.popleft())
+            request = self._received.popleft()
+            if isinstance(request, _HintFrame):
+                self._core._hints_dispatcher.dispatch(
+                    request.hints, None, request.message_id
+                )
+            else:
+                self.requested(request)
 
     def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
         # Admission can publish evictions before core.fetch returns.

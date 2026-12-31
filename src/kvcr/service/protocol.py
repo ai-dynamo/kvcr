@@ -30,6 +30,7 @@ from ..runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
     KVCRSocketError,
+    _validate_rank_ports,
 )
 from ..types import PoolBlockLayouts
 from .memory import KVCRPoolAttachment, KVCRPoolSpec, _compute_pool_geometry
@@ -84,6 +85,9 @@ class _TierConfig(
     remote_fw_dram_backend_options: dict[
         Annotated[str, msgspec.Meta(min_length=1)], str
     ] = msgspec.field(default_factory=dict)
+    # Old services refuse unknown tier fields. Omit both on legacy claims.
+    rank: int | None = None
+    group_size: int | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
@@ -107,6 +111,12 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
 
     def __post_init__(self) -> None:
+        rank = self.tier_config.rank
+        group_size = self.tier_config.group_size
+        if rank is not None or group_size is not None:
+            base = self.control_port - (rank or 0)
+            _validate_rank_ports(self.control_host, base, rank, group_size)
+            return
         # A literal address, because the service binds this holding the lock
         # every other pool needs, and resolving a name there would stall all
         # of them for as long as the resolver takes.
@@ -325,8 +335,11 @@ class KVCRClient:
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
         remote_fw_dram_backend_options: Mapping[str, str] | None = None,
+        *,
+        rank: int | None = None,
+        group_size: int | None = None,
     ) -> KVCRPoolHold:
-        """Claim and map one Guard-owned pool group."""
+        """Claim one Guard-owned pool group using the worker's listening address."""
         g3_config = g3 and {
             "paths": [str(path.expanduser().resolve()) for path in g3.paths],
             "capacity_bytes_per_file": g3.capacity_bytes_per_file,
@@ -349,6 +362,8 @@ class KVCRClient:
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
                     "remote_fw_dram_backend_options": dram_backend_options,
+                    "rank": rank,
+                    "group_size": group_size,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

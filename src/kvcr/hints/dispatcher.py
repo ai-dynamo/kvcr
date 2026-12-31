@@ -18,7 +18,10 @@ import msgspec
 from .hint_handler import _FetchHintHandler, _HintHandler, _NoRetainHintHandler
 from .hint_types import (
     HintType,
+    KvHintsEnvelope,
     _Hint,
+    _HintAction,
+    _HintFrame,
     _KVEvictOnFetchHint,
     _KVFetchHint,
     _KVInvalidateHint,
@@ -80,6 +83,74 @@ logger = logging.getLogger(__name__)
 _LOGGED_HANDLER_ERRORS: set[str] = set()
 
 
+_STANDALONE_TYPES = {
+    t.action_type: t for t in (KV_PREFETCH, KV_MOVE, KV_NO_RETAIN, KV_INVALIDATE)
+}
+_FORWARD_TYPES = {t.action_type: t for t in _HINT_TYPES}
+_ENVELOPE_DECODER = msgspec.msgpack.Decoder(KvHintsEnvelope)
+# Only the fallback after structural decoding fails has an action limit.
+# Above it, drop the entire batch, including valid neighbors, to bound recovery work.
+_MAX_ISOLATED_ACTIONS = 1 << 13
+
+
+def decode_hint_envelope(message: bytes) -> KvHintsEnvelope:
+    """Decode a hint envelope for ``parse_hints`` to validate."""
+    try:
+        return _ENVELOPE_DECODER.decode(message)
+    except msgspec.ValidationError:
+        fields = msgspec.msgpack.decode(message, type=dict)
+        actions = fields.pop("actions", None)
+        if not isinstance(actions, list):
+            raise
+        envelope = msgspec.convert({**fields, "actions": []}, type=KvHintsEnvelope)
+        if len(actions) > _MAX_ISOLATED_ACTIONS:
+            return envelope
+        for action in actions:
+            if isinstance(action, dict):
+                action = _HintAction(*map(action.get, _HintAction.__struct_fields__))
+            envelope.actions.append(action)
+        return envelope
+
+
+def parse_standalone(message: bytes, *, broadcast: bool = False) -> _HintFrame | None:
+    """Validate standalone actions on this rank before dispatch or forwarding."""
+    envelope = decode_hint_envelope(message)
+    accepted: list[int] = []
+    hints, _ = parse_hints(envelope, _STANDALONE_TYPES, accepted_indices=accepted)
+    if not hints:
+        return None
+    if len(hints) != len(envelope.actions):
+        envelope.actions[:] = [envelope.actions[i] for i in accepted]
+        message = msgspec.msgpack.encode(envelope)
+    if broadcast:
+        for i, hint in enumerate(hints):
+            if isinstance(hint, (_KVPrefetchHint, _KVInvalidateHint)):
+                hints[i] = msgspec.structs.replace(hint, skip_unknown=True)
+    frame = _HintFrame(message)
+    frame.message_id, frame.hints = envelope.message_id, hints
+    return frame
+
+
+def filter_hint_actions(hint: dict) -> dict:
+    """Keep valid actions in wire order when forwarding a request hint."""
+    try:
+        decoded = msgspec.convert(hint, type=KvHintsEnvelope)
+    except msgspec.ValidationError:
+        # Isolate malformed actions with the same fallback as the receiving worker.
+        decoded = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    else:
+        # Match MessagePack's array decoding without mutating the caller's payload.
+        for action in decoded.actions:
+            if isinstance(hashes := action.payload.get("block_hashes"), tuple):
+                action.payload["block_hashes"] = list(hashes)
+    raw = hint["actions"]
+    accepted: list[int] = []
+    parse_hints(decoded, _FORWARD_TYPES, accepted_indices=accepted)
+    if len(accepted) == len(raw):
+        return hint
+    return dict(hint, actions=[raw[i] for i in accepted])
+
+
 def _warn_handler_error(action_type: str, phase: str) -> None:
     """Log the active exception once per ``(phase, action_type)``."""
     issue = f"{phase}:{action_type}"
@@ -124,7 +195,9 @@ class HintDispatcher:
         hints, rejected = parse_hints(envelope, self._types)
         for result in rejected:
             self.report(msgspec.structs.replace(result, request_id=request_id))
-        message_id = hint_message_id(envelope)
+        self.dispatch(hints, request_id, hint_message_id(envelope))
+
+    def dispatch(self, hints, request_id, message_id):
         for hint in hints:
             handler = self._handlers[type(hint).ACTION_TYPE]
             self._submit_to_handler(handler, hint, request_id, message_id)
@@ -136,8 +209,8 @@ class HintDispatcher:
         request_id: str | None,
         message_id: str | None,
     ) -> None:
-        # Contract: a handler reports admission exactly once, or raises before
-        # doing so. ACCEPTED means admission, not asynchronous completion.
+        # A handler reports admission once per applicable action or raises first.
+        # ACCEPTED means admission, not asynchronous completion.
         # A raise means REJECTED, unless it is the fatal progress-thread
         # failure, which propagates to the caller as it does without hints.
         try:

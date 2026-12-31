@@ -575,7 +575,7 @@ class _KVCRCore:
         self._remote_fw_dram.discard_hint(request_id)
 
     def resolve_hashes(
-        self, hashes: Collection[int]
+        self, hashes: Collection[int], *, skip_unknown: bool = False
     ) -> tuple[
         dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
         dict[int, str],
@@ -588,7 +588,8 @@ class _KVCRCore:
         for block_hash in hashes:
             key = self._block_hash_map.get(block_hash)
             if key is None:
-                failures[block_hash] = "not_found"
+                if not skip_unknown:
+                    failures[block_hash] = "not_found"
                 continue
             if isinstance(key, set):
                 matches, reason = key, "ambiguous_hash"

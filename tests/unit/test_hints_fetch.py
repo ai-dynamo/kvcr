@@ -29,6 +29,7 @@ from kvcr.config import KVCRConfig, RemoteFWDramOptions
 from kvcr.hints.dispatcher import _LOGGED_HANDLER_ERRORS
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES
 from kvcr.hints.results import HintStatus
+from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.service.recovery_journal import _attach_journal, _decode_recovery_record
 from kvcr.types import BlockKey, CacheTier, OpEntryStatus, QueryStatus
 
@@ -546,6 +547,39 @@ def test_destination_rejects_unusable_requests(pair, changes, reason, monkeypatc
     hashes = (h for group in request.groups for h in group.block_hashes)
     assert result.failures == (dict.fromkeys(hashes, reason) or None)
     fetch.assert_not_called()
+    _idle(pair)
+
+
+def test_broadcast_resolves_only_locally_indexed_blocks(pair):
+    pair.source.agent.state = "DONE"
+    source = pair.source.kvcr
+    host = "127.0.0.1"
+    channel = ZmqPeerControlChannel(host, 17771, host, rank=1, group_size=2)
+    pair.source.control.release_hint = channel.release_hint
+
+    def receive(envelope):
+        frame = channel._decode_frame(
+            channel._hint_header + msgspec.msgpack.encode(envelope)
+        )
+        assert frame is not None
+        pair.source.control.incoming.append(frame)
+        pair.until(lambda: channel._pending_hints == 0)
+        assert channel._pending_bytes == 0
+
+    _submit(pair, "kv.prefetch", hashes=(999,))
+    assert pair.source_reports.pop().failures == {999: "not_found"}
+    destination = pair.target.control.endpoint
+    receive(_envelope(_independent("a", destination, (999,), "kv.prefetch")))
+    assert not pair.source_reports and not pair.source.control.sent
+    receive(_envelope(_independent("b", destination, (123, 999), "kv.prefetch")))
+    pair.until(lambda: bool(pair.target_reports))
+    assert [r.status for r in pair.source_reports] == [HintStatus.ACCEPTED]
+    assert not pair.source_reports[0].failures
+    assert pair.target_reports[0].status is HintStatus.COMPLETED
+    receive(_router_hint(None, (123, 999), action_type="kv.invalidate"))
+    assert pair.source_reports[-1].status is HintStatus.COMPLETED
+    assert not pair.source_reports[-1].failures
+    assert not source._core._block_hash_map
     _idle(pair)
 
 

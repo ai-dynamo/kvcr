@@ -40,6 +40,13 @@ class _Hint(msgspec.Struct, frozen=True):
     action_id: str | None
 
 
+class _HintFrame(bytes):
+    """Carry validated actions from the channel to the owner's poll."""
+
+    message_id: str
+    hints: list[_Hint]
+
+
 class _KVFetchHint(_Hint):
     """A parsed ``kv.fetch`` hint."""
 
@@ -61,6 +68,7 @@ class _KVPrefetchHint(_Hint):
 
     destination_endpoint: str
     block_hashes: frozenset[int]
+    skip_unknown: bool = False
 
 
 class _KVMoveHint(_KVPrefetchHint):
@@ -80,6 +88,7 @@ class _KVInvalidateHint(_Hint):
     ACTION_TYPE: ClassVar[str] = "kv.invalidate"
 
     block_hashes: frozenset[int]
+    skip_unknown: bool = False
 
 
 _HintParser = Callable[[str | None, Mapping[str, object]], _Hint]
