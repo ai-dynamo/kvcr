@@ -1534,7 +1534,7 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
 def test_guard_keeps_the_claimed_tp_route(tmp_path, _channels_are_taken) -> None:
     host = "127.0.0.1"
     with _running_server(tmp_path, guard_count=4) as harness:
-        for index in (1, 3):
+        for index in (1, 2):
             base = free_port(count=2)
             channel = ZmqPeerControlChannel(host, base, host, rank=1, group_size=2)
             claim = (index, _TEST_POOL_LAYOUTS, _TEST_DIGEST)
