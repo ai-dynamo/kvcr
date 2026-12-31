@@ -723,12 +723,13 @@ class _KVCRCore:
         self, ordered_keys: list[BlockKey], use_current_time: bool = False
     ) -> None:
         with self._state_lock:
+            if self._local_dram is None:
+                return
             records: dict[BlockKey, tuple[int, _BlockRecord]] = {}
+            timestamp = None
             for position, key in enumerate(ordered_keys):
-                if key in records:
-                    continue
                 record = self._block_record_map.get(key)
-                if record is None:
+                if record is None or key in records:
                     continue
                 residency = record.local_dram
                 if record.g3 is None and (
@@ -736,47 +737,43 @@ class _KVCRCore:
                 ):
                     continue
                 records[key] = (position, record)
+                access = record.last_access
+                if access is not None and (timestamp is None or access > timestamp):
+                    timestamp = access
             if not records:
                 return
+            if use_current_time:
+                timestamp = self._clock()
 
-            timestamp = (
-                self._clock()
-                if use_current_time
-                else max(
-                    (
-                        record.last_access
-                        for _, record in records.values()
-                        if record.last_access is not None
-                    ),
-                    default=None,
-                )
-            )
-            blocks = []
-            local_dram, g3 = self._local_dram, self._g3
+            pools, g3 = self._local_dram._pools, self._g3
             for key, (position, record) in records.items():
                 record.last_access = timestamp
-                if record.position != position:
-                    record.position = position
-                    residency = record.local_dram
-                    if record.g3 is not None or (
-                        residency is not None and not residency.pending_labels
-                    ):
-                        tier = local_dram._pools if residency is not None else g3
-                        tier._residency_observer(key, record)
-                size_bytes = (
+                if record.position == position:
+                    continue
+                record.position = position
+                residency = record.local_dram
+                if record.g3 is not None or (
+                    residency is not None and not residency.pending_labels
+                ):
+                    tier = pools if residency is not None else g3
+                    tier._residency_observer(key, record)
+
+            blocks = (
+                self._block_meta(
+                    key,
+                    record,
                     record.local_dram.size_bytes
                     if record.local_dram is not None
-                    else g3._size_bytes(record.g3)
+                    else g3._size_bytes(record.g3),
                 )
-                blocks.append(self._block_meta(key, record, size_bytes))
+                for key, (_, record) in records.items()
+            )
             self._policy.on_align_sequence(blocks, use_current_time)
-            for key in records:
-                if local_dram is not None:
-                    local_dram._pools._make_evictable(key)
-                if g3 is not None:
+            for key, (_, record) in records.items():
+                pools._make_evictable(key, record, refresh=True)
+                if record.g3 is not None:
                     g3._make_evictable(key)
-            if local_dram is not None:
-                local_dram._pools._update_capacity_pressure()
+            pools._update_capacity_pressure()
 
     def _delivery_tier(
         self,

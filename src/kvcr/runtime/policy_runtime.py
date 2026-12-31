@@ -6,7 +6,7 @@ import heapq
 import itertools
 import logging
 import math
-from collections.abc import Collection, Generator, Iterator
+from collections.abc import Collection, Generator, Iterable, Iterator
 
 from ..policy import KVCachePolicy
 from ..types import (
@@ -30,21 +30,18 @@ class _PolicyInvoker:
         self._policy = policy
         self._allowed_eviction_moves = frozenset(allowed_eviction_moves)
 
-    def eviction_score(
-        self,
-        meta: BlockMeta,
-        source: CacheTier,
-        previous_score: float | None = None,
-    ) -> float | None:
+    def eviction_score(self, meta: BlockMeta, source: CacheTier) -> float | None:
         try:
             score = self._policy.eviction_score(meta, source)
+            if type(score) is int:
+                score = float(score)
         except Exception:
             logger.warning("KVCR eviction_score failed", exc_info=True)
-            return previous_score
-        if type(score) not in (int, float) or not math.isfinite(score):
+            return None
+        if type(score) is not float or not math.isfinite(score):
             logger.warning("KVCR eviction_score returned invalid score %r", score)
-            return previous_score
-        return float(score)
+            return None
+        return score
 
     def decide_ingest(
         self,
@@ -144,10 +141,13 @@ class _PolicyInvoker:
             logger.warning("KVCR on_remove failed", exc_info=True)
 
     def on_align_sequence(
-        self, blocks: list[BlockMeta], use_current_time: bool
+        self, blocks: Iterable[BlockMeta], use_current_time: bool
     ) -> None:
         try:
-            self._policy.on_align_sequence(blocks, use_current_time)
+            hook = self._policy.on_align_sequence
+            # Avoid building a list of block metadata for the inherited no-op.
+            if getattr(hook, "__func__", None) is not KVCachePolicy.on_align_sequence:
+                hook(list(blocks), use_current_time)
         except Exception:
             logger.warning("KVCR on_align_sequence failed", exc_info=True)
 
@@ -250,6 +250,14 @@ class _EvictionQueue:
             partition = self._heaps[pools] = (pools, _EvictionHeap(self._sequence))
         self._partition[key] = partition
         return partition[1].insert(key, score)
+
+    def refresh(self, key: BlockKey, score: float) -> bool:
+        """Update an existing score and return whether the key was queued."""
+        partition = self._partition.get(key)
+        if partition is None:
+            return False
+        partition[1].insert(key, score)
+        return True
 
     def remove(self, key: BlockKey) -> bool:
         partition = self._partition.pop(key, None)

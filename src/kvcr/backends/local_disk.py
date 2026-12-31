@@ -795,10 +795,10 @@ class _G3:
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
             CacheTier.G3,
-            previous_score=self._evictable.score(key),
         )
         if score is None:
-            self._unscored.add(key)
+            if self._evictable.score(key) is None:
+                self._unscored.add(key)
             return
         self._unscored.discard(key)
         if self._evictable.insert(key, score):

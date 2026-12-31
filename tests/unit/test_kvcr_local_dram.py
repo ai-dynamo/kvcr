@@ -880,8 +880,9 @@ def test_group_allocation_follows_pools_a_callback_changes(
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
-def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
-    """A reader acquired during scoring keeps the block off the queue until release."""
+@pytest.mark.parametrize("align", [False, True], ids=["admission", "alignment"])
+def test_reader_acquired_during_scoring_defers_eviction(monkeypatch, align) -> None:
+    """A reader acquired during scoring defers admission or refresh until release."""
     source = ctypes.create_string_buffer(16)
     memory = ctypes.create_string_buffer(16)
     agent, control = FakeNixlAgent(), FakeBytesControl()
@@ -897,7 +898,9 @@ def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
     queue = kvcr._core._local_dram._pools._evictable
     with monkeypatch.context() as patch:
 
-        def score_during_read(meta, source, previous_score=None):
+        def score_during_read(meta, source):
+            if align and meta.position == -1:
+                return 0.0  # Admit the key before racing its refresh.
             patch.setattr(agent, "state", "PROC")
             control.incoming.append(_start_write_message(1, key, target_agent="peer"))
             _wait_until(lambda: len(agent.transfers) == 2)
@@ -906,9 +909,11 @@ def test_reader_acquired_during_scoring_defers_eviction(monkeypatch) -> None:
         patch.setattr(kvcr._core._policy, "eviction_score", score_during_read)
         deposit = kvcr.deposit({key: [_mem_descriptor()]})
         assert _poll_until(kvcr, bool) == [(deposit, _op_entries({key: True}))]
-        assert queue.score(key) is None
+        if align:
+            kvcr.align_sequence([key])
+        assert queue.score(key) == (0.0 if align else None)
 
-    _poll_until(kvcr, lambda _: queue.score(key) is not None)
+    _poll_until(kvcr, lambda _: queue.score(key) not in (None, 0.0))
 
 
 def test_eviction_heap_compaction_preserves_active_candidates() -> None:
@@ -982,6 +987,7 @@ def test_eviction_queue_keeps_a_key_in_its_pool_heap_until_removed() -> None:
     with closing(queue.candidates(frozenset())) as candidates:
         assert next(candidates) == key
         assert queue.remove(key) and not queue.remove(key)
+        assert not queue.refresh(key, 2.0)
         assert queue._heaps == {}  # The emptied heap is dropped mid-scan.
         assert queue.insert(key, 2.0, full)  # Removed, it may change pools.
         assert list(candidates) == []  # key was visited already.
@@ -1222,7 +1228,7 @@ def test_align_sequence_updates_policy_and_journal(
 
     class RecordingLRUPolicy(LRUPolicy):
         def on_align_sequence(self, blocks, use_current_time):
-            events.append(("align", tuple(blocks), use_current_time))
+            events.append(("align", blocks, use_current_time))
 
         def eviction_score(self, meta, source):
             events.append(("score", meta, source))
@@ -1264,6 +1270,7 @@ def test_align_sequence_updates_policy_and_journal(
 
     assert [event[0] for event in events] == ["align", "score", "score"]
     _, blocks, callback_flag = events[0]
+    assert isinstance(blocks, list)
     assert callback_flag is use_current_time
     assert [
         (meta.block_key, meta.position, meta.last_access, meta.access_count)
@@ -1349,6 +1356,7 @@ def test_policy_lifecycle_hook_failures_are_logged(caplog) -> None:
     policy.on_ingest = Mock(side_effect=RuntimeError("ingest hook failed"))
     policy.on_remove = Mock(side_effect=RuntimeError("remove hook failed"))
     policy.on_align_sequence = Mock(side_effect=RuntimeError("alignment hook failed"))
+    policy.eviction_score = Mock(side_effect=[0.0, float("nan")] * 2)
     kvcr = _new_local_kvcr(
         agent,
         local,
@@ -1367,6 +1375,7 @@ def test_policy_lifecycle_hook_failures_are_logged(caplog) -> None:
             kvcr.align_sequence([key])
 
     assert policy.on_ingest.call_count == 2
+    assert policy.eviction_score.call_count == 4  # No retry after a failed refresh.
     policy.on_remove.assert_called_once()
     warnings = [record.getMessage() for record in caplog.records]
     assert warnings.count("KVCR on_ingest failed") == 2
