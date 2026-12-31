@@ -6,7 +6,6 @@ import ctypes
 import gc
 import logging
 import mmap
-import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -17,6 +16,7 @@ from _kvcr_test_utils import (
     FakeBytesControl,
     FakeNixlAgent,
     FakePrimaryPinning,
+    _fake_cuda_runtime,
     _mem_descriptor,
     _new_kvcr,
     _new_local_kvcr,
@@ -38,48 +38,12 @@ A, B = BlockKey(b"a"), BlockKey(b"b")
 
 @pytest.fixture
 def runtime(monkeypatch):
-    def query(stream):
-        return (rt.first_stream_status if stream == 0x5678 else 0,)
-
-    def copy(dst, src, sizes, count, attrs, indices, num_attrs, stream):
-        assert len(dst) == len(src) == len(sizes) == count
-        assert num_attrs == 1 and indices == [0] and attrs[0].srcAccessOrder == 1
-        for d, s, size in zip(dst, src, sizes):
-            ctypes.memmove(d, s, size)
-        return (0,)
-
-    rt = SimpleNamespace(
-        CUDART_VERSION=13000,
-        cudaGetDeviceCount=lambda: (0, 2),
-        cuDevicePrimaryCtxGetState=Mock(return_value=(0, 0, 1)),
-        CUpointer_attribute=SimpleNamespace(CU_POINTER_ATTRIBUTE_CONTEXT=1),
-        cuPointerGetAttribute=Mock(return_value=(0, 11)),
-        cudaMemoryType=SimpleNamespace(cudaMemoryTypeDevice=2),
-        cudaPointerGetAttributes=Mock(),
-        cuCtxGetCurrent=lambda: (0, 11),
-        cuCtxSetCurrent=Mock(return_value=(0,)),
-        cuCtxPushCurrent=lambda context: (0,),
-        cuCtxPopCurrent=lambda: (0, None),
-        cudaSetDevice=Mock(return_value=(0,)),
-        cudaHostRegisterPortable=1,
-        cudaHostRegister=Mock(return_value=(0,)),
-        cudaHostUnregister=Mock(return_value=(0,)),
-        cudaMemcpyAttributes=SimpleNamespace,
-        cudaMemcpySrcAccessOrder=SimpleNamespace(cudaMemcpySrcAccessOrderStream=1),
-        cudaStreamNonBlocking=1,
-        cudaStreamCreateWithFlags=Mock(side_effect=[(0, 0x5678), (0, 0x5679)]),
-        cudaMemcpyBatchAsync=Mock(side_effect=copy),
-        cudaError_t=SimpleNamespace(
-            cudaErrorNotReady=600, cudaErrorHostMemoryAlreadyRegistered=712
-        ),
-        first_stream_status=0,
-        cudaStreamQuery=Mock(side_effect=query),
-        cudaStreamDestroy=Mock(return_value=(0,)),
+    rt = _fake_cuda_runtime(monkeypatch)
+    rt.first_stream_status = 0
+    rt.cudaStreamCreateWithFlags.side_effect = [(0, 0x5678), (0, 0x5679)]
+    rt.cudaStreamQuery.side_effect = lambda stream: (
+        rt.first_stream_status if stream == 0x5678 else 0,
     )
-    monkeypatch.setitem(
-        sys.modules, "cuda.bindings", SimpleNamespace(runtime=rt, driver=rt)
-    )
-    monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
     yield rt
     # Let close drain pending copies even if an assertion failed.
     rt.first_stream_status = 0
@@ -774,7 +738,9 @@ def test_load_cu_memcpy_batch_gating(runtime, monkeypatch):
     fake_v2 = SimpleNamespace(argtypes=None, restype=None)
 
     def load():
-        return local_cuda._CudaCopier(runtime, runtime, 2, lambda _r: None)._driver_copy
+        return local_cuda._CudaCopier(
+            runtime, runtime, 2, lambda _r: None, has_vram=True, framework_count=1
+        )._driver_copy
 
     _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
     for cuda_ver, ver_ret in (
