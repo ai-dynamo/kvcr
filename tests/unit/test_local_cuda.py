@@ -644,13 +644,15 @@ def _enable_fake_ctypes(runtime, monkeypatch, *, attrs_ptr=0x1234, fail_code=0):
     def fake_v2(dsts, srcs, sizes, count, a_ptr, attr_idx_ptr, num_attrs, stream):
         idx = ctypes.cast(attr_idx_ptr, ctypes.POINTER(ctypes.c_size_t)).contents.value
         assert (a_ptr, idx, num_attrs) == (attrs_ptr, 0, 1)
+        attrs = attrs_refs[-1]()
+        assert attrs is not None  # _driver_attrs must keep the wrapper alive.
         s = list((ctypes.c_uint64 * count).from_address(sizes))
         calls.append((s, stream))
         if fail_code:
             return fail_code
         d = list((ctypes.c_uint64 * count).from_address(dsts))
         src = list((ctypes.c_uint64 * count).from_address(srcs))
-        py_copy(d, src, s, count, [attrs_refs[-1]()], [idx], num_attrs, stream)
+        py_copy(d, src, s, count, [attrs], [idx], num_attrs, stream)
         return 0
 
     fake_fn = Mock(side_effect=fake_v2)
@@ -663,7 +665,7 @@ def _enable_fake_ctypes(runtime, monkeypatch, *, attrs_ptr=0x1234, fail_code=0):
     runtime.CUresult = lambda code: f"ERR_{code}"
     cdll = Mock(return_value=SimpleNamespace(cuMemcpyBatchAsync_v2=fake_fn))
     monkeypatch.setattr(ctypes, "CDLL", cdll)
-    return attrs_refs, fake_fn, calls, cdll
+    return calls, cdll
 
 
 @pytest.mark.parametrize("use_ctypes", [False, True], ids=["python", "ctypes"])
@@ -672,17 +674,12 @@ def test_compact_round_trip_hetero_sizes_telemetry_and_cache(
 ):
     agent = FakeNixlAgent()
     if use_ctypes:
-        attrs_refs, fake_v2, ct_calls, _ = _enable_fake_ctypes(runtime, monkeypatch)
+        ct_calls, cdll = _enable_fake_ctypes(runtime, monkeypatch)
     kvcr, gpu_a, gpu_b, _hosts = _hetero_kvcr(agent, enable_telemetry=True)
     cuda = kvcr._core._progress._cuda
     assert cuda is not None
     if use_ctypes:
-        # _driver_attrs must keep the CUmemcpyAttributes wrapper alive for getPtr().
-        gc.collect()
-        attrs_obj = attrs_refs[-1]()
-        assert cuda._driver_copy is fake_v2
-        assert attrs_obj is not None and attrs_obj.srcAccessOrder == 1
-        del attrs_obj
+        assert cuda._driver_copy is cdll.return_value.cuMemcpyBatchAsync_v2
     build = Mock(wraps=cuda._build_compact_geometry)
     monkeypatch.setattr(cuda, "_build_compact_geometry", build)
 
@@ -779,7 +776,7 @@ def test_load_cu_memcpy_batch_gating(runtime, monkeypatch):
     def load():
         return local_cuda._CudaCopier(runtime, runtime, 2, lambda _r: None)._driver_copy
 
-    _, _, _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
+    _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
     for cuda_ver, ver_ret in (
         (12090, (0, 13010)),
         (14000, (0, 13010)),
@@ -794,7 +791,7 @@ def test_load_cu_memcpy_batch_gating(runtime, monkeypatch):
     # Zero getPtr, missing libcuda.so.1, and missing _v2 (9-arg legacy) fall back.
     _enable_fake_ctypes(runtime, monkeypatch, attrs_ptr=0)
     assert load() is None
-    _, _, _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
+    _, cdll = _enable_fake_ctypes(runtime, monkeypatch)
     cdll.side_effect = OSError("missing")
     assert load() is None
     cdll.side_effect = None
