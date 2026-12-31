@@ -133,7 +133,7 @@ When a framework instance goes down, its peers can be left waiting on dangling o
 - **Operation deadline:** KVCR stops unsubmitted work and begins cancellation. The target probes the source once while transfer cleanup continues.
 - **Abandonment deadline:** if cleanup is still unresolved at this later deadline, the target sends a second probe to the source. KVCR notifies the local framework that affected memory may remain in use before returning a failed completion or handing that memory back.
 
-Cleanup may continue after failure is reported. Intermediate replies do not extend either deadline, and late transfer completion cannot turn a failed operation into a success.
+If a Guard handoff interrupts cleanup, the target can retry probes for a known writer after reporting failure. Intermediate replies do not extend either deadline, and late transfer completion cannot turn a failed operation into a success.
 
 Until safety is established, KVCR prevents affected allocations in its own pool from being evicted or reused, and the framework controls quarantine of its own memory. KVCR reports uncertain regions and notifies the framework if it later confirms that a transfer can no longer access them. A region is safe to reuse only after every transfer that could access it has stopped.
 

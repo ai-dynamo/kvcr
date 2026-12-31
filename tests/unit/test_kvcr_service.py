@@ -656,6 +656,7 @@ def test_a_grant_tells_the_pools_guard_and_a_clean_release_stands_it_down(
         hold.release()
 
         assert guard._phase is _Phase.IDLE and guard._pool_lease.current is None
+        assert guard.dead_incarnations == (hold._incarnation,)
         # The adopted channel went with the lease; the endpoint did not.
         control.close.assert_called_once_with()
         assert guard._pool_lease.listener is not None
@@ -1398,6 +1399,7 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
     liveness = _FakeLiveness()
     try:
         _spec, lease = _claim(registry, 0, liveness)
+        lease.incarnation = "primary"
 
         started = time.monotonic()
         with pytest.raises(type(failure), match="hand-back") as raised:
@@ -1408,6 +1410,7 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
         assert time.monotonic() - started < 2
         # Reported while the pool was already fenced, so nothing could claim it.
         assert claimable_when_reported == [False]
+        assert guard.dead_incarnations == ()
         assert guard._phase is _Phase.FAILED
         with pytest.raises(type(failure), match="hand-back"):
             _claim(registry, 0, _FakeLiveness())

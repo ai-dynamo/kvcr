@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import pytest
@@ -644,6 +645,10 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
         assert promotion_started.wait(timeout=_TIMEOUT_SECONDS)
         guard = service._registry._guards[0]
 
+        if late_promotion:
+            # Simulate both probes getting lost while the listener changes hands.
+            send = target_control.send
+            monkeypatch.setattr(target_control, "send", lambda *_: True)
         now[0] = 6.0
         _wait_until(
             lambda: (
@@ -663,6 +668,9 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
         continue_promotion.set()
         _wait_until(lambda: guard._serving, timeout=2)
         assert guard._core is not None
+        if late_promotion:
+            monkeypatch.setattr(target_control, "send", send)
+            now[0] = 11.0
         _wait_until(
             lambda: (
                 target._core._remote_fw_dram._dangling_ops.sources.get(source_endpoint)
@@ -741,6 +749,15 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
     assert first_guard._core._block_record_map == {}
 
+    # A failed replacement must leave the Guard answering peers.
+    cleanup = "kvcr.service.recovery_journal.clear_recovery_snapshot"
+    with (
+        patch(cleanup, side_effect=OSError("snapshot cleanup failed")),
+        pytest.raises(OSError, match="snapshot cleanup failed"),
+    ):
+        claim = (str(service.socket_path), str(g3_path), control_port)
+        _make_kvcr(*claim, "retry", agent=_FileBackedNixlAgent())
+
     # A stale peer's request gets a terminal refusal, not silence. It runs
     # in its own process, as a real peer does.
     peer = spawn("_stale_peer_child", control_port, free_port())
@@ -775,10 +792,10 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     )
     try:
         assert replacement._core.resolve_hashes((ord("b"),)) == collision
-        assert replacement._core._remote_fw_dram._dangling_ops.dead_incarnations == {
-            idle_incarnation,
-            primary_incarnation,
-        }
+        retired = replacement._core._remote_fw_dram._dangling_ops.dead_incarnations
+        assert {idle_incarnation, primary_incarnation} <= retired
+        # Both killed primaries, the failed replacement and three Guard handbacks.
+        assert len(retired) == 6
         for key, payload in (
             (BlockKey(b"spilled-b"), b"A" * page_size),
             (BlockKey(b"resident-b"), b"B" * page_size),
