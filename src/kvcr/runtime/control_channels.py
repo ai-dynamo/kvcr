@@ -8,6 +8,7 @@ claim connection, so the address is never reopened and no other process can
 take it in between.
 """
 
+import ipaddress
 import logging
 import os
 import socket
@@ -15,7 +16,7 @@ import struct
 import time
 from array import array
 from collections.abc import Callable, Collection
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from typing import TypeVar
 
 import msgspec
@@ -172,12 +173,37 @@ class FramedConnection:
         return bytes(chunks)
 
 
+_RANK_MAGIC = b"KVCRrp02"
+_RANK_HEADER = struct.Struct("!8sHH")
+
+
+# TODO: Support per-rank endpoints for groups spanning multiple hosts
+# or using nonconsecutive ports.
+def _validate_rank_ports(
+    host: str, base: int, rank: int | None, group_size: int | None
+) -> None:
+    if type(group_size) is not int or not 1 <= group_size <= 256:
+        raise ValueError("Invalid group size")
+    if type(rank) is not int or not 0 <= rank < group_size:
+        raise ValueError("Invalid rank")
+    if type(base) is not int or not 1 <= base <= 65536 - group_size:
+        raise ValueError("Invalid rank port range")
+    if not isinstance(host, str):
+        raise ValueError("Expected an IPv4 address")
+    ip = ipaddress.IPv4Address(host)
+    if ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        raise ValueError("Expected a concrete IPv4 address")
+
+
 class ZmqPeerControlChannel:
     """Nonblocking peer channel.
 
     ``send`` returns immediately when the ZMQ queue cannot accept data; KVCR
     operation deadlines handle retry and failure. Constructed on main, but its
     sockets are only touched from the progress thread.
+
+    With rank and group_size, ranks share one IP address and advertise
+    bind_port. Each listens on bind_port + rank and connects to its peer rank.
     """
 
     endpoint: str | None
@@ -194,13 +220,25 @@ class ZmqPeerControlChannel:
         bind_host: str,
         bind_port: int,
         advertise_host: str,
+        *,
+        rank: int | None = None,
+        group_size: int | None = None,
     ) -> None:
+        self.endpoint = f"tcp://{advertise_host}:{bind_port}"
+        self.control_rank = rank
+        self.control_group_size = group_size
+        if rank is not None or group_size is not None:
+            if bind_host != advertise_host:
+                raise ValueError("Rank ports require matching hosts")
+            _validate_rank_ports(bind_host, bind_port, rank, group_size)
+            self._rank_header = _RANK_HEADER.pack(_RANK_MAGIC, group_size, rank)
+            self._next_route_warning = 0.0
+            bind_port += rank
         if bind_port <= 0:
             raise ValueError("KVCR control_port must be configured")
         self._bind_host = bind_host
         self._bind_port = bind_port
         self._advertise_host = advertise_host
-        self.endpoint = f"tcp://{advertise_host}:{bind_port}"
         self._bind_endpoint = f"tcp://{bind_host}:{bind_port}"
         self._listener = None
         self._ctx = None
@@ -210,7 +248,13 @@ class ZmqPeerControlChannel:
         self._input_wake_fd = None
 
     @classmethod
-    def from_shared_listener(cls, listener: socket.socket) -> "ZmqPeerControlChannel":
+    def from_shared_listener(
+        cls,
+        listener: socket.socket,
+        *,
+        rank: int | None = None,
+        group_size: int | None = None,
+    ) -> "ZmqPeerControlChannel":
         """Take ownership of a pre-bound TCP listener received by the service."""
         if listener.family != socket.AF_INET:
             raise ValueError("KVCR control listener must use TCP")
@@ -219,11 +263,14 @@ class ZmqPeerControlChannel:
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
             raise ValueError("KVCR control listener must already be listening")
         host, port = listener.getsockname()[:2]
-        channel = cls(host, int(port), host)
-        channel.adopt_listener(listener.detach())
-        # The service cannot reconstruct the primary's advertised host; the
-        # Guard replies using routes reflected in incoming requests.
-        channel.endpoint = None
+        base = port if rank is None else port - rank
+        channel = cls(host, base, host, rank=rank, group_size=group_size)
+        channel.adopt_listener(listener.fileno())
+        listener.detach()
+        if rank is None:
+            # The service cannot reconstruct the primary's advertised host; the
+            # Guard replies using routes reflected in incoming requests.
+            channel.endpoint = None
         return channel
 
     def control_bind_address(self) -> tuple[str, int]:
@@ -241,6 +288,11 @@ class ZmqPeerControlChannel:
         listener = socket.socket(fileno=listener_fd)
         try:
             host, port = listener.getsockname()[:2]
+            if self.control_rank is not None and (
+                (host, port) != self.control_bind_address()
+                or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            ):
+                raise ValueError("Wrong rank listener")
         except BaseException:
             # Detached, not closed: the hold owns this descriptor until the
             # adoption returns, and closes it on release; closing here would
@@ -249,7 +301,8 @@ class ZmqPeerControlChannel:
             raise
         self._listener = listener
         self._bind_endpoint = f"tcp://{host}:{int(port)}"
-        self.endpoint = f"tcp://{self._advertise_host}:{int(port)}"
+        if self.control_rank is None:
+            self.endpoint = f"tcp://{self._advertise_host}:{int(port)}"
 
     def initialize(self) -> None:
         if self._listener is None:
@@ -257,6 +310,7 @@ class ZmqPeerControlChannel:
         self._ctx = zmq.Context.instance()
         self._socket = self._ctx.socket(zmq.PULL)
         self._socket.linger = 0
+        self._multipart = False
         adopted_fd = os.dup(self._listener.fileno())
         try:
             self._socket.setsockopt(zmq.USE_FD, adopted_fd)
@@ -276,15 +330,28 @@ class ZmqPeerControlChannel:
             raise RuntimeError("KVCR control channel is not initialized")
         socket = self._outgoing.get(endpoint)
         if socket is None:
+            target = endpoint
+            if self.control_rank is not None:
+                address, _, port = endpoint.rpartition(":")
+                if not address.startswith("tcp://") or len(port) > 5:
+                    return False
+                if not port.isascii() or not port.isdecimal():
+                    return False
+                base = int(port)
+                if not 1 <= base <= 65536 - self.control_group_size:
+                    return False
+                target = f"{address}:{base + self.control_rank}"
             socket = self._ctx.socket(zmq.PUSH)
             socket.linger = 0
             try:
-                socket.connect(endpoint)
+                socket.connect(target)
             except zmq.ZMQError:
-                logger.warning("KVCR control connect failed to %s", endpoint)
+                logger.warning("KVCR control connect failed to %s", target)
                 socket.close()
                 return False
             self._outgoing[endpoint] = socket
+        if self.control_rank is not None:
+            message = self._rank_header + message
         try:
             socket.send(message, flags=zmq.NOBLOCK)
         except zmq.Again:
@@ -298,6 +365,25 @@ class ZmqPeerControlChannel:
             self._outgoing.pop(endpoint, None)
             return False
         return True
+
+    def _warn_wrong_route(self, message: bytes) -> None:
+        if len(message) < _RANK_HEADER.size or not message.startswith(_RANK_MAGIC):
+            return
+        now = time.monotonic()
+        if now < self._next_route_warning:
+            return
+        self._next_route_warning = now + 60
+        _, width, rank = _RANK_HEADER.unpack_from(message)
+        with suppress(Exception):
+            logger.warning(
+                "Dropped KVCR peer frame at %s "
+                "(expected rank %d of %d, received rank %d of %d)",
+                self._bind_endpoint,
+                self.control_rank,
+                self.control_group_size,
+                rank,
+                width,
+            )
 
     def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
         """Block until a peer message or ``wake_fd`` is readable, or ``timeout`` ends.
@@ -323,8 +409,17 @@ class ZmqPeerControlChannel:
         try:
             if not socket.poll(0):
                 return messages
-            while len(messages) < _MAX_RECV_BATCH:
+            for _ in range(_MAX_RECV_BATCH):
                 message = socket.recv(flags=zmq.NOBLOCK)
+                if self.control_rank is not None:
+                    # A multipart message may span multiple recv() calls.
+                    previous, self._multipart = self._multipart, socket.get(zmq.RCVMORE)
+                    if previous or self._multipart:
+                        continue
+                    if not message.startswith(self._rank_header):
+                        self._warn_wrong_route(message)
+                        continue
+                    message = message[_RANK_HEADER.size :]
                 messages.append((message, time.monotonic()))
         except zmq.Again:
             return messages

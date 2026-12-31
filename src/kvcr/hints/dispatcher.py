@@ -18,7 +18,9 @@ import msgspec
 from .hint_handler import _FetchHintHandler, _HintHandler, _NoRetainHintHandler
 from .hint_types import (
     HintType,
+    KvHintsEnvelope,
     _Hint,
+    _HintAction,
     _KVEvictOnFetchHint,
     _KVFetchHint,
     _KVInvalidateHint,
@@ -78,6 +80,52 @@ _HINT_TYPES: tuple[HintType, ...] = (
 logger = logging.getLogger(__name__)
 # Handlers run on hot paths; warn once per (phase, action type) about errors.
 _LOGGED_HANDLER_ERRORS: set[str] = set()
+
+
+_FORWARD_TYPES = {t.action_type: t for t in _HINT_TYPES}
+_ENVELOPE_DECODER = msgspec.msgpack.Decoder(KvHintsEnvelope)
+# Only the fallback after structural decoding fails has an action limit.
+# Above it, drop the entire batch, including valid neighbors, to bound recovery work.
+_MAX_ISOLATED_ACTIONS = 1 << 13
+
+
+def decode_hint_envelope(message: bytes) -> KvHintsEnvelope:
+    """Decode a hint envelope for ``parse_hints`` to validate."""
+    try:
+        return _ENVELOPE_DECODER.decode(message)
+    except msgspec.ValidationError:
+        fields = msgspec.msgpack.decode(message, type=dict)
+        actions = fields.pop("actions", None)
+        if not isinstance(actions, list):
+            raise
+        envelope = msgspec.convert({**fields, "actions": []}, type=KvHintsEnvelope)
+        if len(actions) > _MAX_ISOLATED_ACTIONS:
+            return envelope
+        for action in actions:
+            if isinstance(action, dict):
+                action = _HintAction(*map(action.get, _HintAction.__struct_fields__))
+            envelope.actions.append(action)
+        return envelope
+
+
+def filter_hint_actions(hint: dict) -> dict:
+    """Keep valid actions in wire order when forwarding a request hint."""
+    try:
+        decoded = msgspec.convert(hint, type=KvHintsEnvelope)
+    except msgspec.ValidationError:
+        # Isolate malformed actions with the same fallback as the receiving worker.
+        decoded = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    else:
+        # Match MessagePack's array decoding without mutating the caller's payload.
+        for action in decoded.actions:
+            if isinstance(hashes := action.payload.get("block_hashes"), tuple):
+                action.payload["block_hashes"] = list(hashes)
+    raw = hint["actions"]
+    accepted: list[int] = []
+    parse_hints(decoded, _FORWARD_TYPES, accepted_indices=accepted)
+    if len(accepted) == len(raw):
+        return hint
+    return dict(hint, actions=[raw[i] for i in accepted])
 
 
 def _warn_handler_error(action_type: str, phase: str) -> None:

@@ -1,6 +1,6 @@
 # KV Cache Runner (KVCR): Design and API
 
-Inference engines manage KV caches across GPU memory, host DRAM, local SSD, and remote object storage, both within a single node and across large clusters. Current approaches suffer from one of two failure modes: tight GPU coupling, where external entities manage GPU-side KV blocks and compete for kernel launch bandwidth, requiring continuous synchronization with the engine; or naive simplicity, where eviction happens reactively under peak memory pressure with no admission filtering and no cross-node coordination. Neither scales cleanly. In multi-node disaggregated serving, the problem compounds: prefix caches are distributed, routing decisions affect hit rates, and coordination without a clear authority creates either duplicated state or missed reuse.
+Inference engines manage KV caches across GPU memory, host DRAM, local SSDs, and remote object storage. An external cache manager that controls GPU blocks must stay in sync with the engine's scheduler. A cache that admits every block and evicts only under pressure can displace frequently reused prefixes. In disaggregated serving, routing decisions also determine whether a request can reuse a prefix cached on another node.
 
 **KV Cache Runner (KVCR)** uses capabilities already present in the KV router to simplify the cache-management boundary. The router tracks cache placement for routing, can incorporate harness-level context such as relationships among sub-agent requests, and passes relevant hints to KVCR. KVCR can therefore focus on local cache policy, residency, and data movement without duplicating the router's global view.
 
@@ -35,7 +35,11 @@ The framework's orchestration role extends across both caching and disaggregated
 
 Each KVCR manages only its own local DRAM and SSD and has no knowledge of peer block inventories. The KV router holds the cross-node mapping - kept as minimal as possible, keyed by `BlockKey` and optional prefix-path metadata - and provides request-scoped source hints. KVCR instances execute transfers directly via NIXL.
 
-This design uses the same router-directed source model for same-node and cross-node reuse. A shared node-level pool would add another ownership, coherence, isolation, and recovery boundary. Instead, the router identifies the source and NIXL selects the appropriate transport - for example, directly from one process's host memory into another process's GPU. Colocation changes the transport, not the ownership or coordination model.
+The router treats each inference replica as one logical source, regardless of how many KVCR instances serve it. The framework integration determines which workers hold each block or shard and aggregates inventory across workers. Each KVCR instance independently manages placement across its local tiers.
+
+Inventory and availability reports are advisory. Before serving a transfer, the source KVCR verifies local residency and protects the underlying memory until the transfer can no longer access it.
+
+This design uses the same router-directed source model for same-node and cross-node reuse. Sharing a cache pool across independent inference replicas would introduce additional ownership, coherence, isolation, and recovery requirements. Instead, the router identifies the source and NIXL selects the appropriate transport - for example, directly from one process's host memory into another process's GPU. Colocation changes the transport, not the ownership or coordination model.
 
 ### Extensibility and Adoptability
 
@@ -69,6 +73,8 @@ Figure 1 summarizes the component boundaries.
   <img src="figures/kv-architecture-detailed-light.svg" alt="KV Cache Runner Design Diagram">
 </picture>
 
+A single inference replica may use one or more KVCR instances, depending on how the framework organizes its memory. A framework with a shared host cache may use a single KVCR instance across tensor-parallel workers. When workers manage separate memory regions, each worker may run its own KVCR instance and execute transfers directly against its local memory.
+
 **Framework / Engine**
 - Sole owner of GPU memory: all block allocation, eviction decisions, scheduling
 - Decides which blocks enter or leave framework-owned memory and when; performs transfers directly or delegates to the KVCR for caching and cross-node serving
@@ -93,14 +99,14 @@ Figure 1 summarizes the component boundaries.
 **Optional KVCR-Guard**
 - Owns the KVCR-owned DRAM allocation when engine-failure resilience is enabled
 - Exposes one socket endpoint through which the active KVCR attaches and recovers the full committed state
-- Makes the pool available for direct access after attachment, so normal cache operations do not require an IPC round trip
+- Makes the pool available for direct access after attachment
 - Hosts a backup KVCR with its own NIXL agent; after fencing the failed active owner, the backup may serve already committed KVCR-owned KV data
 - Preserves committed state for hot start and transfers ownership back to a restarted in-process KVCR through a fenced handoff
 - Does not preserve framework-owned memory
 
 ### Memory Ownership and Recovery
 
-A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or owned by KVCR-Guard. This choice changes the pool lifetime and recovery guarantee, but not the cache API or policy semantics. The pool should remain near the GPUs it serves when the NUMA topology permits. When KVCR-Guard owns the pool, the active in-process KVCR attaches through a socket endpoint and then accesses the pool directly through shared memory, so normal cache operations require no IPC round trip.
+A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or owned by KVCR-Guard. This choice changes the pool lifetime and recovery guarantee, but not the cache API or policy semantics. The pool should remain near the GPUs it serves when the NUMA topology permits. When KVCR-Guard owns the pool, the active in-process KVCR attaches through a socket endpoint and then accesses the pool directly through shared memory, so normal pool access requires no IPC round trip through KVCR-Guard.
 
 `compatibility_manifest` identifies the framework, model, KV layout, and host representation needed to interpret cached data. A pool may contain multiple internal pools for different attention-head requirements. When `kvcr_guard_endpoint` is provided, KVCR attaches to the relevant preserved pool and verifies that the supplied manifest is compatible; initialization fails if the pool is unavailable or incompatible.
 
@@ -108,15 +114,13 @@ If the engine or GPU fails, KVCR-Guard verifies that the owning process has died
 
 ### State Model
 
-The memory, routing, and policy flows share a node-local state and operation model. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
+Each KVCR instance maintains its own local state and operation model for memory, routing, and policy. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
 
 Framework-owned memory and KVCR-owned memory use different residency types. Framework residency carries the framework descriptor and pin. KVCR residency carries the KVCR allocation, readiness, claims, and eviction state. Storage tiers likewise use location types suited to their own behavior. Remote endpoints and request-scoped hints belong to operation state rather than the block record.
 
-Residency state and operation state are deliberately disjoint. A `BlockRecord` does not embed or own operation lifecycle state; it only keeps references to related operation IDs when needed. The progress thread's polymorphic `in_flight_ops` collection owns the operations it advances and their progress-side lifecycle; each operation type defines how completion affects its resources. This lets block lookup remain stable while operations are created, coalesced, completed, cancelled, or removed independently.
+KVCR tracks residency separately from operation progress and cleanup. A `BlockRecord` can reference active operations by ID. Requests can share a residency, pin, or transfer, so cancelling one request must preserve the resources others still need.
 
-Evictable KVCR-owned residencies are tracked by a policy-scored eviction queue, while available pool slots are tracked separately for allocation. Auxiliary structures may support completion polling, pins that cover multiple keys, and reuse of established peer connections.
-
-Claims are attached to concrete residencies. They prevent KVCR-owned memory from being evicted while in use and keep framework-owned memory pinned until all dependent operations finish. Concurrent operations may share existing residencies, pins, or in-flight work; cancellation of one caller must not invalidate resources still needed by another. When an operation needs a KVCR residency that is currently evictable, the KVCR removes it from the evictable queue and acquires a claim before using it, making it non-evictable. Complete retained residencies become evictable after the last claim is released and any grace period for partial deliveries expires. Incomplete retained residencies stay allocated and non-evictable. Discarded or wholly uncommitted residencies are freed.
+KVCR claims a specific residency to prevent eviction and uses a pin to protect framework-owned memory. A complete retained copy becomes eligible for eviction once the last claim is released and any grace period for partial deliveries expires. Incomplete retained copies stay allocated and non-evictable. KVCR frees discarded or wholly uncommitted copies once all accesses have ended.
 
 ### Asynchronous Execution
 
@@ -131,11 +135,11 @@ Each operation is bounded by a deadline. When an operation times out or is cance
 When a framework instance goes down, its peers can be left waiting on dangling operations. KVCR must bound that wait while protecting memory that outstanding transfers may still access. It uses two deadlines, both measured from operation start:
 
 - **Operation deadline:** KVCR stops unsubmitted work and begins cancellation. The target probes the source once while transfer cleanup continues.
-- **Abandonment deadline:** if cleanup is still unresolved at this later deadline, the target sends a second probe to the source. KVCR notifies the local framework that affected memory may remain in use before returning a failed completion or handing that memory back.
+- **Abandonment deadline:** If cleanup is still unresolved, the target probes the source again. KVCR reports any remaining uncertainty before returning affected buffers to the framework.
 
 If a Guard handoff interrupts cleanup, the target can retry probes for a known writer after reporting failure. Intermediate replies do not extend either deadline, and late transfer completion cannot turn a failed operation into a success.
 
-Until safety is established, KVCR prevents affected allocations in its own pool from being evicted or reused, and the framework controls quarantine of its own memory. KVCR reports uncertain regions and notifies the framework if it later confirms that a transfer can no longer access them. A region is safe to reuse only after every transfer that could access it has stopped.
+Frameworks can register `on_resilience_event` to receive `TransferError` events identifying affected local buffers and their owners. On `uncertain`, the framework quarantines its affected buffers and KVCR retains claims on its own allocations. A matching `quiesced` event confirms that this operation can no longer access those buffers. It does not establish data validity. Reuse is safe only after every operation that could access the buffers has stopped.
 
 A transport error, a missed heartbeat, or a replacement peer at the same address does not prove that access has stopped. Confirmed death of the original source, for example through its KVCR Guard, permits reclamation only when the transport guarantees that its accesses have ended.
 
@@ -158,7 +162,7 @@ kvcr = KVCR(
     config=config,
 )
 
-kvcr.deposit(blocks, no_evict=False, hints=None, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
+kvcr.deposit(blocks, no_evict=False, hints=None, expected_layout=None) -> OperationHandle
 kvcr.query(block_key_list, request_id=None, expected_layout=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
@@ -166,13 +170,14 @@ kvcr.deliver(blocks, request_id=None) -> OperationHandle
 kvcr.release(release_handle_list) -> list[Result[None, Error]]      # release fetch/no-evict claims
 kvcr.align_sequence(ordered_keys: list[BlockKey], use_current_time=False) -> None
 
-kvcr.poll_completed() -> list[Completion]                          # drain individual completions
+kvcr.poll_completed() -> list[Completion]
 kvcr.abort(operation_handle, block_key_list=None)                  # cancel this fetch/deliver operation, optionally for selected keys
 kvcr.close()                                                       # synchronous teardown after framework-submitted jobs are drained
 
 # KVCR -> Framework
 framework.capacity_needed([(pool_name, num_slots), ...])           # last-resort capacity pressure signal
 framework.schedule_poll()                                          # optional non-blocking request to run poll_completed() on the owner thread
+framework.on_resilience_event(event)                               # optional callback for failures and transfer lifecycle events
 
 framework.request_pin(block_key_list) -> PinRequestId                             # enqueue a framework-owned source pin request
 framework.poll_pin_results() -> list[tuple[PinRequestId, PinResult]]               # drain completed requests; one pin may cover the full list
@@ -194,17 +199,18 @@ For valid inputs describing the same ordered references, both forms use the same
 
 **Using KVCR-owned DRAM**
 
-`deposit`/`deliver` - the framework initiates both; `deposit` pushes a block into the KVCR-owned pool and may retain an evictable copy, while `deliver` places a block into a framework-provided GPU or host-memory destination. `poll_completed` drives owner-thread KVCR work and reports outcomes, optionally paired with `schedule_poll` to arrange a poll turn when work is ready. A successful deposit means the source memory is safe to reuse; a successful delivery means the destination is ready.
+The framework allocates and frees its GPU and host buffers and initiates transfers in either direction.
+
+- `deposit` copies blocks from framework buffers into KVCR-owned DRAM. After a successful deposit, the framework can reuse the source buffers.
+- `deliver` writes blocks into framework-provided destinations. KVCR selects the source using local residency and router hints. After a successful delivery, the destinations are ready to use.
 
 Partial deposits use `expected_layout` to declare the full, fixed key layout. A leading `!` excludes a piece from local storage; a fetch can exclude additional pieces without changing an existing reservation. Concrete `MemoryRef` labels carry no marker, and excluding repeated pools requires named pieces. Immutable named pieces can be deposited across calls and delivered as they become ready. Incomplete local shares remain non-evictable; only complete local shares are recovered and advertised to the router.
 
-`fetch`/`release` - the framework asks KVCR to make a block resident in its DRAM pool and keep it pinned. After successful completion, the framework can use `deliver` to copy it into a framework-provided destination and call `release` when the pool claim is no longer needed.
+`fetch` makes a block resident in KVCR-owned DRAM and holds a claim on it. Setting `no_evict=True` on a `deposit` batch also requests a claim for every entry. Both operations return a release handle per successful entry. The framework can use `deliver` while holding a claim and calls `release` when it no longer needs guaranteed residency.
+
+Claims can create backpressure. When policy cannot free enough capacity, KVCR may invoke `capacity_needed` as a last resort. Each `(pool_name, num_slots)` pair asks the framework to release capacity in that pool. KVCR tracks pressure independently against each pool's capacity and low watermark. If capacity remains unavailable, affected committed entries complete with errors.
 
 `align_sequence` lets the framework supply sequence order and align the recency of ready blocks in KVCR-managed storage. It uses the newest access time among those blocks, or the current time when `use_current_time=True`. Missing or non-ready blocks are ignored. Alignment does not increment access counts or reserve residency.
-
-`deposit` also accepts a `no_evict` flag (batch-level, applies to all entries): when set, the KVCR keeps every completed slot non-evictable and returns a release handle per entry. A framework that wants guaranteed local DRAM residency behavior for selected KV blocks can get that behavior through `no_evict`, while the KVCR still handles sharing, routing visibility, transfer setup, and tiering policy. The framework calls `release` with the corresponding handle to clear the no-evict claim.
-
-The tradeoff is backpressure: when policy cannot free enough capacity - for example, because `no_evict` claims occupy a pool or an attempted eviction does not free its source - KVCR may invoke `capacity_needed` as a last-resort pressure signal. Each `(pool_name, num_slots)` request identifies the pool-local release batch the framework should satisfy. Pressure and its configured low watermark are tracked independently per pool. If sufficient capacity remains unavailable, affected committed entries complete with errors. Pool size and the free-slot threshold that triggers `capacity_needed` are deployment knobs.
 
 **Block availability query**
 
@@ -214,19 +220,17 @@ When the framework asks the KVCR whether a block is available, the KVCR responds
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - no known source or the local DRAM block does not satisfy `expected_layout`
 
-These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
+A `HIT` does not reserve a block. KVCR may evict it before the framework claims it. For peer DRAM, `FETCHABLE` means an eligible hint identifies a possible source. KVCR records that source as the preferred peer for later deliveries of the key within the request. The peer may serve the block from KVCR-owned DRAM or from framework-owned DRAM or HBM exposed through the pin API. The framework waits for `fetch` or `deliver` to succeed before using the data.
 
 `query` is fast and non-blocking because it reads local KVCR knowledge rather than calling the router. Remote source information arrives through `submit_hint`. If a two-step `query` is enabled, it may enqueue a configured object-store existence check, but it does not allocate memory, acquire pins, change residency, or start a transfer. After the first `MISS`, the framework can issue a follow-up `query` to get an updated evaluation.
 
-`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default. `probe` returns a handle, and `poll_completed` reports a result per key.
+`probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default.
 
 With `expected_layout`, both `query` and `probe` accept a subset of pieces directly or a full layout with exclusions marked by `!`. For local DRAM, `query` reports `HIT` when all requested pieces are ready, `FETCHING` when every missing piece is being written, and `MISS` otherwise. For remote blocks, `query` reports `FETCHABLE` based on an eligible hint without contacting the peer. `probe` checks current availability and reports `UNAVAILABLE` if the requested pieces are still being written, locally or remotely.
 
 Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
 
-**Data movement and framework pins**
-
-`deposit` copies from framework-owned memory into the KVCR's pool, while `deliver` places data into a framework-provided destination. `deliver` does not name a source; source selection remains with the KVCR and router. The KVCR does not allocate or free framework memory.
+**Framework pins and partial deliveries**
 
 To serve from framework-owned memory, the KVCR acquires a pin asynchronously through `request_pin` and `poll_pin_results`, reusing covered keys and requesting only the remainder; the framework keeps it valid until `release_pin` accepts release. `release_pin` must be safely retryable: `False` or an exception leaves release pending; `True` means the framework accepts responsibility for completing release, including retaining uncertain allocations until the matching `quiesced` event.
 
@@ -238,9 +242,9 @@ A deployment may choose to use only framework-owned memory. In that case, it use
 
 **Completion and cancellation**
 
-`fetch`, `deposit`, and `deliver` report per-entry outcomes through `poll_completed()`. Frameworks may register an optional `schedule_poll` hook to arrange a future poll on the KVCR owner thread whenever owner-side work is needed. The hook may run on another thread and must be non-blocking and non-reentrant.
+`deposit`, `fetch`, `deliver`, and `probe` return operation handles. On the owner thread, `poll_completed()` advances pending work and reports per-key outcomes. A poll can process internal work without returning any completions.
 
-Notifications are coalesced and rescheduled when work remains. A poll may return no results while processing internal work.
+The optional `schedule_poll` hook asks the framework to schedule a poll on the owner thread. The hook may run on another thread and must be non-blocking and non-reentrant. KVCR coalesces notifications and requests another poll when work remains.
 
 `abort` is best effort and may target selected entries. Shared acquisition or transfer work continues while other operations still depend on it.
 
@@ -248,7 +252,7 @@ Notifications are coalesced and rescheduled when work remains. A poll may return
 
 ## Router-KVCR API
 
-The router and KVCR interact through inventory events and request-scoped source hints.
+The router and KVCR interact through inventory events, request-scoped source hints, and independent cache-management hints.
 
 ```python
 # Python-style pseudocode
@@ -269,27 +273,27 @@ kvcr.discard_hint(request_id) # request is over or its hints should be discarded
 
 The router maintains an eventually-consistent global prefix inventory for cache-aware request routing. The router is the routing-key authority and supplies the hash of a request's content-derived `BlockKey` values. A `BlockKey` identifies one cacheable KV unit, while a `BlockKeyList` is an ordered exact request path rather than an implicit prefix expansion. The framework normally passes these keys unchanged to the KVCR; an integration with distinct local hashes translates them at its boundary. The key space may be namespaced by model version, quantization, KV layout, tenant, or hash algorithm, and the KVCR treats each full key as opaque.
 
-Framework-owned memory is reported through the framework's existing router event path. If needed, `tier_enter`/`tier_exit` reporting or `inventory_snapshot()` can be added to the KVCR API later.
+The framework reports its own memory through its existing router event path.
 
 KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
 
 ### KV transfer hints
 
-For data shared among engines on the same node, the router can use one KVCR as the source in hints sent to the other local KVCRs. A destination may retain a local copy when replication is worthwhile. Otherwise, the router includes `no_retain` in `submit_hint`. The destination still satisfies any committed framework request; `no_retain` marks the advertised hashes so later deposits of those blocks are dropped, except when filling an existing partial copy.
+The router uses block availability and its internal cost model to select a source replica or omit the hint. When KV data is distributed across tensor-parallel workers, a single source endpoint can identify the replica, and each participating KVCR instance can transfer data directly from its corresponding source rank. This requires compatible block placement and layouts across replicas. A TP-independent representation can support transfers across different parallel configurations.
 
-The router may choose not to send a hint based on its internal cost model. The router also considers sending hints for matching TP layouts, meaning prefill-to-prefill, decode-to-decode, and aggregated deployments, which cover many use cases. A TP-independent host representation further removes that constraint.
+For example, the router can direct one replica to read from another on the same node and use `no_retain` to suppress redundant deposits at the destination. The destination still serves committed framework requests. The [Policy API](#policy-api) defines when a deposit takes precedence over `no_retain`.
 
 #### Request-scoped hints
 
 KVCR-to-KVCR movement is destination-initiated for request-scoped hints. A request-scoped `kv.fetch` gives the destination the source node, KVCR control endpoint, and advertised hashes. It provides advice for copying and does not request source removal. When the hint has no source control endpoint, the destination uses its local storage information or checks object storage when enabled. The router does not need object-store inventory for locality decisions, but may track object presence to issue source hints.
 
-`submit_hint` may establish the peer connection, but does not start data movement or remote pinning yet. The framework initiates copying through `fetch()` or `deliver()` with the same request ID; the configured key adapter matches its full `BlockKey` values against the hint hashes.
+Calling `submit_hint` with a request-scoped source hint may establish a peer connection. The framework initiates copying and any required remote pinning through `fetch()` or `deliver()` with the same request ID. The configured key adapter matches the framework's full `BlockKey` values against the hint hashes.
 
 `kv.evict_on_fetch` uses the same payload and request ID, but removes the source's eligible local DRAM copies of whole keys successfully retrieved through `fetch()` or `deliver()`. Destination cache hits and `deliver()` calls that request only part of a key leave the source unchanged. Framework-owned memory can supply the data and is always retained. G3 copies and local DRAM copies protected by `no_evict` are also retained.
 
 `kv.fetch` and `kv.evict_on_fetch` accept optional `no_retain`: `true` sets the mark, `false` clears it, and omission or `null` leaves it unchanged. The setting applies to all advertised hashes when the hint arrives, even if the request fails or never uses those hashes.
 
-Each hint in an envelope is parsed and handled independently. `discard_hint` normally reports that the relevant request is over, and also permits an integration to discard the request-scoped hint early. A route-time `submit_hint` may carry a whole request's block hashes from one source. In the future, if necessary, multi-source assembly can be added by splitting the list into multiple hinted operations.
+A single hint can cover all of a request's block hashes from one source. KVCR processes each action in an envelope independently. The framework calls `discard_hint` when the request ends or to discard its source advice early.
 
 #### Independent hints
 
@@ -299,18 +303,17 @@ During submission, the source resolves hashes into full keys and sends one contr
 
 KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when a DRAM fill completes. When resolving `block_hashes` for `kv.prefetch` or `kv.move`, KVCR looks up each hash independently. If no local `BlockKey` matches, KVCR reports `not_found` for that hash. If two or more distinct `BlockKey` values map to the same hash, KVCR reports `ambiguous_hash` and skips that hash.
 
-
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
 `kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and the grace period for partial peer deliveries, and waits for existing readers to drain.
 
 ### Peer control and liveness
 
-The router is never on the data path: KVCR instances execute transfers peer-to-peer via NIXL. Source endpoints remain request-scoped rather than becoming part of global block state, so this coordination adds no KVCR-side peer inventory.
+Peer selection is scoped to a request or operation. KVCR can reuse connections without maintaining an inventory of blocks held by peers.
 
-Peer transfers use a separate control channel for connection metadata, acknowledgements, and transfer control; payload bytes move directly through NIXL and never traverse the router or control channel. Peer-protocol versioning and compatibility checks may be added as needed.
+Peers exchange connection metadata, transfer commands, and acknowledgements over a control channel. NIXL moves KV data directly between peers, bypassing both the router and the control channel.
 
-The engine and router already maintain engine liveness, so loss of an in-process KVCR is covered by the engine's existing heartbeat path and does not require another periodic KVCR heartbeat. If a future recovery design requires KVCR-Guard to advertise liveness or takeover directly to the router, that channel can be added then.
+The router tracks engine liveness through the engine's existing heartbeat. An in-process KVCR shares the engine's lifetime and needs no separate heartbeat.
 
 ---
 

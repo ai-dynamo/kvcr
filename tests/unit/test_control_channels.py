@@ -19,6 +19,9 @@ from kvcr import ZmqPeerControlChannel
 from kvcr.runtime.control_channels import (
     _FRAME_HEADER,
     _MAX_FRAME_BYTES,
+    _MAX_RECV_BATCH,
+    _RANK_HEADER,
+    _RANK_MAGIC,
     FramedConnection,
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
@@ -333,3 +336,33 @@ def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
                 time.sleep(0.01)
                 received.extend(message for message, _ in guard.recv())
             assert b"guard" in received
+
+
+def test_peer_uses_matching_rank_and_rejects_wrong_route(caplog):
+    host = "127.0.0.1"
+    left, right = free_port(count=2), free_port(count=2)
+    wrong = ZmqPeerControlChannel(host, right, host, rank=0, group_size=2)
+    with listening_socket(right + 1) as listener:
+        with pytest.raises(ValueError, match="Wrong rank"):
+            wrong.adopt_listener(listener.fileno())
+        dst = ZmqPeerControlChannel.from_shared_listener(listener, rank=1, group_size=2)
+    with (
+        closing(dst),
+        closing(ZmqPeerControlChannel(host, left, host, rank=1, group_size=2)) as src,
+        _push_socket() as wire,
+    ):
+        src.initialize()
+        dst.initialize()
+        assert dst.endpoint == f"tcp://{host}:{right}"
+        assert src.send(dst.endpoint, b"probe")
+        assert src.send(dst.endpoint, b"write")
+        assert _recv_until(dst, 2) == [b"probe", b"write"]
+        wire.connect(f"tcp://{host}:{right + 1}")
+        header = _RANK_HEADER.pack(_RANK_MAGIC, 2, 1)
+        wire.send_multipart([b"x"] * _MAX_RECV_BATCH + [header + b"fragment"])
+        wire.send(_RANK_HEADER.pack(_RANK_MAGIC, 2, 0) + b"wrong rank")
+        wire.send(_RANK_HEADER.pack(_RANK_MAGIC, 3, 1) + b"wrong width")
+        wire.send(header + b"valid")
+        assert _recv_until(dst, 1) == [b"valid"]
+        assert len(caplog.messages) == 1
+        assert "expected rank 1 of 2, received rank 0 of 2" in caplog.messages[0]
