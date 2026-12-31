@@ -38,7 +38,7 @@ def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
         [
             _fetch_hint("a", "tcp://a:1", (1, 2, 1)),
             _HintAction("x", "kv.future_action", "1.0", {}),
-            _fetch_hint("bad", "", (3,)),
+            _fetch_hint("a", "", (3,)),  # Same ID as the first, valid fetch.
             _fetch_hint("b", "tcp://b:1", (4,), no_retain=None),
             _HintAction("nr", "kv.no_retain", "1.0", {"block_hashes": [1]}),
             _HintAction(
@@ -58,7 +58,7 @@ def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
     ]
     assert [(r.action_id, r.status, r.reason) for r in rejected] == [
         ("x", HintStatus.REJECTED, "unsupported_action_type"),
-        ("bad", HintStatus.REJECTED, "invalid router hint"),
+        ("a", HintStatus.REJECTED, "invalid router hint"),
         ("nr", HintStatus.REJECTED, "no_retain must be a boolean"),
     ]
     assert all(r.message_id == "m" for r in rejected)
@@ -78,7 +78,9 @@ def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
     first["payload"]["block_hashes"] = (1, 2)
     # Only the fallback for malformed envelopes limits the number of actions.
     monkeypatch.setattr(dispatcher, "_MAX_ISOLATED_ACTIONS", len(actions) - 1)
-    assert dispatcher.filter_hint_actions(wire)["actions"] == [first, second, clear]
+    valid = dispatcher.filter_hint_actions(wire)
+    assert valid["actions"] == [first, second, clear]
+    assert dispatcher.filter_hint_actions(valid) is valid
     actions[1] = None
     assert not dispatcher.filter_hint_actions(wire)["actions"]
     actions.pop()

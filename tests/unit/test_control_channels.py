@@ -19,6 +19,7 @@ from kvcr import ZmqPeerControlChannel
 from kvcr.runtime.control_channels import (
     _FRAME_HEADER,
     _MAX_FRAME_BYTES,
+    _MAX_RECV_BATCH,
     FramedConnection,
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
@@ -356,7 +357,7 @@ def test_peer_uses_matching_rank_and_rejects_wrong_route(caplog):
         assert src.send(dst.endpoint, b"write")
         assert _recv_until(dst, 2) == [b"probe", b"write"]
         wire.connect(f"tcp://{host}:{right + 1}")
-        wire.send_multipart([b"x", dst._header + b"fragment"])
+        wire.send_multipart([b"x"] * _MAX_RECV_BATCH + [dst._header + b"fragment"])
         wire.send(dst._ports.header(0) + b"wrong rank")
         wrong_width = msgspec.structs.replace(dst._ports, group_size=3).header(1)
         wire.send(wrong_width + b"wrong width")
