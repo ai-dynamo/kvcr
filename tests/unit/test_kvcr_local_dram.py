@@ -1240,8 +1240,10 @@ def test_align_sequence_updates_policy_and_journal(
     )
     records = _g2_recovered(first=0, last=1)
     first, last = records
-    records[first].last_access = 3.0 if access_first else None
-    records[first].access_count = int(access_first)
+    if access_first:
+        # A newer peer read can be recorded while an older batch releases claims.
+        records[first].note_access(3.0)
+        records[first].note_access(2.0)
     install_recovery_records(kvcr._core, records)
     missing = BlockKey(b"missing")
     filling = BlockKey(b"filling")
@@ -1267,7 +1269,7 @@ def test_align_sequence_updates_policy_and_journal(
         (meta.block_key, meta.position, meta.last_access, meta.access_count)
         for meta in blocks
     ] == [
-        (first, 1, expected_time, int(access_first)),
+        (first, 1, expected_time, 2 if access_first else 0),
         (last, 3, expected_time, 0),
     ]
     assert set(kvcr._core._block_record_map) == {first, last, filling}

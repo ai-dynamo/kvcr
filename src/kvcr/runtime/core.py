@@ -228,7 +228,8 @@ class _BlockRecord(msgspec.Struct, gc=False):
 
     def note_access(self, now: float) -> None:
         self.access_count += 1
-        self.last_access = now
+        if self.last_access is None or now > self.last_access:
+            self.last_access = now
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
