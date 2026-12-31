@@ -91,7 +91,7 @@ def test_target_terminal_reason_preserves_cause(
     trace.failure_reason = prior
     backend = SimpleNamespace(
         _kvcr=SimpleNamespace(
-            _clock=lambda: 10.0, _grouped_descriptor_bytes=lambda _: 16
+            _clock=lambda: 10.0, _batch_descriptor_bytes=lambda groups, indices: 16
         ),
         _telemetry_enabled=True,
         _record_progress_duration=lambda *args: None,

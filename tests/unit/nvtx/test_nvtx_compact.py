@@ -250,11 +250,11 @@ def test_target_only_scans_descriptors_at_medium_without_telemetry(
         _nvtx, "memory_kind", lambda refs, regions: calls.append("memory") or 1
     )
     kvcr, agent, control = make_target()
-    grouped_bytes = kvcr._core._grouped_descriptor_bytes
+    batch_bytes = kvcr._core._batch_descriptor_bytes
     monkeypatch.setattr(
         kvcr._core,
-        "_grouped_descriptor_bytes",
-        lambda groups: calls.append("bytes") or grouped_bytes(groups),
+        "_batch_descriptor_bytes",
+        lambda *args: calls.append("bytes") or batch_bytes(*args),
     )
     kvcr.submit_hint(_router_hint("tcp://source:1"), "request")
     blocks = {

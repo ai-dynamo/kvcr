@@ -2346,8 +2346,8 @@ def test_remote_framework_dram_transfers_available_keys(
     assert source_pinning.unpins == ["pin"]
 
     # Telemetry and the DEBUG completion event share one byte calculation.
-    byte_count = Mock(wraps=target._core._grouped_descriptor_bytes)
-    monkeypatch.setattr(target._core, "_grouped_descriptor_bytes", byte_count)
+    byte_count = Mock(wraps=target._core._batch_descriptor_bytes)
+    monkeypatch.setattr(target._core, "_batch_descriptor_bytes", byte_count)
     target_agent.notifs["source"] = [notification]
     completed = _poll_until(target, bool)
     byte_count.assert_called_once()

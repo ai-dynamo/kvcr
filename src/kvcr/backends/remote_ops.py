@@ -536,8 +536,8 @@ class _TargetPullOp(_RemoteOp):
                 or debug
                 or (trace is not None and trace.tracer.level == "medium")
             ):
-                completed_bytes = backend._kvcr._grouped_descriptor_bytes(
-                    _select_destinations(self.dst_descriptors, completed_indices)
+                completed_bytes = backend._kvcr._batch_descriptor_bytes(
+                    self.dst_descriptors, completed_indices
                 )
             if trace is not None:
                 if not success and reason is Reason.REMOTE_FAILURE:
@@ -958,7 +958,7 @@ class _SourceWriteOp(_RemoteOp):
             self.op_id[1],
             self.route[0],
             len(self.source_keys) if self.success else 0,
-            self._backend._kvcr._grouped_descriptor_bytes(self.src_descriptors)
+            self._backend._kvcr._batch_descriptor_bytes(self.src_descriptors)
             if self.success
             else 0,
             result,

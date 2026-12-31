@@ -484,7 +484,7 @@ class _RemoteFWDram:
                 op_handle,
                 source,
                 len(keys),
-                kvcr._grouped_descriptor_bytes(op.dst_descriptors),
+                kvcr._batch_descriptor_bytes(op.dst_descriptors),
             )
         try:
             if local_fill:
@@ -1267,7 +1267,7 @@ class _RemoteFWDram:
                 len(keys),
                 # Pinless destinations are validated later; don't inspect them.
                 (
-                    self._kvcr._grouped_descriptor_bytes(dst_descriptors)
+                    self._kvcr._batch_descriptor_bytes(dst_descriptors)
                     if self._framework_pinning
                     else "unvalidated"
                 ),

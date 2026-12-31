@@ -1626,15 +1626,22 @@ class _KVCRCore:
             return self._uniform_block_size * len(refs)
         return sum(self._block_sizes[ref.label.partition(":")[0]] for ref in refs)
 
-    def _grouped_descriptor_bytes(self, groups: _Destinations) -> int:
+    def _batch_descriptor_bytes(
+        self, groups: _Destinations, indices: Sequence[int] | None = None
+    ) -> int:
         if isinstance(groups, _DeliveryBatch):
             row_bytes = sum(
                 self._block_sizes[label.partition(":")[0]] for label in groups.labels
             )
-            return row_bytes * len(groups)
+            return row_bytes * (len(groups) if indices is None else len(indices))
+        rows = (
+            groups
+            if indices is None or len(indices) == len(groups)
+            else (groups[i] for i in indices)
+        )
         if self._uniform_block_size is not None:
-            return self._uniform_block_size * sum(map(len, groups))
-        return self._descriptor_bytes(chain.from_iterable(groups))
+            return self._uniform_block_size * sum(map(len, rows))
+        return self._descriptor_bytes(chain.from_iterable(rows))
 
     @staticmethod
     def _batch_rows(batch: MemoryRefBatch) -> dict[BlockKey, int]:
