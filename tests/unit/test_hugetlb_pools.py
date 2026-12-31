@@ -4,6 +4,7 @@
 
 import ctypes
 import errno
+import mmap
 import os
 import sys
 import threading
@@ -115,24 +116,22 @@ def test_unavailable_hugetlb_uses_pool_dir(dirs, monkeypatch, case):
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
-def test_numa_guard_fallback_and_rollback(dirs, monkeypatch, error):
+def test_numa_guard_fallback_and_rollback(dirs, monkeypatch, error, caplog):
     """Guard 0 falls back to ordinary pages. Guard 1 fails during placement."""
     base, mount = dirs
-    monkeypatch.setenv("KVCR_GUARD_NUMA_NODES", "65,0")
     workers = []
     reserve = os.posix_fallocate
 
     def prefer(mode, mask, size):
         workers.append(threading.current_thread())
-        assert mode == 1 and size == 1024
-        if len(workers) > 2:
-            assert mask[0] == 1
-            if error is KeyboardInterrupt:
-                raise error
-            return -1
-        bits = ctypes.sizeof(ctypes.c_ulong) * 8
-        assert sum(word << (i * bits) for i, word in enumerate(mask)) == 1 << 65
-        return 0
+        assert mode == 1 and size == 1025
+        if mask[0] == 1:
+            raise error
+        assert mask[-1] == 1 << (8 * ctypes.sizeof(ctypes.c_ulong) - 1)
+        if len(workers) == 1:
+            return 0
+        ctypes.set_errno(errno.EPERM)
+        return -1
 
     def populate(fd, offset, size):
         assert threading.current_thread() is workers[-1]
@@ -144,10 +143,32 @@ def test_numa_guard_fallback_and_rollback(dirs, monkeypatch, error):
     monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=lib))
     monkeypatch.setattr(os, "posix_fallocate", populate)
     with pytest.raises(error):
-        _PoolRegistry(base, 2, (8192,), 8192, "digest")
+        _PoolRegistry(base, 2, (8192,), 8192, "digest", guard_numa_nodes=(1023, 0))
+    assert "inherited memory policy for this pool" in caplog.text
     assert len(workers) == (4 if error is OSError else 3)
     assert all(not t.is_alive() for t in workers)
     assert not _files(base) and not _files(mount)
+
+
+def test_numa_placement_sampling_is_bounded_and_optional(monkeypatch):
+    lib = Mock()
+    seen = set()
+
+    def query(out, mask, size, address, flags):
+        assert flags == 3 and address not in seen
+        seen.add(address)
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_int))[0] = len(seen) % 2
+        return 0
+
+    with mmap.mmap(-1, 1024 * 4096) as mapping:
+        lib.get_mempolicy.side_effect = query
+        monkeypatch.setattr(memmap, "backing_page_size", lambda fd: 4096)
+        assert "32/64" in memory._sample_placement(lib, 0, mapping, 1)
+        lib.get_mempolicy = Mock(return_value=-1)
+        assert "unknown" in memory._sample_placement(lib, 0, mapping, 1)
+        monkeypatch.setattr(memmap, "backing_page_size", lambda fd: 0)
+        assert "unverified" in memory._sample_placement(lib, 0, mapping, 1)
+        lib.get_mempolicy.assert_called_once()
 
 
 def test_purge_skips_an_unopenable_or_symlinked_hugetlb_dir(dirs, monkeypatch):

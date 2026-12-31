@@ -220,8 +220,6 @@ Keep public APIs typed and small. Prefer explicit configuration over hidden proc
 
 ### KVCR guard service
 
-Optionally set `KVCR_GUARD_NUMA_NODES` to one comma-separated preferred memory node per Guard, in rank order. Leave it unset to use the service’s normal memory policy.
-
 The KVCR guard service owns pool lifecycle. It pre-allocates `--guard-count` Guard-owned pool groups before exposing its socket. Every group has the same ordered set of usable pool sizes from `--pool-sizes-gb`. A worker claims a whole group by Guard index; its pools outlive that worker but not the service.
 
 Before starting, ensure `/run/kvcr` and `/dev/shm/kvcr` exist and are writable by the user running the service:
@@ -252,6 +250,7 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--socket-path` | Unix socket the workers connect to |
 | `--pool-dir` | Writable directory holding the pool files |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
+| `--guard-numa-nodes` | Optional preferred NUMA node IDs in Guard order, e.g. `0,0,1,1` for four Guards. Omit to inherit the memory policy. |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
 | `--compatibility-digest` | Exact digest every claimant must provide |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
@@ -263,6 +262,10 @@ Heartbeat promotion kills the worker it promotes over. On a missed deadline the 
 Each Guard gets one fixed 100 MiB recovery-journal region, added on top of the listed usable sizes. The example therefore creates one mapping of 64 GiB plus 100 MiB, laid out as `[journal header + journal payload][pool 0][pool 1]`. Pool sizes are rounded down to the native memory-page boundary.
 
 Pool backing is chosen automatically and best-effort, with no configuration, and works without any hugetlbfs: HugeTLB (a pool file on a writable `hugetlbfs` mount with enough free pages, such as `/dev/hugepages` or a Kubernetes `HugePages-*` volume), then transparent huge pages (THP) on Linux with Python 3.12+, then base pages. A HugeTLB allocation that fails (no pages, no space) and a THP mapping that cannot be set up log a warning and use the next tier; other failures, such as being unable to identify a pool's filesystem, are not retried and fail. A worker receives the pool as a file descriptor over the claim socket, so its container needs no pool-directory or hugetlbfs mount; only the Guard container needs the mount (and a matching `hugepages-<size>` limit).
+
+Guard checks requested nodes before pool cleanup. If `libnuma.so.1` is missing or `set_mempolicy` is blocked, it warns and keeps the inherited policy. Linux can spill to other nodes under memory pressure.
+
+On tmpfs, a mount policy can override the preference. On hugetlbfs, placement depends on free huge pages per node. The startup log samples up to 64 pages on these filesystems. On regular filesystems such as ext4 or XFS, `posix_fallocate` reserves file space without guaranteeing DRAM placement.
 
 A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest, control_bind)` with its Guard's control address and each ordered pool's name and block size. The returned `KVCRPoolHold` owns the exclusive lease and exposes the mapped pools through `local_dram.pools` as `(name, address, size_bytes)`. Pool block sizes may differ. The pre-release wire protocol remains version 1.
 

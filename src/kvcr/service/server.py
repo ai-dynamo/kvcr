@@ -36,6 +36,7 @@ from .memory import (
     _OPEN_FLAGS,
     _POOL_PREFIX,
     KVCRPoolSpec,
+    _check_pool_nodes,
     _KVCRPoolOwner,
     _pool_dir_guard,
     _reclaim_pool_if_orphaned,
@@ -70,19 +71,6 @@ _ORPHANED_POOL_NAME = re.compile(rf"{re.escape(_POOL_PREFIX)}-.+-[0-9a-f]{{32}}"
 _GB = 1 << 30
 
 
-def _pool_nodes(count: int) -> tuple[int | None, ...]:
-    """Validate every node before the registry starts purging or allocating."""
-    value = os.getenv("KVCR_GUARD_NUMA_NODES")
-    if value is None:
-        return (None,) * count
-    parts = value.split(",")
-    if len(parts) != count or any(
-        not re.fullmatch("[0-9]{1,4}", node) or int(node) >= 1024 for node in parts
-    ):
-        raise ValueError("KVCR_GUARD_NUMA_NODES requires one node (0-1023) per Guard")
-    return tuple(map(int, parts))
-
-
 class _PoolRegistry:
     """A directory of pool groups, each owned by one Guard thread.
 
@@ -99,6 +87,7 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        guard_numa_nodes: tuple[int, ...] | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
@@ -110,7 +99,8 @@ class _PoolRegistry:
         self.on_uncontained_failure = functools.partial(
             logger.critical, "Uncontained KVCR pool failure: %s"
         )
-        nodes = _pool_nodes(guard_count)
+        if guard_numa_nodes is not None and len(guard_numa_nodes) != guard_count:
+            raise ValueError("Expected one NUMA node per Guard")
         self._purge_orphaned_pools()
         mapping_bytes = journal_bytes + sum(pool_sizes_bytes)
         for rank in range(guard_count):
@@ -120,7 +110,7 @@ class _PoolRegistry:
                     pool_size_bytes=mapping_bytes,
                     journal_bytes=journal_bytes,
                     pool_dir=self._pool_dir,
-                    preferred_node=nodes[rank],
+                    preferred_node=guard_numa_nodes[rank] if guard_numa_nodes else None,
                 )
                 # Built with the group, not a claim: a Guard that cannot attach its
                 # allocation is better discovered at startup than when a worker dies.
@@ -554,6 +544,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        guard_numa_nodes: tuple[int, ...] | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -578,6 +569,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            guard_numa_nodes=guard_numa_nodes,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -737,6 +729,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
     parser.add_argument(
+        "--guard-numa-nodes",
+        metavar="N0,N1,...",
+        help="one preferred memory node per Guard in index order, e.g. 0,0,1,1",
+    )
+    parser.add_argument(
         "--pool-sizes-gb",
         type=_parse_pool_sizes_gb,
         dest="pool_sizes_bytes",
@@ -777,6 +774,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
+    if args.guard_numa_nodes is not None:
+        nodes = args.guard_numa_nodes.split(",")
+        if len(nodes) != args.guard_count or any(
+            not re.fullmatch("[0-9]{1,4}", node) or int(node) >= 1024 for node in nodes
+        ):
+            parser.error("--guard-numa-nodes requires one node (0-1023) per Guard")
+        try:
+            args.guard_numa_nodes = _check_pool_nodes(tuple(map(int, nodes)))
+        except (OSError, RuntimeError) as error:
+            parser.error(f"--guard-numa-nodes: {error}")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -841,6 +848,7 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    guard_numa_nodes=args.guard_numa_nodes,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(

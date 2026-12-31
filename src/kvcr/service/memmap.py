@@ -19,6 +19,7 @@ _MADV_COLLAPSE = 25  # Linux 6.1+, not exposed by all Python mmap builds.
 _MAP_FIXED = 0x10  # Linux: replace only the interior of our owned reservation.
 _SUBDIR = "kvcr"
 _HUGETLBFS_MAGIC = 0x958458F6  # statfs f_type
+_TMPFS_MAGIC = 0x01021994
 
 
 def round_up(size: int, alignment: int) -> int:
@@ -76,6 +77,11 @@ def pool_dirs() -> list[Path]:
 
 def hugetlb_page_size(fd: int) -> int:
     """The huge-page size if ``fd`` is on hugetlbfs, else 0."""
+    return backing_page_size(fd, huge_only=True)
+
+
+def backing_page_size(fd: int, *, huge_only: bool = False) -> int:
+    """Page size for memory-backed pools, or zero for other filesystems."""
     if sys.platform != "linux":  # the buffer below is sized for Linux's struct statfs
         return 0
     statfs = ctypes.create_string_buffer(256)  # struct statfs: f_type comes first
@@ -83,6 +89,8 @@ def hugetlb_page_size(fd: int) -> int:
         # Unknown backing must not take the fixed-address overlay or a guessed length.
         raise OSError(ctypes.get_errno(), "cannot identify the pool's filesystem")
     f_type = ctypes.c_long.from_buffer(statfs).value & 0xFFFFFFFF
+    if not huge_only and f_type == _TMPFS_MAGIC:
+        return mmap.PAGESIZE
     # hugetlbfs reports its huge-page size as the block size.
     return os.fstatvfs(fd).f_bsize if f_type == _HUGETLBFS_MAGIC else 0
 
