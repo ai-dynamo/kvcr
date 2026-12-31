@@ -861,7 +861,7 @@ def test_remote_fetch_timeout_keeps_slot_until_source_is_terminal(
     if resolution == "queued":
         # Progress accepts success before expiry; main consumes it after expiry.
         agent.notifs["source"] = [_write_done_notification(message["op_handle"])]
-        _wait_until(lambda: not target._core._progress._completed.empty())
+        _wait_until(lambda: operation.state is _TargetPullState.FINISHED)
 
     now = deadline  # Expired, but still before abandonment.
     completed = dict(_poll_until(target, lambda completed: len(completed) == 2))
@@ -2259,18 +2259,19 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
 
 
 @pytest.mark.parametrize(
-    ("eager_ctrl_connect", "missing_indices", "batched"),
+    ("eager_ctrl_connect", "missing_indices", "make_blocks"),
     [
-        (False, (), False),
-        (True, (), True),
-        (False, (1,), False),
-        (False, (0,), True),
+        (False, (), "mapping"),
+        (True, (), "batch"),
+        (False, (1,), "mapping"),
+        (False, (0,), "batch"),
     ],
+    indirect=["make_blocks"],
 )
 def test_remote_framework_dram_transfers_available_keys(
     eager_ctrl_connect: bool,
     missing_indices: tuple[int, ...],
-    batched: bool,
+    make_blocks,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2327,16 +2328,7 @@ def test_remote_framework_dram_transfers_available_keys(
         source_control.incoming.extend(message for _, message in target_control.sent)
         target_control.sent = []
 
-    blocks = (
-        MemoryRefBatch(
-            end_point_name="target",
-            keys=keys,
-            labels=[""],
-            element_indices=range(len(keys)),
-        )
-        if batched
-        else {key: [_mem_descriptor(index)] for index, key in enumerate(keys)}
-    )
+    blocks = make_blocks(keys, [""], range(len(keys)))
     op_handle = target.deliver(blocks, request_id="req")
     _start_write_sent(target_control)
     source_control.incoming.extend(message for _, message in target_control.sent)
@@ -2575,7 +2567,9 @@ def pair():
     pair.until(pair.idle)
 
 
-def test_remote_batch_preserves_key_and_piece_order():
+def test_remote_batch_preserves_key_and_piece_order(caplog, monkeypatch):
+    monkeypatch.setenv("KVCR_NVTX_LEVEL", "off")
+    caplog.set_level(logging.DEBUG, logger="kvcr.runtime.core")
     pair = _Pair(source_slots=4)
     source, target = pair.source, pair.target
     source.agent.state = "DONE"
@@ -2605,6 +2599,10 @@ def test_remote_batch_preserves_key_and_piece_order():
     assert all(entry.success for entry in target.results[delivery].values())
     assert target.pieces.raw == b"y" * 16 + b"x" * 16
     assert target.primary.raw == b"b" * 16 + b"a" * 16
+    assert any(
+        "target_transfer_completed" in event and "blocks=2 bytes=64 " in event
+        for event in caplog.messages
+    )
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):
