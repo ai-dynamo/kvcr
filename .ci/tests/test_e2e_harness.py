@@ -15,6 +15,7 @@ import pytest
 E2E = Path(__file__).parents[2] / "tests" / "e2e"
 sys.path.insert(0, str(E2E))
 
+import run_ci_profile  # noqa: E402
 from harness import cases, common, stack, telemetry  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location("kvcr_e2e_runner", E2E / "run_e2e.py")
@@ -265,14 +266,14 @@ def test_expected_hit_blocks_excludes_last_block_and_caps_by_shared_prefix():
 
 
 def test_prompts_share_only_the_intended_prefix():
-    prompts = cases.Prompts("abc")
+    prompts = cases.Prompts("abc", cases.room_numbers("abc"))
     texts = prompts.all()
     assert len(set(texts.values())) == len(texts)
     p1 = prompts.tc02_p1
     assert texts["tc02_full"].startswith(p1) and texts["tc02_partial"].startswith(p1)
     assert texts["tc02_full"][len(p1) :] != texts["tc02_partial"][len(p1) :]
-    assert not texts["tc02_absent"].startswith(p1[:20])
-    assert all(text.endswith(prompts.tail) for text in texts.values())
+    assert not texts["tc02_absent"].startswith(p1.split("\n\n")[0])
+    assert all(text.endswith(prompts.room_question) for text in texts.values())
 
 
 # -- case results, BLOCKED handling, JUnit -----------------------------------
@@ -490,6 +491,21 @@ def test_kernel_release_parsing(monkeypatch):
 # -- runner arguments --------------------------------------------------------
 
 
+def test_vllm_ci_matrix(tmp_path):
+    profiles = run_ci_profile.load_profiles()
+    assert set(profiles) == {
+        f"vllm-{family}-{topology}-{mode}"
+        for family in ("dense", "gdn", "mamba")
+        for topology in ("agg", "disagg")
+        for mode in ("nonguard", "guard")
+    }
+    for name, profile in profiles.items():
+        command = run_ci_profile.build_command(profile, tmp_path)
+        args = runner.arguments(command[3:])  # Skip python -u run_e2e.py.
+        assert args.mode == profile["mode"], name
+        assert ("TC-04" in args.cases) == (args.mode == stack.GUARD), name
+
+
 def test_arguments_validate_gpus_and_cases(tmp_path):
     args = runner.arguments(["--output-dir", str(tmp_path), "--cases", "tc-01, TC-04"])
     assert args.gpus == [0, 1] and args.cases == ["TC-01", "TC-04"]
@@ -621,12 +637,14 @@ def test_zero_hit_replacement_recovery_fails():
 def test_filler_prompts_are_never_seen_and_distinct():
     # Eviction fillers must not share a prefix with the measured prompt or each
     # other, or they would be cache hits instead of evicting anything.
-    prompts = cases.Prompts("run")
+    prompts = cases.Prompts("run", cases.room_numbers("run"))
     fillers = [prompts.filler(i) for i in range(4)]
     assert len(set(fillers)) == 4
     assert prompts.tc01 not in fillers
     assert all(not f.startswith(prompts.tc01[:40]) for f in fillers)
-    assert all(f.count(" section") >= 80 for f in fillers)
+    assert all(f.count(cases.PARAGRAPH) == prompts.sections for f in fillers)
+    assert prompts.short_filler(0).startswith("runy0 ")
+    assert prompts.short_filler(0).count(cases.PARAGRAPH) == 4
 
 
 def test_missing_ssm_pages_fail_hybrid_delivery():

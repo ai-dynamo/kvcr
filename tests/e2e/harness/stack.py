@@ -111,7 +111,7 @@ class Settings:
     output: Path
     mode: str = GUARD
     # "agg": two decode workers, worker 0 KVCR source, worker 1 target.
-    # "disagg": 2P+1D on three GPUs: workers 0/1 are prefill workers (KVCR
+    # "disagg": 2P+1D: workers 0/1 are prefill workers (KVCR
     # source/target, the P->D hop uses NixlConnector), worker 2 is the single
     # decode worker. Requests pin the prefill worker; the decode is shared.
     topology: str = "agg"
@@ -147,6 +147,8 @@ class Settings:
     # Extra environment for the Dynamo frontend only (e.g. DYN_LOG for router
     # debugging).
     frontend_env: dict[str, str] = field(default_factory=dict)
+    model_revision: str | None = None
+    block_size: int = BLOCK_SIZE
 
     def __post_init__(self) -> None:
         if not self.compatibility_digest:
@@ -250,6 +252,7 @@ class Stack:
     def __init__(self, settings: Settings, evidence: Path) -> None:
         self.settings = settings
         self.evidence = evidence
+        self.model_snapshot: str | None = None
         self.evidence.mkdir(parents=True, exist_ok=True)
         self.children: list[Managed] = []
         self.discovery: tempfile.TemporaryDirectory | None = None
@@ -474,13 +477,18 @@ class Stack:
             "-m",
             "dynamo.vllm",
             "--model",
-            self.settings.model,
+            self.model_snapshot or self.settings.model,
+            *(
+                ["--served-model-name", self.settings.model]
+                if self.model_snapshot
+                else []
+            ),
             "--tensor-parallel-size",
             "1",
             "--data-parallel-size",
             "1",
             "--block-size",
-            str(BLOCK_SIZE),
+            str(self.settings.block_size),
             "--max-model-len",
             str(self.settings.max_model_len),
             "--enable-prefix-caching",
@@ -651,19 +659,39 @@ class Stack:
         """
         log = self.evidence / "model-fetch.log"
         command = [sys.executable, "-c", MODEL_FETCH, self.settings.model]
+        if self.settings.model_revision:
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; from huggingface_hub import snapshot_download; "
+                "print(snapshot_download(sys.argv[1], revision=sys.argv[2]))",
+                self.settings.model,
+                self.settings.model_revision,
+            ]
         try:
             with log.open("w") as output:
-                status = subprocess.run(
+                result = subprocess.run(
                     command,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
+                    stdout=subprocess.PIPE if self.settings.model_revision else output,
+                    stderr=output,
+                    text=True,
                     timeout=self.settings.readiness_timeout,
-                ).returncode
+                )
+                if result.returncode == 0 and self.settings.model_revision:
+                    self.model_snapshot = result.stdout.strip()
+                    if (
+                        not Path(self.model_snapshot).is_absolute()
+                        or not Path(self.model_snapshot).is_dir()
+                    ):
+                        raise ValidationError(
+                            f"model fetch returned no local snapshot; see {log.name}"
+                        )
+                    print(self.model_snapshot, file=output)
         except subprocess.TimeoutExpired as error:
             raise ValidationError(f"model fetch timed out; see {log.name}") from error
-        if status != 0:
+        if result.returncode != 0:
             raise ValidationError(
-                f"model fetch exited with status {status}; see {log.name}"
+                f"model fetch exited with status {result.returncode}; see {log.name}"
             )
 
     def start_worker(self, index: int, *, kvcr: bool = True, tag: str = "") -> Managed:
