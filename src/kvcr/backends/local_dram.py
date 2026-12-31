@@ -616,15 +616,16 @@ class _LocalDram:
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
         destinations = {}
+        now = self._kvcr._clock()
         for key in ordered_keys:
-            refs = self._prepare_fetch(op, key)
+            refs = self._prepare_fetch(op, key, now)
             if refs:
                 destinations[key] = refs
         self._finish_residency_if_ready(op)
         return destinations
 
     def _prepare_fetch(
-        self, op: _PendingResidencyOp, key: BlockKey, *, retry: bool = False
+        self, op: _PendingResidencyOp, key: BlockKey, now: float, *, retry: bool = False
     ) -> list[_TransferRef] | None:
         """Return destinations for batching or submit a single retry directly."""
         if key in op.results:
@@ -684,7 +685,7 @@ class _LocalDram:
             layout
         ):
             ready = [residency.slots[index] for index in indices]
-            record.note_access(self._kvcr._clock())
+            record.note_access(now)
             op.results[key] = self._pools._new_public_claim(key, residency, slots=ready)
             if record.block_hash is None and source_hash is not None:
                 # Normal deposits and peer fills already record the hash.
@@ -1075,7 +1076,7 @@ class _LocalDram:
                     ):
                         residency_op.results[key] = failure
                     else:
-                        self._prepare_fetch(residency_op, key, retry=True)
+                        self._prepare_fetch(residency_op, key, now, retry=True)
                     if key in residency_op.results:
                         affected_residency_ops[op_id] = residency_op
 
@@ -1408,7 +1409,8 @@ class _LocalDram:
                     self._capacity_waiters.popleft()
                     op.capacity_waiters.remove(waiter.key)
                     continue
-                if self._kvcr._clock() >= op.deadline:
+                now = self._kvcr._clock()
+                if now >= op.deadline:
                     self._capacity_waiters.popleft()
                     op.capacity_waiters.remove(waiter.key)
                     op.results[waiter.key] = _FAILED_RESULT
@@ -1429,7 +1431,7 @@ class _LocalDram:
                 if op.sources is not None:
                     self._start_deposits(op, (waiter.key,))
                 else:
-                    self._prepare_fetch(op, waiter.key, retry=True)
+                    self._prepare_fetch(op, waiter.key, now, retry=True)
                     if waiter.key in op.results:
                         self._finish_residency_if_ready(op)
                 if waiter.key in op.capacity_waiters and not any(

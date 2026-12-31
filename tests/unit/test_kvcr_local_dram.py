@@ -1016,6 +1016,7 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
         (None, "latest", False, 1),
         (None, "now", False, 2),
         (None, "deliver", False, 1),
+        (None, "fetch", False, 1),
         (None, "latest", True, 0),
         (FIFOPolicy(), "latest", False, 1),
     ],
@@ -1026,6 +1027,7 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
         "aligned",
         "current-time",
         "aligned-delivery",
+        "aligned-fetch",
         "claimed",
         "aligned-fifo",
     ],
@@ -1069,14 +1071,20 @@ def test_builtin_policy_eviction_order(
     _poll_until(kvcr, bool)
     now = 4.0
     if alignment is not None:
-        kvcr.align_sequence(keys[:2], use_current_time=alignment == "now")
-    if alignment == "deliver":
-        # One copy gives all three keys equal recency, so the aligned tail goes first.
+        kvcr.align_sequence(keys[:2], use_current_time=alignment != "latest")
+    if alignment in ("deliver", "fetch"):
+        # Equal recency evicts k1. Per-key timestamps evict k0, no refresh evicts k2.
         kvcr._core._clock = count(now, 1e-6).__next__
+    if alignment == "deliver":
         blocks = {key: [_mem_descriptor(i)] for i, key in enumerate(keys[:3])}
         delivery = kvcr.deliver(blocks)
         expected = _op_entries(dict.fromkeys(blocks, True))
         assert _poll_until(kvcr, bool) == [(delivery, expected)]
+    elif alignment == "fetch":
+        fetch = kvcr.fetch(keys[:3])
+        results = dict(kvcr.poll_completed())[fetch]
+        claims = [results[key].release_handle for key in keys[:3]]
+        assert kvcr.release(claims) == [(claim, True) for claim in claims]
     kvcr.deposit({keys[3]: [_mem_descriptor(3)]})
     _poll_until(kvcr, bool)
 
