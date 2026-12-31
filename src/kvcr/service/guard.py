@@ -782,9 +782,8 @@ class _Guard:
             granted_fd = os.dup(listener.fileno())
             # from_shared_listener detaches its argument; give it a duplicate.
             with listener.dup() as duplicate:
-                ports = tier_config.rank_ports
                 control = ZmqPeerControlChannel.from_shared_listener(
-                    duplicate, ports=ports, rank=ports.rank_for(bind) if ports else 0
+                    duplicate, rank=tier_config.rank, group_size=tier_config.group_size
                 )
             self._adopt(control, tier_config)
             with self._phase_lock:
@@ -943,13 +942,12 @@ class _Guard:
             self._control = None
 
     def _refuse_incompatible(self, tier_config: _TierConfig) -> None:
-        """Require matching pool layouts, G3 configuration and DRAM backend,
-        while allowing transport tuning between claims.
-        """
+        """Require compatible tiers and TP routing while allowing transport tuning."""
         if self._configured is not None and (
             self._configured.pool_layouts != tier_config.pool_layouts
             or self._configured.g3 != tier_config.g3
-            or self._configured.rank_ports != tier_config.rank_ports
+            or self._configured.rank != tier_config.rank
+            or self._configured.group_size != tier_config.group_size
             or self._configured.remote_fw_dram_backend
             != tier_config.remote_fw_dram_backend
         ):

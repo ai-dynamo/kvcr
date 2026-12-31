@@ -25,7 +25,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until, free_port, listening_socket
 
-from kvcr import KVCRClient, KVCRServiceError, ZmqPeerControlChannel
+from kvcr import KVCRClient, KVCRServiceError
 from kvcr.config import G3Options
 from kvcr.runtime.control_channels import FramedConnection
 from kvcr.runtime.progress import _wait_for_wake
@@ -1535,21 +1535,16 @@ def test_guard_keeps_the_claimed_tp_route(tmp_path, _channels_are_taken) -> None
     host = "127.0.0.1"
     with _running_server(tmp_path, guard_count=4) as harness:
         for index in (1, 2):
-            base = free_port(count=2)
-            channel = ZmqPeerControlChannel(host, base, host, rank=1, group_size=2)
-            claim = (index, _TEST_POOL_LAYOUTS, _TEST_DIGEST)
-            harness.client.claim(*claim, channel).release()
-            _channels_are_taken.assert_called_with(ANY, ports=channel._ports, rank=1)
-            for other in (
-                (host, base + 1),
-                ZmqPeerControlChannel(host, base + 1, host, rank=0, group_size=2),
-                ZmqPeerControlChannel(host, base, host, rank=1, group_size=3),
-            ):
+            bind = (host, free_port(count=2) + 1)
+            claim = (index, _TEST_POOL_LAYOUTS, _TEST_DIGEST, bind)
+            harness.client.claim(*claim, rank=1, group_size=2).release()
+            _channels_are_taken.assert_called_with(ANY, rank=1, group_size=2)
+            for rank, width in ((None, None), (0, 2), (1, 3)):
                 with pytest.raises(
                     KVCRServiceError, match="another tier configuration"
                 ):
-                    harness.client.claim(*claim, other)
-            harness.client.claim(*claim, channel).release(activated=False)
+                    harness.client.claim(*claim, rank=rank, group_size=width)
+            harness.client.claim(*claim, rank=1, group_size=2).release(activated=False)
 
 
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:

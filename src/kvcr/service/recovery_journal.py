@@ -25,7 +25,6 @@ from ..backends.local_dram_pools import (
     _validate_key_layout,
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
-from ..runtime.control_channels import ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
@@ -538,12 +537,12 @@ def claim_guarded_pool(
         guard_config.guard_index,
         config.pool_layouts,
         guard_config.compatibility_digest,
-        framework_control
-        if isinstance(framework_control, ZmqPeerControlChannel)
-        else bind_address(),
+        bind_address(),
         backend_configs.g3,
         backend_configs.remote_fw_dram.backend,
         backend_configs.remote_fw_dram.backend_options,
+        rank=getattr(framework_control, "control_rank", None),
+        group_size=getattr(framework_control, "control_group_size", None),
     )
     # The lease is live from here, and the caller cannot release what it has not
     # been handed yet: anything that fails before this returns has to give the pool
