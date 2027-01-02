@@ -19,6 +19,13 @@ from .types import (
 InventorySink = Callable[[InventoryEvent], None]
 
 
+def _validate_ttl_ms(name: str, value: int, minimum: int = 1) -> None:
+    # Reject values that would invalidate a lease when MessagePack encodes
+    # the claim or the first committed residency.
+    if type(value) is not int or not minimum <= value < 1 << 64:
+        raise ValueError(f"{name} must be an integer in [{minimum}, 2**64)")
+
+
 def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
     if not pool_layouts:
         raise ValueError("pool_layouts must contain at least one pool")
@@ -164,6 +171,9 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     startup_timeout_seconds: int | None = None
     partial_delivery_grace_ms: int = 0
     register_dram_for_gpu: bool = True
+    # Guarded primaries must agree on the idle policy and monotonic clock.
+    idle_ttl_ms: int | None = None
+    ttl_sweep_interval_ms: int = 5000
 
 
 class KVCRGuardConfig(msgspec.Struct, frozen=True):

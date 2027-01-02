@@ -205,6 +205,9 @@ class _Op:
 class _ProgressOp(_Op, ABC):
     """An operation that can be owned and advanced by progress."""
 
+    # The owner can consume successful reads long after native completion.
+    completed_at: float | None = None
+
     @abstractmethod
     def progress(
         self, progress: "_KVCRProgress", event: object | None
@@ -239,7 +242,7 @@ class _KVCRProgress:
         local_dram_backend: str | None = None,
         register_dram_for_gpu: bool = False,
         startup_timeout_seconds: float | None = None,
-        wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
+        wait_for_input: Callable[[int, float], bool] | None = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
         schedule_poll: Callable[[], None] | None = None,
     ) -> None:
@@ -283,9 +286,12 @@ class _KVCRProgress:
         self._prepare_ready = threading.Event()
         self._activate = threading.Event()
         self._wait_for_input = wait_for_input
+        self._local_poller = select.poll() if wait_for_input is None else None
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
         self._schedule_poll = schedule_poll
+        self.idle_clock: Callable[[], float] | None = None
+        self._idle_failure: BaseException | None = None
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -321,6 +327,8 @@ class _KVCRProgress:
         transfer_id: int,
         *,
         require_completion: bool = False,
+        clock: Callable[[], float] | None = None,
+        deadline: float = 0.0,
     ) -> tuple[bool, Any | None] | None:
         """Advance a transfer and return its result after releasing its handle."""
         state = self._active_transfers.get(transfer_id)
@@ -330,7 +338,7 @@ class _KVCRProgress:
             assert self._cuda is not None
             stream = state.handle
             try:
-                done = self._cuda.poll(stream)
+                done = self._cuda.poll(stream, clock, deadline)
             except Exception:
                 # An error can be from earlier asynchronous work. Only a
                 # successful query proves these buffers can be returned.
@@ -843,6 +851,8 @@ class _KVCRProgress:
                 Connection(write_fd, readable=False),
                 write_fd,  # Cache fileno() for the submission path.
             )
+            if self._local_poller is not None:
+                self._local_poller.register(read_fd, select.POLLIN)
             self._log_startup_stage("NIXL agent initialization")
             self._initialize_nixl()
             if self._close_requested:
@@ -934,8 +944,14 @@ class _KVCRProgress:
             # Both ends close once the worker and any in-flight wake release the pair.
             self._wake_pipe = None
 
+    def fail_idle_sweep(self, error: BaseException) -> None:
+        """Route worker failures through normal progress teardown and reporting."""
+        self._idle_failure = error
+        self._signal_wake()
+
     def _signal_wake(self) -> None:
-        # Hold both ends through the write, even if the worker exits mid-submit.
+        # Keep both ends alive through the write, even on concurrent shutdown.
+        # Pipe wakes also let the scheduler place the reader near the writer.
         pipe = self._wake_pipe
         if pipe is not None:
             try:
@@ -947,10 +963,13 @@ class _KVCRProgress:
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
         read_fd = self._wake_pipe[0].fileno()
-        if not self._wait_for_input(read_fd, timeout):
+        if self._local_poller is not None:
+            if not self._local_poller.poll(timeout * 1000):
+                return
+        elif not self._wait_for_input(read_fd, timeout):
             return
         try:
-            while os.read(read_fd, 4096):
+            while len(os.read(read_fd, 4096)) == 4096:
                 pass
         except BlockingIOError:
             pass
@@ -1004,11 +1023,15 @@ class _KVCRProgress:
             backend_work |= op_work
             if done and self._in_flight_ops.get(op_id) is op:
                 self._in_flight_ops.pop(op_id)
+                if self.idle_clock is not None and op.completed_at is None:
+                    op.completed_at = self.idle_clock()
                 completed_ops.append(op)
         completed = self._flush()
         completed.extend(completed_ops)
         self._completed_backlog.extend(completed)
         published += self._publish_completed(self._batch_size - published)
+        if self._idle_failure is not None:
+            raise self._idle_failure
         return bool(submissions) or backend_work or bool(completed) or published > 0
 
     def _publish_completed(self, limit: int) -> int:

@@ -46,6 +46,7 @@ from kvcr.backends.remote_sources import _FwMemResidency, _RemoteSources, _Sourc
 from kvcr.config import KVCRConfig, LocalDramOptions
 from kvcr.policy import FIFOPolicy
 from kvcr.runtime.core import _BlockRecord, _KVCRCore
+from kvcr.runtime.invalidation import _InvalidationHandler
 from kvcr.runtime.progress import (
     _IDLE_WAIT_SECONDS,
     _STOP,
@@ -53,7 +54,11 @@ from kvcr.runtime.progress import (
     _TransferRef,
     _wait_for_wake,
 )
-from kvcr.service.recovery_journal import install_recovery_records
+from kvcr.service.recovery_journal import (
+    _attach_journal,
+    _RecoveryMirror,
+    install_recovery_records,
+)
 from kvcr.types import (
     BlockKey,
     OpEntryResult,
@@ -243,6 +248,71 @@ def _dram_source(size=16, *, pinning=None, **kwargs):
     return source, agent, control, (memory, local)
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_mixed_peer_read_journals_before_owner_poll(expired):
+    """A mixed batch takes owner claims, bypassing the inline reader release."""
+    pinning = FakePrimaryPinning()
+    source, agent, control, _memory = _dram_source(32, pinning=pinning)
+    core = source._core
+    now = 0.0
+    core._clock = lambda: now
+    journal = Mock()
+    _attach_journal(core._local_dram._pools, journal, core=core)
+    key = BlockKey(b"local")
+    agent.state = "DONE"
+    deposit = source.deposit(
+        {key: [_mem_descriptor(end_point_name="source")]}, ttl_ms=2000
+    )
+    assert dict(_poll_until(source, bool))[deposit][key].success
+
+    agent.state = "PROC"
+    control.incoming.append(_start_write_message(12, key, b"framework"))
+    _poll_until(source, lambda _: len(agent.transfers) == 2)
+    assert pinning.searches == [(b"framework",)]
+    assert _decode_notif(agent.xfers[-1][5])["completed_indices"] == [0, 1]
+    now = 1.5 if expired else 0.25
+    agent.state = "DONE"
+    _wait_until(
+        lambda: len(agent.released_xfers) == 2 and core._progress.has_poll_work()
+    )
+
+    # The Guard can take over now, without another poll by this owner.
+    mirror = _RecoveryMirror(("",))
+    for frame in journal.publish.call_args_list:
+        mirror.apply(*frame.args)
+    expected = 2.0 if expired else 2.25
+    assert mirror.take_records()[key].idle.deadline == expected
+    now += 0.125
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    assert core._idle_ttl.deadline(key) == expected
+    assert journal.publish.call_count == (1 if expired else 2)
+
+
+def test_move_ack_timeout_does_not_renew_a_later_override():
+    pinning = FakePrimaryPinning()
+    source, agent, control, _memory = _dram_source(32, pinning=pinning)
+    now = 0.0
+    source._core._clock = lambda: now
+    agent.state = "DONE"
+    blocks = {b"local": [_mem_descriptor(end_point_name="source")]}
+    first = source.deposit(blocks)
+    assert dict(_poll_until(source, bool))[first][b"local"].success
+    request = msgspec.msgpack.decode(_start_write_message(12, b"local", b"framework"))
+    request["move"] = True
+    control.incoming.append(msgspec.msgpack.encode(request))
+    _poll_until(source, lambda _: pinning.unpins)
+    assert _decode_notif(agent.xfers[-1][5])["completed_indices"] == [0, 1]
+    assert _has_outstanding_operations(source)
+    now = 0.25
+    update = source.deposit(blocks, ttl_ms=500)
+    assert dict(_poll_until(source, bool))[update][b"local"].success
+    now = 5.0
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    now = 5.25
+    source.poll_completed()
+    assert source.query([b"local"]) == [(QueryStatus.MISS, None)]
+
+
 @pytest.mark.parametrize(
     "keys,invalid_index,invalid_pool,accepted,validated",
     [
@@ -423,8 +493,12 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
                 },
             )
         else:
+            journal = Mock()
+            core = source._core
+            _attach_journal(core._local_dram._pools, journal, core=core)
             deposit = source.deposit(
                 {key: [descriptors[0], descriptors[2]]},
+                ttl_ms=60000,
                 expected_layout=["", ":b", ":c"],
             )
             assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
@@ -470,8 +544,14 @@ def test_local_source_starts_inline_and_holds_its_slot(transfer_state, recovered
             assert [
                 ctypes.string_at(addr, size) for addr, size, _ in agent.xfers[-1][1]
             ] == [b"c" * 16, b"a" * 16]
+            # The Guard cannot apply a renewal before the first complete block.
+            journal.publish.assert_not_called()
             deposit = source.deposit({key: descriptors[1:2]})
             assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
+            mirror = _RecoveryMirror(("",))
+            for frame in journal.publish.call_args_list:
+                mirror.apply(*frame.args)
+            assert mirror.take_records()[key].idle == core._block_record_map[key].idle
             prior_transfers = len(agent.xfers)
         callbacks.clear()
         agent.state = transfer_state
@@ -964,7 +1044,7 @@ def test_start_write_batch_keeps_each_received_deadline(request):
             ]
             assert len(agent.xfers) == 2
             assert _decode_notif(agent.xfers[-1][5])["op_handle"] == 13
-            assert not source._core._invalidation_handler._pending
+            assert not source._core._invalidation_handler.has_pending()
     agent.state = "DONE"
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
     assert source._core._block_record_map[b"local"].local_dram.source_readers == 0
@@ -1937,6 +2017,8 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
     backend = object.__new__(_RemoteFWDram)
     backend._framework_pinning = True
     kvcr = object.__new__(_KVCRCore)
+    kvcr._idle_ttl = None
+    kvcr._invalidation_handler = _InvalidationHandler(kvcr)
     kvcr._block_record_map = {}
     kvcr._framework_pin_keys = {}
     kvcr._local_dram_sources_by_op = {}

@@ -59,6 +59,7 @@ class _CudaStream:
     device: int
     handle: Any
     context: Any
+    polls_to_recheck: int = 0
 
 
 class _CudaCopier:
@@ -372,6 +373,9 @@ class _CudaCopier:
             if not self._compatible(addr, idle[-1]):
                 return None
         stream = idle.pop()
+        # Launch already gets an immediate poll. A delivery often finishes
+        # during the next query, just before the progress loop would sleep.
+        stream.polls_to_recheck = 2 if deliver else 0
         if deliver:
             return stream, host_addrs, gpu_addrs, sizes
         return stream, gpu_addrs, host_addrs, sizes
@@ -516,9 +520,24 @@ class _CudaCopier:
             raise RuntimeError(f"{api} failed: {error}")
         return True
 
-    def poll(self, stream: _CudaStream) -> bool:
+    def poll(
+        self, stream: _CudaStream, clock: Callable[[], float] | None, deadline: float
+    ) -> bool:
         with self._activate(stream.context):
             (error,) = self._rt.cudaStreamQuery(stream.handle)
+            if (
+                stream.polls_to_recheck
+                and error == self._rt.cudaError_t.cudaErrorNotReady
+            ):
+                stream.polls_to_recheck -= 1
+                # If the operation expired, let its next progress pass latch
+                # failure before draining the stream, even if it is ready now.
+                if (
+                    not stream.polls_to_recheck
+                    and clock is not None
+                    and clock() < deadline
+                ):
+                    (error,) = self._rt.cudaStreamQuery(stream.handle)
         if error == self._rt.cudaError_t.cudaErrorNotReady:
             return False
         if error:

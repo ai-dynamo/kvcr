@@ -21,6 +21,7 @@ from typing import Any
 from ..api import KVCRBindings
 from ..backends.local_disk import _G3Residency
 from ..config import (
+    InventorySink,
     KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
@@ -37,6 +38,7 @@ from .memory import (
 from .protocol import (
     _MIN_HEARTBEAT_TIMEOUT_SECONDS,
     PidfdLiveness,
+    _IdleConfig,
     _PoolDescriptor,
     _TierConfig,
 )
@@ -47,6 +49,7 @@ from .recovery_journal import (
     _recovery_frames,
     _RecoveryMirror,
     canonical_pool_terms,
+    prune_expired,
     read_handback,
     write_recovery_snapshot,
 )
@@ -181,7 +184,9 @@ class _RecoveryState:
         spec: KVCRPoolSpec,
         compatibility_digest: str,
         pool_sizes_bytes: tuple[int, ...],
+        inventory_sink: InventorySink | None = None,
     ) -> None:
+        self.inventory_sink = inventory_sink
         self._spec = spec
         self._compatibility_digest = compatibility_digest
         self._pool_sizes_bytes = pool_sizes_bytes
@@ -189,6 +194,7 @@ class _RecoveryState:
         self.attachment: KVCRPoolAttachment | None = None
         self._journal: RecoveryJournal | None = None
         self.mirror: _RecoveryMirror | None = None
+        self.idle: _IdleConfig | None = None
         # Recovered half a Guard cannot serve; kept for the next primary, which can.
         self._g3_records: dict[BlockKey, _G3Residency] = {}
 
@@ -197,7 +203,9 @@ class _RecoveryState:
         self.attachment = KVCRPoolAttachment.attach(self._spec, collapse=True)
         self._journal = RecoveryJournal(self.attachment)
 
-    def configure(self, pool_layouts: PoolBlockLayouts) -> None:
+    def configure(
+        self, pool_layouts: PoolBlockLayouts, idle: _IdleConfig | None = None
+    ) -> None:
         """Take up an ordered layout and its prior recovery atomically."""
         if len(pool_layouts) != len(self._pool_sizes_bytes):
             raise ValueError("pool layout must match the number of pools in the Guard")
@@ -213,15 +221,33 @@ class _RecoveryState:
         pools = tuple(descriptors)
         mirror = self.mirror
         if mirror is None:
-            mirror = read_handback(self.attachment, self._compatibility_digest, pools)
+            mirror = read_handback(
+                self.attachment,
+                self._compatibility_digest,
+                pools,
+                idle,
+                inventory_sink=self.inventory_sink,
+                defer_expiry=self.inventory_sink is None,
+            )
+        self.idle = idle
         self.pools = pools
         self.mirror = mirror
+
+    def _new_mirror(self) -> _RecoveryMirror:
+        return _RecoveryMirror(
+            tuple(pool.name for pool in self.pools),
+            require_idle=self.idle is not None and self.idle.default_ms is not None,
+        )
 
     def start_primary(self) -> None:
         """Arm recovery for the accepted primary and reset its journal."""
         if self.mirror is None:
-            self.mirror = _RecoveryMirror(tuple(pool.name for pool in self.pools))
+            self.mirror = self._new_mirror()
         self._journal.reset()
+        if self.idle is not None and self.inventory_sink is not None:
+            self._journal.on_install = lambda now: prune_expired(
+                self.mirror._records, self.inventory_sink, now=now
+            )
 
     def poll(self) -> bool:
         """Mirror one bounded journal batch; True if more may remain."""
@@ -256,10 +282,12 @@ class _RecoveryState:
                 for frame in self._journal.drain():
                     mirror.apply(*frame)
                 records = mirror.take_records()
+                if self.idle is not None:
+                    prune_expired(records, self.inventory_sink)
             except (RecoveryJournalError, RecoveryMirrorError) as error:
                 self._drop_recovery(error)
         # A handover still needs somewhere to put the core's eventual records.
-        self.mirror = _RecoveryMirror(tuple(pool.name for pool in self.pools))
+        self.mirror = self._new_mirror()
         return records
 
     def prepare_to_serve(
@@ -284,10 +312,8 @@ class _RecoveryState:
         records = _with_g3(records, self._g3_records)
         try:
             self._write_handback(records)
-        except OSError as error:
-            if error.errno not in _RECOVERY_CAPACITY_ERRORS:
-                raise
-            # A truncated snapshot and a retained mirror must never diverge.
+        except (RecoveryJournalError, OSError) as error:
+            # A keyed renewal may fit even when its new full snapshot does not.
             self._drop_recovery(error)
         else:
             mirror.adopt(records)
@@ -300,28 +326,28 @@ class _RecoveryState:
             while (frame := self._journal.read_next()) is not None:
                 mirror.apply(*frame)
             self._write_handback(mirror.take_records())
-        except (RecoveryJournalError, RecoveryMirrorError) as error:
-            self._drop_recovery(error)
-        except OSError as error:
-            if error.errno not in _RECOVERY_CAPACITY_ERRORS:
-                raise
+        except (RecoveryJournalError, RecoveryMirrorError, OSError) as error:
             self._drop_recovery(error)
         self.mirror = None
 
     def _drop_recovery(
         self, error: RecoveryJournalError | RecoveryMirrorError | OSError
     ) -> None:
+        if isinstance(error, OSError) and error.errno not in _RECOVERY_CAPACITY_ERRORS:
+            raise error
         logger.warning(
             "KVCR pool recovery disabled; claimable but cold if this primary dies: %s",
             error,
         )
         self.mirror = None
 
-    def _write_handback(self, records: Mapping[BlockKey, _BlockRecord]) -> None:
+    def _write_handback(self, records: dict[BlockKey, _BlockRecord]) -> None:
+        if self.idle is not None:
+            prune_expired(records, self.inventory_sink)
         write_recovery_snapshot(
             self.attachment,
             canonical_pool_terms(self._compatibility_digest, self.pools, self._spec),
-            _recovery_frames(records),
+            _recovery_frames(records, self.idle),
         )
 
     def close(self) -> None:
@@ -377,6 +403,7 @@ class _Guard:
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        inventory_sink: InventorySink | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
@@ -393,7 +420,9 @@ class _Guard:
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
         self._configured: _TierConfig | None = None
-        self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
+        self._recovery = _RecoveryState(
+            spec, compatibility_digest, pool_sizes_bytes, inventory_sink
+        )
         self._core = None
         # Released cores still registering; _poll closes each once registered.
         self._orphans: list[_KVCRCore] = []
@@ -425,6 +454,14 @@ class _Guard:
         self._last_progress = time.monotonic()
 
     @property
+    def idle(self) -> _IdleConfig | None:
+        return self._recovery.idle
+
+    @property
+    def prune_on_install(self) -> bool:
+        return self.idle is not None and self._recovery.inventory_sink is not None
+
+    @property
     def heartbeat_enabled(self) -> bool:
         return self._heartbeat_timeout is not None
 
@@ -451,14 +488,18 @@ class _Guard:
         self._thread.start()
 
     def claim(
-        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
+        self,
+        liveness: PidfdLiveness,
+        tier_config: _TierConfig,
+        bind: tuple[str, int],
+        idle: _IdleConfig | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give this pool group to a primary, with its Guard's endpoint.
         Reserved on the requesting thread: a mid-transition pool answers busy
         immediately instead of queueing the claimant.
         """
         self._reserve_claim()
-        return self._submit(_Command("claim", (liveness, tier_config, bind)))
+        return self._submit(_Command("claim", (liveness, tier_config, bind, idle)))
 
     def release(self, lease: "_Lease") -> None:
         """End a lease. The pool keeps its Guard, and the Guard its records."""
@@ -770,7 +811,11 @@ class _Guard:
         return True
 
     def _claim(
-        self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
+        self,
+        liveness: PidfdLiveness,
+        tier_config: _TierConfig,
+        bind: tuple[str, int],
+        idle: _IdleConfig | None = None,
     ) -> "tuple[KVCRPoolSpec, tuple[_PoolDescriptor, ...], int, _Lease]":
         """Give the pool to a primary, and take up the endpoint it named.
         All fallible work runs before the lease exists, and commit and refusal
@@ -785,7 +830,7 @@ class _Guard:
                 control = ZmqPeerControlChannel.from_shared_listener(
                     duplicate, rank=tier_config.rank, group_size=tier_config.group_size
                 )
-            self._adopt(control, tier_config)
+            self._adopt(control, tier_config, idle)
             with self._phase_lock:
                 if not self._closing and not self._refusing():
                     self._pool_lease.current = liveness
@@ -815,7 +860,9 @@ class _Guard:
                 unbind_error = self._pool_lease.unbind()
                 if unbind_error is not None:
                     self._escalate(unbind_error)
-            if isinstance(error, (ValueError, RecoveryMirrorError)):
+            if isinstance(
+                error, (ValueError, RecoveryMirrorError, RecoveryJournalError)
+            ):
                 raise KVCRServiceError(str(error)) from error
             raise
 
@@ -875,7 +922,12 @@ class _Guard:
         with self._phase_lock:
             self._phase = _Phase.CLOSED
 
-    def _adopt(self, control: ZmqPeerControlChannel, tier_config: _TierConfig) -> None:
+    def _adopt(
+        self,
+        control: ZmqPeerControlChannel,
+        tier_config: _TierConfig,
+        idle: _IdleConfig | None = None,
+    ) -> None:
         """Take up a new primary, handing over whatever the last one left.
         A serving Guard hands back first, so it stops answering before the
         replacement starts; held records are kept, not re-read from the region.
@@ -886,10 +938,28 @@ class _Guard:
             if self._failure is not None:
                 raise self._failure
             self._refuse_incompatible(tier_config)
+            previous = self._recovery.idle
+            if self._configured is not None and previous != idle:
+                # A capability-only claim can alternate with a legacy one until
+                # there are timed copies. Inactive snapshots check their own terms.
+                if (
+                    (previous is not None and idle is not None)
+                    or (previous or idle).default_ms is not None
+                    or (
+                        self._serving
+                        and any(
+                            r.idle is not None
+                            for r in self._core._block_record_map.values()
+                        )
+                    )
+                ):
+                    raise RecoveryMirrorError(
+                        "KVCR pool was claimed with another idle TTL configuration"
+                    )
             # The prior handback is this lease's baseline. Read now, under
             # the claim's layout: refusing at promotion stops the service,
             # and a claimant dying in between takes everything with it.
-            self._recovery.configure(tier_config.pool_layouts)
+            self._recovery.configure(tier_config.pool_layouts, idle)
             # Last, once nothing left can refuse this claim: a pool whose handback
             # would not replay has not chosen anything, and a corrected claim can
             # still have it.
@@ -1020,7 +1090,6 @@ class _Guard:
         the replacement. A new NIXL agent name keeps peers off the dead one's.
         """
         records = self._recovery.prepare_to_serve(records)
-        recovered_blocks = sum(r.local_dram is not None for r in records.values())
 
         core = self._core
         if core is None:
@@ -1028,8 +1097,10 @@ class _Guard:
         agent_name = core.nixl_agent_name
         # Shared, not copied: a later confirmed death must reach a serving core.
         core._remote_fw_dram._dangling_ops.dead_incarnations = self._dead_incarnations
-        core._retained_g3 = self._recovery._g3_records
+        idle = self._recovery.idle
+        core.serve_guard(self._recovery._g3_records, idle.default_ms if idle else None)
         core.adopt_recovery_records(records)
+        recovered_blocks = sum(r.local_dram is not None for r in records.values())
         # A previous handover describes slots this Guard is about to move, and it is
         # already in the mirror. Leaving it would map keys to overwritten bytes.
         self._recovery.release_snapshot_region()
@@ -1080,8 +1151,14 @@ class _Guard:
                 pool_layouts=self._configured.pool_layouts,
                 nixl_listen_port=0,
                 startup_timeout_seconds=self._startup_timeout,
+                ttl_sweep_interval_ms=self._recovery.idle.interval_ms
+                if self._recovery.idle
+                else 5000,
             ),
-            KVCRBindings(framework_control=self._control),
+            KVCRBindings(
+                framework_control=self._control,
+                inventory_sink=self._recovery.inventory_sink,
+            ),
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,

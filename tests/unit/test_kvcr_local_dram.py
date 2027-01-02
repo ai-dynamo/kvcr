@@ -615,6 +615,11 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     assert residency.pending_labels is None and residency.writers is None
     assert not gc.is_tracked(residency)
     assert not gc.is_tracked(kvcr._core._block_record_map[first])
+    # An exact replay may reuse every slot, including repeated pool names.
+    duplicate = kvcr.deposit({first: descriptors}, no_evict=True)
+    claimed = dict(kvcr.poll_completed())[duplicate][first]
+    assert claimed.success and claimed.release_handle is not None
+    assert kvcr.release([claimed.release_handle]) == [(claimed.release_handle, True)]
     duplicate = kvcr.deposit({first: descriptors[1:] + descriptors[:1]})
     assert dict(kvcr.poll_completed())[duplicate][first].success is labeled
     assert len(agent.transfers) == 1
@@ -1099,6 +1104,35 @@ def test_builtin_policy_eviction_order(
     assert statuses == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 3
     if keep_claim:
         kvcr.release((second_claim,))
+
+
+def test_single_slot_rechecks_capacity_after_eviction_callback(monkeypatch):
+    memory = ctypes.create_string_buffer(32)
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    primary = ctypes.create_string_buffer(16)
+    kvcr = _new_local_kvcr(
+        agent, memory, 2, framework_regions=[_buffer_region(primary, 16)]
+    )
+    core = kvcr._core
+    pools = core._local_dram._pools
+    resident, incoming = BlockKey(b"resident"), BlockKey(b"incoming")
+    deposit = kvcr.deposit({resident: [_mem_descriptor()]})
+    assert _poll_until(kvcr, bool) == [(deposit, _op_entries({resident: True}))]
+    spare = pools._free_slots[""].popleft()
+
+    def return_slot(meta, source, deadline):
+        assert meta.block_key == resident
+        pools._free_slots[""].append(spare)
+        # A concurrent spill need not block admission once there is room.
+        return (PlacementAction.KEEP, None), True
+
+    monkeypatch.setattr(core, "_decide_eviction", return_slot)
+    deposit = kvcr.deposit({incoming: [_mem_descriptor()]})
+    assert _poll_until(kvcr, bool) == [(deposit, _op_entries({incoming: True}))]
+    assert pools._capacity_eviction_key is None
+    assert core._block_record_map[resident].local_dram is not None
+    assert core._block_record_map[incoming].local_dram.slots == (("", spare),)
 
 
 def test_eviction_preserves_reader_claimed_during_policy_decision(monkeypatch):
@@ -1855,6 +1889,37 @@ def test_a_recovered_pool_deposits_into_free_rows_then_evicts_to_admit_more() ->
     ]
     assert local.raw[:block_size] == b"s" * block_size
     assert local.raw[2 * block_size : 3 * block_size] == b"n" * block_size
+
+
+@pytest.mark.parametrize("reordered", [False, True])
+def test_recovery_checks_order_and_counts_repeated_pools(reordered):
+    pools = [ctypes.create_string_buffer(48), ctypes.create_string_buffer(16)]
+    source = ctypes.create_string_buffer(32)
+    kvcr = _two_pool_kvcr(
+        FakeNixlAgent(),
+        pools,
+        source,
+        KVCRConfig("target", [("full", 16), ("swa", 8)]),
+    )
+    key = BlockKey(b"mixed")
+    record = _recovered_record(g2=[("full", 0), ("swa", 1), ("swa", 0)])
+    residency = record.local_dram
+    residency.size_bytes = 7  # Geometry of the previous owner.
+    if reordered:
+        residency.key_layout = ("swa", "swa", "full")
+        with pytest.raises(ValueError, match="invalid local DRAM recovery layout"):
+            install_recovery_records(kvcr._core, {key: record})
+        return
+    left = _recovered_record(g2=[("full:a", 1)])
+    right = _recovered_record(g2=[("full:b", 2)])
+    install_recovery_records(
+        kvcr._core, {key: record, BlockKey(b"a"): left, BlockKey(b"b"): right}
+    )
+    assert left.local_dram.layout != right.local_dram.layout
+    assert left.local_dram.pool_counts == (("full", 1),)
+    assert left.local_dram.pool_counts is right.local_dram.pool_counts
+    assert residency.size_bytes == 32
+    assert residency.indices_by_label == {"full": 0, "swa": None}
 
 
 def test_installing_records_into_a_core_that_holds_some_is_refused() -> None:

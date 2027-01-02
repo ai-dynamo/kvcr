@@ -37,15 +37,18 @@ from kvcr.service.protocol import (
     _RELEASE_RESPONSE_DECODER,
     PidfdLiveness,
     _Claim,
+    _clock_domain,
     _Error,
     _G3Config,
     _Granted,
+    _IdleConfig,
     _PoolDescriptor,
     _Release,
     _Released,
     _TierConfig,
 )
 from kvcr.service.server import (
+    _inventory_publisher,
     _KVCRService,
     _open_pool_fd,
     _parse_args,
@@ -1338,8 +1341,8 @@ def test_refuse_claims_is_a_barrier_no_grant_can_cross(tmp_path: Path) -> None:
     returned = threading.Event()
     real_adopt = guard._adopt
 
-    def gated_adopt(control, tier_config) -> None:
-        real_adopt(control, tier_config)
+    def gated_adopt(control, tier_config, idle) -> None:
+        real_adopt(control, tier_config, idle)
         in_adopt.set()
         assert resume.wait(timeout=_SERVER_STOP_TIMEOUT_SECONDS)
 
@@ -1666,3 +1669,66 @@ def test_a_pool_that_cannot_be_opened_is_reported_and_the_grant_aborted(
     server.registry.abort_grant.assert_called_once_with(0, lease)
     with pytest.raises(OSError):
         os.fstat(listener_fd)
+
+
+@pytest.mark.parametrize("flag", ["--idle-ttl-ms", "--ttl-sweep-interval-ms"])
+def test_guard_idle_cli_validates_milliseconds(flag):
+    for value in ("0", str(1 << 64)):
+        with pytest.raises(SystemExit):
+            _parse_args(_service_args("1") + [flag, value])
+    name = flag[2:].replace("-", "_")
+    assert getattr(_parse_args(_service_args("1") + [flag, "125"]), name) == 125
+
+
+def test_guard_inventory_destination_can_start_late(tmp_path, caplog):
+    from kvcr.types import BlockKey, CacheTier, InventoryEvent
+
+    path = str(tmp_path / "events")
+    for invalid in ("", "s", "a" * 108):
+        with pytest.raises(SystemExit):
+            _parse_args(_service_args("1") + ["--inventory-socket-path", invalid])
+    args = _parse_args(_service_args("1") + ["--inventory-socket-path", path])
+    event = InventoryEvent((BlockKey(b"key"),), CacheTier.G3, True)
+    with _inventory_publisher(args.inventory_socket_path) as publish:
+        publish(3, "pool", event)
+        publish(3, "pool", event)
+        assert caplog.text.count("inventory event dropped") == 1
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(path)
+            receiver.settimeout(1)
+            publish(3, "pool", event)
+            assert msgspec.msgpack.decode(receiver.recv(4096))["guard_index"] == 3
+    assert Path(path).is_socket()
+
+
+def test_guard_rejects_incompatible_idle_claims_before_leasing(tmp_path):
+    with _running_server(tmp_path) as harness:
+        args = (0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind())
+        registry = harness.server._registry
+        registry._idle_ttl_ms = 1000
+        registry._ttl_sweep_interval_ms = 125
+        clock = _clock_domain()
+        for idle in (
+            None,
+            _IdleConfig("different", 1000, 125),
+            _IdleConfig(clock, 500, 125),
+            _IdleConfig(clock, 1000, 200),
+        ):
+            with pytest.raises(KVCRServiceError, match="idle TTL|monotonic"):
+                harness.client.claim(*args, idle=idle)
+            assert not _holders_of(registry)
+        hold = harness.client.claim(*args, idle=_IdleConfig(clock, 1000, 125))
+        assert hold._compact_idle
+        hold.release()
+
+
+def test_guard_clock_mismatch_only_disables_optional_ttl(tmp_path):
+    with _running_server(tmp_path) as harness:
+        args = (0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind())
+        with pytest.raises(KVCRServiceError, match="monotonic"):
+            harness.client.claim(*args, idle=_IdleConfig("other", 1000, 5000))
+        hold = harness.client.claim(*args, idle=_IdleConfig("other", None, 5000))
+        try:
+            assert hold._idle is None and not hold._compact_idle
+        finally:
+            hold.release()

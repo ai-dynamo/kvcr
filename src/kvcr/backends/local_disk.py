@@ -625,7 +625,9 @@ class _G3:
             )
             self._record_transfer(op, success)
             try:
-                local.complete_fill(op.ordered_keys, success=success)
+                local.complete_fill(
+                    op.ordered_keys, success=success, completed_at=op.completed_at
+                )
             finally:
                 self._release_claims(op.claims)
             return
@@ -634,7 +636,7 @@ class _G3:
             self._record_transfer(op)
         try:
             if op.success:
-                self._kvcr._record_access(op.ordered_keys)
+                self._kvcr._record_access(op.ordered_keys, completed_at=op.completed_at)
         finally:
             self._release_claims(op.claims)
         if op.uncertain:
@@ -732,9 +734,7 @@ class _G3:
                 )
                 if decision[0] is PlacementAction.KEEP:
                     continue
-                self._remove_evictable(key)
-                record.g3 = None
-                self._residency_observer(key, record)
+                self._detach(key, record)
                 self._kvcr._on_remove(
                     self._kvcr._block_meta(key, record, self._size_bytes(residency))
                 )
@@ -743,6 +743,18 @@ class _G3:
                 self._free_slots.extend(residency.slots)
                 return self._free_slots.popleft()
         return None
+
+    def _detach(self, key: BlockKey, record: "_BlockRecord") -> None:
+        """Remove a selected disk copy from the index before its slots are reused."""
+        self._remove_evictable(key)
+        record.g3 = None
+        self._residency_observer(key, record)
+
+    def reclaim_idle(self, key: BlockKey, record: "_BlockRecord") -> None:
+        """Publish the final residency before releasing the idle disk slots."""
+        residency = record.g3
+        self._detach(key, record)
+        self._free_slots.extend(residency.slots)
 
     def _commit(self, reservation: _Reservation) -> None:
         self._pending_keys.remove(reservation.key)
@@ -785,6 +797,8 @@ class _G3:
                 raise RuntimeError(f"invalid G3 claim count for {claim.key!r}")
             claim.residency.claim_count -= 1
             if claim.residency.claim_count == 0:
+                if self._kvcr._idle_ttl is not None:
+                    self._kvcr._idle_ttl.resume(claim.key)
                 self._make_evictable(claim.key)
 
     def _make_evictable(self, key: BlockKey) -> None:

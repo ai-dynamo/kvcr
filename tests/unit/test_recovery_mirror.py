@@ -9,12 +9,14 @@ from msgspec.structs import replace
 from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.idle_ttl import _IdleStamp
 from kvcr.runtime.progress import _TransferRef
 from kvcr.service.recovery_journal import (
     _RECORD_BLOCK,
     _RECOVERY_ENCODER,
     RecoveryMirrorError,
     _decode_recovery_record,
+    _encode_block,
     _project_recovery_record,
     _recovery_frames,
     _RecoveryBlock,
@@ -140,15 +142,21 @@ def test_recovery_wire_round_trip_keeps_settled_slots_and_position(
     assert old == replace(recovered, block_hash=None)
 
 
-def test_recovery_preserves_exclusions_across_spill() -> None:
+@pytest.mark.parametrize("timed", [False, True])
+def test_recovery_preserves_exclusions_across_spill(timed: bool) -> None:
     layout = (":ready", "!other:piece")
     dram = _LocalDramResidency(
         [(":ready", 1)], _LocalDramState.READY, key_layout=layout
     )
     disk = _G3Residency((":ready",), (5,), key_layout=layout)
+    stamp = _IdleStamp(10.0, 125, 1) if timed else None
+    key = BlockKey(b"excluded")
+    mirror = _RecoveryMirror(_ONE_POOL, require_idle=timed)
     for g2, g3 in ((dram, None), (dram, disk), (None, disk)):
-        record = _BlockRecord(local_dram=g2, g3=g3, block_hash=42)
-        assert _decode_recovery_record(_payload(record), _ONE_POOL) == record
+        record = _BlockRecord(local_dram=g2, g3=g3, block_hash=42, idle=stamp)
+        kind, payload = _encode_block(record)
+        mirror.apply(kind, key, payload)
+        assert mirror.take_records() == {key: record}
 
 
 def test_recovery_encoding_accepts_a_field_appended_later() -> None:

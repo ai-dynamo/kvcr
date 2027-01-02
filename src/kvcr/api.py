@@ -70,6 +70,7 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     # Control, key translation (required on primaries), and inventory reporting.
     framework_control: FrameworkControl | None = None
     key_adapter: KeyAdapter | None = None
+    # With idle TTL, ordered inventory callbacks can also run on the idle worker.
     inventory_sink: InventorySink | None = None
 
     # Capacity pressure, telemetry, and placement policy.
@@ -183,10 +184,18 @@ class KVCR:
         hints: object | None = None,
         *,
         expected_layout: list[str] | None = None,
+        ttl_ms: int | None = None,
     ) -> OpHandle:
-        """Asynchronously copy blocks into KVCR-managed storage."""
+        """Asynchronously copy blocks into KVCR-managed storage.
+
+        A positive ttl_ms overrides the default sliding idle TTL for these keys.
+        Zero applies no_retain to this deposit only. Idle blocks can expire
+        in the background after the deposit completes.
+        """
+        if self._pool_hold is not None and ttl_ms and self._pool_hold._idle is None:
+            raise ValueError("ttl_ms requires Guard recovery support")
         return self._core.deposit(
-            blocks, no_evict, hints, expected_layout=expected_layout
+            blocks, no_evict, hints, expected_layout=expected_layout, ttl_ms=ttl_ms
         )
 
     def fetch(
@@ -216,7 +225,7 @@ class KVCR:
         return self._core.release(handles)
 
     def poll_completed(self) -> Iterable[OpResult]:
-        """Drain completed operation results."""
+        """Drain operation results. Idle expiry can also run between polls."""
         return self._core.poll_completed()
 
     def abort(

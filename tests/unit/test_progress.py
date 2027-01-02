@@ -5,8 +5,10 @@ import fcntl
 import logging
 import os
 import resource
+import select
 import socket
 import threading
+import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -327,7 +329,8 @@ def test_start_bounds_its_wait_for_a_background_preparation(monkeypatch) -> None
     assert progress.is_quiescent()
 
 
-def test_close_drains_queued_submissions(monkeypatch) -> None:
+@pytest.mark.parametrize("wait", [progress_module._wait_for_wake, None])
+def test_close_drains_queued_submissions(monkeypatch, wait) -> None:
     entered, resume, stopping = (threading.Event() for _ in range(3))
     received = []
     schedule_poll = Mock()
@@ -344,6 +347,7 @@ def test_close_drains_queued_submissions(monkeypatch) -> None:
         poll,
         lambda: [flushed.pop()] if progress._close_requested and flushed else [],
         lambda: None,
+        wait_for_input=wait,
         schedule_poll=schedule_poll,
     )
     progress.start()
@@ -946,7 +950,8 @@ def test_failed_nixl_init_releases_temporary_agent_resource(
         rebound.close()
 
 
-def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
+@pytest.mark.parametrize("wait", [progress_module._wait_for_wake, None])
+def test_loop_failure_is_reported_to_main(monkeypatch, wait) -> None:
     expected = RuntimeError("loop failed")
     wake_write_started = threading.Event()
     wakes: list[None] = []
@@ -965,6 +970,7 @@ def test_loop_failure_is_reported_to_main(monkeypatch) -> None:
         poll,
         lambda: [],
         lambda: None,
+        wait_for_input=wait,
         schedule_poll=lambda: wakes.append(None),
     )
     progress.start()
@@ -1157,6 +1163,18 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
         assert not _wait_for_wake(duplicate, 0)
         os.write(write, b"\0")
         assert _wait_for_wake(duplicate, 1)
+
+        progress = _KVCRProgress(
+            lambda _: None,
+            lambda *_: ({}, False),
+            list,
+            lambda: None,
+            wait_for_input=None,
+        )
+        progress._wake_pipe = (Mock(fileno=lambda: duplicate), None, write)
+        progress._local_poller.register(duplicate, select.POLLIN)
+        progress._wait_for_work(progress_module._IDLE_WAIT_SECONDS)
+        assert not _wait_for_wake(duplicate, 0)
     finally:
         for descriptor in (read, write, duplicate):
             if descriptor is not None:
@@ -1197,3 +1215,91 @@ def test_cuda_completion_keeps_other_copies_polling_briefly(monkeypatch, failed)
     progress._run()
     progress.raise_if_failed()
     assert waits == ([0.001] * 3 if failed else [50e-6, 50e-6, 0.001])
+
+
+def test_idle_sweep_failure_interrupts_progress(monkeypatch):
+    waits = _WaitRecorder(monkeypatch)
+    progress = _KVCRProgress(
+        lambda _: None,
+        lambda *_: ({}, False),
+        list,
+        lambda: None,
+        wait_for_input=waits.wait_for_input,
+    )
+    progress.start()
+    try:
+        assert waits.long_wait.wait(3)
+        progress.fail_idle_sweep(RuntimeError("sweep failed"))
+        _wait_until(progress.has_poll_work)
+        assert waits.long_wait_woken[0]
+        with pytest.raises(RuntimeError, match="sweep failed"):
+            progress.raise_if_failed()
+    finally:
+        with pytest.raises(RuntimeError, match="sweep failed"):
+            progress.close()
+
+
+def test_local_pipe_drains_wakes_across_batches(monkeypatch):
+    seen = []
+    done, waiting, resume = (threading.Event() for _ in range(3))
+
+    def poll(_, items):
+        seen.extend(items)
+        if len(seen) == 2:
+            done.set()
+        return {}, bool(items)
+
+    progress = _KVCRProgress(
+        lambda _: None, poll, list, lambda: None, batch_size=1, wait_for_input=None
+    )
+    wait = progress._wait_for_work
+
+    def delay_wait(_):
+        waiting.set()
+        assert resume.wait(5)
+        wait(5)
+
+    monkeypatch.setattr(progress, "_wait_for_work", delay_wait)
+    progress.start()
+    try:
+        assert waiting.wait(2)
+        progress.submit("first")
+        progress.submit("second")
+        resume.set()
+        assert done.wait(2)
+        assert seen == ["first", "second"]
+    finally:
+        resume.set()
+        progress.close()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_local_pipe_interrupts_idle_wait(monkeypatch, failed):
+    progress = _KVCRProgress(
+        lambda _: None, lambda *_: ({}, False), list, lambda: None, wait_for_input=None
+    )
+    waiting, woken = threading.Event(), threading.Event()
+    wait = progress._wait_for_work
+
+    def long_wait(_):
+        waiting.set()
+        started = time.monotonic()
+        wait(5)
+        if time.monotonic() - started < 3:
+            woken.set()
+
+    monkeypatch.setattr(progress, "_wait_for_work", long_wait)
+    progress.start()
+    try:
+        assert waiting.wait(2)
+        if failed:
+            progress.fail_idle_sweep(RuntimeError("worker failed"))
+        else:
+            progress.close()
+        assert woken.wait(2)
+    finally:
+        if failed:
+            with pytest.raises(RuntimeError, match="worker failed"):
+                progress.close()
+        else:
+            progress.close()
