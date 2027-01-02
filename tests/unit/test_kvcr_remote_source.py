@@ -21,6 +21,7 @@ from _kvcr_test_utils import (
     _decode_control_message,
     _decode_notif,
     _has_outstanding_operations,
+    _hold_transfers,
     _invalidate,
     _mem_descriptor,
     _new_kvcr,
@@ -41,7 +42,12 @@ from kvcr import (
 from kvcr.backends import remote_fw_dram as remote_fw_dram_module
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.backends.remote_fw_dram import _RemoteFWDram
-from kvcr.backends.remote_ops import _CONTROL_DECODER, _failed_result, _TargetMetadata
+from kvcr.backends.remote_ops import (
+    _CONTROL_DECODER,
+    _failed_result,
+    _Invalidate,
+    _TargetMetadata,
+)
 from kvcr.backends.remote_sources import _FwMemResidency, _RemoteSources, _SourcePinOp
 from kvcr.config import KVCRConfig, LocalDramOptions
 from kvcr.policy import FIFOPolicy
@@ -225,9 +231,9 @@ def test_framework_pinning_disabled(
     )
 
 
-def _dram_source(size=16, *, pinning=None, **kwargs):
+def _dram_source(size=16, *, pinning=None, framework_size=None, **kwargs):
     """Source with one local DRAM buffer and optional framework pinning."""
-    memory = ctypes.create_string_buffer(size)
+    memory = ctypes.create_string_buffer(framework_size or size)
     local = ctypes.create_string_buffer(size)
     agent, control = FakeNixlAgent(), FakeBytesControl()
     source = _new_kvcr(
@@ -241,6 +247,44 @@ def _dram_source(size=16, *, pinning=None, **kwargs):
         **kwargs,
     )
     return source, agent, control, (memory, local)
+
+
+def test_capacity_callback_evicts_a_just_completed_fill():
+    events, nested = [], []
+    ref = _mem_descriptor(end_point_name="source")
+    source, agent, control, _memory = _dram_source(
+        48,
+        config=KVCRConfig("source", [("", 16)], capacity_low_watermark_percent=50),
+        inventory_sink=events.append,
+        capacity_needed_callback=lambda _: nested.append(source.deposit({b"c": [ref]})),
+    )
+    install_recovery_records(
+        source._core,
+        {k: _recovered_record(g2=[("", i)]) for i, k in enumerate((b"x", b"y"))},
+    )
+    agent.state = "DONE"
+    writer = source.deposit({b"a": [ref]})
+    dram = source._core._local_dram
+    finish = dram._finish_copy
+
+    def finish_with_readers(copy):
+        if copy.ordered_keys != (b"a",):
+            return finish(copy)
+        # Hold the other two slots between pressure checks. Once A is ready,
+        # it is the only victim the capacity callback can choose for C.
+        with patch.object(agent, "state", "PROC"):
+            control.incoming.append(
+                _start_write_message(12, b"x", b"y", target_agent="peer")
+            )
+            _wait_until(lambda: len(agent.transfers) == 2)
+            finish(copy)
+
+    with patch.object(dram, "_finish_copy", side_effect=finish_with_readers):
+        rows = dict(_poll_until(source, lambda rows: len(rows) == 2))
+    [replacement] = nested
+    assert rows[writer][b"a"].success and rows[replacement][b"c"].success
+    assert source.query([b"a"]) == [(QueryStatus.MISS, None)]
+    assert [event.removed for event in events if b"a" in event.keys] == [False, True]
 
 
 @pytest.mark.parametrize(
@@ -1774,6 +1818,265 @@ def test_kvcr_source_poll_failure_waits_for_quiescence_and_is_logged(
     assert any("transfer progress failed" in rec.getMessage() for rec in warnings)
 
 
+class _ReentrantPinning(PendingPrimaryPinning):
+    """Run a callback before KVCR can register the returned request ID."""
+
+    def __init__(self, on_request):
+        super().__init__()
+        self.on_request = on_request
+
+    def request_pin(self, keys):
+        request = super().request_pin(keys)
+        self.on_request(request)
+        return request
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_request_pin_rejects_close_before_registration(ready):
+    def on_request(request):
+        if ready:
+            pinning.complete(request, "pin-ready")
+        with pytest.raises(RuntimeError, match="pin"):
+            source.close()
+
+    pinning = _ReentrantPinning(on_request)
+    agent, control = FakeNixlAgent(), FakeBytesControl()
+    agent.state = "DONE"
+    source = _new_kvcr(agent, pinning, control, name="source")
+    control.incoming.append(_start_write_message(1, b"a"))
+    _poll_until(source, lambda _: bool(pinning.searches))
+    if ready:
+        _poll_until(source, lambda _: not _has_outstanding_operations(source))
+        assert _decode_notif(agent.xfers[0][5])["success"]
+    source.close()
+    assert pinning.cancelled == ([] if ready else [0])
+    assert pinning.unpins == (["pin-ready"] if ready else [])
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["partial-read", "move"])
+def test_expired_source_in_nested_poll_does_not_exclude_next_request(move):
+    def on_request(request):
+        if request == 0:
+            source.poll_completed()
+        pinning.complete(request, f"pin-{request}", missing_indices=(0,))
+
+    pinning = _ReentrantPinning(on_request)
+    source, agent, control, _memory = _dram_source(
+        32,
+        pinning=pinning,
+        config=KVCRConfig(
+            "source", [("", 16)], partial_delivery_grace_ms=0 if move else 20
+        ),
+    )
+    now = 0.0
+    source._core._clock = lambda: now
+    agent.state = "DONE"
+    key = BlockKey(b"k")
+    layout = [("", 0)] if move else [("", 0), (":tail", 1)]
+    install_recovery_records(source._core, {key: _recovered_record(g2=layout)})
+    keys = (key,) if move else (key, b"missing")
+    expired_request = _start_write_message(
+        2, *keys, target_agent="peer", remaining_timeout_ms=100
+    )
+    if move:
+        payload = _decode_control_message(expired_request)
+        payload.update(move=True, g2_only=True, key_layout=[""])
+        expired_request = msgspec.msgpack.encode(payload)
+        followup = _start_write_message(3, key, b"missing", target_agent="peer")
+    else:
+        followup = msgspec.msgpack.encode(
+            _Invalidate(keys=(key,), key_layout=("", ":tail"))
+        )
+    control.incoming.extend(
+        [
+            _start_write_message(1, b"outer", target_agent="peer"),
+            expired_request,
+            followup,
+        ]
+    )
+    # The outer poll takes the connection update and two writes. The nested
+    # poll admits the follow-up while the first pin is registering.
+    progress = source._core._progress
+    _wait_until(lambda: progress._completed.qsize() == 4)
+    now = 0.2
+    with patch.object(progress, "_batch_size", 3):
+        source.poll_completed()
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    replies = [_decode_notif(raw) for _, raw in agent.sent_notifs]
+    [expired] = [row for row in replies if row["op_handle"] == 2]
+    assert not expired["success"] and expired["reason"] == "deadline"
+    if move:
+        [write] = [_decode_notif(xfer[5]) for xfer in agent.xfers]
+        assert write["op_handle"] == 3 and write["completed_indices"] == [0]
+        assert source.query((key,))[0][0] is QueryStatus.HIT
+    else:
+        assert source.query((key,)) == [(QueryStatus.MISS, None)]
+
+
+@pytest.mark.parametrize(
+    ("late", "expire"),
+    [(False, False), (True, False), (True, True)],
+    ids=["present", "while-queued", "expired"],
+)
+def test_nested_mixed_read_releases_obsolete_pin_while_waiting(request, late, expire):
+    now = 0.0
+
+    class Pins(_ReentrantPinning):
+        def release_pin(self, handle):
+            nonlocal now
+            if expire and handle == "pin-k":
+                now = 0.2
+            return super().release_pin(handle)
+
+    def deposit():
+        put = source.deposit({key: [_mem_descriptor(end_point_name="source")]})
+        assert dict(_poll_until(source, bool))[put][key].success
+
+    def on_request(pin_id):
+        if pin_id == 0:
+            pinning.complete(pin_id, "pin-k")
+        elif pin_id == 1:
+            source.poll_completed()
+            if late:
+                deposit()
+            pinning.complete(pin_id, "pin-outer", missing_indices=(0,))
+
+    pinning = Pins(on_request)
+    source, agent, control, (framework, local) = _dram_source(pinning=pinning)
+    request.addfinalizer(lambda: setattr(agent, "state", "DONE"))
+    source._core._clock = lambda: now
+    key = BlockKey(b"k")
+    control.incoming.append(_start_write_message(1, key))
+    _poll_until(source, lambda _: bool(agent.transfers))
+    if not late:
+        # Keep the first write alive while a G2 copy of K becomes available.
+        with _hold_transfers(agent, {agent.transfers[-1]}):
+            deposit()
+    assert not pinning.unpins
+
+    # The nested poll sees the mixed read before the old writer finishes.
+    progress = source._core._progress
+    control.incoming.extend(
+        [
+            _start_write_message(2, b"outer"),
+            _start_write_message(3, key, b"l", remaining_timeout_ms=100),
+        ]
+    )
+    _wait_until(lambda: progress._completed.qsize() == 2)
+    agent.state = "DONE"
+    _wait_until(lambda: progress._completed.qsize() == 3)
+    with patch.object(progress, "_batch_size", 2):
+        source.poll_completed()
+    # L can reuse the sole framework slot only after K has been released.
+    assert "pin-k" in pinning.unpins
+    if expire:
+        assert pinning.searches == [(key,), (b"outer",)]
+        _poll_until(source, lambda _: not _has_outstanding_operations(source))
+        replies = [_decode_notif(raw) for _, raw in agent.sent_notifs]
+        [reply] = [row for row in replies if row["op_handle"] == 3]
+        assert not reply["success"] and reply["reason"] == "deadline"
+        return
+    assert pinning.searches == [(key,), (b"outer",), (b"l",)]
+    pinning.complete(2, "pin-l")
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    write = _decode_notif(agent.xfers[-1][5])
+    assert write["op_handle"] == 3 and write["completed_indices"] == [0, 1]
+    assert [d[0] for d in agent.xfers[-1][1]] == [
+        ctypes.addressof(local),
+        ctypes.addressof(framework),
+    ]
+
+
+def test_resumed_read_borrows_late_pin_before_capacity_poll(request):
+    armed = False
+    observed = []
+
+    def capacity(_):
+        if armed:
+            # Complete the write that supplied K while the mixed read claims M.
+            agent.state = "DONE"
+            _poll_until(
+                source, lambda _: not any("pin-k" in p for p in writes.values())
+            )
+            observed.append(list(pins.unpins))
+
+    pins = PendingPrimaryPinning()
+    source, agent, control, (framework, local) = _dram_source(
+        pinning=pins,
+        framework_size=48,
+        config=KVCRConfig("source", [("", 16)], capacity_low_watermark_percent=50),
+        capacity_needed_callback=capacity,
+    )
+    request.addfinalizer(lambda: setattr(agent, "state", "DONE"))
+    source._core._clock = lambda: 0.0
+    writes = source._core._remote_fw_dram._sources._fw_pins_by_op
+    control.incoming.extend(
+        [_start_write_message(1, b"l"), _start_write_message(2, b"k", b"l", b"m")]
+    )
+    _poll_until(source, lambda _: len(pins.pending) == 2)
+    assert pins.pending == {0: (b"l",), 1: (b"k", b"m")}
+    pins.complete(1, "pin-miss", missing_indices=(0, 1))
+    source.poll_completed()
+    # While read 2 waits on L, read 3 pins K and M arrives in G2.
+    control.incoming.append(_start_write_message(3, b"k"))
+    _poll_until(source, lambda _: 2 in pins.pending)
+    pins.complete(2, "pin-k")
+    _poll_until(source, lambda _: bool(agent.transfers))
+    with _hold_transfers(agent, {agent.transfers[-1]}):
+        put = source.deposit({b"m": [_mem_descriptor(2, end_point_name="source")]})
+        assert dict(_poll_until(source, bool))[put][b"m"].success
+
+    assert pins.pending.pop(0) == (b"l",)
+    desc = _mem_descriptor(1, end_point_name="source")
+    pins.completed.append((0, ("pin-l", {b"l": [desc]})))
+    armed = True
+    source.poll_completed()
+    assert observed == [["pin-miss"]]
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    [write] = [x for x in agent.xfers if x[5] and _decode_notif(x[5])["op_handle"] == 2]
+    assert _decode_notif(write[5])["completed_indices"] == [0, 1, 2]
+    assert [ref[0] for ref in write[1]] == [
+        ctypes.addressof(framework),
+        ctypes.addressof(framework) + 16,
+        ctypes.addressof(local),
+    ]
+    assert sorted(pins.unpins) == ["pin-k", "pin-l", "pin-miss"]
+
+
+def test_request_pin_poll_keeps_overlapping_writes() -> None:
+    nested = []
+
+    def on_request(request):
+        if request == 0:
+            pinning.complete(request, "pin-a")
+            nested.append(source.poll_completed())
+
+    agent = FakeNixlAgent(metadata=b"source-md")
+    agent.state = "DONE"
+    control = FakeBytesControl()
+    pinning = _ReentrantPinning(on_request)
+    source = _new_kvcr(agent, pinning, control, name="source")
+    a, b = BlockKey(b"a"), BlockKey(b"b")
+    control.incoming.extend(
+        _start_write_message(i, key) for i, key in enumerate((a, a, b), 1)
+    )
+    # The connection update and both writes of A reach the outer poll.
+    # B makes the nested poll nonempty before A's pin is registered.
+    progress = source._core._progress
+    _wait_until(lambda: progress._completed.qsize() == 4)
+    with patch.object(progress, "_batch_size", 3):
+        assert source.poll_completed() == []
+    assert nested == [[]]
+    assert pinning.searches == [(a,), (b,)]
+
+    pinning.complete(1, "pin-b")
+    _poll_until(source, lambda _: not _has_outstanding_operations(source))
+    writes = [_decode_notif(xfer[5]) for xfer in agent.xfers]
+    assert sorted(row["op_handle"] for row in writes) == [1, 2, 3]
+    assert all(row["completed_indices"] == [0] for row in writes)
+    assert sorted(pinning.unpins) == ["pin-a", "pin-b"]
+
+
 @pytest.mark.parametrize(
     ("shared_key_hit", "second_has_uncovered_key"),
     [(True, True), (False, True), (False, False)],
@@ -1943,8 +2246,6 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
     kvcr._progress = Mock()
     kvcr._add_block_dependencies = Mock()
     kvcr._remove_block_dependencies = Mock()
-    kvcr._claim_local_dram_sources = Mock(return_value={})
-    kvcr._release_local_dram_sources = Mock()
     backend._kvcr = kvcr
     backend._sources = _RemoteSources(backend, kvcr)
     released: list[PinHandle] = []
@@ -1974,9 +2275,16 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
         framework_pins={stale},
         g2_only=g2_only,
     )
-    backend._sources._source_pin_ops[("source", 1)] = waiting
+    backend._sources._source_pin_ops[waiting.op_id] = waiting
 
-    backend._sources._submit_prepared_source_write(("source", 1), waiting)
+    expected_pins = {borrowed} if selected else set()
+
+    def release_local(op_id, keys):
+        # Inventory callbacks may poll before the write is submitted.
+        assert expected_pins <= backend._sources._source_pin_ops[op_id].framework_pins
+
+    kvcr._release_local_dram_sources = release_local
+    backend._sources._submit_prepared_source_write(waiting)
 
     submitted = kvcr._progress.submit.call_args.args[0]
     assert submitted.src_descriptors == (
@@ -1984,7 +2292,6 @@ def test_a_resumed_write_holds_a_pin_another_operation_acquired(
     )
     assert submitted.dst_descriptors == ((destinations,) if selected else ())
     assert submitted.completed_indices == ((0,) if selected else ())
-    expected_pins = {borrowed} if selected else set()
     assert backend._sources._fw_pins_by_op[submitted.op_id] == expected_pins
     # And the one it acquired but does not read through is handed back.
     assert released == [stale]

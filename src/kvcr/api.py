@@ -234,9 +234,20 @@ class KVCR:
     def close(self) -> None:
         """Stop progress and release controller-held resources.
 
+        Drain submitted jobs first. Calling close from an inventory callback
+        or while preparing a source pin request (including request_pin)
+        raises RuntimeError. Wait for the enclosing call to return before
+        closing. Registered requests can be cancelled at shutdown.
+
+        Once shutdown starts, deposit, fetch, deliver, probe and submit_hint
+        raise RuntimeError, even if close needs a retry. Shutdown callbacks
+        may release existing claims and poll_completed returns no results.
+
         A core that failed to close but reached quiescence still gives the pool
         back: nothing is moving through it.
         """
+        # A rejected close must leave the pool with the caller, even if idle.
+        self._core.check_close_allowed()
         try:
             self._core.close()
         except BaseException:

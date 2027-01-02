@@ -108,7 +108,10 @@ def _parse_invalidate(
 ) -> _KVInvalidateHint:
     if payload.get("no_retain") is not None:
         raise ValueError("no_retain is not supported by this hint")
-    return _KVInvalidateHint(action_id, _parse_block_hashes(payload))
+    include_g3 = payload.get("include_g3", False)
+    if not isinstance(include_g3, bool):
+        raise ValueError("include_g3 must be a boolean")
+    return _KVInvalidateHint(action_id, _parse_block_hashes(payload), include_g3)
 
 
 def _parse_payload(

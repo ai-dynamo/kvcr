@@ -19,6 +19,7 @@ from _kvcr_test_utils import (
     FakePrimaryPinning,
     _buffer_region,
     _has_outstanding_operations,
+    _hold_capacity_spill,
     _key_history,
     _mem_descriptor,
     _new_kvcr,
@@ -27,6 +28,7 @@ from _kvcr_test_utils import (
     _poll_until,
     _RecordingFIFOPolicy,
     _recovered_record,
+    _router_hint,
     _start_write_message,
     _wait_until,
 )
@@ -185,6 +187,91 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         assert removal["reason"] == "capacity_eviction"
         assert removal["key_sha256"] == hashlib.sha256(keys[0]).hexdigest()
         assert {r["event"] for r in records} >= {"ready", "inventory_accepted"}
+
+
+def test_inventory_poll_can_finish_delivery_without_nesting_callbacks():
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    local = ctypes.create_string_buffer(32)
+    primary = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 48)
+    events, nested = [], []
+
+    def on_store(event):
+        events.append(event)
+        if len(events) == 1:
+            (key,) = event.keys
+            read = kvcr.deliver({key: [_mem_descriptor(2)]})
+            expected[read] = key
+            nested.extend(_poll_until(kvcr, lambda rows: read in dict(rows)))
+            events.append("delivered")
+
+    kvcr = _new_local_kvcr(
+        agent,
+        local,
+        2,
+        inventory_sink=on_store,
+        framework_regions=[_buffer_region(primary, 16)],
+    )
+    a, b = BlockKey(b"A"), BlockKey(b"B")
+    queued = kvcr._core._progress._completed.qsize
+    first = kvcr.deposit({a: [_mem_descriptor(0)]})
+    _wait_until(lambda: queued() == 1)
+    second = kvcr.deposit({b: [_mem_descriptor(1)]})
+    _wait_until(lambda: queued() == 2)
+    expected = {first: a, second: b}
+    results = kvcr.poll_completed() + nested
+    assert events == [
+        InventoryEvent((a,), CacheTier.LOCAL_G2, False),
+        "delivered",
+        InventoryEvent((b,), CacheTier.LOCAL_G2, False),
+    ]
+    assert primary.raw[32:] == a * 16
+    done = dict(results)
+    assert len(results) == len(expected) == 3
+    assert all(done[handle][key].success for handle, key in expected.items())
+
+
+def test_inventory_close_rejected_before_pool_release(monkeypatch):
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    local = ctypes.create_string_buffer(32)
+    primary = ctypes.create_string_buffer(b"A" * 16 + b"B" * 16, 32)
+    a, b = BlockKey(b"A"), BlockKey(b"B")
+    removed = []
+
+    def on_inventory(event):
+        if not event.removed:
+            return
+        removed.append(event.keys)
+        if event.keys == (a,):
+            kvcr.release([held[b].release_handle])
+            with pytest.raises(RuntimeError, match="inventory callback"):
+                kvcr.close()
+            removed.append("rejected")
+
+    kvcr = _new_local_kvcr(
+        agent,
+        local,
+        2,
+        inventory_sink=on_inventory,
+        framework_regions=[_buffer_region(primary, 16)],
+    )
+    hold = kvcr._pool_hold = Mock()
+    put = kvcr.deposit({a: [_mem_descriptor(0)], b: [_mem_descriptor(1)]})
+    assert all(row.success for row in dict(_poll_until(kvcr, bool))[put].values())
+    read = kvcr.fetch([a, b])
+    held = dict(_poll_until(kvcr, bool))[read]
+    kvcr.submit_hint(_router_hint(None, [a[0], b[0]], action_type="kv.invalidate"))
+    # Even a quiescent core must not return the pool on this rejected close.
+    with monkeypatch.context() as patch:
+        patch.setattr(kvcr._core, "is_quiescent", lambda: True)
+        kvcr.release([held[a].release_handle])
+    assert removed == [(a,), "rejected", (b,)]
+    assert not kvcr._core._close_started
+    hold.release.assert_not_called()
+    kvcr.close()
+    kvcr.close()
+    hold.release.assert_called_once_with()
 
 
 @pytest.mark.parametrize("declared", [True, False])
@@ -876,7 +963,10 @@ def test_group_allocation_follows_pools_a_callback_changes(
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
     full_held = sum(key not in evicted for key in (f1, grouped))
     assert dram._evictable_slots == {"full": full_held, "swa": swa_held}
-    assert dram._capacity_eviction_key is None
+    # The current deposit can proceed while a real spill is still pending.
+    assert dram._capacity_evictions.keys() == (
+        {f1} if swa_freed == "then_spilling" else set()
+    )
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
 
@@ -1176,8 +1266,7 @@ def test_source_completions_refresh_lru_before_resuming_capacity_waiters(
     recent_source = local.acquire_readers((recent,), destination, ())
     assert retiring_source and recent_source
     # A pending spill holds the retirement and queues a two-slot deposit.
-    local.acquire_sources((retiring,))
-    local._capacity_eviction_key = retiring
+    _hold_capacity_spill(local, retiring)
     blocks = {incoming: [_mem_descriptor(0), _mem_descriptor(1)]}
     deposit = kvcr.deposit(blocks)
     assert list(kvcr.poll_completed()) == []
@@ -1940,12 +2029,19 @@ def test_recovered_history_bounds_records_and_reports_callback_failure(
         hashlib.sha256(key).hexdigest() for key in records
     }
     key = next(iter(records))
-    assert not kvcr._core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
+    kvcr._core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
     assert _key_history(caplog)[-1]["event"] == "inventory_no_callback"
 
-    def fail(event):
-        raise RuntimeError("callback failed")
+    def fail_first(event):
+        if event.removed:
+            kvcr._core._publish_inventory((key,), CacheTier.G3, removed=False)
+            raise RuntimeError("callback failed")
 
-    kvcr._core._inventory_sink_callback = fail
-    assert not kvcr._core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
-    assert _key_history(caplog)[-1]["event"] == "inventory_failed"
+    kvcr._core._inventory_sink_callback = fail_first
+    kvcr._core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
+    assert [
+        (r["event"], r["tier"], r["reason"]) for r in _key_history(caplog)[-2:]
+    ] == [
+        ("inventory_failed", "DRAM", "removed"),
+        ("inventory_accepted", "G3", "stored"),
+    ]

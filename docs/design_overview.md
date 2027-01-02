@@ -232,6 +232,8 @@ Results are advisory. Each key may be checked at a different time, and availabil
 
 `deposit` copies from framework-owned memory into the KVCR's pool, while `deliver` places data into a framework-provided destination. `deliver` does not name a source; source selection remains with the KVCR and router. The KVCR does not allocate or free framework memory.
 
+While KVCR prepares a source pin request, including during the `request_pin` callback, the framework may poll for completions. Calling `close()` during this step raises `RuntimeError`. Wait for the enclosing call to return so KVCR can register the request and its waiters. Shutdown can cancel registered requests.
+
 To serve from framework-owned memory, the KVCR acquires a pin asynchronously through `request_pin` and `poll_pin_results`, reusing covered keys and requesting only the remainder; the framework keeps it valid until `release_pin` accepts release. `release_pin` must be safely retryable: `False` or an exception leaves release pending; `True` means the framework accepts responsibility for completing release, including retaining uncertain allocations until the matching `quiesced` event.
 
 When a peer reads a key one layer at a time, the source can briefly keep its KVCR-owned DRAM copy readable between deliveries. If the source processes a move's removal request during this grace period, the move leaves the source copy in place even if the transfer finishes later. Once readers finish and the grace period expires, ordinary eviction resumes.
@@ -275,7 +277,9 @@ The router maintains an eventually-consistent global prefix inventory for cache-
 
 Framework-owned memory is reported through the framework's existing router event path. If needed, `tier_enter`/`tier_exit` reporting or `inventory_snapshot()` can be added to the KVCR API later.
 
-KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
+Drain framework-submitted jobs before calling `close()`. Once shutdown starts, `deposit`, `fetch`, `deliver`, `probe` and `submit_hint` raise `RuntimeError`, including during shutdown callbacks and between close attempts. Callbacks may still release existing claims. `poll_completed()` returns an empty result. If a resilience callback raises during shutdown, KVCR continues draining notifications and checks for quiescence before releasing resources and reporting the error.
+
+KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers events to `inventory_sink` in order. The sink can poll for completions. Events produced during that callback are delivered after it returns. Calling `close()` from the sink raises `RuntimeError`. Wait for the enclosing call to return before closing KVCR or disposing of the sink. The framework or local indexer owns any batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
 
 ### KV transfer hints
 
@@ -307,6 +311,8 @@ KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when
 `kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
 `kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and the grace period for partial peer deliveries, and waits for existing readers to drain.
+
+By default, `kv.invalidate` leaves local disk copies intact. Set `include_g3` to `true` to invalidate G3 copies as well, including keys found only on disk. New lookups and reads can no longer use those copies. Existing disk reads finish before their slots are reclaimed. A spill already in progress finishes without publishing a readable copy. Neither `no_evict` nor the partial delivery grace period protects a G3 copy. Once the destination starts fetching a layout group, each `kv.move` target in that group is protected on both tiers until its handoff. Invalidation never releases framework-owned memory. Tier-specific inventory events report actual removals.
 
 ### Peer control and liveness
 

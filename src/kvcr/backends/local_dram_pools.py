@@ -6,7 +6,7 @@ import logging
 import queue
 import threading
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Literal, cast
@@ -31,6 +31,7 @@ from ..types import (
 
 if TYPE_CHECKING:
     from ..runtime.core import _BlockRecord, _KVCRCore
+    from .local_dram import _PendingResidencyOp
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,11 @@ class _SlotLayout(msgspec.Struct, frozen=True):
     pool_counts: tuple[tuple[str, int], ...]
     size_bytes: int
     indices_by_label: dict[str, int | None]
+
+
+class _CapacityEviction(msgspec.Struct):
+    deadline: float
+    owner: tuple[_OpId, BlockKey] | None
 
 
 class _LocalDramState(Enum):
@@ -257,6 +263,13 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         # A fetch supplies the whole key layout even when filling only missing pieces.
         return not key_layout and pieces < len(self.key_layout)
 
+    def accepts_deposit(self, key_layout: tuple[str, ...] | None) -> bool:
+        return (
+            self.state is not _LocalDramState.DISCARDING
+            and not self.retire_on_release
+            and (key_layout is None or self.key_layout == key_layout)
+        )
+
     def can_wait_for_pieces(self, requested: Sequence[str]) -> bool:
         return (
             _layout_indices(
@@ -347,7 +360,11 @@ class _LocalDramPools:
         self._evictable = _EvictionQueue()
         self._evictable_slots = dict.fromkeys(self._free_slots, 0)
         self._unscored: set[BlockKey] = set()
-        self._capacity_eviction_key: BlockKey | None = None
+        # A store blocks a second eviction until its I/O completes. Only
+        # the request still short of a slot can also wait on its readers.
+        self._capacity_evictions: dict[BlockKey, _CapacityEviction] = {}
+        self._background_evictions: set[BlockKey] = set()
+        self._retry_capacity = False
         # Handle -> (key, residency, retention); retention marks a no_evict claim.
         self._public_claims: dict[
             ReleaseHandle, tuple[BlockKey, _LocalDramResidency, bool]
@@ -640,7 +657,7 @@ class _LocalDramPools:
                         freed |= self._after_last_claim(key, record, residency)
         finally:
             self._draining_source_completions = False
-        if freed and not self._kvcr._closed:
+        if freed:
             self._resume_capacity_waiters()
 
     def _reclaimable_slots(self) -> dict[str, int]:
@@ -821,7 +838,6 @@ class _LocalDramPools:
     def retire_sources(self, keys: Collection[BlockKey]) -> None:
         """Retire claimed sources when their final internal claim is released."""
         state = self._source_state
-        retry_waiters = False
         for key in dict.fromkeys(keys):
             record = self._kvcr._block_record_map.get(key)
             residency = record.local_dram if record is not None else None
@@ -832,27 +848,69 @@ class _LocalDramPools:
             ):
                 raise RuntimeError(f"local DRAM source cannot retire {key!r}")
             with state.lock:
-                # A peer can start a partial delivery while a G3 spill is running.
-                if self.retains_partial_read(key):
-                    if self._capacity_eviction_key == key:
+                # A retention claim or partial delivery can begin during the spill.
+                if residency.retention_claims or self.retains_partial_read(key):
+                    if (
+                        key in self._capacity_evictions
+                        or key in self._background_evictions
+                    ):
                         self.abandon_capacity_eviction(key)
-                        retry_waiters = True
+                        self._retry_capacity = True
                     continue
                 residency.retire_on_release = True
+                self._check_retirement(key, residency)
                 if key in state.index:
                     state.index[key] = None
-        if retry_waiters:
-            self._resume_capacity_waiters()
+
+    def g3_copies_removed(self, keys: Iterable[BlockKey]) -> None:
+        """A new DRAM copy can spill once its withdrawn disk copy is gone."""
+        if self._kvcr._close_started or not self._background_evictions:
+            return
+        # Recheck after inventory callbacks. A replacement already in the
+        # eviction queue will not generate another insertion to wake waiters.
+        for key in keys:
+            record = self._kvcr._block_record_map.get(key)
+            if record is not None and self._queueable(key, record):
+                self._retry_capacity = True
+                return
+
+    def capacity_satisfied(self, op_id: _OpId, key: BlockKey) -> None:
+        for victim, spill in self._capacity_evictions.items():
+            if spill.owner == (op_id, key):
+                spill.owner = None
+                self._check_retirement(
+                    victim, self._kvcr._block_record_map[victim].local_dram
+                )
+                return
+
+    def _check_retirement(self, key: BlockKey, residency: _LocalDramResidency) -> None:
+        # A callback can retire the source before we register the spill.
+        # Once both the I/O and the request are done, only readers remain.
+        spill = self._capacity_evictions.get(key)
+        if spill is not None and spill.owner is None and residency.retire_on_release:
+            self._unblock(key)
+            self._retry_capacity = True
+
+    def expire_capacity_evictions(self, now: float) -> bool:
+        # I/O can outlive even a requester that took a different slot.
+        # Stop throttling new admissions without releasing the physical claim.
+        if not self._capacity_evictions:
+            return False
+        expired = [
+            k for k, spill in self._capacity_evictions.items() if now >= spill.deadline
+        ]
+        for key in expired:
+            self._unblock(key)
+        return bool(expired)
+
+    def _unblock(self, key: BlockKey) -> None:
+        del self._capacity_evictions[key]
+        self._background_evictions.add(key)
 
     def abandon_capacity_eviction(self, key: BlockKey) -> None:
-        """Stop blocking local admission on an eviction that will not land.
-
-        Waiters queue behind the slot a MOVE_TO eviction is about to free. When the
-        move is abandoned, that reservation has to be dropped or every later admission
-        is refused for the life of the process.
-        """
-        if self._capacity_eviction_key == key:
-            self._capacity_eviction_key = None
+        """The source retired or the spill was abandoned."""
+        self._capacity_evictions.pop(key, None)
+        self._background_evictions.discard(key)
 
     def close(self) -> None:
         # Drain pending source cleanup before dropping public claims.
@@ -977,15 +1035,8 @@ class _LocalDramPools:
         self.abandon_capacity_eviction(key)
         core._prune_block_record(key)
         core._on_remove(core._block_meta(key, record, residency.size_bytes))
-        # A callback's redeposit must not be followed by a stale removal event.
-        current = core._block_record_map.get(key)
-        replacement = current.local_dram if current is not None else None
-        if not residency.pending_labels and not (
-            replacement is not None
-            and replacement.state is _LocalDramState.READY
-            and not replacement.pending_labels
-        ):
-            core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
+        if not residency.pending_labels:
+            core._publish_dram_removals((key,))
 
     def slot_layout(self, labels: tuple[str, ...]) -> _SlotLayout:
         layout = self._last_layout
@@ -1011,7 +1062,7 @@ class _LocalDramPools:
         ]
 
     def _allocate_slots(
-        self, layout: _SlotLayout, protected: frozenset[BlockKey], deadline: float
+        self, layout: _SlotLayout, request_key: BlockKey, op: "_PendingResidencyOp"
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()
@@ -1019,7 +1070,7 @@ class _LocalDramPools:
             len(self._free_slots[name]) >= count for name, count in layout.pool_counts
         ):
             return self._take_slots(layout), [], False
-        if self._capacity_eviction_key is not None:
+        if self._capacity_evictions:
             return None, [], True
         self._retry_unscored()
         victims: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
@@ -1064,11 +1115,15 @@ class _LocalDramPools:
 
         refresh_deficient()
         state = self._source_state
-        with closing(self._evictable.candidates(protected, deficient)) as candidates:
+        with closing(self._evictable.candidates(op.keys, deficient)) as candidates:
             while deficient:
                 key = next(candidates, None)
                 if key is None:
-                    return None, [], False
+                    return (
+                        None,
+                        [],
+                        bool(self._capacity_evictions or self._background_evictions),
+                    )
                 record = self._kvcr._block_record_map.get(key)
                 residency = record.local_dram if record is not None else None
                 if (
@@ -1090,18 +1145,37 @@ class _LocalDramPools:
                 decision, eviction_pending = self._kvcr._decide_eviction(
                     self._kvcr._block_meta(key, record, size_bytes),
                     CacheTier.LOCAL_G2,
-                    deadline,
+                    op.deadline,
                 )
                 refresh_deficient()
                 # Approved victims first: if they cover the shortage, the deposit
                 # need not wait for a G3 spill this decision started.
                 if deficient and approved:
                     take_approved()
+                # A nested request may have taken over this destination.
+                joined = (
+                    not op.can_start(request_key)
+                    or self._kvcr._block_record_map[request_key].local_dram is not None
+                )
+                if eviction_pending:
+                    waiting = bool(deficient) and not joined
+                    # A callback may have supplied a slot or started another
+                    # spill. The first waiter gets the next available slot.
+                    owner = (
+                        (op.op_id, request_key)
+                        if waiting and not self._capacity_evictions
+                        else None
+                    )
+                    self._capacity_evictions[key] = _CapacityEviction(
+                        op.deadline, owner
+                    )
+                    self._check_retirement(key, residency)
+                    if waiting:
+                        return None, [], True
+                if joined:
+                    return None, [], False
                 if not deficient:
                     break
-                if eviction_pending:
-                    self._capacity_eviction_key = key
-                    return None, [], True
                 if decision[0] is PlacementAction.KEEP:
                     continue
                 # The scan offered this block for a short pool, but the policy
@@ -1168,7 +1242,8 @@ class _LocalDramPools:
         current = self._kvcr._block_record_map.get(key)
         if current is None or current.local_dram is not residency:
             return
-        if refresh and score is not None:
+        # With a background spill, even a score refresh must retry capacity.
+        if refresh and score is not None and not self._background_evictions:
             # The progress thread can protect a queued copy during scoring.
             if residency.source_readers or key in self._source_state.read_grace:
                 return
@@ -1177,10 +1252,13 @@ class _LocalDramPools:
         if not self._queueable(key, current):
             return
         if score is None:
-            if self._evictable.score(key) is None:
+            score = self._evictable.score(key)
+            if score is None:
                 self._unscored.add(key)
-            return
+                return
         self._unscored.discard(key)
+        if self._background_evictions:
+            self._retry_capacity = True
         if self._evictable.insert(key, score, residency.pool_set):
             evictable_slots = self._evictable_slots
             for pool, count in residency.pool_counts:
@@ -1215,6 +1293,14 @@ class _LocalDramPools:
             self._free_slots[label.partition(":")[0]].append(slot)
 
     def _update_capacity_pressure(self) -> None:
+        # Shutdown can release claims or roll back a spill.
+        if self._kvcr._close_started:
+            return
+        # A waiter may need a newly evictable source, even without a free slot.
+        if self._retry_capacity:
+            # Let the outer pass consume returned slots before reporting pressure.
+            self._resume_capacity_waiters()
+            return
         if self._kvcr._capacity_needed_callback is None:
             return
         self._kvcr._update_capacity_pressure(self._reclaimable_slots())

@@ -3,7 +3,7 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -139,6 +139,13 @@ class _PendingResidencyOp(_Op):
         """The unmarked fetch layout is shared by all keys and retries."""
         return tuple(label.removeprefix("!") for label in self.key_layout)
 
+    def can_start(self, key: BlockKey) -> bool:
+        return (
+            key not in self.results
+            and key not in self.capacity_waiters
+            and key not in self.active_keys
+        )
+
 
 @dataclass
 class _PendingDeliverOp(_Op):
@@ -147,12 +154,6 @@ class _PendingDeliverOp(_Op):
     results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
     active_keys: set[BlockKey] = field(default_factory=set)
     claimed_keys: set[BlockKey] = field(default_factory=set)
-
-
-@dataclass(frozen=True)
-class _CapacityWaiter:
-    op: _PendingResidencyOp
-    key: BlockKey
 
 
 @dataclass
@@ -307,7 +308,10 @@ class _LocalDram:
         )
         self._pending_residency_ops: dict[_OpId, _PendingResidencyOp] = {}
         self._pending_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
-        self._capacity_waiters: deque[_CapacityWaiter] = deque()
+        # One FIFO entry per operation and key, removable on completion or withdrawal.
+        self._capacity_waiters: OrderedDict[
+            tuple[_OpId, BlockKey], _PendingResidencyOp
+        ] = OrderedDict()
         self._resuming_capacity_waiters = False
         self._abandon_grace = (
             kvcr.config.abandon_timeout_ms - kvcr.config.operation_timeout_ms
@@ -379,7 +383,7 @@ class _LocalDram:
         previous = None
         indices = None
         for key in keys:
-            if key in op.results or key in op.capacity_waiters or key in op.active_keys:
+            if not op.can_start(key):
                 continue
             if self._kvcr._clock() >= op.deadline:
                 op.results[key] = _FAILED_RESULT
@@ -393,15 +397,9 @@ class _LocalDram:
             record = self._kvcr._block_record(key)
             residency = record.local_dram
             full_deposit = False
-            if residency is not None:
-                if (
-                    residency.state is _LocalDramState.DISCARDING
-                    or residency.retire_on_release
-                    or op.key_layout is not None
-                    and residency.key_layout != op.key_layout
-                ):
-                    op.results[key] = _FAILED_RESULT
-                    continue
+            if residency is not None and not residency.accepts_deposit(op.key_layout):
+                op.results[key] = _FAILED_RESULT
+                continue
             marked = False
             if (
                 no_retain
@@ -447,21 +445,32 @@ class _LocalDram:
                     op.results[key] = _DROPPED_RESULT
                     continue
                 locations, evicted_keys, eviction_pending = self._pools._allocate_slots(
-                    local_layout, op.keys, op.deadline
+                    local_layout, key, op
                 )
                 evicted.extend(evicted_keys)
-                if locations is None:
+                if not op.can_start(key):
+                    continue
+                residency = record.local_dram
+                if residency is not None:
+                    if not residency.accepts_deposit(op.key_layout):
+                        op.results[key] = _FAILED_RESULT
+                        continue
+                elif locations is None:
                     if eviction_pending:
                         self._enqueue_capacity_waiter(op, key)
                     else:
                         op.results[key] = _FAILED_RESULT
                     continue
-                full_deposit = supplied == local_layout.labels
-                residency = _LocalDramResidency.reserve(
-                    locations, local_layout, op.key_layout, full_deposit=full_deposit
-                )
-                self._pools._mark_source_pending(key)
-                record.local_dram = residency
+                else:
+                    full_deposit = supplied == local_layout.labels
+                    residency = _LocalDramResidency.reserve(
+                        locations,
+                        local_layout,
+                        op.key_layout,
+                        full_deposit=full_deposit,
+                    )
+                    self._pools._mark_source_pending(key)
+                    record.local_dram = residency
             if full_deposit:
                 if compact_sources is None:
                     selected_slots = residency.slots
@@ -524,7 +533,7 @@ class _LocalDram:
                 dst_descriptors.extend(self._pools._descriptors(selected_slots))
 
         self._pools._update_capacity_pressure()
-        self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
+        self._kvcr._publish_dram_removals(evicted)
         self._finish_residency_if_ready(op)
         if compact_keys:
             assert compact_sources is not None
@@ -624,11 +633,28 @@ class _LocalDram:
         self._finish_residency_if_ready(op)
         return destinations
 
+    def _fail_fetch(
+        self,
+        op: _PendingResidencyOp,
+        key: BlockKey,
+        record: "_BlockRecord",
+        result: OpEntryResult = _FAILED_RESULT,
+    ) -> None:
+        # A failed key must not pin a slot until its batch finishes. Detach
+        # before waking waiters. Native writers retain their own claims.
+        op.results[key] = result
+        op.remote_fill_keys.discard(key)
+        record.discard_in_flight_op(op.op_id)
+        self._kvcr._prune_block_record(key)
+        if key in op.claimed_keys:
+            op.claimed_keys.remove(key)
+            self._pools._release_claim(key, record, record.local_dram)
+
     def _prepare_fetch(
         self, op: _PendingResidencyOp, key: BlockKey, now: float, *, retry: bool = False
     ) -> list[_TransferRef] | None:
         """Return destinations for batching or submit a single retry directly."""
-        if key in op.results:
+        if not op.can_start(key):
             return None
         layout = op.requested_layout
         record = self._kvcr._block_record(key)
@@ -638,49 +664,59 @@ class _LocalDram:
             source_hash is not None
             and self._get_router_hash(key, record, source_hash) != source_hash
         ):
-            op.results[key] = _FAILED_RESULT
+            self._fail_fetch(op, key, record)
             return None
         residency = record.local_dram
         source = op.fill_sources.get(key)
-        if residency is not None and residency.state is _LocalDramState.DISCARDING:
-            if source is not None:
-                self._enqueue_capacity_waiter(op, key)
-            else:
-                op.results[key] = _FAILED_RESULT
-            return None
         rejected = None
         if source is CacheTier.REMOTE_G2 and named is None:
             remote = self._kvcr._remote_fw_dram
             rejected = remote.rejected_layout(key, op.request_id)
+        waiting = False
         if residency is None:
-            if source is None or self._kvcr._clock() >= op.deadline:
-                op.results[key] = _FAILED_RESULT
+            # Avoid spilling a victim for a fill that can no longer start.
+            if (
+                source is None
+                or (source is CacheTier.G3 and record.readable_g3 is None)
+                or self._kvcr._clock() >= op.deadline
+            ):
+                self._fail_fetch(op, key, record)
                 return None
-            # A new reservation needs every requested piece from the peer.
             if rejected and rejected == (op.full_layout, layout):
-                op.results[key] = remote.remembered_fetch_miss(key)
+                self._fail_fetch(op, key, record, remote.remembered_fetch_miss(key))
                 return None
-            reserved, waiting = self._reserve_fill(key, op, source)
-            if not reserved:
-                if waiting:
-                    self._enqueue_capacity_waiter(op, key)
-                else:
-                    op.results[key] = _FAILED_RESULT
-                return None
+            waiting = self._reserve_fill(key, op, source)
             residency = record.local_dram
-        elif (
+            if not op.can_start(key):
+                return None
+        if residency is None or residency.state is _LocalDramState.DISCARDING:
+            # Reservation callbacks can withdraw the source before we even queue.
+            if source is CacheTier.G3 and record.readable_g3 is None:
+                if waiting:
+                    self._pools.capacity_satisfied(op.op_id, key)
+                self._fail_fetch(op, key, record)
+            elif waiting or (residency is not None and source is not None):
+                self._enqueue_capacity_waiter(op, key)
+            else:
+                self._fail_fetch(op, key, record)
+            if waiting:
+                # A pressure callback can poll the spill to completion. Register
+                # the waiter (or settle a withdrawn source) before calling out.
+                self._pools._update_capacity_pressure()
+            return None
+        if (
             op.key_layout != residency.key_layout
             and op.matched_layout != residency.key_layout
         ):
             if op.full_layout != residency.full_layout:
-                op.results[key] = _FAILED_RESULT
+                self._fail_fetch(op, key, record)
                 return None
             op.matched_layout = residency.key_layout
         indices = _layout_indices(
             residency.layout, layout, indices_by_label=residency.indices_by_label
         )
         if indices is None:
-            op.results[key] = _FAILED_RESULT
+            self._fail_fetch(op, key, record)
         elif not residency.pending_labels or residency.pending_labels.isdisjoint(
             layout
         ):
@@ -719,15 +755,17 @@ class _LocalDram:
             ]
             if not missing:
                 return None
-            if self._kvcr._clock() >= op.deadline:
-                # Expired while waiting: do not start a fill that cannot finish.
-                op.results[key] = _FAILED_RESULT
+            # Joining an existing writer is safe even after source withdrawal.
+            if self._kvcr._clock() >= op.deadline or (
+                source is CacheTier.G3 and record.readable_g3 is None
+            ):
+                self._fail_fetch(op, key, record)
                 return None
             if rejected and rejected == (
                 op.full_layout,
                 tuple(residency.slots[i][0] for i in missing),
             ):
-                op.results[key] = remote.remembered_fetch_miss(key)
+                self._fail_fetch(op, key, record, remote.remembered_fetch_miss(key))
                 return None
             refs = self._pools._descriptors([residency.slots[i] for i in missing])
             if retry:
@@ -742,7 +780,7 @@ class _LocalDram:
                     named_source=named,
                 )
                 if failure is not None:
-                    op.results[key] = failure
+                    self._fail_fetch(op, key, record, failure)
                     return None
             residency.remote_indices = tuple(missing)
             for index in missing:
@@ -850,8 +888,13 @@ class _LocalDram:
                         )
                     )
                 ):
-                    residency_op.results[key] = failures.get(key, _FAILED_RESULT)
-                    residency_op.active_keys.discard(key)
+                    # Every waiter here was waiting on the abandoned fill.
+                    failure = failures.get(key, _FAILED_RESULT)
+                    if residency_op.sources is None:
+                        self._fail_fetch(residency_op, key, record, failure)
+                    else:
+                        residency_op.results[key] = failure
+                        residency_op.active_keys.discard(key)
                     residency_ops[op_id] = residency_op
                 deliver_op = self._pending_deliver_ops.get(op_id)
                 if (
@@ -868,18 +911,13 @@ class _LocalDram:
         for deliver_op in deliver_ops.values():
             self._finish_deliver_if_ready(deliver_op)
 
-    def poll_main(self, items: Collection[object]) -> list[object]:
+    def poll_main(self, items: deque[_LocalCopyOp] | None) -> None:
         self._pools._drain_source_completions()
         # Progress-side source claims defer framework callbacks to the caller.
         self._pools._update_capacity_pressure()
-        unhandled: list[object] = []
-        for item in items:
-            if isinstance(item, _LocalCopyOp):
-                self._finish_copy(item)
-            else:
-                unhandled.append(item)
+        while items:
+            self._finish_copy(items.popleft())
         self._expire_pending_ops(self._kvcr._clock())
-        return unhandled
 
     def _finish_copy(self, copy: _LocalCopyOp) -> None:
         if copy.transfer_id is not None:
@@ -947,6 +985,7 @@ class _LocalDram:
         failed: list[BlockKey] = []
         affected_residency_ops: dict[_OpId, _PendingResidencyOp] = {}
         queued_deposits: dict[_OpId, list[BlockKey]] = {}
+        held_writers: dict[BlockKey, tuple["_BlockRecord", _LocalDramResidency]] = {}
         affected_deliver_ops: dict[_OpId, _PendingDeliverOp] = {}
         deliver_keys: dict[_OpId, list[BlockKey]] = {}
         now = self._kvcr._clock()
@@ -1001,8 +1040,10 @@ class _LocalDram:
                             refs = dst_descriptors[start:offset]
                         self._pools._publish_source(key, residency, refs)
                     record.last_access = now
-                    if not was_ready:
-                        self._kvcr._on_ingest(
+                    # An invalidated disk copy still owns its policy entry until
+                    # the last reader drains. Do not admit a second one.
+                    if not was_ready and record.g3 is None:
+                        self._kvcr._policy.on_ingest(
                             self._kvcr._block_meta(key, record, residency.size_bytes),
                             source,
                         )
@@ -1029,11 +1070,12 @@ class _LocalDram:
                         op.remote_fill_keys.remove(key)
                         fill_request_id = op.request_id
                         if not key_success and key not in op.results:
-                            op.results[key] = failure
+                            self._fail_fetch(op, key, record, failure)
                             affected_residency_ops[op_id] = op
-            self._pools._release_claim(key, record, residency)
-            if record.local_dram is None:
-                failed.append(key)
+            if not key_success:
+                self._pools._release_claim(key, record, residency)
+                if record.local_dram is None:
+                    failed.append(key)
 
             failed_pieces = None
             if (
@@ -1065,8 +1107,12 @@ class _LocalDram:
                         ):
                             continue
                         # Another waiter filled this key. It no longer needs a slot.
-                        residency_op.capacity_waiters.remove(key)
+                        self._cancel_capacity_wait(residency_op, key)
                     if residency_op.sources is not None:
+                        # Keep the writer's claim until all joined deposits can
+                        # reuse the copy, even those that don't request retention.
+                        if key_success:
+                            held_writers[key] = record, residency
                         queued_deposits.setdefault(op_id, []).append(key)
                         continue
                     if (
@@ -1074,7 +1120,7 @@ class _LocalDram:
                         and residency_op.request_id == fill_request_id
                         and not failed_pieces.isdisjoint(residency_op.requested_layout)
                     ):
-                        residency_op.results[key] = failure
+                        self._fail_fetch(residency_op, key, record, failure)
                     else:
                         self._prepare_fetch(residency_op, key, now, retry=True)
                     if key in residency_op.results:
@@ -1091,18 +1137,23 @@ class _LocalDram:
                     else:
                         deliver_op.results[key] = failure
                     affected_deliver_ops[op_id] = deliver_op
+            if key_success and key not in held_writers:
+                self._pools._release_claim(key, record, residency)
 
-        self._pools._update_capacity_pressure()
         if self._kvcr._key_history_enabled:
             self._kvcr._log_key_history("ready", committed, CacheTier.LOCAL_G2)
             self._kvcr._log_key_history("fill_failed", failed, CacheTier.LOCAL_G2)
+        # The capacity callback can immediately evict a newly committed key.
         self._kvcr._publish_inventory(committed, CacheTier.LOCAL_G2, removed=False)
+        self._pools._update_capacity_pressure()
         for residency_op in affected_residency_ops.values():
             self._finish_residency_if_ready(residency_op)
         for op_id, keys in queued_deposits.items():
             pending = self._pending_residency_ops.get(op_id)
             if pending is not None:
                 self._start_deposits(pending, keys)
+        for key, (record, residency) in held_writers.items():
+            self._pools._release_claim(key, record, residency)
         for op_id, deliver_op in affected_deliver_ops.items():
             self._start_deliveries(deliver_op, deliver_keys.get(op_id, ()))
         for key in failed:
@@ -1142,12 +1193,13 @@ class _LocalDram:
         key: BlockKey,
         op: _PendingResidencyOp,
         source: CacheTier,
-    ) -> tuple[bool, bool]:
+    ) -> bool:
+        """Reserve a destination if possible. Return whether capacity is pending."""
         record = self._kvcr._block_record(key)
         # G2 and G3 share one recovery layout, even when a peer supplies the fill.
-        disk = record.g3 or self._kvcr._retained_g3.get(key)
+        disk = record.readable_g3 or self._kvcr._retained_g3.get(key)
         if disk is not None and (disk.key_layout or disk.layout) != op.key_layout:
-            return False, False
+            return False
         layout = self._pools.slot_layout(op.requested_layout)
         decision = self._kvcr._policy.decide_ingest(
             self._kvcr._block_meta(key, record, layout.size_bytes),
@@ -1156,17 +1208,20 @@ class _LocalDram:
             framework_hints=op.hints,
         )
         if decision[0] is PlacementAction.DROP:
-            return False, False
-        locations, evicted, waiting = self._pools._allocate_slots(
-            layout, op.keys, op.deadline
-        )
+            return False
+        locations, evicted, waiting = self._pools._allocate_slots(layout, key, op)
+        if waiting:
+            return True
         if locations is not None:
             residency = _LocalDramResidency.reserve(locations, layout, op.key_layout)
             self._pools._mark_source_pending(key)
             record.local_dram = residency
+            # A poll inside either callback must release this reservation on timeout.
+            self._pools._acquire_claim(key, residency)
+            op.claimed_keys.add(key)
         self._pools._update_capacity_pressure()
-        self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
-        return locations is not None, waiting
+        self._kvcr._publish_dram_removals(evicted)
+        return False
 
     def _start_deliveries(
         self, op: _PendingDeliverOp, keys: Collection[BlockKey]
@@ -1295,7 +1350,8 @@ class _LocalDram:
                         self._kvcr._block_record_map[key].local_dram
                     )
                 )
-        op.capacity_waiters.clear()
+        for key in tuple(op.capacity_waiters):
+            self._cancel_capacity_wait(op, key)
         self._pending_residency_ops.pop(op.op_id)
         claimed, op.claimed_keys = op.claimed_keys, set()
         if claimed:
@@ -1348,30 +1404,39 @@ class _LocalDram:
     def _expire_pending_ops(self, now: float) -> None:
         active_fills: dict[BlockKey, set[str]] = {}
         expired = []
+        expired_waiters = False
         # Main expires work waiting to start; progress handles active transfer timeouts.
-        for residency_op in self._pending_residency_ops.values():
+        for residency_op in list(self._pending_residency_ops.values()):
             if now < residency_op.deadline:
                 continue
             expired.append(residency_op)
             if residency_op.op_id[0] == "deposit":
                 for key in residency_op.keys - residency_op.results.keys():
                     if key not in residency_op.active_keys:
-                        residency_op.capacity_waiters.discard(key)
                         residency_op.results[key] = _FAILED_RESULT
                 continue
             if residency_op.op_id[0] != "fetch":
                 continue
             waiting_keys = residency_op.keys - residency_op.results.keys()
             for key in waiting_keys:
+                if key in residency_op.results:  # A previous release can reenter poll.
+                    continue
                 if key not in residency_op.capacity_waiters:
                     if key not in active_fills:
                         active_fills[key] = self._active_fill_labels(key)
                     if not active_fills[key].isdisjoint(residency_op.requested_layout):
                         continue
-                residency_op.results[key] = _TIMEOUT_RESULT
+                record = self._kvcr._block_record_map[key]
+                self._fail_fetch(residency_op, key, record, _TIMEOUT_RESULT)
 
         for residency_op in expired:
+            for key in tuple(residency_op.capacity_waiters):
+                self._cancel_capacity_wait(residency_op, key)
+                expired_waiters = True
             self._finish_residency_if_ready(residency_op)
+        expired_spills = self._pools.expire_capacity_evictions(now)
+        if self._capacity_waiters and (expired_spills or expired_waiters):
+            self._resume_capacity_waiters()
 
         for deliver_op in list(self._pending_deliver_ops.values()):
             if now < deliver_op.deadline:
@@ -1386,60 +1451,91 @@ class _LocalDram:
     def _enqueue_capacity_waiter(self, op: _PendingResidencyOp, key: BlockKey) -> None:
         if key in op.capacity_waiters:
             raise RuntimeError(f"duplicate local capacity waiter for {key!r}")
-        self._capacity_waiters.append(_CapacityWaiter(op, key))
+        self._capacity_waiters[op.op_id, key] = op
         op.capacity_waiters.add(key)
 
+    def _cancel_capacity_wait(self, op: _PendingResidencyOp, key: BlockKey) -> None:
+        del self._capacity_waiters[op.op_id, key]
+        op.capacity_waiters.remove(key)
+        self._pools.capacity_satisfied(op.op_id, key)
+
+    def resolve_invalidated_g3_waiters(
+        self, waiters: Collection[tuple[_PendingResidencyOp, BlockKey]]
+    ) -> None:
+        """Recheck queued fetches after disk withdrawal so they can join a writer."""
+        for op, key in waiters:
+            if self._kvcr._close_started:
+                return
+            # A withdrawal callback may already have resumed this fetch.
+            if key not in op.capacity_waiters:
+                continue
+            self._cancel_capacity_wait(op, key)
+            self._prepare_fetch(op, key, self._kvcr._clock(), retry=True)
+            if key in op.results:
+                self._finish_residency_if_ready(op)
+        if waiters or self._pools._retry_capacity:
+            self._resume_capacity_waiters()
+
     def _resume_capacity_waiters(self) -> None:
+        if self._kvcr._close_started:
+            return
+        # A callback can free a slot after this pass already tried its waiter.
+        # Coalesce nested wakeups and retry without recursing into the queue.
+        pools = self._pools
+        pools._retry_capacity = True
         if self._resuming_capacity_waiters:
             return
         self._resuming_capacity_waiters = True
         try:
-            self._pools._drain_source_completions()
-            # One pass lets other waiters run while discarded fills retain slots.
-            for _ in range(len(self._capacity_waiters)):
-                waiter = self._capacity_waiters[0]
-                op = waiter.op
-                if (
-                    waiter.key not in op.capacity_waiters
-                    or self._pending_residency_ops.get(op.op_id) is not op
-                ):
-                    self._capacity_waiters.popleft()
-                    continue
-                if waiter.key in op.results:
-                    self._capacity_waiters.popleft()
-                    op.capacity_waiters.remove(waiter.key)
-                    continue
-                now = self._kvcr._clock()
-                if now >= op.deadline:
-                    self._capacity_waiters.popleft()
-                    op.capacity_waiters.remove(waiter.key)
-                    op.results[waiter.key] = _FAILED_RESULT
-                    self._finish_residency_if_ready(op)
-                    continue
-
-                record = self._kvcr._block_record(waiter.key)
-                residency = record.local_dram
-                if (
-                    residency is not None
-                    and residency.state is _LocalDramState.DISCARDING
-                ):
-                    self._capacity_waiters.rotate(-1)
-                    continue
-
-                self._capacity_waiters.popleft()
-                op.capacity_waiters.remove(waiter.key)
-                if op.sources is not None:
-                    self._start_deposits(op, (waiter.key,))
-                else:
-                    self._prepare_fetch(op, waiter.key, now, retry=True)
-                    if waiter.key in op.results:
-                        self._finish_residency_if_ready(op)
-                if waiter.key in op.capacity_waiters and not any(
-                    self._pools._free_slots.values()
-                ):
-                    # Every pool is full. Keep the spill waiter at the head.
-                    self._capacity_waiters.rotate(1)
-                    break
+            while pools._retry_capacity and not self._kvcr._close_started:
+                pools._retry_capacity = False
+                self._retry_waiters_once()
+                if not pools._retry_capacity:
+                    pools._update_capacity_pressure()
         finally:
             self._resuming_capacity_waiters = False
-            self._pools._update_capacity_pressure()
+
+    def _retry_waiters_once(self) -> None:
+        self._pools._drain_source_completions()
+        # One pass lets other waiters run while discarded fills retain slots.
+        for _ in range(len(self._capacity_waiters)):
+            # A callback can close the core or expire the remaining waiters.
+            if self._kvcr._close_started or not self._capacity_waiters:
+                break
+            (_, key), op = self._capacity_waiters.popitem(last=False)
+            op.capacity_waiters.remove(key)
+            if key in op.results:
+                self._pools.capacity_satisfied(op.op_id, key)
+                continue
+            now = self._kvcr._clock()
+            if now >= op.deadline:
+                self._pools.expire_capacity_evictions(now)
+                if op.sources is None:
+                    self._fail_fetch(
+                        op, key, self._kvcr._block_record_map[key], _TIMEOUT_RESULT
+                    )
+                else:
+                    op.results[key] = _FAILED_RESULT
+                self._finish_residency_if_ready(op)
+                continue
+
+            residency = self._kvcr._block_record(key).local_dram
+            if residency is not None and residency.state is _LocalDramState.DISCARDING:
+                self._enqueue_capacity_waiter(op, key)
+                continue
+
+            if op.sources is not None:
+                self._start_deposits(op, (key,))
+            else:
+                self._prepare_fetch(op, key, now, retry=True)
+                if key in op.results:
+                    self._finish_residency_if_ready(op)
+            if key not in op.capacity_waiters:
+                self._pools.capacity_satisfied(op.op_id, key)
+            elif self._pools._capacity_evictions and not any(
+                self._pools._free_slots.values()
+            ):
+                # Only a foreground spill blocks eviction across all pools.
+                # With just retiring readers, a later pool may have a victim.
+                self._capacity_waiters.move_to_end((op.op_id, key), last=False)
+                break

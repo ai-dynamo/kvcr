@@ -57,15 +57,10 @@ class _G3Residency:
     slots: tuple[int, ...]
     claim_count: int = 0
     key_layout: tuple[str, ...] | None = None
+    invalidated: bool = False
 
 
 _RecoveryPreflight = Callable[[BlockKey, "_BlockRecord", _G3Residency], bool]
-
-
-@dataclass(frozen=True)
-class _Reservation:
-    key: BlockKey
-    residency: _G3Residency
 
 
 @dataclass(frozen=True)
@@ -84,7 +79,6 @@ class _G3TransferOp(_ProgressOp):
     deadline: float
     clock: Any = field(repr=False, compare=False)
     started_at: float | None = field(repr=False, compare=False)
-    reservations: tuple[_Reservation, ...] = ()
     claims: tuple[_Claim, ...] = ()
     memory_refs: tuple[_TransferRef, ...] = ()
     lifecycle_handle: OpHandle | None = None
@@ -214,7 +208,7 @@ class _G3:
         self._evictable = _EvictionQueue()
         self._evictable_slots = 0
         self._unscored: set[BlockKey] = set()
-        self._pending_keys: set[BlockKey] = set()
+        self._pending_stores: dict[BlockKey, _G3Residency] = {}
         self._active: dict[_OpId, _G3TransferOp] = {}
         self._file_registration: Any | None = None
         self._nixl_agent: Any | None = None
@@ -355,10 +349,10 @@ class _G3:
         local = self._kvcr._local_dram
         for op in tuple(self._active.values()):
             if op.kind == "store":
-                self._rollback(op.reservations)
+                (key,) = op.ordered_keys
+                self._rollback(key)
                 if local is not None:
-                    for key in op.ordered_keys:
-                        local._pools.abandon_capacity_eviction(key)
+                    local._pools.abandon_capacity_eviction(key)
                 self._kvcr._release_local_dram_sources(op.op_id)
             else:
                 self._release_claims(op.claims)
@@ -368,10 +362,9 @@ class _G3:
 
     def is_ready(self, key: BlockKey, layout: tuple[str, ...] | None = None) -> bool:
         record = self._kvcr._block_record_map.get(key)
-        return (
-            record is not None
-            and record.g3 is not None
-            and (layout is None or (record.g3.key_layout or record.g3.layout) == layout)
+        disk = record.readable_g3 if record is not None else None
+        return disk is not None and (
+            layout is None or (disk.key_layout or disk.layout) == layout
         )
 
     def telemetry_state(self) -> dict[str, int]:
@@ -381,7 +374,7 @@ class _G3:
             "g3_free_slots": len(self._free_slots),
             "g3_allocated_slots": total_slots - len(self._free_slots),
             "g3_evictable_slots": self._evictable_slots,
-            "g3_pending_stores": len(self._pending_keys),
+            "g3_pending_stores": len(self._pending_stores),
         }
 
     def resolve_eviction(
@@ -401,24 +394,37 @@ class _G3:
         if record is None or record.local_dram is None:
             return (PlacementAction.KEEP, None), False
         if record.g3 is not None:
+            # A later deposit cannot fall back to an older, withdrawn disk copy.
+            if record.g3.invalidated:
+                return (PlacementAction.KEEP, None), False
             return (PlacementAction.DROP, None), False
-        if key in self._pending_keys:
+        if key in self._pending_stores:
             return (PlacementAction.KEEP, None), False
 
-        op_id = ("g3_store", key)
+        # Retirement can reenter admission after the slot is freed, while
+        # this operation still owns bookkeeping for the previous copy.
+        op_id = ("g3_store", self._kvcr._next_fill_handle)
+        self._kvcr._next_fill_handle -= 1
         sources = self._kvcr._claim_local_dram_sources(op_id, (key,))
         if key not in sources:
             return (PlacementAction.KEEP, None), False
         pools = self._kvcr._local_dram._pools
-        pools._update_capacity_pressure()
+        local = sources[key]
         try:
-            refs = pools.source_refs(sources[key], slice(None))
-            if not self._start_store(op_id, {key: refs}, deadline):
-                self._recover_store_failure(key, "G3 destination unavailable")
-                return (PlacementAction.KEEP, None), False
+            refs = pools.source_refs(local, slice(None))
+            disk = self._start_store(op_id, key, refs, deadline)
         except Exception:
-            self._recover_store_failure(key, "store failed to start")
+            self._recover_store_failure(op_id, key, "store failed to start")
             return (PlacementAction.KEEP, None), False
+        if disk is None:
+            self._recover_store_failure(op_id, key, "G3 destination unavailable")
+            return (PlacementAction.KEEP, None), False
+        if disk.invalidated:
+            # No write was submitted. Only an existing reader can delay retirement.
+            self._retire_local_sources(op_id)
+            return (PlacementAction.KEEP, None), (
+                record.local_dram is local and local.retire_on_release
+            )
         return (PlacementAction.KEEP, None), True
 
     def start_fill(
@@ -437,12 +443,9 @@ class _G3:
     ) -> bool:
         return self._start_read("deliver", op_handle, blocks, deadline)
 
-    def poll_main(self, items: Collection[object]) -> list[object]:
-        unhandled: list[object] = []
-        for item in items:
-            if not isinstance(item, _G3TransferOp):
-                unhandled.append(item)
-                continue
+    def poll_main(self, items: deque[_G3TransferOp]) -> None:
+        while items:
+            item = items.popleft()
             if item.kind == "fill" and item.transfer_id is not None:
                 self._kvcr._discard_local_dram_fill(item.ordered_keys)
                 continue
@@ -461,54 +464,68 @@ class _G3:
                 self._finish(item)
             finally:
                 self._kvcr._remove_block_dependencies(item)
-        return unhandled
 
     def _start_store(
         self,
         op_id: _OpId,
-        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
+        key: BlockKey,
+        refs: Sequence[_TransferRef],
         deadline: float,
-    ) -> bool:
-        keys = frozenset(blocks)
-        reservations = self._reserve(blocks, keys)
-        if len(reservations) != len(blocks):
-            self._rollback(reservations)
-            return False
-        preflight = self._recovery_preflight
-        if preflight is not None and any(
-            not preflight(
-                item.key,
-                self._kvcr._block_record_map[item.key],
-                item.residency,
+    ) -> _G3Residency | None:
+        """Return the submitted or withdrawn destination, or None on failure."""
+        record = self._kvcr._block_record_map.get(key)
+        if record is None or record.g3 is not None or key in self._pending_stores:
+            return None
+        keys = frozenset((key,))
+        required = self._kvcr._descriptor_bytes(refs) // self._slot_size
+        # Capacity and eviction callbacks can withdraw this spill before submission.
+        disk = _G3Residency(tuple(ref.label for ref in refs), ())
+        local = record.local_dram
+        if local is not None and len(local.key_layout) != len(disk.layout):
+            disk.key_layout = local.key_layout
+        self._pending_stores[key] = disk
+        slots = []
+        submitted = False
+        try:
+            self._kvcr._local_dram._pools._update_capacity_pressure()
+            if not disk.invalidated and required > len(self._free_slots):
+                self._retry_unscored()
+            if required <= len(self._free_slots) + self._evictable_slots:
+                while not disk.invalidated and len(slots) < required:
+                    if (slot := self._allocate_slot(keys)) is None:
+                        break
+                    slots.append(slot)
+            if disk.invalidated:
+                return disk
+            if len(slots) != required:
+                return None
+            disk.slots = tuple(slots)
+            preflight = self._recovery_preflight
+            if preflight is not None and not preflight(key, record, disk):
+                return None
+            op = _G3TransferOp(
+                op_id=op_id,
+                keys=keys,
+                kind="store",
+                ordered_keys=(key,),
+                memory_descriptors=tuple(
+                    descriptor
+                    for ref in refs
+                    for descriptor in self._memory_chunks(ref)
+                ),
+                file_descriptors=tuple(self._descriptor(slot) for slot in slots),
+                backend=self._config.backend,
+                deadline=deadline,
+                clock=self._kvcr._clock,
+                started_at=self._kvcr._timer(),
             )
-            for item in reservations
-        ):
-            self._rollback(reservations)
-            return False
-        op = _G3TransferOp(
-            op_id=op_id,
-            keys=keys,
-            kind="store",
-            ordered_keys=tuple(item.key for item in reservations),
-            memory_descriptors=tuple(
-                descriptor
-                for item in reservations
-                for ref in blocks[item.key]
-                for descriptor in self._memory_chunks(ref)
-            ),
-            file_descriptors=tuple(
-                self._descriptor(slot)
-                for item in reservations
-                for slot in item.residency.slots
-            ),
-            backend=self._config.backend,
-            deadline=deadline,
-            clock=self._kvcr._clock,
-            started_at=self._kvcr._timer(),
-            reservations=reservations,
-        )
-        self._submit(op)
-        return True
+            self._submit(op)
+            submitted = True
+            return disk
+        finally:
+            if not submitted:
+                del self._pending_stores[key]
+                self._free_slots.extend(slots)
 
     def _start_read(
         self,
@@ -517,18 +534,18 @@ class _G3:
         blocks: Mapping[BlockKey, list[_TransferRef]],
         deadline: float,
     ) -> bool:
-        claims, rejected = self._claim(tuple(blocks))
+        claimed, rejected = self._claim(blocks)
         accepted = []
         memory_descriptors = []
         file_descriptors = []
-        for claim in claims:
+        for claim in claimed:
             refs = blocks[claim.key]
             indices = _layout_indices(
                 claim.residency.layout, [ref.label for ref in refs]
             )
             if indices is None:
                 self._release_claims((claim,))
-                rejected += (claim.key,)
+                rejected.append(claim.key)
                 continue
             accepted.append(claim)
             pieces = self._piece_slots(claim.residency)
@@ -538,18 +555,24 @@ class _G3:
                     self._descriptor(slot) for slot in pieces[index]
                 )
         claims = tuple(accepted)
-        if rejected:
-            if kind == "fill":
-                self._release_claims(claims)
-                return False
-            self._kvcr._joined_completions.setdefault(op_handle, (set(blocks), {}))
-            self._kvcr._complete(op_handle, dict.fromkeys(rejected, _FAILED_RESULT))
-        if not claims:
-            return True
-        # A native transfer requires a single destination memory type.
-        if len({descriptor.mem_type for descriptor in memory_descriptors}) != 1:
+        # Reject an incompatible native batch before reporting individual keys.
+        if len({descriptor.mem_type for descriptor in memory_descriptors}) > 1:
             self._release_claims(claims)
             return False
+        # A single-key retry has no writer until submission succeeds.
+        # Let the caller handle synchronous rejection without a fill callback.
+        if not claims:
+            return False
+        if rejected:
+            failures = dict.fromkeys(rejected, _FAILED_RESULT)
+            if kind == "fill":
+                # A reservation callback can withdraw just part of a fetch.
+                self._kvcr._complete_local_dram_fill(
+                    rejected, success=False, failures=failures
+                )
+            else:
+                self._kvcr._joined_completions.setdefault(op_handle, (set(blocks), {}))
+                self._kvcr._complete(op_handle, failures)
         lifecycle_handle = None
         abandon_deadline = None
         if kind == "deliver":
@@ -593,23 +616,20 @@ class _G3:
         except Exception:
             self._active.pop(op.op_id)
             self._kvcr._remove_block_dependencies(op)
-            if op.kind == "store":
-                self._rollback(op.reservations)
-            else:
+            if op.kind != "store":
                 self._release_claims(op.claims)
             raise
 
     def _finish(self, op: _G3TransferOp) -> None:
         if op.kind == "store":
             self._record_transfer(op)
+            (key,) = op.ordered_keys
             if op.success:
-                for reservation in op.reservations:
-                    self._commit(reservation)
+                self._commit(key)
                 self._retire_local_sources(op.op_id)
             else:
-                self._rollback(op.reservations)
-                (key,) = op.ordered_keys
-                self._recover_store_failure(key, "transfer failed")
+                self._rollback(key)
+                self._recover_store_failure(op.op_id, key, "transfer failed")
             return
 
         if op.kind == "fill":
@@ -657,6 +677,7 @@ class _G3:
 
     def _recover_store_failure(
         self,
+        op_id: _OpId,
         key: BlockKey,
         reason: str,
     ) -> None:
@@ -670,7 +691,7 @@ class _G3:
                 failure_count=1,
             ),
         )
-        self._retire_local_sources(("g3_store", key))
+        self._retire_local_sources(op_id)
 
     def _retire_local_sources(self, op_id: _OpId) -> None:
         sources = self._kvcr._local_dram_sources_by_op.get(op_id)
@@ -681,38 +702,6 @@ class _G3:
             raise RuntimeError("G3 move completed without local DRAM")
         local._pools.retire_sources(sources)
         self._kvcr._release_local_dram_sources(op_id)
-
-    def _reserve(
-        self,
-        blocks: Mapping[BlockKey, Sequence[_TransferRef]],
-        protected: frozenset[BlockKey],
-    ) -> tuple[_Reservation, ...]:
-        reservations = []
-        for key, refs in blocks.items():
-            record = self._kvcr._block_record_map.get(key)
-            if record is None or record.g3 is not None or key in self._pending_keys:
-                continue
-            required = self._kvcr._descriptor_bytes(refs) // self._slot_size
-            if required > len(self._free_slots):
-                self._retry_unscored()
-            if required > len(self._free_slots) + self._evictable_slots:
-                continue
-            slots = []
-            for _ in range(required):
-                if (slot := self._allocate_slot(protected)) is None:
-                    break
-                slots.append(slot)
-            if len(slots) != required:
-                self._free_slots.extend(slots)
-                continue
-            layout = tuple(ref.label for ref in refs)
-            disk = _G3Residency(layout, tuple(slots))
-            local = record.local_dram
-            if local is not None and len(local.key_layout) != len(layout):
-                disk.key_layout = local.key_layout
-            self._pending_keys.add(key)
-            reservations.append(_Reservation(key, disk))
-        return tuple(reservations)
 
     def _allocate_slot(self, protected: frozenset[BlockKey]) -> int | None:
         if self._free_slots:
@@ -730,53 +719,103 @@ class _G3:
                     self._kvcr._block_meta(key, record, self._size_bytes(residency)),
                     CacheTier.G3,
                 )
-                if decision[0] is PlacementAction.KEEP:
+                if decision[0] is PlacementAction.KEEP or residency.claim_count:
                     continue
-                self._remove_evictable(key)
-                record.g3 = None
-                self._residency_observer(key, record)
-                self._kvcr._on_remove(
-                    self._kvcr._block_meta(key, record, self._size_bytes(residency))
-                )
-                self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
-                self._kvcr._prune_block_record(key)
-                self._free_slots.extend(residency.slots)
-                return self._free_slots.popleft()
+                if residency.invalidated:
+                    return self._free_slots.popleft() if self._free_slots else None
+                return self._drop(key, record, residency, reserve_slot=True)
         return None
 
-    def _commit(self, reservation: _Reservation) -> None:
-        self._pending_keys.remove(reservation.key)
-        record = self._kvcr._block_record(reservation.key)
+    def invalidation_target(
+        self, key: BlockKey, record: "_BlockRecord"
+    ) -> _G3Residency | None:
+        """Include writes whose DRAM source has already been withdrawn."""
+        return record.g3 or self._pending_stores.get(key)
+
+    def invalidate(self, keys: Collection[BlockKey]) -> None:
+        """Withdraw the whole batch before a removal callback can start a read."""
+        ready = []
+        for key in keys:
+            record = self._kvcr._block_record_map.get(key)
+            if record is None:
+                continue
+            disk = self.invalidation_target(key, record)
+            if disk is None or disk.invalidated:
+                continue
+            disk.invalidated = True
+            if record.g3 is not disk:
+                continue  # The in-flight spill owns the slots until commit or rollback.
+            self._remove_evictable(key)
+            if disk.claim_count:
+                # The recovery mirror must stop serving this copy before the
+                # final reader releases its slots, even if the owner dies.
+                self._residency_observer(key, record)
+            else:
+                ready.append((key, record, disk))
+        for key, record, disk in ready:
+            self._drop(key, record, disk)
+        if ready:
+            self._kvcr._local_dram._pools.g3_copies_removed(key for key, _, _ in ready)
+
+    def _drop(
+        self,
+        key: BlockKey,
+        record: "_BlockRecord",
+        residency: _G3Residency,
+        *,
+        reserve_slot: bool = False,
+    ) -> int | None:
+        """Make reclaimed slots available before inventory callbacks can reenter."""
+        if reserve_slot:
+            self._remove_evictable(key)
+        record.g3 = None
+        self._residency_observer(key, record)
+        self._free_slots.extend(residency.slots)
+        reserved = self._free_slots.popleft() if reserve_slot else None
+        self._kvcr._on_remove(
+            self._kvcr._block_meta(key, record, self._size_bytes(residency))
+        )
+        # A replacement published during removal supersedes this event.
+        if not self.is_ready(key):
+            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
+        self._kvcr._prune_block_record(key)
+        return reserved
+
+    def _commit(self, key: BlockKey) -> None:
+        disk = self._pending_stores.pop(key)
+        if disk.invalidated:
+            # Native writes have settled. Never advertise the stale copy.
+            self._free_slots.extend(disk.slots)
+            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
+            return
+        record = self._kvcr._block_record(key)
         if record.g3 is not None:
             raise RuntimeError("G3 destination became resident before commit")
-        record.g3 = reservation.residency
-        self._residency_observer(reservation.key, record)
-        self._make_evictable(reservation.key)
-        self._kvcr._publish_inventory((reservation.key,), CacheTier.G3, removed=False)
+        record.g3 = disk
+        self._residency_observer(key, record)
+        self._make_evictable(key)
+        if record.readable_g3 is disk:
+            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=False)
 
-    def _rollback(self, reservations: Collection[_Reservation]) -> None:
-        for reservation in reservations:
-            if reservation.key in self._pending_keys:
-                self._pending_keys.remove(reservation.key)
-                self._free_slots.extend(reservation.residency.slots)
+    def _rollback(self, key: BlockKey) -> None:
+        self._free_slots.extend(self._pending_stores.pop(key).slots)
 
-    def _claim(
-        self, keys: tuple[BlockKey, ...]
-    ) -> tuple[tuple[_Claim, ...], tuple[BlockKey, ...]]:
+    def _claim(self, keys: Collection[BlockKey]) -> tuple[list[_Claim], list[BlockKey]]:
         claims: list[_Claim] = []
         rejected: list[BlockKey] = []
         for key in keys:
             record = self._kvcr._block_record_map.get(key)
-            residency = record.g3 if record is not None else None
+            residency = record.readable_g3 if record is not None else None
             if residency is None:
                 rejected.append(key)
                 continue
             self._remove_evictable(key)
             residency.claim_count += 1
             claims.append(_Claim(key, residency))
-        return tuple(claims), tuple(rejected)
+        return claims, rejected
 
     def _release_claims(self, claims: Collection[_Claim]) -> None:
+        drained = []
         for claim in claims:
             record = self._kvcr._block_record_map.get(claim.key)
             if record is None or record.g3 is not claim.residency:
@@ -785,17 +824,25 @@ class _G3:
                 raise RuntimeError(f"invalid G3 claim count for {claim.key!r}")
             claim.residency.claim_count -= 1
             if claim.residency.claim_count == 0:
-                self._make_evictable(claim.key)
+                if claim.residency.invalidated:
+                    self._drop(claim.key, record, claim.residency)
+                    drained.append(claim.key)
+                else:
+                    self._make_evictable(claim.key)
+        if drained:
+            self._kvcr._local_dram._pools.g3_copies_removed(drained)
 
     def _make_evictable(self, key: BlockKey) -> None:
         record = self._kvcr._block_record_map.get(key)
-        residency = record.g3 if record is not None else None
+        residency = record.readable_g3 if record is not None else None
         if record is None or residency is None or residency.claim_count:
             return
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
             CacheTier.G3,
         )
+        if residency.invalidated or residency.claim_count:
+            return
         if score is None:
             if self._evictable.score(key) is None:
                 self._unscored.add(key)

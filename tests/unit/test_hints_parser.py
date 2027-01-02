@@ -45,7 +45,7 @@ def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
                 "i",
                 "kv.invalidate",
                 "1.0",
-                {"block_hashes": [1, 1], "no_retain": None},
+                {"block_hashes": [1, 1], "no_retain": None, "include_g3": False},
             ),
         ],
     )
@@ -86,6 +86,15 @@ def test_parse_hints_returns_every_valid_action_in_order(monkeypatch):
     actions.pop()
     assert dispatcher.filter_hint_actions(wire)["actions"] == [first, second]
     assert wire["actions"] is actions and first["payload"]["block_hashes"] == (1, 2)
+
+
+@pytest.mark.parametrize("value", [1, "true", None, []])
+def test_invalidate_include_g3_requires_a_boolean(value):
+    hint = _router_hint(None, action_type="kv.invalidate")
+    hint.actions[0].payload["include_g3"] = value
+    hints, rejected = parse_hints(hint, _types(KV_INVALIDATE))
+    assert hints == []
+    assert [r.reason for r in rejected] == ["include_g3 must be a boolean"]
 
 
 def test_parse_hints_rejects_invalid_actions_and_payloads():
