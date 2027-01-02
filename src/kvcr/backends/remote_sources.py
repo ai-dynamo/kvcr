@@ -174,6 +174,7 @@ class _RemoteSources:
         local_sources = kvcr._local_dram_sources_by_op.get(op_id, {})
         completed_indices = []
         selected_sources = []
+        source_kinds = []
         evictions: dict[tuple[str, ...], list[BlockKey]] = {}
         unserved: dict[str, list[int]] = {}
         mismatched = 0
@@ -244,6 +245,7 @@ class _RemoteSources:
             ):
                 evictions.setdefault(layout, []).append(key)
             completed_indices.append(index)
+            source_kinds.append("managed" if residency is not None else "framework")
             selected_sources.append(
                 kvcr._local_dram._pools.source_refs(residency, indices)
                 if residency is not None
@@ -263,6 +265,7 @@ class _RemoteSources:
                 failure_reason = Reason.INVALID_RESULT
                 completed_indices.clear()
                 selected_sources.clear()
+                source_kinds.clear()
         if mismatched:
             logger.warning(
                 "KVCR start_write layout mismatch op=%d keys=%d",
@@ -300,6 +303,8 @@ class _RemoteSources:
         self._source_pin_ops.pop(op_id, None)
         kvcr._remove_block_dependencies(source_pin)
 
+        if source_pin.nvtx_state is not None:
+            source_pin.nvtx_state.source_kinds = tuple(source_kinds)
         source_write = _SourceWriteOp(
             state=(
                 _SourceWriteState.READY_TO_WRITE
@@ -822,6 +827,10 @@ class _RemoteSources:
 
         if not keys_to_pin:
             kvcr._record_duration("source_acquire", started_at, "reused")
+            if self._backend._nvtx is not None:
+                self._backend._nvtx.event(
+                    "source.pin.reused", completed_blocks=len(keys)
+                )
             return False
 
         pending_pins, covered_keys = self._find_pending_pins(keys_to_pin)
@@ -868,7 +877,14 @@ class _RemoteSources:
                 ):
                     record.fw_mem = None
                     kvcr._prune_block_record(key)
-            if self._try_release_pin(pin_handle, warn=first_attempt):
+            tracer = self._backend._nvtx
+            trace = None if tracer is None else tracer.timed("source.pin.release")
+            released = self._try_release_pin(pin_handle, warn=first_attempt)
+            if trace is not None:
+                tracer.timed_end(
+                    trace, released, completed_blocks=len(pin_keys) if released else 0
+                )
+            if released:
                 kvcr._framework_pin_keys.pop(pin_handle, None)
                 self._releasing_framework_pins.discard(pin_handle)
 

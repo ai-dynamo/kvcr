@@ -355,6 +355,7 @@ class _RemoteFWDram:
                     else 0
                 ),
                 range_name="target.remote",
+                peer_endpoint=source,
             )
             if current_hint is not None and current_hint.trace is not None:
                 current_hint.trace.mark("hint.used", op_handle=op_handle)
@@ -1096,6 +1097,7 @@ class _RemoteFWDram:
             nvtx_state=_NvtxState(
                 requested_blocks=len(keys),
                 target_incarnation=payload.sender_incarnation,
+                target_endpoint=payload.sender_control_endpoint,
             )
             if self._nvtx is not None
             else None,
@@ -1258,6 +1260,9 @@ class _RemoteFWDram:
             source_write.dst_descriptors = dst_descriptors
             source_write.completed_indices = completed_indices
             source_write.local_sources = sources
+            if source_write.nvtx_state is not None:
+                # Every block here is served from KVCR-managed DRAM.
+                source_write.nvtx_state.source_kinds = ("managed",) * len(sources)
             # Retain cleanup ownership before native submission can start.
             progress._in_flight_ops[source_write.op_id] = source_write
         except BaseException:
@@ -1415,6 +1420,8 @@ class _RemoteFWDram:
             ):
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
+                if self._nvtx is not None:
+                    self._nvtx.event("peer.connect.reused")
                 return target_agent, remote_agent
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
@@ -1427,6 +1434,7 @@ class _RemoteFWDram:
                 self._route_generation.get(target_agent, 0) + 1
             )
         started_at = kvcr._timer()
+        trace = None if self._nvtx is None else self._nvtx.timed("peer.connect")
         try:
             if target_metadata is None:
                 raise TypeError("missing target agent metadata")
@@ -1457,8 +1465,12 @@ class _RemoteFWDram:
             )
         except Exception:
             self._record_progress_duration("peer_setup", started_at, "failed")
+            if trace is not None:
+                self._nvtx.timed_end(trace, False)
             raise
         self._record_progress_duration("peer_setup", started_at, "connected")
+        if trace is not None:
+            self._nvtx.timed_end(trace, True)
         return target_agent, remote_agent
 
     # Progress notifications, telemetry, and resource cleanup.

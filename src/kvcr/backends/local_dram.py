@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
 
+from .. import _nvtx
 from ..config import LocalDramOptions
 from ..hints.parser import _LOGGED_HINT_ISSUES
 from ..runtime.progress import (
@@ -108,6 +109,8 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    # Deposit keys that joined another deposit's copy (tracing only).
+    attached_keys: set[BlockKey] = field(default_factory=set)
 
 
 @dataclass
@@ -142,6 +145,8 @@ class _LocalCopyOp(_ProgressOp):
     failure_latched: bool = False
     uncertain: bool = False
     deposit_op: _PendingResidencyOp | None = None
+    # NVTX local.copy (trace ID, range ID), set by _submit_copy().
+    nvtx: tuple | None = field(default=None, repr=False, compare=False)
 
     def progress(
         self, progress: _KVCRProgress, event: object | None
@@ -330,6 +335,8 @@ class _LocalDram:
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
+        tracer = self._kvcr._nvtx
+        skipped: dict[str, list[BlockKey]] = {"resident": [], "inflight": []}
         for key in keys:
             if key in op.results or key in op.capacity_waiters or key in op.active_keys:
                 continue
@@ -441,10 +448,19 @@ class _LocalDram:
                         if op.claim_on_ready
                         else _SUCCESS_RESULT
                     )
+                    # An attached key returns here once the other copy commits:
+                    # count it as in flight only now that the copy was avoided.
+                    if tracer is not None:
+                        kind = "inflight" if key in op.attached_keys else "resident"
+                        skipped[kind].append(key)
                     continue
                 # Pending pieces imply writer counts (see _LocalDramResidency.settle).
                 writers = cast(list[int], residency.writers)
                 if all(writers[index] for index in selected_indices):
+                    if tracer is not None:
+                        # Not counted yet: if that copy fails, this deposit
+                        # copies the block itself.
+                        op.attached_keys.add(key)
                     continue  # Attach duplicates; new pieces can still proceed.
                 self._pools._remove_evictable(key, residency)
                 selected_slots = []
@@ -463,9 +479,11 @@ class _LocalDram:
 
         self._pools._update_capacity_pressure()
         self._kvcr._publish_inventory(evicted, CacheTier.LOCAL_G2, removed=True)
+        if tracer is not None:
+            self._trace_skipped_deposits(tracer, op, skipped)
         self._finish_residency_if_ready(op)
         if copy_keys:
-            self._kvcr._progress.submit(
+            self._submit_copy(
                 _LocalCopyOp(
                     op_id=("local_copy", self._kvcr._next_fill_handle),
                     keys=frozenset(copy_keys),
@@ -744,6 +762,37 @@ class _LocalDram:
         self._expire_pending_ops(self._kvcr._clock())
         return unhandled
 
+    def _submit_copy(self, copy: _LocalCopyOp) -> None:
+        # Start the NVTX range before progress can finish the copy.
+        tracer = self._kvcr._nvtx
+        if tracer is not None:
+            parent = copy.deliver_op_id
+            if parent is None and copy.deposit_op is not None:
+                parent = copy.deposit_op.op_id
+            fill = copy.deliver_op_id is None
+            memory = 0
+            if tracer.level == "medium":
+                # The framework side: the source of a fill, the target of a deliver.
+                framework = copy.src_descriptors if fill else copy.dst_descriptors
+                try:
+                    memory = _nvtx.memory_kind(framework, self._kvcr._memory_regions)
+                except Exception:
+                    memory = 0
+            copy.nvtx = tracer.local_copy(
+                parent[1] if parent is not None else 0,
+                local_fill=fill,
+                blocks=len(copy.ordered_keys),
+                byte_count=self._kvcr._descriptor_bytes(copy.src_descriptors),
+                memory=memory,
+            )
+        try:
+            self._kvcr._progress.submit(copy)
+        except BaseException:
+            # Progress never took the copy, so _finish_copy will not end its ranges.
+            if copy.nvtx is not None and tracer is not None:
+                tracer.local_copy_completed(copy.nvtx, False, 0, 0)
+            raise
+
     def _finish_copy(self, copy: _LocalCopyOp) -> None:
         if copy.transfer_id is not None:
             if copy.deliver_op_id is None:
@@ -761,6 +810,10 @@ class _LocalDram:
                 self._finish_deliver_if_ready(op)
             return
         byte_count = self._kvcr._descriptor_bytes(copy.src_descriptors)
+        if copy.nvtx is not None and self._kvcr._nvtx is not None:
+            self._kvcr._nvtx.local_copy_completed(
+                copy.nvtx, copy.success, len(copy.ordered_keys), byte_count
+            )
         self._kvcr._record_transfer(
             "local_deliver" if copy.deliver_op_id is not None else "local_fill",
             copy.started_at,
@@ -1070,7 +1123,7 @@ class _LocalDram:
 
         self._pools._update_capacity_pressure()
         if copy_keys:
-            self._kvcr._progress.submit(
+            self._submit_copy(
                 _LocalCopyOp(
                     op_id=("local_copy", self._kvcr._next_fill_handle),
                     keys=frozenset(copy_keys),
@@ -1112,6 +1165,25 @@ class _LocalDram:
         self._pools._update_capacity_pressure()
         if op is not None:
             self._finish_deliver_if_ready(op)
+
+    def _trace_skipped_deposits(
+        self,
+        tracer: "_nvtx._PinTracer",
+        op: _PendingResidencyOp,
+        skipped: Mapping[str, list[BlockKey]],
+    ) -> None:
+        # One mark per kind and call, not per block. Bytes are the deposit's
+        # source size, as local.copy.fill counts them for copied blocks.
+        sources = cast(Mapping[BlockKey, list[_TransferRef]], op.sources)
+        for kind, keys in skipped.items():
+            if keys:
+                tracer.event(
+                    f"op.deposit.skipped.{kind}",
+                    completed_blocks=len(keys),
+                    completed_bytes=self._kvcr._descriptor_bytes(
+                        ref for key in keys for ref in sources[key]
+                    ),
+                )
 
     def _finish_residency_if_ready(self, op: _PendingResidencyOp) -> None:
         if op.named_source is not None:

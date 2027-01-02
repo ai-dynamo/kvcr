@@ -2078,6 +2078,7 @@ def test_route_setup_cleans_failed_agents_and_preserves_existing_routes() -> Non
         _record_progress_duration=lambda *_args: None,
         _remote_agents_by_target={},
         _route_generation={},
+        _nvtx=None,
     )
     _RemoteFWDram._remote_agent(
         tier,

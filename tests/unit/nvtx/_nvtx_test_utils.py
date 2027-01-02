@@ -140,3 +140,14 @@ def make_source(handles=(9,), *, request_id=0):
         ),
     )
     return source, agent, pinning
+
+
+def completion_order(domain, prefix):
+    """Event positions of queued, wait start, returned, wait end; sorted if in order."""
+    names = [(kind, name) for kind, name, *_ in domain.events]
+    return [
+        names.index(("mark", f"{prefix}.completion_queued")),
+        names.index(("start", f"{prefix}.completion_wait")),
+        names.index(("mark", f"{prefix}.completion_returned")),
+        names.index(("end", f"{prefix}.completion_wait")),
+    ]

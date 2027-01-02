@@ -169,7 +169,9 @@ def test_source_path_connects_pin_to_transfer(recording, monkeypatch, level):
     agent.state = "DONE"
     pinning.complete(0)
     _poll_until(source, lambda _: pinning.unpins == ["pin"])
-    assert open_at_submit == [{"source.write", "nixl.write"}]
+    # At medium the write is also timed under its size: one requested block.
+    tagged = {"source.write.1"} if level == "medium" else set()
+    assert open_at_submit == [{"source.write", "nixl.write", *tagged}]
     pin = payloads(recording, "source.pin.completed")[0]
     submitted = payloads(recording, "nixl.write.posted")
     assert len(submitted) == 1
